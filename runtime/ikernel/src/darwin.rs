@@ -3,9 +3,12 @@
 //! kernel/darwin.h, kernel/darwin.cpp (G7). Darwin ABI values the kernel speaks to the guest, and conversions from
 //! Linux's.
 
-use core::ffi::{c_int, CStr};
+use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::size_of;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::path;
+use crate::sys::{errno, set_errno};
 
 // errno (Darwin values; suffixed to avoid the host's macros).
 pub const EPERM_: c_int = 1;
@@ -56,8 +59,62 @@ pub const EOPNOTSUPP_: c_int = 102;
 pub const EOWNERDEAD_: c_int = 105;
 
 /// Linux errno -> Darwin errno.
-pub fn err(linux_errno: c_int) -> c_int {
-    todo_port!("darwin.cpp: err", linux_errno)
+pub fn err(e: c_int) -> c_int {
+    use libc::*;
+    if (1..=34).contains(&e) && e != 11 {
+        return e;
+    }
+    match e {
+        EAGAIN => EAGAIN_,
+        EDEADLK => EDEADLK_,
+        ENAMETOOLONG => ENAMETOOLONG_,
+        ENOLCK => ENOLCK_,
+        ENOSYS => ENOSYS_,
+        ENOTEMPTY => ENOTEMPTY_,
+        ELOOP => ELOOP_,
+        ENOMSG => 91,
+        EIDRM => 90,
+        ENODATA => ENOATTR_,
+        ETIME => 101,
+        EPROTO => 100,
+        EBADMSG => 94,
+        EOVERFLOW => EOVERFLOW_,
+        EILSEQ => 92,
+        ENOTSOCK => ENOTSOCK_,
+        EDESTADDRREQ => 39,
+        EMSGSIZE => 40,
+        EPROTOTYPE => 41,
+        ENOPROTOOPT => ENOPROTOOPT_,
+        EPROTONOSUPPORT => EPROTONOSUPPORT_,
+        ESOCKTNOSUPPORT => 44,
+        EOPNOTSUPP => ENOTSUP_,
+        EPFNOSUPPORT => 46,
+        EAFNOSUPPORT => EAFNOSUPPORT_,
+        EADDRINUSE => 48,
+        EADDRNOTAVAIL => 49,
+        ENETDOWN => 50,
+        ENETUNREACH => 51,
+        ENETRESET => 52,
+        ECONNABORTED => 53,
+        ECONNRESET => 54,
+        ENOBUFS => 55,
+        EISCONN => 56,
+        ENOTCONN => 57,
+        ESHUTDOWN => 58,
+        ETOOMANYREFS => 59,
+        ETIMEDOUT => ETIMEDOUT_,
+        ECONNREFUSED => ECONNREFUSED_,
+        EHOSTDOWN => 64,
+        EHOSTUNREACH => 65,
+        EALREADY => EALREADY_,
+        EINPROGRESS => EINPROGRESS_,
+        ESTALE => 70,
+        EDQUOT => 69,
+        ECANCELED => ECANCELED_,
+        EOWNERDEAD => EOWNERDEAD_,
+        ENOTRECOVERABLE => 104,
+        _ => EIO_,
+    }
 }
 
 // open(2) flags.
@@ -83,8 +140,42 @@ pub const O_CLOEXEC_: c_int = 0x1000000;
 pub const O_CLOFORK_: c_int = 0x8000000;
 pub const O_NOFOLLOW_ANY_: c_int = 0x20000000;
 
-pub fn open_flags_to_linux(darwin_flags: c_int) -> c_int {
-    todo_port!("darwin.cpp: open_flags_to_linux", darwin_flags)
+pub fn open_flags_to_linux(d: c_int) -> c_int {
+    let mut l = d & O_ACCMODE_;
+    if d & O_NONBLOCK_ != 0 {
+        l |= libc::O_NONBLOCK;
+    }
+    if d & O_APPEND_ != 0 {
+        l |= libc::O_APPEND;
+    }
+    if d & O_NOFOLLOW_ != 0 {
+        l |= libc::O_NOFOLLOW;
+    }
+    if d & O_CREAT_ != 0 {
+        l |= libc::O_CREAT;
+    }
+    if d & O_TRUNC_ != 0 {
+        l |= libc::O_TRUNC;
+    }
+    if d & O_EXCL_ != 0 {
+        l |= libc::O_EXCL;
+    }
+    if d & O_NOCTTY_ != 0 {
+        l |= libc::O_NOCTTY;
+    }
+    if d & O_DIRECTORY_ != 0 {
+        l |= libc::O_DIRECTORY;
+    }
+    if d & O_DSYNC_ != 0 {
+        l |= libc::O_DSYNC;
+    }
+    if d & O_CLOEXEC_ != 0 {
+        l |= libc::O_CLOEXEC;
+    }
+    if d & O_SYMLINK_ != 0 {
+        l |= libc::O_PATH | libc::O_NOFOLLOW;
+    }
+    l
 }
 
 // mmap(2).
@@ -134,15 +225,134 @@ pub struct stat64_ {
 }
 const _: () = assert!(size_of::<stat64_>() == 144);
 
-pub fn stat_from_linux(in_: &libc::stat, out: &mut stat64_) {
-    todo_port!("darwin.cpp: stat_from_linux", in_, out)
+pub fn stat_from_linux(s: &libc::stat, o: &mut stat64_) {
+    *o = stat64_::default();
+    o.dev = s.st_dev as i32;
+    o.mode = s.st_mode as u16;
+    o.nlink = s.st_nlink as u16;
+    o.ino = s.st_ino;
+    // The guest owner (apply_guest_mode), not the host's.
+    o.uid = s.st_uid;
+    o.gid = s.st_gid;
+    o.rdev = dev_from_linux(s.st_rdev);
+    o.atime = timespec_ { sec: s.st_atime, nsec: s.st_atime_nsec };
+    o.mtime = timespec_ { sec: s.st_mtime, nsec: s.st_mtime_nsec };
+    o.ctime = timespec_ { sec: s.st_ctime, nsec: s.st_ctime_nsec };
+    o.birthtime = o.ctime;
+    o.size = s.st_size;
+    o.blocks = s.st_blocks;
+    o.blksize = s.st_blksize as i32;
 }
 
 pub const kBlobLinks: &CStr = c"user.idroid.bloblinks";
 
 /// Darwin's dev_t from Linux's: the major in the top 8 bits, the minor in the low 24.
 pub fn dev_from_linux(dev: u64) -> i32 {
-    todo_port!("darwin.cpp: dev_from_linux", dev)
+    // Linux: the major in bits 8..19, the minor in bits 0..7 and 20..31.
+    let major = ((dev >> 8) & 0xfff) as u32;
+    let minor = ((dev & 0xff) | ((dev >> 12) & 0xfff00)) as u32;
+    // Darwin keeps 8 bits of major and 24 of minor; no device here has a major over 255.
+    (((major & 0xff) << 24) | (minor & 0xffffff)) as i32
+}
+
+const kModeAttr: &CStr = c"user.idroid.mode";
+const kOwnerAttr: &CStr = c"user.idroid.owner";
+const kFlagsAttr: &CStr = c"user.idroid.flags";
+
+/// The C++ `const char* host_path` (null when the call names a descriptor).
+#[inline]
+fn cp(p: Option<&CStr>) -> *const c_char {
+    p.map_or(core::ptr::null(), |p| p.as_ptr())
+}
+
+/// `fd >= 0 ? fstat : (follow ? stat : lstat)`.
+fn stat_of(host_path: Option<&CStr>, fd: c_int, follow: bool, st: &mut libc::stat) -> c_int {
+    // SAFETY: st is a valid out buffer; host_path is a C string when fd < 0 (the C++ contract).
+    unsafe {
+        if fd >= 0 {
+            libc::fstat(fd, st)
+        } else if follow {
+            libc::stat(cp(host_path), st)
+        } else {
+            libc::lstat(cp(host_path), st)
+        }
+    }
+}
+
+/// `fd >= 0 ? fgetxattr : (follow ? getxattr : lgetxattr)`.
+fn getx(host_path: Option<&CStr>, fd: c_int, follow: bool, name: &CStr, v: *mut c_void, n: usize) -> isize {
+    // SAFETY: v holds n bytes; host_path is a C string when fd < 0.
+    unsafe {
+        if fd >= 0 {
+            libc::fgetxattr(fd, name.as_ptr(), v, n)
+        } else if follow {
+            libc::getxattr(cp(host_path), name.as_ptr(), v, n)
+        } else {
+            libc::lgetxattr(cp(host_path), name.as_ptr(), v, n)
+        }
+    }
+}
+
+/// `fd >= 0 ? fsetxattr : (follow ? setxattr : lsetxattr)`.
+fn setx(host_path: Option<&CStr>, fd: c_int, follow: bool, name: &CStr, v: *const c_void, n: usize) -> c_int {
+    // SAFETY: v holds n bytes; host_path is a C string when fd < 0.
+    unsafe {
+        if fd >= 0 {
+            libc::fsetxattr(fd, name.as_ptr(), v, n, 0)
+        } else if follow {
+            libc::setxattr(cp(host_path), name.as_ptr(), v, n, 0)
+        } else {
+            libc::lsetxattr(cp(host_path), name.as_ptr(), v, n, 0)
+        }
+    }
+}
+
+/// `fd >= 0 ? fremovexattr : (follow ? removexattr : lremovexattr)`.
+fn removex(host_path: Option<&CStr>, fd: c_int, follow: bool, name: &CStr) -> c_int {
+    // SAFETY: host_path is a C string when fd < 0.
+    unsafe {
+        if fd >= 0 {
+            libc::fremovexattr(fd, name.as_ptr())
+        } else if follow {
+            libc::removexattr(cp(host_path), name.as_ptr())
+        } else {
+            libc::lremovexattr(cp(host_path), name.as_ptr())
+        }
+    }
+}
+
+#[inline]
+fn s_isdir(m: u32) -> bool {
+    m & libc::S_IFMT == libc::S_IFDIR
+}
+#[inline]
+fn s_isreg(m: u32) -> bool {
+    m & libc::S_IFMT == libc::S_IFREG
+}
+#[inline]
+fn s_islnk(m: u32) -> bool {
+    m & libc::S_IFMT == libc::S_IFLNK
+}
+
+fn sealed(host_path: Option<&CStr>, fd: c_int) -> bool {
+    match host_path {
+        Some(p) => is_macos_sealed_host_path(p),
+        None => is_macos_sealed_fd(fd),
+    }
+}
+
+/// readlink("/proc/self/fd/N") into buf; the length, or <= 0.
+fn fd_path(fd: c_int, buf: &mut [u8]) -> isize {
+    let mut proc_ = [0u8; 32];
+    // SAFETY: snprintf and readlink write within the stated sizes.
+    unsafe {
+        libc::snprintf(proc_.as_mut_ptr().cast(), proc_.len(), c"/proc/self/fd/%d".as_ptr(), fd);
+        let n = libc::readlink(proc_.as_ptr().cast(), buf.as_mut_ptr().cast(), buf.len() - 1);
+        if n > 0 {
+            buf[n as usize] = 0;
+        }
+        n
+    }
 }
 
 /// The guest runs as root, the host process as an ordinary user: permission bits that
@@ -150,7 +360,250 @@ pub fn dev_from_linux(dev: u64) -> i32 {
 /// owner access added, and the guest's own mode lives in the xattr user.idroid.mode.
 /// Either a host path (lchmod semantics when !follow) or an fd (host_path None).
 pub fn set_guest_mode(host_path: Option<&CStr>, fd: c_int, mode: u32, follow: bool) -> c_int {
-    todo_port!("darwin.cpp: set_guest_mode", host_path, fd, mode, follow)
+    if sealed(host_path, fd) {
+        return EROFS_;
+    }
+    // SAFETY: zeroed stat is a valid out buffer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    let mut r = stat_of(host_path, fd, follow, &mut st);
+    if r != 0 {
+        return err(errno());
+    }
+    if s_islnk(st.st_mode) {
+        return 0; // symlink modes do not matter on Linux
+    }
+    let perms = mode & 0o7777;
+    let host_perms = perms | if s_isdir(st.st_mode) { 0o700 } else { 0o600 };
+    // SAFETY: host_path is a C string when fd < 0.
+    r = unsafe {
+        if fd >= 0 {
+            libc::fchmod(fd, host_perms)
+        } else {
+            libc::chmod(cp(host_path), host_perms)
+        }
+    };
+    if r != 0 {
+        return err(errno());
+    }
+    let v = perms as u16;
+    if host_perms != perms {
+        // set_guest_mode always uses the followed setxattr for a path, as the C++ does.
+        setx(host_path, fd, true, kModeAttr, (&v as *const u16).cast(), 2);
+    } else {
+        removex(host_path, fd, true, kModeAttr);
+    }
+    0
+}
+
+/// Files on the immutable System volume or /dev never carry user.idroid.* xattrs and are
+/// always owned by root (0:0) with host permissions and flags == 0. Skipping xattr queries
+/// on them avoids three getxattr syscalls per stat/getattrlist during LaunchServices and
+/// dyld scans.
+pub fn is_immutable_system_path(host_path: Option<&CStr>) -> bool {
+    let Some(hp) = host_path else { return false };
+    let h = hp.to_bytes();
+    if h.starts_with(b"/dev/") || h == b"/dev" {
+        return true;
+    }
+    let root = path::root().to_bytes();
+    let rl = path::root_len();
+    if rl == 0 || h.len() < rl || h[..rl] != root[..rl] {
+        return false;
+    }
+    let rel = &h[rl..];
+    if rel.first() != Some(&b'/') {
+        return false;
+    }
+    let matches = |prefix: &[u8]| {
+        let n = prefix.len();
+        rel.starts_with(prefix) && (rel.len() == n || rel[n] == b'/')
+    };
+    matches(b"/System") || matches(b"/Applications") || matches(b"/usr") || matches(b"/bin") || matches(b"/sbin")
+}
+
+/// BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
+pub fn set_guest_flags(host_path: Option<&CStr>, fd: c_int, flags: u32, follow: bool) -> c_int {
+    if sealed(host_path, fd) {
+        return EROFS_;
+    }
+    // SAFETY: zeroed stat is a valid out buffer.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    let r = stat_of(host_path, fd, follow, &mut st);
+    if r != 0 {
+        return err(errno());
+    }
+    // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
+    // (sockets, FIFOs, symlinks, device nodes).
+    if !s_isreg(st.st_mode) && !s_isdir(st.st_mode) {
+        return 0;
+    }
+    if flags == 0 {
+        removex(host_path, fd, follow, kFlagsAttr);
+        return 0;
+    }
+    let r = setx(host_path, fd, follow, kFlagsAttr, (&flags as *const u32).cast(), 4);
+    if r != 0 {
+        let e = errno();
+        if e != libc::ENOTSUP && e != libc::EOPNOTSUPP {
+            return err(e);
+        }
+    }
+    0
+}
+
+/// True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
+pub static g_macos_ssv: AtomicBool = AtomicBool::new(false);
+
+/// True when a guest path, host path, or open fd targets the read-only sealed macOS System
+/// volume (/System outside /System/Volumes/Data, /usr, /bin, /sbin).
+pub fn is_macos_sealed_guest_path(guest_path: &CStr) -> bool {
+    if !g_macos_ssv.load(Ordering::Relaxed) {
+        return false;
+    }
+    let g = guest_path.to_bytes();
+    let pfx = |s: &[u8]| {
+        let len = s.len();
+        g.starts_with(s) && (g.len() == len || g[len] == b'/')
+    };
+    (pfx(b"/System") && !pfx(b"/System/Volumes/Data")) || pfx(b"/usr") || pfx(b"/bin") || pfx(b"/sbin")
+}
+
+pub fn is_macos_sealed_host_path(host_path: &CStr) -> bool {
+    if !g_macos_ssv.load(Ordering::Relaxed) {
+        return false;
+    }
+    let h = host_path.to_bytes_with_nul();
+    let root = path::root().to_bytes();
+    let rl = path::root_len();
+    if rl == 0 || h.len() <= rl || h[..rl] != root[..rl] {
+        return false;
+    }
+    let rel = &h[rl..];
+    // rel keeps its terminator, so it is a C string.
+    rel[0] == b'/' && is_macos_sealed_guest_path(CStr::from_bytes_with_nul(rel).unwrap_or(c""))
+}
+
+pub fn is_macos_sealed_fd(fd: c_int) -> bool {
+    if !g_macos_ssv.load(Ordering::Relaxed) || fd < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let n = fd_path(fd, &mut buf);
+    if n <= 0 {
+        return false;
+    }
+    is_macos_sealed_host_path(CStr::from_bytes_until_nul(&buf).unwrap_or(c""))
+}
+
+pub fn get_guest_flags(host_path: Option<&CStr>, fd: c_int, follow: bool) -> u32 {
+    let mut fd_buf = [0u8; 4096];
+    let mut p = host_path;
+    if p.is_none() && fd >= 0 && fd_path(fd, &mut fd_buf) > 0 {
+        p = CStr::from_bytes_until_nul(&fd_buf).ok();
+    }
+    if let Some(pp) = p {
+        if is_macos_sealed_host_path(pp) {
+            return 0x00080000; // SF_RESTRICTED
+        }
+    }
+    if p.is_some() && is_immutable_system_path(p) {
+        return 0;
+    }
+    let mut flags: u32 = 0;
+    let n = getx(host_path, fd, follow, kFlagsAttr, (&mut flags as *mut u32).cast(), 4);
+    if n == 4 {
+        flags
+    } else {
+        0
+    }
+}
+
+/// darwin.cpp's external helper (not in darwin.h): the owner a file without the owner xattr has.
+/// Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
+pub fn default_owner(host_path: Option<&CStr>, fd: c_int) -> u32 {
+    let mut buf = [0u8; 4096];
+    // A descriptor, or a file named through one (/proc/self/fd/N): where it is says whose.
+    let through_fd = host_path.is_some_and(|p| p.to_bytes().starts_with(b"/proc/self/fd/"));
+    let hp: &[u8] = if host_path.is_none() || through_fd {
+        let n = if through_fd {
+            // SAFETY: host_path is a C string; readlink writes within buf.
+            let n = unsafe { libc::readlink(cp(host_path), buf.as_mut_ptr().cast(), buf.len() - 1) };
+            if n > 0 {
+                buf[n as usize] = 0;
+            }
+            n
+        } else {
+            fd_path(fd, &mut buf)
+        };
+        if n <= 0 {
+            return 0;
+        }
+        &buf[..n as usize]
+    } else {
+        host_path.map_or(&[][..], |p| p.to_bytes())
+    };
+    if let Some(i) = find(hp, b"/private/var/mobile") {
+        let m = &hp[i + 19..];
+        if m.is_empty() || m[0] == b'/' {
+            return 501;
+        }
+    }
+    if let Some(i) = find(hp, b"/Users/") {
+        let u = &hp[i + 7..];
+        if !u.is_empty() && !u.starts_with(b"Shared") {
+            return 501;
+        }
+    }
+    0
+}
+
+/// strstr: the first index of needle in hay.
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
+/// Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
+/// cannot: Linux gives a link no user xattrs, and answers EPERM).
+pub fn set_owner(host_path: Option<&CStr>, fd: c_int, uid: u32, gid: u32, follow: bool, is_new: bool) -> c_int {
+    if sealed(host_path, fd) {
+        return EROFS_;
+    }
+    let v: [u32; 2] = [uid, gid];
+    let def = default_owner(host_path, fd);
+    let r;
+    if uid == def && gid == def {
+        if is_new {
+            return 0;
+        }
+        r = removex(host_path, fd, follow, kOwnerAttr);
+        if r != 0 && errno() == libc::ENODATA {
+            return 0; // none was recorded: it is the default already
+        }
+    } else {
+        r = setx(host_path, fd, follow, kOwnerAttr, v.as_ptr().cast(), 8);
+    }
+    // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
+    // (sockets, FIFOs, symlinks, device nodes). Callers already check guest credentials;
+    // propagating EPERM from setxattr breaks callers that forward set_owner()
+    // errors (such as setattrlist() with ATTR_CMN_OWNERID/ATTR_CMN_GRPID).
+    if r != 0 && errno() == libc::EPERM {
+        // SAFETY: zeroed stat is a valid out buffer.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        let sr = stat_of(host_path, fd, follow, &mut st);
+        if sr == 0 && !s_isreg(st.st_mode) && !s_isdir(st.st_mode) {
+            return 0;
+        }
+        set_errno(libc::EPERM);
+    }
+    // A file system without extended attributes keeps no owner, as it keeps no flags.
+    if r != 0 {
+        let e = errno();
+        if e != libc::ENOTSUP && e != libc::EOPNOTSUPP {
+            return err(e);
+        }
+    }
+    0
 }
 
 /// Puts the guest's mode into a host stat result (owner/mode lookups can be skipped when unneeded).
@@ -162,48 +615,45 @@ pub fn apply_guest_mode(
     need_owner: bool,
     need_mode: bool,
 ) {
-    todo_port!("darwin.cpp: apply_guest_mode", st, host_path, fd, follow, need_owner, need_mode)
-}
-
-/// Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
-/// Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
-/// cannot: Linux gives a link no user xattrs, and answers EPERM).
-pub fn set_owner(host_path: Option<&CStr>, fd: c_int, uid: u32, gid: u32, follow: bool, is_new: bool) -> c_int {
-    todo_port!("darwin.cpp: set_owner", host_path, fd, uid, gid, follow, is_new)
-}
-
-/// BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
-pub fn set_guest_flags(host_path: Option<&CStr>, fd: c_int, flags: u32, follow: bool) -> c_int {
-    todo_port!("darwin.cpp: set_guest_flags", host_path, fd, flags, follow)
-}
-
-pub fn get_guest_flags(host_path: Option<&CStr>, fd: c_int, follow: bool) -> u32 {
-    todo_port!("darwin.cpp: get_guest_flags", host_path, fd, follow)
-}
-
-/// True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
-pub static g_macos_ssv: AtomicBool = AtomicBool::new(false);
-
-/// True when a guest path, host path, or open fd targets the read-only sealed macOS System
-/// volume (/System outside /System/Volumes/Data, /usr, /bin, /sbin).
-pub fn is_macos_sealed_guest_path(guest_path: &CStr) -> bool {
-    todo_port!("darwin.cpp: is_macos_sealed_guest_path", guest_path)
-}
-
-pub fn is_macos_sealed_host_path(host_path: &CStr) -> bool {
-    todo_port!("darwin.cpp: is_macos_sealed_host_path", host_path)
-}
-
-pub fn is_macos_sealed_fd(fd: c_int) -> bool {
-    todo_port!("darwin.cpp: is_macos_sealed_fd", fd)
-}
-
-/// darwin.cpp's external helper (not in darwin.h): the owner a file without the owner xattr has.
-pub fn default_owner(host_path: Option<&CStr>, fd: c_int) -> u32 {
-    todo_port!("darwin.cpp: default_owner", host_path, fd)
-}
-
-/// darwin.cpp's external helper (not in darwin.h).
-pub fn is_immutable_system_path(host_path: Option<&CStr>) -> bool {
-    todo_port!("darwin.cpp: is_immutable_system_path", host_path)
+    // WebKit counts a body once while its Blobs entry has at least one record link.
+    if let Some(hp) = host_path {
+        if st.st_nlink != 0 && s_isreg(st.st_mode) && find(hp.to_bytes(), b"/Blobs/.idroid/").is_some() {
+            let mut links: u32 = 0;
+            // fd >= 0 ? fgetxattr : lgetxattr (never the followed form).
+            let n = getx(host_path, fd, false, kBlobLinks, (&mut links as *mut u32).cast(), 4);
+            if n == 4 {
+                st.st_nlink = links as _;
+            }
+        }
+    }
+    if !need_owner && !need_mode {
+        return;
+    }
+    if host_path.is_some() && is_immutable_system_path(host_path) {
+        if need_owner {
+            st.st_uid = 0;
+            st.st_gid = 0;
+        }
+        return;
+    }
+    if need_owner {
+        let mut own = [0u32; 2];
+        let on = getx(host_path, fd, follow, kOwnerAttr, own.as_mut_ptr().cast(), 8);
+        if on == 8 {
+            st.st_uid = own[0];
+            st.st_gid = own[1];
+        } else {
+            let d = default_owner(host_path, fd);
+            st.st_uid = d;
+            st.st_gid = d;
+        }
+    }
+    if !need_mode || s_islnk(st.st_mode) {
+        return;
+    }
+    let mut v: u16 = 0;
+    let n = getx(host_path, fd, follow, kModeAttr, (&mut v as *mut u16).cast(), 2);
+    if n == 2 {
+        st.st_mode = (st.st_mode & libc::S_IFMT) | (v as u32 & 0o7777);
+    }
 }

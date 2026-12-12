@@ -33,7 +33,9 @@ Base drafts of the three (full ports, not committed; identity.rs has one line ma
 
 1. Shared types from kernel/*.h that more than one group needs: none requested yet (no `TODO(base)` notes in the
    tree as of 2026-12-13); check `grep -rn "TODO(base)" runtime/ikernel/src`.
-2. Review lock.rs, log.rs, path.rs, macho.rs line by line against the C++ (they were ported by an earlier run).
+2. Reviewed against the C++ (2026-12-13): lock.rs, log.rs, macho.rs match. path.rs matched except publish_blob and
+   unlink_file, which wrote `links` directly while a raw pointer to it was still used for the xattr calls (undefined
+   behaviour; rustc warned the increment was never read): each call now reborrows `&raw mut links`.
 3. Integration: turn `main` on by default, `cargo build --release --target aarch64-linux-android` for the static
    binary, fix cross-module compile errors.
 

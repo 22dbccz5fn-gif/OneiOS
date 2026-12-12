@@ -330,11 +330,10 @@ fn c(s: &[u8]) -> CString {
 fn publish_blob(fd: c_int, src: &CStr, dst: &CStr) -> c_int {
     let mut body: Vec<u8> = src.to_bytes().to_vec();
     let mut links: u32 = 1;
-    let links_ptr = &mut links as *mut u32;
     // SAFETY: plain system calls on NUL-terminated paths and a 4-byte xattr value.
     unsafe {
         if find(&body, b"/Blobs/.idroid/").is_some() {
-            if libc::fgetxattr(fd, darwin::kBlobLinks.as_ptr(), links_ptr.cast(), 4) != 4 {
+            if libc::fgetxattr(fd, darwin::kBlobLinks.as_ptr(), (&raw mut links).cast(), 4) != 4 {
                 return libc::EIO;
             }
         } else {
@@ -360,7 +359,7 @@ fn publish_blob(fd: c_int, src: &CStr, dst: &CStr) -> c_int {
             if libc::lstat(dir.as_ptr(), &mut st) != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
                 return libc::ENOTDIR;
             }
-            if libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), links_ptr.cast(), 4, 0) != 0 {
+            if libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), (&raw mut links).cast(), 4, 0) != 0 {
                 return errno();
             }
             // Exchange the file and its alias without a window where the hash is missing.
@@ -386,7 +385,7 @@ fn publish_blob(fd: c_int, src: &CStr, dst: &CStr) -> c_int {
             return errno();
         }
         links += 1;
-        if libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), links_ptr.cast(), 4, 0) == 0 {
+        if libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), (&raw mut links).cast(), 4, 0) == 0 {
             return 0;
         }
         let error = errno();
@@ -449,20 +448,19 @@ pub fn unlink_file(name: &CStr) -> c_int {
             return if errno() == libc::ENOENT { libc::unlink(name.as_ptr()) } else { -1 };
         }
         let mut links: u32 = 0;
-        let lp = &mut links as *mut u32;
         let mut error = 0;
         if libc::flock(fd, libc::LOCK_EX) != 0 {
             error = errno();
-        } else if libc::fgetxattr(fd, darwin::kBlobLinks.as_ptr(), lp.cast(), 4) != 4 || links == 0 {
+        } else if libc::fgetxattr(fd, darwin::kBlobLinks.as_ptr(), (&raw mut links).cast(), 4) != 4 || links == 0 {
             error = if libc::unlink(name.as_ptr()) != 0 { errno() } else { 0 };
         } else {
             links -= 1;
-            if libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), lp.cast(), 4, 0) != 0 {
+            if libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), (&raw mut links).cast(), 4, 0) != 0 {
                 error = errno();
             } else if libc::unlink(name.as_ptr()) != 0 {
                 error = errno();
                 links += 1;
-                libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), lp.cast(), 4, 0);
+                libc::fsetxattr(fd, darwin::kBlobLinks.as_ptr(), (&raw mut links).cast(), 4, 0);
             } else if links == 0 && libc::unlink(body.as_ptr().cast()) != 0 {
                 error = errno();
             }

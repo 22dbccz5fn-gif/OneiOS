@@ -162,3 +162,8 @@ pub unsafe fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int {
     // SAFETY: the caller's.
     unsafe { libc::syscall(libc::SYS_dup3, oldfd, newfd, flags) as c_int }
 }
+// <linux/futex.h> PI futex word bits, not exported by the libc crate on Android.
+pub const FUTEX_WAITERS: u32 = 0x80000000;
+pub const FUTEX_TID_MASK: u32 = 0x3fffffff;
+/// <sched.h> SCHED_OTHER (SCHED_NORMAL), not exported by the libc crate on Android.
+pub const SCHED_OTHER: c_int = 0;

@@ -484,7 +484,8 @@ mod tests {
             crate::cpu::GapSample { part: parts }
         };
         let t0 = 1_000_000u64;
-        s.flush(t0); // the first flush: no gap (nothing before)
+        // The first flush has no preceding gap.
+        s.flush(t0);
         // a 30 ms gap: vCPU0 busy 30 ms; vCPU1 trap 25 ms + idle 5 ms (wall 60 ms over two vCPUs)
         s.flush_and_gap(t0 + 30_000, Some(sample(part(30_000, 0, 0, 30_000), part(0, 5_000, 25_000, 0))));
         // a 20 ms gap: one vCPU, all idle

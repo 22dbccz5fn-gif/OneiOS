@@ -15,6 +15,7 @@ pub mod devices;
 pub mod host;
 pub mod hw;
 pub mod identity;
+pub mod ikernel;
 mod install_ipa;
 pub mod kb;
 pub mod local;
@@ -47,6 +48,11 @@ pub struct Cli {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// iDroid's ikernel beside One UI (native runtime bring-up): stage, prepare-root, run, boot, stop, diff, status, log
+    Ikernel {
+        #[command(subcommand)]
+        command: ikernel::Command,
+    },
     /// Install a signed IPA on an explicitly selected, already paired iOS device, using ideviceinstaller
     InstallIpa {
         /// Path to a local .ipa archive
@@ -621,8 +627,21 @@ fn phone_log(serial: Option<&str>, a: LogArgs) -> anyhow::Result<()> {
 
 /// Run a parsed command; the exit status.
 pub fn main(cli: Cli) -> i32 {
-    let serial = cli.serial.as_deref();
-    let result = match cli.command {
+    let Cli { serial: named, command } = cli;
+    let serial = named.as_deref();
+    let command = match command {
+        Command::Ikernel { command } => {
+            return match ikernel::main(serial, command) {
+                Ok(status) => status,
+                Err(e) => {
+                    eprintln!("oneios-tool phone ikernel: {e:#}");
+                    1
+                }
+            };
+        }
+        other => other,
+    };
+    let result = match command {
         Command::InstallIpa { ipa, ios_udid } => {
             if serial.is_some() {
                 Err(anyhow::anyhow!("install-ipa does not use --serial; choose the paired iOS target with --ios-udid"))
@@ -769,6 +788,7 @@ pub fn main(cli: Cli) -> i32 {
                 log::catch_stop();
                 pull::pull_data(&adb, &out, &pull::Options { chunk, retries, backoff, stall, verify, restart, ioslog })
             }),
+        Command::Ikernel { .. } => unreachable!("phone ikernel is dispatched above"),
     };
     match result {
         Ok(()) => 0,

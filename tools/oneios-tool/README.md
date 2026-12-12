@@ -2,7 +2,7 @@
 
 `oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package, SAPD-kit
 and image flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every
-standalone fetch, kernel, runtime, guest, image, package, helper and kit builder.
+standalone fetch, kernel, runtime, ikernel, guest, image, package, helper and kit builder.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses
@@ -18,6 +18,20 @@ IR support) and `spirv-val` (SPIRV-Tools with Vulkan 1.3 validation). This comma
 require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
+
+### Experimental Rust ikernel build
+
+Initialize the pinned `external/ikernel-oneios` submodule, then run
+`oneios-tool build ikernel [--out DIR]`. Cargo builds the Rust engine for
+Android ARM64 with the runtime's NDK and stages the executable at
+`DIR/bin/ikernel` (default `out/ikernel/bin/ikernel`). The build cache is
+`out/ikernel/cargo` and is shared with `oneios-tool build all --with-ikernel`,
+which runs this same command as one additional lane. Both commands honor
+`JOBS` and the CLI's job limit.
+
+The output is a separate development artifact. It is not added to the
+hosted runtime package, and a successful build does not imply phone boot
+readiness. Standard builds leave the native lane off.
 
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).

@@ -13,6 +13,7 @@ mod build_all;
 mod build_bars;
 mod build_guest;
 mod build_helpers;
+mod build_ikernel;
 mod build_kernel;
 mod build_kit;
 mod build_package;
@@ -29,6 +30,8 @@ enum BuildCommand {
     Kernel(build_kernel::Args),
     /// Build the Android runtime and display helpers
     Runtime,
+    /// Build the experimental Rust ikernel executable for Android ARM64
+    Ikernel(build_ikernel::Args),
     /// Build the guest Metal and camera plugins or pack a boot addon
     Guest,
     /// Assemble and verify an iOS image set
@@ -342,6 +345,13 @@ fn main() {
                 Ok(root) => build_kernel::main(args, &root),
                 Err(error) => {
                     eprintln!("build kernel: {error}");
+                    2
+                }
+            },
+            Tool::Build { command: BuildCommand::Ikernel(args), .. } => match build_root() {
+                Ok(root) => build_ikernel::main(args, &root),
+                Err(error) => {
+                    eprintln!("build ikernel: {error}");
                     2
                 }
             },

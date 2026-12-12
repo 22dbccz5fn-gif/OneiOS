@@ -197,11 +197,8 @@ fn executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Result<()> {
-    oneios_common::job::step("Android runtime");
-    let root = std::path::absolute(oneios_phone::cycle::repo_root().map_err(io::Error::other)?)?;
-    let stage = std::path::absolute(stage)?;
-    let runtime = root.join("runtime");
+/// The pinned Android toolchain directory and its host tools.
+pub(crate) fn android_ndk() -> io::Result<(PathBuf, PathBuf)> {
     let home = setting("HOME").map(PathBuf::from);
     let darwin = cfg!(target_os = "macos");
     let ndk = ["NDK", "ANDROID_NDK_ROOT", "ANDROID_NDK_HOME"]
@@ -221,6 +218,16 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
     if !executable(&clang) {
         return Err(io::Error::other(format!("no NDK compiler at {}", clang.display())));
     }
+    Ok((ndk, tools))
+}
+
+fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Result<()> {
+    oneios_common::job::step("Android runtime");
+    let root = std::path::absolute(oneios_phone::cycle::repo_root().map_err(io::Error::other)?)?;
+    let stage = std::path::absolute(stage)?;
+    let runtime = root.join("runtime");
+    let (ndk, tools) = android_ndk()?;
+    let home = setting("HOME").map(PathBuf::from);
     let cargo_bin = home.map(|h| h.join(".cargo/bin")).filter(|p| p.is_dir());
     let path = setting("PATH").unwrap_or_default();
     let path = env::join_paths(cargo_bin.into_iter().chain(env::split_paths(&path))).map_err(io::Error::other)?;

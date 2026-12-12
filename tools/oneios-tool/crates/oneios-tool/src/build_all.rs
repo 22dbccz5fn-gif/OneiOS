@@ -85,6 +85,9 @@ struct Options {
     /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
     #[arg(long)]
     with_radeon: bool,
+    /// Build the experimental Rust ikernel as a separate local artifact.
+    #[arg(long)]
+    with_ikernel: bool,
     /// Omit the camera plugin from the guest kit and image.
     #[arg(long)]
     no_camera: bool,
@@ -252,6 +255,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
             jobs,
             vec!["guest".into(), "radeon".into(), "--out".into(), text(&plan.radeon)],
         ));
+    }
+    if plan.options.with_ikernel {
+        lanes.push(Lane::new("ikernel", jobs, vec!["ikernel".into()]));
     }
     lanes.push(runtime_or_package);
     if !plan.options.no_kit && !plan.options.no_sapd {
@@ -695,6 +701,12 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
             return 1;
         }
     };
+    if options.with_ikernel {
+        if let Err(error) = crate::build_ikernel::manifest(&root) {
+            eprintln!("build all: {error}");
+            return 1;
+        }
+    }
     let plan = Plan::new(&root, options);
     let tool = match stable_tool(&root) {
         Ok(tool) => tool,
@@ -745,6 +757,7 @@ mod tests {
         assert!(!options.no_package);
         assert!(!options.no_image);
         assert!(!options.no_pack);
+        assert!(!options.with_ikernel);
         assert!(!options.no_camera);
         assert!(!options.no_sapd);
         assert!(!options.no_kit);
@@ -816,6 +829,20 @@ mod tests {
             assert_eq!(lanes[4].name, "kit");
             assert!(!lanes.iter().any(|lane| lane.name == "runtime"));
             assert_eq!(fetch_lane(&plan, jobs).jobs, jobs);
+        }
+    }
+
+    #[test]
+    fn ikernel_runs_once_only_when_requested() {
+        for (args, total) in [(&[][..], 0), (&["--with-ikernel"][..], 1), (&["--with-ikernel", "--no-package"], 1)] {
+            let plan = Plan::new(Path::new("/repo"), parse(args).unwrap());
+            let lanes = build_lanes(&plan, 12);
+            let native: Vec<_> = lanes.iter().filter(|lane| lane.name == "ikernel").collect();
+            assert_eq!(native.len(), total);
+            for lane in native {
+                assert_eq!(lane.args, ["ikernel"]);
+                assert_eq!(lane.jobs, 12);
+            }
         }
     }
 

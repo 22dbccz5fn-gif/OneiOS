@@ -1,25 +1,629 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! kernel/bsd_sysctl.cpp (G1): sysctl, sysctlbyname, and copyin/copyout (namespace idroid::trap).
+//!
+//! sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
+//! with host counts for CPUs and memory, and the device and system of the root (identity.h).
 
-use core::ffi::c_void;
+use core::ffi::{c_int, c_void, CStr};
+use core::sync::atomic::{AtomicI64, Ordering};
 
+use crate::bsd_if::net_mib;
+use crate::bsd_net::resolve4;
+use crate::commpage;
+use crate::darwin as d;
+use crate::global::Global;
+use crate::identity;
+use crate::loader;
+use crate::memobj;
+use crate::proc;
 use crate::trap::{Ctx, Sys};
+use crate::vm;
 
-/// The guest's memory as XNU's copyin/copyout reach it: false where the
-/// bytes are not the guest's or not mapped, which is EFAULT for the caller.
+/// enum class T plus struct Value: what a getter returns.
+#[derive(Clone, Copy)]
+enum Value {
+    Str(&'static CStr),
+    I32(i64),
+    I64(i64),
+    Timeval(timeval32x),
+}
+
+type Getter = fn() -> Value;
+
+struct Entry {
+    name: &'static str,
+    oid: [c_int; 4], // CTL_* numbers for the classic MIBs; {0} -> synthetic OID from the index
+    get: Getter,
+}
+
+fn ncpu() -> c_int {
+    // SAFETY: sysconf has no precondition.
+    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int }
+}
+fn memsize() -> i64 {
+    // SAFETY: fills si.
+    unsafe {
+        let mut si: libc::sysinfo = core::mem::zeroed();
+        libc::sysinfo(&mut si);
+        si.totalram as i64 * si.mem_unit as i64
+    }
+}
+
+fn str(s: &'static CStr) -> Value {
+    Value::Str(s)
+}
+fn i32(v: i64) -> Value {
+    Value::I32(v)
+}
+fn i64(v: i64) -> Value {
+    Value::I64(v)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct timeval32x {
+    sec: i64,
+    usec: i32,
+    pad: i32,
+}
+static g_boottime: AtomicI64 = AtomicI64::new(0);
+static kZeroTimeval: timeval32x = timeval32x { sec: 0, usec: 0, pad: 0 };
+
+fn id() -> &'static identity::Identity {
+    identity::get()
+}
+
+macro_rules! e {
+    ($name:literal, [$($o:expr),*], $get:expr) => {
+        Entry { name: $name, oid: oid(&[$($o),*]), get: $get }
+    };
+}
+
+const fn oid(v: &[c_int]) -> [c_int; 4] {
+    let mut o = [0; 4];
+    let mut i = 0;
+    while i < v.len() {
+        o[i] = v[i];
+        i += 1;
+    }
+    o
+}
+
+static kEntries: &[Entry] = &[
+    e!("kern.ostype", [1, 1], || str(c"Darwin")),
+    e!("kern.osrelease", [1, 2], || str(c"27.2.0")),
+    e!("kern.osrevision", [1, 3], || i32(199506)),
+    e!("kern.version", [1, 4], || {
+        str(if loader::is_macos() {
+            c"Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8103"
+        } else {
+            id().kern_version()
+        })
+    }),
+    e!("kern.maxvnodes", [1, 5], || i32(150000)),
+    e!("kern.maxproc", [1, 6], || i32(2000)),
+    e!("kern.maxfiles", [1, 7], || i32(150000)),
+    e!("kern.argmax", [1, 8], || i32(1048576)),
+    e!("kern.securelevel", [1, 9], || i32(0)),
+    e!("kern.hostname", [1, 10], || str(if loader::is_macos() { c"Mac" } else { id().hostname() })),
+    e!("kern.hostid", [1, 11], || i32(0)),
+    e!("kern.boottime", [1, 21], || Value::Timeval(timeval32x {
+        sec: g_boottime.load(Ordering::Relaxed),
+        ..kZeroTimeval
+    })),
+    e!("kern.waketime", [0], || Value::Timeval(kZeroTimeval)),
+    e!("kern.maxfilesperproc", [1, 29], || i32(10240)),
+    e!("kern.maxprocperuid", [1, 30], || i32(1000)),
+    e!("kern.usrstack64", [1, 59], || i64(0x170000000)),
+    e!("kern.osversion", [1, 65], || str(if loader::is_macos() { c"26B131" } else { id().os_build() })),
+    e!("kern.osproductversion", [0], || str(id().os_version())),
+    e!("kern.osproductversioncompat", [0], || str(id().os_version())),
+    e!("kern.osreleasetype", [0], || str(c"User")),
+    e!("kern.secure_kernel", [0], || i32(1)),
+    e!("kern.hv_vmm_present", [0], || i32(0)),
+    e!("kern.willshutdown", [0], || i32(0)),
+    e!("kern.development", [0], || i32(0)),
+    e!("kern.num_tasks", [0], || i32(4096)),
+    e!("kern.num_threads", [0], || i32(20480)),
+    e!("kern.wq_max_threads", [0], || i32(512)),
+    e!("kern.uuid", [0], || str(c"2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27")),
+    e!("kern.bootsessionuuid", [0], || str(c"6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10")),
+    e!("kern.osvariant_status", [0], || i64(0)),
+    e!("kern.dyld_system_flags", [0], || i64(0)),
+    e!("kern.monotonicclock", [0], || i32(1)),
+    // The RTC's clock, as CoreTime reads it: microseconds, and its resolution.
+    e!("kern.monotonicclock_usecs", [0], || {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: fills ts.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+        i64(ts.tv_sec as i64 * 1000000 + ts.tv_nsec as i64 / 1000)
+    }),
+    e!("kern.monotonicclock_rate_usecs", [0], || i32(1)),
+    e!("kern.tcsm_available", [0], || i32(0)),
+    e!("kern.exclaves_status", [0], || i32(0xFF)), // EXCLAVES_STATUS_NOT_SUPPORTED
+    e!("kern.exclaves_relaxed_requirements", [0], || i32(1)),
+    e!("kern.initproc_spawned", [0], || i32(1)),
+    e!("kern.minimalboot", [0], || i32(0)),
+    e!("kern.bootargs", [0], || str(c"")),
+    e!("kern.osbuildconfig", [0], || str(c"user")),
+    e!("kern.dyld_flags", [0], || i64(0)),
+    e!("hw.osenvironment", [0], || str(c"")),
+    e!("hw.target", [0], || str(if loader::is_macos() { c"J313AP" } else { id().board() })),
+    e!("hw.jetsam_properties_product_type", [0], || {
+        str(if loader::is_macos() { c"J313" } else { id().target_type() })
+    }),
+    e!("hw.ephemeral_storage", [0], || i32(0)),
+    e!("hw.features.allows_security_research", [0], || i32(0)),
+    e!("security.mac.lockdown_mode_state", [0], || i32(0)),
+    e!("security.mac.lockdown_mode_state_public", [0], || i32(0)),
+    e!("kern.prng.user_reseed_count", [0], || i64(0)),
+    e!("vm.ecc.enabled", [0], || i32(0)),
+    e!("kern.bootobjectspath", [0], || str(c"")),
+    e!("kern.memorystatus_level", [0], || i32(proc::memorystatus_level() as i64)),
+    e!("hw.machine", [6, 1], || str(if loader::is_macos() { c"arm64" } else { id().machine() })),
+    e!("hw.model", [6, 2], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().board() })),
+    e!("hw.ncpu", [6, 3], || i32(ncpu() as i64)),
+    e!("hw.byteorder", [6, 4], || i32(1234)),
+    e!("hw.physmem", [6, 5], || i32(memsize().min(0x7fffffff))),
+    e!("hw.usermem", [6, 6], || i32(memsize().min(0x7fffffff))),
+    e!("hw.pagesize", [6, 7], || i64(16384)),
+    e!("hw.memsize", [6, 24], || i64(memsize())),
+    e!("hw.availcpu", [6, 25], || i32(ncpu() as i64)),
+    e!("hw.activecpu", [0], || i32(ncpu() as i64)),
+    e!("hw.physicalcpu", [0], || i32(ncpu() as i64)),
+    e!("hw.physicalcpu_max", [0], || i32(ncpu() as i64)),
+    e!("hw.logicalcpu", [0], || i32(ncpu() as i64)),
+    e!("hw.logicalcpu_max", [0], || i32(ncpu() as i64)),
+    e!("hw.cputype", [0], || i32(0x0100000C)),
+    e!("hw.cpusubtype", [0], || i32(2)),
+    e!("hw.cpu64bit_capable", [0], || i32(1)),
+    e!("hw.cpufamily", [0], || i32((if loader::is_macos() { 0x1b588bb3u32 } else { 0xda33d83du32 }) as i32 as i64)),
+    e!("hw.cpusubfamily", [0], || i32(2)),
+    e!("hw.cachelinesize", [0], || i64(128)),
+    e!("hw.l1icachesize", [0], || i64(131072)),
+    e!("hw.l1dcachesize", [0], || i64(65536)),
+    e!("hw.l2cachesize", [0], || i64(4194304)),
+    e!("hw.tbfrequency", [0], || i64(commpage::kFrequency as i64)),
+    e!("hw.pagesize32", [0], || i64(16384)),
+    e!("hw.targettype", [0], || str(if loader::is_macos() { c"J313" } else { id().target_type() })),
+    e!("hw.product", [0], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().machine() })),
+    e!("hw.nperflevels", [0], || i32(1)),
+    e!("hw.perflevel0.physicalcpu", [0], || i32(ncpu() as i64)),
+    e!("hw.perflevel0.logicalcpu", [0], || i32(ncpu() as i64)),
+    e!("hw.perflevel0.physicalcpu_max", [0], || i32(ncpu() as i64)),
+    e!("hw.perflevel0.logicalcpu_max", [0], || i32(ncpu() as i64)),
+    e!("hw.optional.arm64", [0], || i32(1)),
+    e!("hw.optional.neon", [0], || i32(1)),
+    e!("hw.optional.floatingpoint", [0], || i32(1)),
+    e!("hw.optional.armv8_crc32", [0], || i32(1)),
+    e!("hw.optional.arm.FEAT_LSE", [0], || i32(1)),
+    e!("hw.optional.arm.FEAT_SME", [0], || i32(0)),
+    e!("hw.optional.arm.FEAT_SME2", [0], || i32(0)),
+    e!("hw.optional.arm.FEAT_PAuth", [0], || i32(1)),
+    e!("hw.optional.amx_version", [0], || i32(0)),
+    e!("vm.memory_pressure", [0], || i32(0)),
+    e!("vm.page_free_count", [0], || i32(100000)),
+    e!("vm.vm_page_free_target", [0], || i32(4000)),
+    e!("vm.shared_region_pager_reclaimed", [0], || i32(0)),
+    e!("vm.malloc_ranges", [0], || str(c"0x400000000:0x500000000 0x780000000:0xfc0000000")),
+    e!("machdep.wake_abstime", [0], || i64(0)),
+    e!("machdep.wake_conttime", [0], || i64(0)),
+    e!("security.mac.amfi.developer_mode_status", [0], || i32(1)),
+    e!("security.mac.sandbox.sentinel", [0], || str(c".sb-00000000")),
+];
+const kCount: c_int = kEntries.len() as c_int;
+const kSyntheticBase: c_int = 0x1000; // OIDs {kSyntheticBase + index}
+
+fn by_name(n: &[u8]) -> Option<usize> {
+    kEntries.iter().position(|e| e.name.as_bytes() == n)
+}
+
+fn by_oid(oid: &[c_int]) -> Option<usize> {
+    let n = oid.len();
+    if n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount {
+        return Some((oid[0] - kSyntheticBase) as usize);
+    }
+    if n != 2 {
+        return None;
+    }
+    kEntries.iter().position(|e| e.oid[0] == oid[0] && e.oid[1] == oid[1])
+}
+
+/// A plain guest store (the C++ memcpys to guest pointers without copy_out here).
+unsafe fn put_raw<T: Copy>(addr: u64, v: T) {
+    // SAFETY: the caller's: as the C++, addr is the guest's pointer.
+    unsafe { (addr as usize as *mut T).write_unaligned(v) }
+}
+unsafe fn get_raw<T: Copy>(addr: u64) -> T {
+    // SAFETY: the caller's.
+    unsafe { (addr as usize as *const T).read_unaligned() }
+}
+
+fn read_value(e: &Entry, oldp: u64, oldlenp: u64) -> Sys {
+    let v = (e.get)();
+    let iv = match v {
+        Value::I32(i) | Value::I64(i) => i,
+        _ => 0,
+    };
+    let i32v = iv as i32;
+    let i32b = i32v.to_ne_bytes();
+    let i64b = iv.to_ne_bytes();
+    let is_str = matches!(v, Value::Str(_));
+    let mut src: *const u8;
+    let mut len: usize;
+    match v {
+        Value::Str(s) => {
+            src = s.as_ptr().cast();
+            len = s.to_bytes().len() + 1;
+        }
+        Value::I32(_) => {
+            src = i32b.as_ptr();
+            len = 4;
+        }
+        Value::I64(_) => {
+            src = i64b.as_ptr();
+            len = 8;
+        }
+        Value::Timeval(ref tv) => {
+            src = (tv as *const timeval32x).cast();
+            len = core::mem::size_of::<timeval32x>();
+        }
+    }
+    if oldlenp == 0 {
+        return Sys::ok(0);
+    }
+    // SAFETY: as the C++: oldlenp, oldp are the guest's pointers; src is len readable bytes.
+    unsafe {
+        let cap: u64 = get_raw(oldlenp);
+        // XNU's sysctl_io_number: a 64-bit number read into an int when it fits in one
+        // (getpagesize reads hw.pagesize that way).
+        if matches!(v, Value::I64(_)) && oldp != 0 && cap == 4 && iv == i32v as i64 {
+            src = i32b.as_ptr();
+            len = 4;
+        }
+        if oldp != 0 {
+            if cap < len as u64 && !is_str {
+                return Sys::fail(d::ENOMEM_);
+            }
+            let n = if cap < len as u64 { cap as usize } else { len };
+            core::ptr::copy_nonoverlapping(src, oldp as usize as *mut u8, n);
+            if cap < len as u64 {
+                put_raw::<u64>(oldlenp, n as u64);
+                return Sys::fail(d::ENOMEM_);
+            }
+        }
+        put_raw::<u64>(oldlenp, len as u64);
+    }
+    Sys::ok(0)
+}
+
+/// Values the guest sets for names this table does not know (hw.mempath, ...): kept so
+/// that a later read returns them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Dyn {
+    name: [u8; 96],
+    val: [u8; 256],
+    len: u32,
+    set: bool,
+}
+const kDynBase: c_int = 0x2000; // OIDs {kDynBase + index} for these
+const kIfCountName: &[u8] = b"net.link.generic.system.ifcount";
+const kIfCountOid: [c_int; 5] = [4, 18, 0, 1, 1]; // Darwin net/if_mib.h
+const kResolve4Oid: c_int = 0x1fff; // net.idroid.resolve4 (bypassing g_dyn)
+const kResolve4Name: &[u8] = b"net.idroid.resolve4";
+static g_dyn: Global<[Dyn; 64]> = Global::new([Dyn { name: [0; 96], val: [0; 256], len: 0, set: false }; 64]);
+static g_ndyn: Global<c_int> = Global::new(0);
+
+/// The table, as the C++ reaches its plain globals (no lock in the C++ either).
+fn dyns() -> &'static mut [Dyn; 64] {
+    // SAFETY: as the C++ global.
+    unsafe { &mut *g_dyn.get() }
+}
+fn ndyn() -> &'static mut c_int {
+    // SAFETY: as the C++ global.
+    unsafe { &mut *g_ndyn.get() }
+}
+
+fn dyn_find(n: &[u8]) -> Option<usize> {
+    let g = dyns();
+    (0..*ndyn() as usize).find(|&i| crate::global::cbuf(&g[i].name).to_bytes() == n)
+}
+
+fn dyn_read(dv: &Dyn, oldp: u64, oldlenp: u64) -> Sys {
+    if oldlenp == 0 {
+        return Sys::ok(0);
+    }
+    // SAFETY: as the C++: the guest's pointers.
+    unsafe {
+        let cap: u64 = get_raw(oldlenp);
+        if oldp != 0 {
+            if cap < dv.len as u64 {
+                return Sys::fail(d::ENOMEM_);
+            }
+            core::ptr::copy_nonoverlapping(dv.val.as_ptr(), oldp as usize as *mut u8, dv.len as usize);
+        }
+        put_raw::<u64>(oldlenp, dv.len as u64);
+    }
+    Sys::ok(0)
+}
+
+/// Adds a dynamic entry named n (n.len() < sizeof name), or None if the table is full.
+fn dyn_add(n: &[u8]) -> Option<usize> {
+    let cnt = ndyn();
+    if *cnt >= 64 {
+        return None;
+    }
+    let i = *cnt as usize;
+    *cnt += 1;
+    let dv = &mut dyns()[i];
+    dv.name[..n.len()].copy_from_slice(n);
+    dv.name[n.len()] = 0;
+    Some(i)
+}
+
+/// The guest's memory as XNU's copyin/copyout reach it: an address not mapped (writable, for
+/// a write) is EFAULT for the caller, not a fault in ikernel. A copy-on-write snapshot is
+/// write-protected until written (memobj::prepare_write).
+/// Only the guest's range counts: ikernel's own memory is mapped in the same process.
 pub fn copy_in(dst: *mut c_void, src: u64, n: usize) -> bool {
-    todo_port!("bsd_sysctl.cpp: copy_in", dst, src, n)
-}
-pub fn copy_out(dst: u64, src: *const c_void, n: usize) -> bool {
-    todo_port!("bsd_sysctl.cpp: copy_out", dst, src, n)
+    if !vm::range_in_guest(src, n as u64) {
+        return false;
+    }
+    let local = libc::iovec { iov_base: dst, iov_len: n };
+    let remote = libc::iovec { iov_base: src as usize as *mut c_void, iov_len: n };
+    // SAFETY: process_vm_readv on this process: a fault is an error return, not a signal.
+    unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == n as isize }
 }
 
-/// sysctl(2) (declared in bsd.cpp).
-pub fn sysctl(c: &mut Ctx, a: &[u64]) -> Sys {
-    todo_port!("bsd_sysctl.cpp: sysctl", c, a)
+pub fn copy_out(dst: u64, src: *const c_void, n: usize) -> bool {
+    if !vm::range_in_guest(dst, n as u64) {
+        return false;
+    }
+    let local = libc::iovec { iov_base: src as *mut c_void, iov_len: n };
+    let remote = libc::iovec { iov_base: dst as usize as *mut c_void, iov_len: n };
+    // SAFETY: as copy_in.
+    let write = || unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) == n as isize };
+    write() || (memobj::prepare_write(dst, n as u64) && write())
 }
-/// sysctlbyname(2) (declared in bsd.cpp).
-pub fn sysctlbyname(c: &mut Ctx, a: &[u64]) -> Sys {
-    todo_port!("bsd_sysctl.cpp: sysctlbyname", c, a)
+
+fn copy_out_val<T>(dst: u64, v: &T) -> bool {
+    copy_out(dst, v as *const T as *const c_void, core::mem::size_of::<T>())
+}
+
+/// KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
+/// Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
+/// as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
+/// the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
+/// A pid not in the table reads as no process: length 0.
+fn kern_proc_pid(pid: i32, oldp: u64, oldlenp: u64) -> Sys {
+    if oldlenp == 0 {
+        return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
+    }
+    const kSize: usize = 648;
+    let mut info = proc::Info::default();
+    let mut len: u64 = if proc::info_of_pid(pid, &mut info) { kSize as u64 } else { 0 };
+    if oldp != 0 && len != 0 {
+        let mut cap: u64 = 0;
+        if !copy_in(&mut cap as *mut u64 as *mut c_void, oldlenp, 8) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if cap < kSize as u64 {
+            len = 0;
+            if !copy_out_val(oldlenp, &len) {
+                return Sys::fail(d::EFAULT_);
+            }
+            return Sys::fail(d::ENOMEM_);
+        }
+        let mut b = [0u8; kSize];
+        let mut put = |off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        put(32, 0x4); // p_flag: P_LP64
+        put(40, pid as u32);
+        let cr = info.cred;
+        put(392, cr.ruid); // e_pcred
+        put(396, cr.svuid);
+        put(400, cr.rgid);
+        put(404, cr.svgid);
+        put(420, cr.euid); // e_ucred.cr_uid
+        put(428, cr.egid); // e_ucred.cr_groups[0]
+        put(560, info.ppid as u32); // e_ppid
+        put(564, proc::pgid_of(pid) as u32); // e_pgid
+        b[36] = if info.exited { 5 } else { 2 }; // p_stat: SZOMB until its parent reaps it, else SRUN
+        b[243..243 + info.comm.len()].copy_from_slice(&info.comm); // p_comm
+        let group_count: u16 = 1;
+        b[424..426].copy_from_slice(&group_count.to_ne_bytes()); // e_ucred.cr_ngroups
+        if !copy_out(oldp, b.as_ptr().cast(), kSize) {
+            return Sys::fail(d::EFAULT_);
+        }
+    }
+    if !copy_out_val(oldlenp, &len) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
+fn init_boottime() {
+    if g_boottime.load(Ordering::Relaxed) == 0 {
+        // SAFETY: a null argument asks libc to return the time without storing it.
+        let sec = unsafe { libc::time(core::ptr::null_mut()) } as i64 - 60;
+        let _ = g_boottime.compare_exchange(0, sec, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
+pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
+    init_boottime();
+    let namep = a[0] as usize as *const c_int;
+    let n = a[1] as u32;
+    // SAFETY: as the C++: name is the guest's array of n ints.
+    let name = |i: usize| -> c_int { unsafe { namep.add(i).read_unaligned() } };
+    if n >= 2 && name(0) == 0 && name(1) == 3 {
+        // sysctl.name2oid: newp = name, oldp = int[]
+        let nmp = a[4] as usize as *const u8;
+        let mut nl = a[5] as usize;
+        // SAFETY: as the C++: the guest's name of newlen bytes.
+        let nm_all: &[u8] = if nl == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, nl) } };
+        while nl != 0 && nm_all[nl - 1] == 0 {
+            nl -= 1;
+        }
+        let nm = &nm_all[..nl];
+        if nm == kIfCountName {
+            let mut cap: u64 = 0;
+            let size: u64 = core::mem::size_of_val(&kIfCountOid) as u64;
+            if a[2] != 0 && !copy_in(&mut cap as *mut u64 as *mut c_void, a[3], 8) {
+                return Sys::fail(d::EFAULT_);
+            }
+            if !copy_out_val(a[3], &size) {
+                return Sys::fail(d::EFAULT_);
+            }
+            if a[2] == 0 {
+                return Sys::ok(0);
+            }
+            if cap < size {
+                return Sys::fail(d::ENOMEM_);
+            }
+            return if copy_out(a[2], kIfCountOid.as_ptr().cast(), size as usize) {
+                Sys::ok(0)
+            } else {
+                Sys::fail(d::EFAULT_)
+            };
+        }
+        if nm == kResolve4Name {
+            // SAFETY: as the C++: plain stores to the guest's buffers.
+            unsafe {
+                put_raw::<c_int>(a[2], kResolve4Oid);
+                put_raw::<u64>(a[3], 4);
+            }
+            return Sys::ok(0);
+        }
+        let e = by_name(nm);
+        ilog!(kTrap, "  name2oid %.*s", nl as c_int, nmp);
+        if e.is_none() && nl < 96 {
+            // Unknown: an OID that reads ENOENT until the guest writes a value.
+            let dv = dyn_find(nm).or_else(|| dyn_add(nm));
+            if let Some(dv) = dv {
+                let oid = kDynBase + dv as c_int;
+                // SAFETY: as the C++.
+                unsafe {
+                    put_raw::<c_int>(a[2], oid);
+                    put_raw::<u64>(a[3], 4);
+                }
+                ilog!(kMissing, "sysctl name2oid %.*s (unknown: settable)", nl as c_int, nmp);
+                return Sys::ok(0);
+            }
+        }
+        let Some(e) = e else {
+            ilog!(kMissing, "sysctl name2oid %.*s", nl as c_int, nmp);
+            return Sys::fail(d::ENOENT_);
+        };
+        let ent = &kEntries[e];
+        let mut oid = [0 as c_int; 2];
+        let on: usize = if ent.oid[0] != 0 { 2 } else { 1 };
+        if ent.oid[0] != 0 {
+            oid[0] = ent.oid[0];
+            oid[1] = ent.oid[1];
+        } else {
+            oid[0] = kSyntheticBase + e as c_int;
+        }
+        // SAFETY: as the C++.
+        unsafe {
+            core::ptr::copy_nonoverlapping(oid.as_ptr() as *const u8, a[2] as usize as *mut u8, on * 4);
+            put_raw::<u64>(a[3], (on * 4) as u64);
+        }
+        return Sys::ok(0);
+    }
+    if n == 1 && name(0) == kResolve4Oid {
+        return resolve4(a);
+    }
+    if n == 1 && name(0) >= kDynBase && name(0) < kDynBase + *ndyn() {
+        let dv = &mut dyns()[(name(0) - kDynBase) as usize];
+        if a[4] != 0 {
+            dv.len = (if a[5] < dv.val.len() as u64 { a[5] } else { dv.val.len() as u64 }) as u32;
+            // SAFETY: as the C++: the guest's new value.
+            unsafe { core::ptr::copy_nonoverlapping(a[4] as usize as *const u8, dv.val.as_mut_ptr(), dv.len as usize) };
+            dv.set = true;
+            return Sys::ok(0);
+        }
+        if !dv.set {
+            return Sys::fail(d::ENOENT_);
+        }
+        return dyn_read(dv, a[2], a[3]);
+    }
+    // SAFETY: as the C++: the guest's array of n ints (by_oid only reads it for n <= 2).
+    let oid_slice: &[c_int] =
+        if n == 0 || n > 2 { &[] } else { unsafe { core::slice::from_raw_parts(namep, n as usize) } };
+    let e = if n > 2 { None } else { by_oid(oid_slice) };
+    let Some(e) = e else {
+        if n >= 2 && name(0) == 4 && (name(1) == 17 || name(1) == 18) {
+            // SAFETY: as above, n ints.
+            let full = unsafe { core::slice::from_raw_parts(namep, n as usize) };
+            return net_mib(full, a[2], a[3]);
+        }
+        if n == 4 && name(0) == 1 && name(1) == 14 && name(2) == 1 {
+            // KERN_PROC, KERN_PROC_PID
+            return kern_proc_pid(name(3), a[2], a[3]);
+        }
+        if n >= 2 && name(0) == 1 && name(1) == 14 {
+            // KERN_PROC: no process list yet
+            ilog!(kMissing, "sysctl kern.proc %d", if n > 2 { name(2) } else { -1 });
+            if a[3] != 0 {
+                // SAFETY: as the C++.
+                unsafe { put_raw::<u64>(a[3], 0) };
+            }
+            return Sys::ok(0);
+        }
+        ilog!(kMissing, "sysctl oid %d.%d (%u)", if n > 0 { name(0) } else { -1 }, if n > 1 { name(1) } else { -1 }, n);
+        return Sys::fail(d::ENOENT_);
+    };
+    if a[4] != 0 {
+        return Sys::ok(0); // writes are accepted and ignored
+    }
+    read_value(&kEntries[e], a[2], a[3])
+}
+
+/// sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
+pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
+    init_boottime();
+    let nmp = a[0] as usize as *const u8;
+    // SAFETY: as the C++: the guest's name of namelen bytes.
+    let nm: &[u8] = if a[1] == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, a[1] as usize) } };
+    if nm == kIfCountName {
+        return net_mib(&kIfCountOid, a[2], a[3]);
+    }
+    if nm == kResolve4Name {
+        return resolve4(a);
+    }
+    let Some(e) = by_name(nm) else {
+        let mut dv = dyn_find(nm);
+        if a[4] != 0 && a[1] < 96 {
+            // a write: remember it
+            if dv.is_none() {
+                dv = dyn_add(nm);
+            }
+            if let Some(i) = dv {
+                let dv = &mut dyns()[i];
+                dv.len = (if a[5] < dv.val.len() as u64 { a[5] } else { dv.val.len() as u64 }) as u32;
+                // SAFETY: as the C++: the guest's new value.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(a[4] as usize as *const u8, dv.val.as_mut_ptr(), dv.len as usize)
+                };
+                dv.set = true;
+            }
+            ilog!(kMissing, "sysctlbyname %.*s set (kept)", a[1] as c_int, nmp);
+            return Sys::ok(0);
+        }
+        if let Some(i) = dv {
+            let dv = &dyns()[i];
+            if dv.set {
+                return dyn_read(dv, a[2], a[3]);
+            }
+        }
+        ilog!(kMissing, "sysctlbyname %.*s", a[1] as c_int, nmp);
+        return Sys::fail(d::ENOENT_);
+    };
+    if a[4] != 0 {
+        return Sys::ok(0);
+    }
+    read_value(&kEntries[e], a[2], a[3])
 }

@@ -7,3 +7,13 @@ pub mod flags;
 pub mod plistx;
 pub mod readat;
 pub mod util;
+
+pub mod cache;
+pub mod camera;
+pub mod data;
+pub mod image;
+pub mod install;
+pub mod launchd;
+pub mod macos;
+pub mod registry;
+pub mod registry_migrate;

@@ -8,6 +8,8 @@ with no copy (`runtime/ikernel-gpuhost/PROTOCOL.md`).
 
 - `PROTOCOL.md`: the scanout link (GPU host -> xnuhost: HELLO, BUFFER with dma-buf, FRAME with acquire fence,
   FORGET; xnuhost -> GPU host: READY, RELEASED with release fence). The xnuhost side is implemented from it.
+- The crate builds (`cargo check`, tests, clippy, `--target aarch64-linux-android` for `-p ikernel-gpuhost`); `wire.rs`, `gpulink.rs`, `display_link.rs` (the kernel headers' wire), `vulkan-shim/` (`vulkan_shim.c`, Rust cdylib; its Android link needs `ADRENOTOOLS_DIR`).
+- `src/frame_hint.rs`: `frame_hint.hpp` in full (APerformanceHint session over this process's threads, the halving fallback, the once-a-second line), with tests of the target, the idle pad and the fallback.
 
 ## In progress
 

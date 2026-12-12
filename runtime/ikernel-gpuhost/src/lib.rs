@@ -4,5 +4,6 @@
 //! scanout link that hands each presented frame to xnuhost as a dma-buf (PROTOCOL.md).
 
 pub mod display_link;
+pub mod frame_hint;
 pub mod gpulink;
 pub mod wire;

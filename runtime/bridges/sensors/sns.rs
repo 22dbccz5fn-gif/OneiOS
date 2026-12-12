@@ -298,12 +298,20 @@ pub fn events(p: &[u8]) -> Option<(Suid, Vec<Event<'_>>)> {
     Some((suid, out))
 }
 
+/// A hub string: the SSC pads some (a sensor's name and vendor, "STK33F11 Light\0") with NULs, C style. Cut at the
+/// first NUL so the padding never reaches a comparison or the session log (a NUL in xnuhost.log made the tracker
+/// refuse the whole report).
+pub fn c_text(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
 /// 768 from the lookup: the data type and its SUIDs (default first).
 pub fn suid_event(p: &[u8]) -> Option<(String, Vec<Suid>)> {
     let (mut data_type, mut suids) = (String::new(), Vec::new());
     for f in pb::fields(p)? {
         match (f.num, f.wire) {
-            (1, pb::LEN) => data_type = String::from_utf8_lossy(f.data).into_owned(),
+            (1, pb::LEN) => data_type = c_text(f.data),
             (2, pb::LEN) => suids.extend(suid_of(f.data)),
             _ => {}
         }
@@ -345,7 +353,7 @@ fn attr_value(p: &[u8], v: &mut Value, depth: u32) -> Option<()> {
         for g in pb::fields(f.data)? {
             match (g.num, g.wire) {
                 (1, pb::LEN) => attr_value(g.data, v, depth + 1)?, // a subtype, e.g. a range [min, max]
-                (2, pb::LEN) if v.text.is_none() => v.text = Some(String::from_utf8_lossy(g.data).into_owned()),
+                (2, pb::LEN) if v.text.is_none() => v.text = Some(c_text(g.data)),
                 (3, pb::FIXED32 | pb::LEN) => pb::floats(&g, &mut v.floats, 16),
                 (4, pb::VARINT) if v.int.is_none() => v.int = Some(pb::zigzag(g.v)),
                 (5, pb::VARINT) if v.boolean.is_none() => v.boolean = Some(g.v != 0),

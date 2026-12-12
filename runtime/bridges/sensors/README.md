@@ -151,7 +151,10 @@ device's (`DroidVMMotionHid.inc`: 256 per g, 16 per deg/s); the magnetometer's a
   the guest's motion device`, or `sensors: motion: not given to the guest: KERNEL has com.apple.driver.AppleSPU, whose
   AppleSPUHIDDevice would clash with the kernel's (v0.1.29's panic); prelink it again. The light sensor only` (a collection
   prelinked before 2026-11-25's roots: `docs/hardware.md` 7i, "Motion").
-- `sensors: light N: SUID "name" (vendor) ...: used`: each light sensor the hub has.
+- `sensors: light N: SUID "name" (vendor) ...: used`: each light sensor the hub has. The hub pads some strings (name,
+  vendor, data type) with NULs C style (`"STK33F11 Light\0"`); `sns::c_text` cuts them at the first NUL. Until 2026-12-12
+  the NULs reached `xnuhost.log` (14 per session on the S24 Ultra), and the tracker's redaction then refused the whole
+  log as binary.
 - `sensors: streaming: accelerometer, gyroscope, magnetometer, light (paused while iOS's display is off)`.
 - `sensors: paused: iOS's display is off, every stream stopped on the hub` / `sensors: resumed: ...`.
 - Every 60 s: `sensors: 60 s: accelerometer N, gyroscope N, magnetometer N samples; N motion frames to the guest, N

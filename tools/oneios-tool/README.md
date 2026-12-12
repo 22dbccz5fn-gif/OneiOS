@@ -2448,8 +2448,12 @@ current-session diagnostics or config. Each session in a redacted ZIP gets a `su
 recorded runtime version and safe performance switches. Older logs only show switches they already
 recorded; no current settings are substituted. `include_metrics: false` excludes structured telemetry and
 the current config; the diagnostics still include their own startup settings and original timing and
-temperature lines. Binary members are
-omitted whenever redaction is requested, including for local file sharing.
+temperature lines. Stray NUL bytes in a text log (a C string's padding printed as is, a tail zero-filled after a
+crash) are dropped before redaction and counted in `redaction-manifest.txt` (`NAME: N NUL byte(s) dropped`); until
+2026-12-12 any NUL made the log binary, and the 14 NULs xnuhost printed after the S24 Ultra's sensor names made every
+tracker upload fail with `xnuhost-session.log cannot be safely redacted as a distinct UTF-8 log`. A member that is
+not UTF-8 even without its NULs is binary: omitted whenever redaction is requested, including for local file
+sharing, and a tracker upload is refused with the reason (`is not UTF-8 text` or `is selected twice`).
 
 Each metrics series includes up to 300 points, sampled across the recorded readings with both endpoints
 retained. Aggregates use all eligible readings. The tracker receives elapsed seconds in `duration_s` and

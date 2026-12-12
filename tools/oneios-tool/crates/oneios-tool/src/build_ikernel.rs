@@ -69,7 +69,7 @@ pub struct Args {
 }
 
 /// The targets to build, each once, in order.
-pub fn plan(targets: &[Target], skip: &[Target]) -> Result<Vec<Target>, String> {
+pub fn plan(targets: &[Target], skip: &[Target]) -> Result<Vec<Target>> {
     if skip.contains(&Target::All) {
         return Err("--skip all leaves nothing to build".into());
     }
@@ -175,7 +175,10 @@ impl Ctx {
         let dir = match &self.src_override {
             Some(dir) => {
                 if !dir.join("CMakeLists.txt").is_file() || !dir.join("kernel").is_dir() {
-                    return Err(format!("--src {}: not an iDroid source tree (no CMakeLists.txt, kernel/)", dir.display()));
+                    return Err(format!(
+                        "--src {}: not an iDroid source tree (no CMakeLists.txt, kernel/)",
+                        dir.display()
+                    ));
                 }
                 std::path::absolute(dir).map_err(|e| e.to_string())?
             }
@@ -408,7 +411,8 @@ fn build_port(ctx: &Ctx, dir: &str, bin: &str, dest: &Path) -> Result<Option<Pat
     android_cargo_env(&mut command)?;
     job::step(&format!("compile {bin} (Rust, {dir})"));
     let log = ctx.cache.join(format!("logs/{bin}-cargo.log"));
-    if let Err(error) = logged(&mut command, &log, &format!("cargo ({dir})"), cargo_progress(&format!("compile {bin}"))) {
+    if let Err(error) = logged(&mut command, &log, &format!("cargo ({dir})"), cargo_progress(&format!("compile {bin}")))
+    {
         let text = fs::read_to_string(&log).unwrap_or_default();
         let errors = text.lines().filter(|l| l.starts_with("error")).count();
         return Err(format!("{error} ({errors} error lines; the port is being written: what exists was built)"));
@@ -433,7 +437,9 @@ fn build_gpuhost(ctx: &Ctx) -> Result<Outcome> {
     let dest = ctx.out.join("gpu/bin/ikernel-gpuhost");
     Ok(match build_port(ctx, "runtime/ikernel-gpuhost", "ikernel-gpuhost", &dest)? {
         Some(path) => Outcome::Built(vec![path]),
-        None => Outcome::Skipped("runtime/ikernel-gpuhost/Cargo.toml is not there yet (the port is being written)".into()),
+        None => {
+            Outcome::Skipped("runtime/ikernel-gpuhost/Cargo.toml is not there yet (the port is being written)".into())
+        }
     })
 }
 
@@ -468,7 +474,12 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     job::step("compile fwprep for this computer (Go)");
     let mut command = Command::new("go");
     go_env(&mut command);
-    command.env_remove("GOOS").env_remove("GOARCH").args(["build", "-p", &ctx.jobs.to_string(), "-o"]).arg(&host).arg(".");
+    command
+        .env_remove("GOOS")
+        .env_remove("GOARCH")
+        .args(["build", "-p", &ctx.jobs.to_string(), "-o"])
+        .arg(&host)
+        .arg(".");
     logged(&mut command, &ctx.cache.join("logs/fwprep-host.log"), "go build (fwprep, host)", |_| {})?;
     Ok(vec![ctx.out.join("bin/fwprep"), host])
 }

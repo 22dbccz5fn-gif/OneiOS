@@ -702,7 +702,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         }
     };
     if options.with_ikernel {
-        if let Err(error) = crate::build_ikernel::manifest(&root) {
+        if let Err(error) = crate::build_ikernel::check_source(&root) {
             eprintln!("build all: {error}");
             return 1;
         }

@@ -14,6 +14,8 @@ mod build_bars;
 mod build_guest;
 mod build_helpers;
 mod build_ikernel;
+mod build_ikernel_gpu;
+mod build_ikernel_guest;
 mod build_kernel;
 mod build_kit;
 mod build_package;

@@ -9,6 +9,8 @@ With workspace membership enabled, the offline check reaches fwprep and reports 
 
 ## B. Cache and registry
 
+The ordered OSSerializeBinary values, DeviceTree and registry node types, and shared service helpers are available to the macOS port. The remaining registry, migration, and cache logic is in progress. The workspace check reached fwprep but was blocked by unfinished data, launchd, and macOS modules.
+
 ## C. macOS
 
 ## D. Launchd, image, install, data, and camera

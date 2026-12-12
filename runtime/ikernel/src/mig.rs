@@ -4,9 +4,13 @@
 //! requests to the kernel. P1 answers them synchronously inside mach_msg (the reply is
 //! written into the caller's receive buffer).
 
-use core::ffi::c_void;
+use core::ffi::{c_int, c_void, CStr};
+use core::ptr;
 
+use crate::gen::*;
+use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port};
 use crate::trap::Ctx;
+use crate::{ipc, memobj, proc, vm};
 
 /// enum class Kobj : uint8_t. A newtype, not a Rust enum: the byte is read back from shared memory.
 #[repr(transparent)]
@@ -34,11 +38,6 @@ impl Kobj {
     pub const kEventlink: Kobj = Kobj(17);
     pub const kTaskIdentityToken: Kobj = Kobj(18);
     pub const kAuditSession: Kobj = Kobj(19);
-}
-
-/// Identifies a port name as a kernel object of this process (0: not one).
-pub fn kobject(name: u32) -> Kobj {
-    todo_port!("mig.cpp: kobject", name)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,11 +75,6 @@ impl Default for Request {
             ports: [0; 8],
         }
     }
-}
-
-/// Locates the inline data and the port descriptors of a request.
-pub fn parse(rq: &mut Request) -> bool {
-    todo_port!("mig.cpp: parse", rq)
 }
 
 /// A reply other modules describe: simple (ret + payload) when ret != 0 or there are no
@@ -142,6 +136,354 @@ impl ReplySpec {
     }
 }
 
+const KERN_SUCCESS: i32 = 0;
+const KERN_INVALID_ARGUMENT: i32 = 4;
+const KERN_NOT_SUPPORTED: i32 = 46;
+const MIG_BAD_ID: i32 = -303;
+
+const MACH_MSGH_BITS_COMPLEX: u32 = 0x80000000;
+const MACH_MSG_TYPE_MOVE_SEND: u32 = 17;
+const MACH_MSG_TYPE_MOVE_SEND_ONCE: u32 = 18;
+const MACH_MSG_TYPE_COPY_SEND: u32 = 19;
+const MACH_MSG_PORT_DESCRIPTOR: u32 = 0;
+
+fn routine_name(id: u32) -> &'static CStr {
+    for m in kMigNames.iter() {
+        if m.id == id {
+            return m.name;
+        }
+    }
+    c"?"
+}
+
+/// Offset into the inline data (after NDR).
+fn arg<T: Copy>(rq: &Request, off: u32) -> T {
+    // SAFETY: rq.data points into the request message, as the C++ memcpy reads it.
+    unsafe { ptr::read_unaligned(rq.data.add(off as usize).cast::<T>()) }
+}
+
+fn bytes_of<T>(v: &T) -> &[u8] {
+    // SAFETY: a plain-data value viewed as its bytes.
+    unsafe { core::slice::from_raw_parts((v as *const T).cast::<u8>(), core::mem::size_of::<T>()) }
+}
+
+/// Reply writer. Simple: header, NDR, RetCode, data. Complex: header, descriptor count,
+/// descriptors, NDR, data (no RetCode).
+struct Reply<'a> {
+    rq_: &'a Request,
+    out_: *mut u8,
+    cap_: u32,
+    size_: u32,
+    complex_: bool,
+}
+
+impl<'a> Reply<'a> {
+    fn new(rq: &'a Request, out: *mut u8, cap: u32) -> Self {
+        Self { rq_: rq, out_: out, cap_: cap, size_: 0, complex_: false }
+    }
+
+    /// Simple reply carrying ret and the given payload.
+    fn simple(&mut self, ret: i32, data: &[u8]) -> u32 {
+        self.header(false);
+        self.put_ndr();
+        self.put(&ret.to_ne_bytes());
+        if !data.is_empty() {
+            self.put(data);
+        }
+        self.finish()
+    }
+
+    /// Complex reply with one OOL ports descriptor (names in this task, disposition) and
+    /// payload after the NDR record.
+    fn ool_ports(&mut self, names: *const u32, count: u32, disposition: u32, data: &[u8]) -> u32 {
+        self.header(true);
+        self.put(&1u32.to_ne_bytes());
+        let addr = names as u64;
+        let mut d = [0u8; 16];
+        d[..8].copy_from_slice(&addr.to_ne_bytes());
+        d[8] = 0; // deallocate
+        d[9] = 1; // copy: virtual copy
+        d[10] = disposition as u8;
+        d[11] = 2; // MACH_MSG_OOL_PORTS_DESCRIPTOR
+        d[12..16].copy_from_slice(&count.to_ne_bytes());
+        self.put(&d);
+        self.put_ndr();
+        if !data.is_empty() {
+            self.put(data);
+        }
+        self.finish()
+    }
+
+    fn spec(&mut self, sp: &ReplySpec) -> u32 {
+        let complex = sp.ret == 0 && (!sp.ports.is_empty() || sp.has_ool);
+        if !complex {
+            return self.simple(sp.ret, &sp.payload);
+        }
+        self.header(true);
+        let count = sp.ports.len() as u32 + u32::from(sp.has_ool);
+        self.put(&count.to_ne_bytes());
+        for &name in &sp.ports {
+            let pad1 = 0u32;
+            let bits = sp.port_disposition << 16;
+            self.put(&name.to_ne_bytes());
+            self.put(&pad1.to_ne_bytes());
+            self.put(&bits.to_ne_bytes());
+        }
+        if sp.has_ool {
+            let addr = sp.ool as u64;
+            let mut d = [0u8; 16];
+            d[..8].copy_from_slice(&addr.to_ne_bytes());
+            d[9] = 0; // physical copy
+            d[11] = 1; // MACH_MSG_OOL_DESCRIPTOR
+            d[12..16].copy_from_slice(&sp.ool_len.to_ne_bytes());
+            self.put(&d);
+        }
+        if !sp.payload.is_empty() {
+            self.put_ndr();
+            self.put(&sp.payload);
+        }
+        self.finish()
+    }
+
+    /// Complex reply with port descriptors, then payload.
+    fn ports(&mut self, names: &[u32], dispositions: &[u32], n: u32, data: &[u8]) -> u32 {
+        self.header(true);
+        self.put(&n.to_ne_bytes());
+        for i in 0..n as usize {
+            let name = names[i];
+            let pad1 = 0u32;
+            let bits = (dispositions[i] << 16) | (MACH_MSG_PORT_DESCRIPTOR << 24);
+            self.put(&name.to_ne_bytes());
+            self.put(&pad1.to_ne_bytes());
+            self.put(&bits.to_ne_bytes());
+        }
+        // MIG puts an NDR record after the descriptors only when inline data follows.
+        if !data.is_empty() {
+            self.put_ndr();
+            self.put(data);
+        }
+        self.finish()
+    }
+
+    fn header(&mut self, complex: bool) {
+        self.size_ = 24;
+        self.complex_ = complex;
+    }
+    fn put(&mut self, p: &[u8]) {
+        let n = p.len() as u32;
+        if self.size_ + n <= self.cap_ {
+            // SAFETY: [size_, size_ + n) lies within the out buffer of cap_ bytes.
+            unsafe { ptr::copy_nonoverlapping(p.as_ptr(), self.out_.add(self.size_ as usize), n as usize) };
+        }
+        self.size_ += n;
+    }
+    fn put_ndr(&mut self) {
+        const kNdr: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+        self.put(&kNdr);
+    }
+    fn finish(&mut self) -> u32 {
+        // Received header: remote = null, local = the reply port, id = request + 100.
+        let bits = (MACH_MSG_TYPE_MOVE_SEND_ONCE << 8) | if self.complex_ { MACH_MSGH_BITS_COMPLEX } else { 0 };
+        let h: [u32; 6] = [bits, self.size_, 0, self.rq_.local, 0, self.rq_.id.wrapping_add(100)];
+        // SAFETY: the writes stay within the out buffer of cap_ bytes.
+        unsafe {
+            if self.cap_ >= 24 {
+                ptr::copy_nonoverlapping(h.as_ptr().cast::<u8>(), self.out_, 24);
+            }
+            // Minimal trailer (format 0, size 8) after the message.
+            let trailer: [u32; 2] = [0, 8];
+            if self.size_ + 8 <= self.cap_ {
+                ptr::copy_nonoverlapping(trailer.as_ptr().cast::<u8>(), self.out_.add(self.size_ as usize), 8);
+            }
+        }
+        self.size_
+    }
+}
+
+fn ncpu() -> c_int {
+    // SAFETY: sysconf has no precondition.
+    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int }
+}
+fn memsize() -> u64 {
+    // SAFETY: sysinfo fills the zeroed struct.
+    unsafe {
+        let mut si: libc::sysinfo = core::mem::zeroed();
+        libc::sysinfo(&mut si);
+        si.totalram as u64 * si.mem_unit as u64
+    }
+}
+
+/// host_info / host_statistics flavors, as integer_t arrays.
+fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    match flavor {
+        1 => {
+            // HOST_BASIC_INFO
+            let mut v: [i32; 12] = [
+                ncpu(),
+                ncpu(),
+                (if memsize() > 0x80000000 { 0x80000000u64 } else { memsize() }) as u32 as i32,
+                0x0100000C,
+                2,
+                0,
+                ncpu(),
+                ncpu(),
+                ncpu(),
+                ncpu(),
+                0,
+                0,
+            ];
+            let mm = memsize();
+            v[10] = mm as u32 as i32;
+            v[11] = (mm >> 32) as u32 as i32;
+            let n = if cap < 12 { cap } else { 12 };
+            out[..n as usize].copy_from_slice(&v[..n as usize]);
+            n
+        }
+        3 => {
+            // HOST_SCHED_INFO: min_timeout, min_quantum (ms)
+            out[0] = 1;
+            out[1] = 1;
+            2
+        }
+        5 => {
+            // HOST_PRIORITY_INFO
+            let v: [i32; 8] = [31, 47, 31, 0, 4, 63, 80, 127];
+            let n = if cap < 8 { cap } else { 8 };
+            out[..n as usize].copy_from_slice(&v[..n as usize]);
+            n
+        }
+        11 => {
+            // HOST_CAN_HAS_DEBUGGER
+            out[0] = 0;
+            1
+        }
+        12 => {
+            // HOST_PREFERRED_USER_ARCH
+            out[0] = 0x0100000C;
+            out[1] = 2;
+            2
+        }
+        _ => {
+            // Statistics flavors: zeroes of the requested size.
+            let n = if cap > 64 { 64 } else { cap };
+            out[..n as usize].fill(0);
+            ilog!(kMissing, "host_info flavor %d: zeroes", flavor);
+            n
+        }
+    }
+}
+
+fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    out[..cap as usize].fill(0);
+    match flavor {
+        15 => {
+            // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
+            let pid = ipc::pid_of_task(task);
+            let mut cr = proc::Cred::default();
+            if pid < 0 || !proc::cred_of_pid(pid, &mut cr) {
+                return 0;
+            }
+            let v: [i32; 8] =
+                [-1, cr.euid as i32, cr.egid as i32, cr.ruid as i32, cr.rgid as i32, pid, proc::asid_of_pid(pid), 1];
+            out[..8].copy_from_slice(&v);
+            8
+        }
+        17 => {
+            // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
+            if cap < 5 {
+                cap
+            } else {
+                5
+            }
+        }
+        20 => {
+            // MACH_TASK_BASIC_INFO
+            let v: [u64; 5] = [memsize(), 64u64 << 20, 64u64 << 20, 0, 0];
+            for (i, w) in v.iter().enumerate() {
+                out[2 * i] = *w as u32 as i32;
+                out[2 * i + 1] = (*w >> 32) as u32 as i32;
+            }
+            out[10] = 1; // policy
+            if cap < 12 {
+                cap
+            } else {
+                12
+            }
+        }
+        _ => {
+            ilog!(kMissing, "task_info flavor %d: zeroes", flavor);
+            if cap > 128 {
+                128
+            } else {
+                cap
+            }
+        }
+    }
+}
+
+// TODO(G6): iokit::serve (kernel/iokit.cpp) once G6 ports iokit.rs; this forwards to it then.
+fn iokit_serve(kind: Kobj, rq: &Request, sp: &mut ReplySpec) -> bool {
+    todo_port!("iokit.cpp: serve (G6)", kind, rq, sp)
+}
+
+/// Locates the inline data and the port descriptors of a request.
+pub fn parse(rq: &mut Request) -> bool {
+    if rq.size < 24 {
+        return false;
+    }
+    let mut p = rq.body;
+    // SAFETY: body points at the request's bytes after its 24-byte header, size - 24 of them.
+    unsafe {
+        let end = p.add((rq.size - 24) as usize);
+        if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 {
+            if end.offset_from(p) < 4 {
+                return false;
+            }
+            let count = ptr::read_unaligned(p.cast::<u32>());
+            p = p.add(4);
+            if count > 64 {
+                return false;
+            }
+            for _ in 0..count {
+                if end.offset_from(p) < 12 {
+                    return false;
+                }
+                let type_ = *p.add(11);
+                if type_ == 0
+                /*port*/
+                {
+                    if rq.nports < 8 {
+                        rq.ports[rq.nports as usize] = ptr::read_unaligned(p.cast::<u32>());
+                        rq.nports += 1;
+                    }
+                    p = p.add(12);
+                } else {
+                    if end.offset_from(p) < 16 {
+                        return false;
+                    }
+                    p = p.add(16); // OOL, OOL ports, guarded port
+                }
+            }
+        }
+        rq.data = if end.offset_from(p) >= 8 { p.add(8) } else { end }; // Skip NDR when the request has inline data.
+        rq.data_size = end.offset_from(rq.data) as u32;
+    }
+    true
+}
+
+/// Identifies a port name as a kernel object of this process (0: not one).
+pub fn kobject(name: u32) -> Kobj {
+    ipc::kobject_of(name, None)
+}
+
+thread_local! {
+    // mach_vm_region's static thread_local text and line buffers.
+    static g_region_text: core::cell::UnsafeCell<[u8; 1 << 16]> = const { core::cell::UnsafeCell::new([0; 1 << 16]) };
+    static g_region_line: core::cell::UnsafeCell<[u8; 512]> = const { core::cell::UnsafeCell::new([0; 512]) };
+    // mach_vm_read's static thread_local buffer: the reply's OOL data stays valid until the reply is copied out.
+    static g_vm_read_buf: core::cell::UnsafeCell<Vec<u8>> = const { core::cell::UnsafeCell::new(Vec::new()) };
+}
+
 /// Builds the reply for a kernel-object request into out (capacity cap). Returns
 /// the MACH_MSG return code for the receive side (0 on success) and the reply size.
 pub fn serve(
@@ -153,7 +495,703 @@ pub fn serve(
     out_size: &mut u32,
     reply_notifier: &mut u64,
 ) -> u64 {
-    todo_port!("mig.cpp: serve", c, kind, rq, out, cap, out_size, reply_notifier)
+    let mut r = Reply::new(rq, out, cap);
+    let n = out_size;
+    let mut buf = [0i32; 128];
+    match rq.id {
+        MIG_host_info | MIG_host_statistics64_from_user | MIG_host_statistics_from_user => {
+            let flavor: i32 = arg(rq, 0);
+            let mut cnt: u32 = arg(rq, 4);
+            if cnt > 128 {
+                cnt = 128;
+            }
+            let got = host_info(flavor, &mut buf, cnt);
+            // reply: NDR, RetCode, count, data
+            let mut payload = [0u8; 4 + 128 * 4];
+            payload[..4].copy_from_slice(&got.to_ne_bytes());
+            for i in 0..got as usize {
+                payload[4 + 4 * i..8 + 4 * i].copy_from_slice(&buf[i].to_ne_bytes());
+            }
+            *n = r.simple(KERN_SUCCESS, &payload[..(4 + got * 4) as usize]);
+            return 0;
+        }
+        MIG_host_page_size => {
+            let ps: u64 = 16384;
+            *n = r.simple(KERN_SUCCESS, &ps.to_ne_bytes());
+            return 0;
+        }
+        MIG_host_get_clock_service => {
+            let name = ipc::kClockName;
+            let disp = MACH_MSG_TYPE_COPY_SEND;
+            *n = r.ports(&[name], &[disp], 1, &[]);
+            return 0;
+        }
+        MIG_host_get_special_port_from_user => {
+            // (node, which): a send right moved into the reply
+            let mut name: u32 = 0;
+            let disp = MACH_MSG_TYPE_MOVE_SEND;
+            let which: i32 = arg(rq, 4);
+            let mut kr = 0;
+            if which == 3 {
+                name = ipc::kobject_port(Kobj::kIoMain, 0); // HOST_IO_MAIN_PORT
+            } else {
+                kr = ipc::host_special_get(which, &mut name);
+            }
+            *n = if kr != 0 { r.simple(kr, &[]) } else { r.ports(&[name], &[disp], 1, &[]) };
+            return 0;
+        }
+        MIG_task_get_special_port_from_user => {
+            // A send right is inserted into the caller's space and moved into the reply.
+            let mut name: u32 = 0;
+            let disp = MACH_MSG_TYPE_MOVE_SEND;
+            let kr = ipc::special_port_get(rq.kobj_data as c_int, arg::<i32>(rq, 0), &mut name);
+            ilog!(
+                kTrap,
+                "  task_get_special_port task %llu which %d -> kr %d name %#x",
+                rq.kobj_data,
+                arg::<i32>(rq, 0),
+                kr,
+                name
+            );
+            *n = if kr != 0 { r.simple(kr, &[]) } else { r.ports(&[name], &[disp], 1, &[]) };
+            return 0;
+        }
+        MIG_task_set_special_port_from_user => {
+            // (which, special_port: port descriptor, COPY_SEND)
+            let name = if rq.nports != 0 { rq.ports[0] } else { 0 };
+            ilog!(kLoad, "task_set_special_port task %llu which %d name %#x", rq.kobj_data, arg::<i32>(rq, 0), name);
+            *n = r.simple(ipc::special_port_set(rq.kobj_data as c_int, arg::<i32>(rq, 0), name), &[]);
+            return 0;
+        }
+        MIG_task_info_from_user => {
+            let flavor: i32 = arg(rq, 0);
+            let mut cnt: u32 = arg(rq, 4);
+            if cnt > 128 {
+                cnt = 128;
+            }
+            let got = task_info(rq.kobj_data as c_int, flavor, &mut buf, cnt);
+            if got == 0 {
+                // the task is gone
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let mut payload = [0u8; 4 + 128 * 4];
+            payload[..4].copy_from_slice(&got.to_ne_bytes());
+            for i in 0..got as usize {
+                payload[4 + 4 * i..8 + 4 * i].copy_from_slice(&buf[i].to_ne_bytes());
+            }
+            *n = r.simple(KERN_SUCCESS, &payload[..(4 + got * 4) as usize]);
+            return 0;
+        }
+        MIG_mach_voucher_attr_command if kind == Kobj::kVoucher => {
+            // (voucher) key, command, in_content[*], out_content size -> out_content[*].
+            // The bank attribute's BANK_PERSONA_ID (3) returns the voucher's persona;
+            // BANK_PERSONA_ADOPT_ANY (4) reports whether the caller may adopt arbitrary personas.
+            let key: u32 = arg(rq, 0);
+            let command: u32 = arg(rq, 4);
+            let in_count: u32 = arg(rq, 8);
+            let out_cap: u32 = if in_count <= 4096 { arg(rq, 12 + ((in_count + 3) & !3u32)) } else { 0 };
+            if key != 3 || (command != 3 && command != 4) || out_cap < 4 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let val: u32 = if command == 3 { rq.kobj_data as u32 } else { 1 };
+            let payload: [u32; 2] = [4, val];
+            *n = r.simple(KERN_SUCCESS, bytes_of(&payload));
+            return 0;
+        }
+        MIG_semaphore_destroy => {
+            // (task) semaphore: a port descriptor
+            *n = r.simple(
+                if rq.nports != 0 { ipc::semaphore_destroy(rq.ports[0]) as c_int } else { KERN_INVALID_ARGUMENT },
+                &[],
+            );
+            return 0;
+        }
+        MIG_semaphore_create => {
+            // policy, value
+            // The new right is the caller's only one: hand it over (MOVE_SEND).
+            // The policies are FIFO (0), LIFO (2), prepost (4) and the two together.
+            let policy: i32 = arg(rq, 0);
+            let value: i32 = arg(rq, 4);
+            if value < 0 || (policy & !6) != 0 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let name = ipc::semaphore_create(value);
+            let disp = MACH_MSG_TYPE_MOVE_SEND;
+            *n = r.ports(&[name], &[disp], 1, &[]);
+            return 0;
+        }
+        MIG_mach_eventlink_create => {
+            // (task) option -> the two ends, two port descriptors. MELC_OPTION_WITH_COPYIN (2),
+            // counts kept at addresses in the caller, is not supported (by XNU either).
+            if kind != Kobj::kTask || (arg::<u32>(rq, 0) & 2) != 0 {
+                *n = r.simple(KERN_NOT_SUPPORTED, &[]);
+                return 0;
+            }
+            let mut names = [0u32; 2];
+            let disp = [MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND];
+            ipc::eventlink_create(&mut names);
+            *n = r.ports(&names, &disp, 2, &[]);
+            return 0;
+        }
+        MIG_task_create_identity_token => {
+            // (task) -> a token naming the task, which another process can pass back for a port
+            // of it (Core Audio's converters bill shared memory to their client this way). The
+            // pid with the task's index: a token outlives its task, whose slot is reused.
+            let t = rq.kobj_data as c_int;
+            let pid = ipc::pid_of_task(t);
+            if kind != Kobj::kTask || pid < 0 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let name = ipc::kobject_port(Kobj::kTaskIdentityToken, ((pid as u64) << 32) | (t as u32 as u64));
+            let disp = MACH_MSG_TYPE_MOVE_SEND;
+            *n = r.ports(&[name], &[disp], 1, &[]);
+            return 0;
+        }
+        MIG_task_identity_token_get_task_port if kind == Kobj::kTaskIdentityToken => {
+            // (token) flavor -> the task's port: every flavor is the task port here, as
+            // task_get_special_port has it.
+            let t = rq.kobj_data as u32 as c_int;
+            let name = ipc::task_port_name(t, (rq.kobj_data >> 32) as i32);
+            let disp = MACH_MSG_TYPE_MOVE_SEND;
+            *n = if name != 0 { r.ports(&[name], &[disp], 1, &[]) } else { r.simple(KERN_INVALID_ARGUMENT, &[]) };
+            return 0;
+        }
+        MIG_mach_eventlink_destroy if kind == Kobj::kEventlink => {
+            *n = r.simple(ipc::eventlink_destroy(rq.remote) as c_int, &[]);
+            return 0;
+        }
+        MIG_mach_eventlink_associate if kind == Kobj::kEventlink => {
+            // (eventlink) thread, the copyin addresses and masks (unsupported, as above), option:
+            // MELA_OPTION_ASSOCIATE_ON_WAIT (1) associates whichever thread waits. Which thread
+            // was named is not kept (a thread's port here can be made again), only that one was.
+            let mode = if rq.size >= 84 && (arg::<u32>(rq, 32) & 1) != 0 {
+                ipc::kEventlinkOnWait
+            } else {
+                ipc::kEventlinkThread
+            };
+            *n = r.simple(ipc::eventlink_associate(rq.remote, mode) as c_int, &[]);
+            return 0;
+        }
+        MIG_mach_eventlink_disassociate if kind == Kobj::kEventlink => {
+            *n = r.simple(ipc::eventlink_associate(rq.remote, ipc::kEventlinkNoThread) as c_int, &[]);
+            return 0;
+        }
+        MIG_mach_vm_allocate => {
+            // address, size, flags
+            let mut addr: u64 = arg(rq, 0);
+            let kr = vm::map_anon(&mut addr, arg(rq, 8), 0, arg(rq, 16), 3);
+            *n = if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &addr.to_ne_bytes()) };
+            return 0;
+        }
+        MIG_mach_vm_deallocate => {
+            *n = r.simple(vm::deallocate(arg(rq, 0), arg(rq, 8)), &[]);
+            return 0;
+        }
+        MIG_mach_vm_protect => {
+            // address, size, set_maximum, new_protection
+            let kr = if arg::<i32>(rq, 16) != 0 {
+                KERN_SUCCESS
+            } else {
+                vm::protect(arg(rq, 0), arg(rq, 8), arg::<i32>(rq, 20) & 7)
+            };
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
+        MIG_mach_ports_lookup => {
+            // _kernelrpc_mach_ports_lookup3 (same id): three port descriptors
+            let mut names = [0u32; 3];
+            let disp = [MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND];
+            for (k, name) in names.iter_mut().enumerate() {
+                ipc::registered_get(rq.kobj_data as c_int, k as c_int, name);
+            }
+            *n = r.ports(&names, &disp, 3, &[]);
+            return 0;
+        }
+        MIG_host_get_io_main => {
+            // A new send right each time (names cached across fork would be stale).
+            let name = ipc::kobject_port(Kobj::kIoMain, 0);
+            let disp = MACH_MSG_TYPE_MOVE_SEND;
+            *n = r.ports(&[name], &[disp], 1, &[]);
+            return 0;
+        }
+        MIG_host_get_exception_ports
+        | MIG_task_get_exception_ports_from_user
+        | MIG_thread_get_exception_ports_from_user => {
+            // No handlers: 32 null port descriptors, then NDR, masksCnt 0 (the other arrays
+            // share that count and take no space).
+            let names = [0u32; 32];
+            let disp = [MACH_MSG_TYPE_MOVE_SEND; 32];
+            let zero = 0u32;
+            *n = r.ports(&names, &disp, 32, &zero.to_ne_bytes());
+            return 0;
+        }
+        MIG_host_set_special_port_from_user => {
+            // (which, port descriptor)
+            *n = r.simple(ipc::host_special_set(arg(rq, 0), if rq.nports != 0 { rq.ports[0] } else { 0 }), &[]);
+            return 0;
+        }
+        MIG_host_set_exception_ports | MIG_task_set_exception_ports | MIG_thread_set_exception_ports => {
+            // Exceptions become signals here (no exception messages are sent): accepted.
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        MIG_mach_ports_register => {
+            // _kernelrpc_mach_ports_register3: three ports
+            let mut k = 0u32;
+            while k < 3 && k < rq.nports {
+                ipc::registered_set(rq.kobj_data as c_int, k as c_int, rq.ports[k as usize]);
+                k += 1;
+            }
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        MIG_host_set_atm_diagnostic_flag => {
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        // task_restartable_ranges_register (objc_msgSend's ranges), task_restartable_ranges_synchronize
+        8000 | 8001 => {
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        MIG_mach_port_is_connection_for_service => {
+            // (connection_port, service_port) -> filter_policy_id: an XPC listener checks that
+            // a new peer's port belongs to its service. Every connection does; no filter policy.
+            let policy: u64 = 0;
+            *n = r.simple(KERN_SUCCESS, &policy.to_ne_bytes());
+            return 0;
+        }
+        MIG_task_suspend | MIG_task_resume => {
+            *n = r.simple(proc::task_suspend_resume(rq.kobj_data as c_int, rq.id == MIG_task_suspend), &[]);
+            return 0;
+        }
+        MIG__mach_make_memory_entry | MIG_mach_make_memory_entry_64 => {
+            // [parent port] size, offset, permission -> object_handle, size
+            let mut size: u64 = arg(rq, 0);
+            let offset: u64 = arg(rq, 8);
+            let perm: u32 = arg(rq, 16);
+            let mut name: u32 = 0;
+            let kr =
+                memobj::make_entry(&mut size, offset, perm, if rq.nports != 0 { rq.ports[0] } else { 0 }, &mut name);
+            if kr != 0 {
+                *n = r.simple(kr, &[]);
+            } else {
+                let disp = MACH_MSG_TYPE_MOVE_SEND;
+                *n = r.ports(&[name], &[disp], 1, &size.to_ne_bytes());
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    if rq.id >= 2800 && rq.id < 2900 {
+        let mut sp = ReplySpec::default();
+        if iokit_serve(kind, rq, &mut sp) {
+            *reply_notifier = sp.reply_notifier;
+            *n = r.spec(&sp);
+            return 0;
+        }
+    }
+    match rq.id {
+        MIG_mach_vm_range_create => {
+            // malloc's own ranges in the right hole: nothing to reserve in a flat allocator,
+            // fixed mappings into them succeed as long as they are free.
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        MIG_mach_vm_inherit | MIG_mach_vm_behavior_set => {
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        MIG_mach_vm_map => {
+            *n = mach_vm_map(&mut r, rq);
+            return 0;
+        }
+        MIG_mach_vm_remap => {
+            // [src_task port] target_address, size, mask, flags, src_address, copy, inheritance
+            // -> target_address, cur_protection, max_protection
+            let mut addr: u64 = arg(rq, 0);
+            let size: u64 = arg(rq, 8);
+            let mask: u64 = arg(rq, 16);
+            let flags: u32 = arg(rq, 24);
+            let src: u64 = arg(rq, 28);
+            let copy = arg::<i32>(rq, 36) != 0;
+            let mut cur: c_int = 0;
+            let mut max: c_int = 0;
+            let target_task = rq.kobj_data as c_int;
+            let kr = if target_task != ipc::current_task() {
+                memobj::remap_remote(target_task, &mut addr, size, mask, flags, src, copy, &mut cur, &mut max)
+            } else {
+                memobj::remap(&mut addr, size, mask, flags, src, copy, &mut cur, &mut max)
+            };
+            if kr != 0 {
+                *n = r.simple(kr, &[]);
+            } else {
+                let mut out8 = [0u8; 16];
+                out8[..8].copy_from_slice(&addr.to_ne_bytes());
+                out8[8..12].copy_from_slice(&cur.to_ne_bytes());
+                out8[12..16].copy_from_slice(&max.to_ne_bytes());
+                *n = r.simple(KERN_SUCCESS, &out8);
+            }
+            return 0;
+        }
+        MIG_mach_vm_region => {
+            *n = mach_vm_region(&mut r, rq);
+            return 0;
+        }
+        MIG_mach_vm_copy => {
+            // (source_address, size, dest_address), in the caller's own address space
+            let src: u64 = arg(rq, 0);
+            let size: u64 = arg(rq, 8);
+            let dst: u64 = arg(rq, 16);
+            if rq.kobj_data as c_int != ipc::current_task()
+                || !vm::range_in_guest(src, size)
+                || !vm::range_in_guest(dst, size)
+            {
+                ilog!(
+                    kMissing,
+                    "mach_vm_copy task %llu %#llx+%#llx -> %#llx: not this task's memory",
+                    rq.kobj_data,
+                    src,
+                    size,
+                    dst
+                );
+                *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
+                return 0;
+            }
+            let kr = memobj::vm_copy(src, size, dst);
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
+        MIG_mach_port_get_refs => {
+            if kind != Kobj::kTask {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let mut refs: u32 = 0;
+            let kr = ipc::port_get_refs(rq.kobj_data as c_int, arg(rq, 0), arg(rq, 4), &mut refs);
+            *n = if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &refs.to_ne_bytes()) };
+            return 0;
+        }
+        MIG_mach_port_extract_right => {
+            // (name, msgt_name) -> the right, taken from the caller's space as a message would
+            // (MOVE_RECEIVE, MAKE_SEND, COPY_SEND, ...) and handed back in the reply.
+            let name: u32 = arg(rq, 0);
+            let disp: u32 = arg(rq, 4);
+            if rq.kobj_data as c_int != ipc::current_task() {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            *n = r.ports(&[name], &[disp], 1, &[]);
+            return 0;
+        }
+        MIG_mach_vm_read => {
+            // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
+            let addr: u64 = arg(rq, 0);
+            let size: u64 = arg(rq, 8);
+            let hp = proc::host_pid_of(ipc::pid_of_task(rq.kobj_data as c_int));
+            if hp < 0 || size == 0 || size > (64u64 << 20) {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            // SAFETY: this thread's own buffer; it is not touched again until the next mach_vm_read on this thread.
+            let buf = unsafe { &mut *g_vm_read_buf.with(|b| b.get()) };
+            buf.clear();
+            buf.resize(size as usize, 0);
+            let l = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: size as usize };
+            let rm = libc::iovec { iov_base: addr as *mut c_void, iov_len: size as usize };
+            // SAFETY: process_vm_readv writes at most size bytes into buf.
+            if unsafe { libc::process_vm_readv(hp, &l, 1, &rm, 1, 0) } != size as isize {
+                *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
+                return 0;
+            }
+            let mut sp =
+                ReplySpec { has_ool: true, ool: buf.as_ptr().cast(), ool_len: size as u32, ..Default::default() };
+            let cnt = size as u32;
+            sp.payload = cnt.to_ne_bytes().to_vec();
+            *n = r.spec(&sp);
+            return 0;
+        }
+        MIG_mach_port_get_context_from_user => {
+            // (name) -> context (this task's own ports)
+            let mut ctx: u64 = 0;
+            let kr = ipc::port_get_context(arg(rq, 0), &mut ctx);
+            *n = if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &ctx.to_ne_bytes()) };
+            return 0;
+        }
+        MIG_mach_port_set_context => {
+            // (name: u32, context: u64 at offset 4 after NDR)
+            *n = r.simple(ipc::port_set_context(arg(rq, 0), arg(rq, 4)), &[]);
+            return 0;
+        }
+        MIG_host_request_notification => {
+            // calendar changes: never sent here
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        MIG_clock_get_time => {
+            // SAFETY: clock_gettime fills ts.
+            let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+            let v: [u32; 2] = [ts.tv_sec as u32, ts.tv_nsec as u32];
+            *n = r.simple(KERN_SUCCESS, bytes_of(&v));
+            return 0;
+        }
+        // A garbage collector stopping the world (Boehm GC in Unity's IL2CPP): the thread is the
+        // one the message was sent to, named by the port in the sender's space (this process's).
+        MIG_thread_suspend => {
+            *n = r.simple(thread_suspend_port(rq.remote), &[]);
+            return 0;
+        }
+        MIG_thread_resume => {
+            *n = r.simple(thread_resume_port(rq.remote), &[]);
+            return 0;
+        }
+        MIG_thread_get_state_to_user => {
+            // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
+            let flavor: u32 = arg(rq, 0);
+            let mut count: u32 = arg(rq, 4);
+            let mut reply = [0u32; 1 + 70];
+            if count > 70 {
+                count = 70;
+            }
+            let kr = thread_get_state_port(rq.remote, flavor, reply[1..].as_mut_ptr(), &mut count);
+            reply[0] = count;
+            *n = if kr != 0 {
+                r.simple(kr, &[])
+            } else {
+                r.simple(KERN_SUCCESS, &bytes_of(&reply)[..(4 * (1 + count)) as usize])
+            };
+            return 0;
+        }
+        MIG_thread_policy_get => {
+            // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
+            // are not kept (thread_policy_set is a hint here), so every thread is a timeshare
+            // thread with nothing set. get_default comes back true where XNU sets it: for a
+            // policy the thread does not have (CoreAudio reads "this is a real-time thread"
+            // from THREAD_EXTENDED_POLICY coming back as a default).
+            let flavor: u32 = arg(rq, 0);
+            let want: u32 = arg(rq, 4);
+            let mut get_default: u32 = arg(rq, 8);
+            let mut info = [0u32; 5];
+            let mut cnt: u32;
+            match flavor {
+                1 => {
+                    // THREAD_EXTENDED_POLICY: timeshare
+                    cnt = 1;
+                    info[0] = 1;
+                }
+                2 | 10 => {
+                    // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: not real-time, the defaults
+                    cnt = if flavor == 2 { 4 } else { 5 };
+                    get_default = 1;
+                    info[1] = 120000; // half a quantum (10 ms) of computation, in timebase units
+                    info[2] = 240000;
+                    info[3] = 1; // preemptible
+                    info[4] = 97; // BASEPRI_RTQUEUES
+                }
+                // PRECEDENCE, AFFINITY, BACKGROUND, LATENCY_QOS, THROUGHPUT_QOS
+                3 | 4 | 5 | 7 | 8 => cnt = 1,
+                9 => cnt = 2, // THREAD_QOS_POLICY: unspecified
+                _ => cnt = 0,
+            }
+            if cnt == 0 || (want < cnt && flavor != 1) {
+                *n = r.simple(4 /*KERN_INVALID_ARGUMENT*/, &[]);
+                return 0;
+            }
+            if want < cnt {
+                cnt = want;
+            }
+            let mut reply = [0u32; 7];
+            reply[0] = cnt;
+            reply[1..1 + cnt as usize].copy_from_slice(&info[..cnt as usize]);
+            reply[1 + cnt as usize] = get_default;
+            *n = r.simple(KERN_SUCCESS, &bytes_of(&reply)[..(4 * (cnt + 2)) as usize]);
+            return 0;
+        }
+        _ => {}
+    }
+    // Routines that only need success: set-calls and policy hints.
+    match rq.id {
+        // launchd checks its service ports' attributes
+        MIG_mach_port_assert_attributes
+        | MIG_task_policy_set
+        | MIG_thread_policy_set
+        | MIG_thread_policy
+        | MIG_mach_port_set_attributes => {
+            *n = r.simple(KERN_SUCCESS, &[]);
+            return 0;
+        }
+        _ => {}
+    }
+    ilog!(kMissing, "MIG %u %s on kobject %d", rq.id, routine_name(rq.id).as_ptr(), kind.0 as c_int);
+    *n = r.simple(MIG_BAD_ID, &[]);
+    let _ = c;
+    0
+}
+
+/// The MIG_mach_vm_map case of serve().
+fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
+    // [object port] address, size, mask, flags, offset, copy, cur, max, inheritance
+    let mut addr: u64 = arg(rq, 0);
+    let size: u64 = arg(rq, 8);
+    let mask: u64 = arg(rq, 16);
+    let flags: u32 = arg(rq, 24);
+    let cur: i32 = arg(rq, 40);
+    let target_task = rq.kobj_data as c_int;
+    if rq.nports != 0 && rq.ports[0] != 0 {
+        let mut idx: u64 = 0;
+        if ipc::kobject_of(rq.ports[0], Some(&mut idx)) != Kobj::kMemEntry {
+            ilog!(kMissing, "mach_vm_map of object %#x (not a memory entry)", rq.ports[0]);
+            return r.simple(KERN_INVALID_ARGUMENT, &[]);
+        }
+        let kr = if target_task != ipc::current_task() {
+            memobj::map_entry_remote(
+                target_task,
+                idx,
+                &mut addr,
+                size,
+                mask,
+                flags,
+                arg(rq, 28),
+                arg::<i32>(rq, 36) != 0,
+                cur & 7,
+            )
+        } else {
+            memobj::map_entry(idx, &mut addr, size, mask, flags, arg(rq, 28), arg::<i32>(rq, 36) != 0, cur & 7)
+        };
+        return if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &addr.to_ne_bytes()) };
+    }
+    if target_task != ipc::current_task() {
+        let mut msz = size;
+        let mut mport: u32 = 0;
+        let mut kr = memobj::make_entry(&mut msz, 0, (cur & 7) as u32 | 0x020000 /*NAMED_CREATE*/, 0, &mut mport);
+        if kr == 0 {
+            let mut idx: u64 = 0;
+            if ipc::kobject_of(mport, Some(&mut idx)) == Kobj::kMemEntry {
+                kr = memobj::map_entry_remote(target_task, idx, &mut addr, size, mask, flags, 0, false, cur & 7);
+            } else {
+                kr = KERN_INVALID_ARGUMENT;
+            }
+            ipc::port_deallocate(mport);
+        }
+        return if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &addr.to_ne_bytes()) };
+    }
+    let kr = vm::map_anon(&mut addr, size, mask, flags, cur & 7);
+    if kr != 0 {
+        r.simple(kr, &[])
+    } else {
+        r.simple(KERN_SUCCESS, &addr.to_ne_bytes())
+    }
+}
+
+/// The MIG_mach_vm_region case of serve().
+fn mach_vm_region(r: &mut Reply, rq: &Request) -> u32 {
+    // (address, flavor, infoCnt) -> address, size, info, object_name: the first mapped
+    // region at or above address in the caller's space, from the host's map (a region
+    // here is one host mapping; the PROT_NONE reservation counts as unmapped).
+    let want: u64 = arg(rq, 0);
+    let flavor: i32 = arg(rq, 8);
+    let cnt: u32 = arg(rq, 12);
+    if rq.kobj_data as c_int != ipc::current_task() || (flavor != 9 && flavor != 10) {
+        ilog!(kMissing, "mach_vm_region task %llu flavor %d", rq.kobj_data, flavor);
+        return r.simple(KERN_INVALID_ARGUMENT, &[]);
+    }
+    let mut lo: u64 = 0;
+    let mut hi: u64 = 0;
+    let mut off: u64 = 0;
+    let mut prot: c_int = 0;
+    let mut shared = false;
+    // SAFETY: open/read/close/sscanf on this thread's own buffers; line stays NUL-terminated within its 512 bytes.
+    unsafe {
+        let fd = libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let text = &mut *g_region_text.with(|b| b.get());
+            let line = &mut *g_region_line.with(|b| b.get());
+            let mut ll: usize = 0;
+            let mut found = false;
+            while !found {
+                let got = libc::read(fd, text.as_mut_ptr().cast(), text.len());
+                if got <= 0 {
+                    break;
+                }
+                let have = got as usize;
+                let mut i = 0;
+                while i < have && !found {
+                    let ch = text[i];
+                    i += 1;
+                    if ch != b'\n' {
+                        if ll < line.len() - 1 {
+                            line[ll] = ch;
+                            ll += 1;
+                        }
+                        continue;
+                    }
+                    line[ll] = 0;
+                    ll = 0;
+                    let mut a: u64 = 0;
+                    let mut b2: u64 = 0;
+                    let mut o: u64 = 0;
+                    let mut perm = [0u8; 8];
+                    if libc::sscanf(
+                        line.as_ptr().cast(),
+                        c"%llx-%llx %7s %llx".as_ptr(),
+                        &mut a as *mut u64,
+                        &mut b2 as *mut u64,
+                        perm.as_mut_ptr(),
+                        &mut o as *mut u64,
+                    ) != 4
+                    {
+                        continue;
+                    }
+                    if b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi {
+                        continue;
+                    }
+                    if perm[0] == b'-' && perm[1] == b'-' && perm[2] == b'-' {
+                        continue;
+                    }
+                    lo = if a < vm::kGuestLo { vm::kGuestLo } else { a };
+                    hi = b2;
+                    off = o;
+                    prot = (if perm[0] == b'r' { 1 } else { 0 })
+                        | (if perm[1] == b'w' { 2 } else { 0 })
+                        | (if perm[2] == b'x' { 4 } else { 0 });
+                    prot = memobj::logical_prot(lo, prot);
+                    shared = perm[3] == b's';
+                    found = true;
+                }
+            }
+            libc::close(fd);
+        }
+    }
+    if hi == 0 {
+        return r.simple(1, &[]); // KERN_INVALID_ADDRESS: nothing above
+    }
+    let mut sp = ReplySpec::default();
+    sp.ports.push(0); // object_name: always null
+    sp.u64(lo);
+    sp.u64(hi - lo);
+    // vm_region_basic_info_64 (packed, 36 bytes): protection, max_protection, inheritance,
+    // shared, reserved, offset, behavior, user_wired_count. Flavor 10 is the 32-bit form.
+    let mut words: u32 = if flavor == 9 { 9 } else { 8 };
+    if cnt < words {
+        words = cnt;
+    }
+    let mut info = [0u8; 36];
+    let v32: [i32; 5] = [prot, 7, 1 /*VM_INHERIT_COPY*/, shared as i32, 0];
+    info[..20].copy_from_slice(bytes_of(&v32));
+    if flavor == 9 {
+        info[20..28].copy_from_slice(&off.to_ne_bytes());
+    } else {
+        let o32 = off as u32;
+        info[20..24].copy_from_slice(&o32.to_ne_bytes());
+    }
+    sp.u32(words);
+    sp.append(&info[..(words * 4) as usize]);
+    r.spec(&sp)
 }
 
 #[cfg(test)]

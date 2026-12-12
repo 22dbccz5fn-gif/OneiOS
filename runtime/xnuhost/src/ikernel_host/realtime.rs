@@ -31,6 +31,12 @@ pub const NICE_FLOOR: i32 = -8;
 /// linux/capability.h
 const CAP_SYS_NICE: u32 = 23;
 
+// Android libc does not expose this resource ID. Match the NDK's asm-generic/resource.h.
+#[cfg(target_os = "android")]
+const RLIMIT_RTTIME: libc::c_int = 15;
+#[cfg(not(target_os = "android"))]
+use libc::RLIMIT_RTTIME;
+
 /// What a thread of iOS asks for, as ikernel sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadRequest {
@@ -142,7 +148,7 @@ pub unsafe fn apply_in_child(p: &Policy) -> Result<(), i32> {
         }};
     }
     set!(libc::RLIMIT_RTPRIO, p.rtprio, p.rtprio);
-    set!(libc::RLIMIT_RTTIME, p.rttime_soft_us, p.rttime_hard_us);
+    set!(RLIMIT_RTTIME, p.rttime_soft_us, p.rttime_hard_us);
     set!(libc::RLIMIT_NICE, p.nice_limit, p.nice_limit);
     // SAFETY: prctl with integer arguments.
     unsafe {
@@ -276,7 +282,7 @@ mod tests {
             unsafe { libc::getrlimit(libc::RLIMIT_RTPRIO, &mut l) };
             let rtprio_ok = l.rlim_cur == 40;
             // SAFETY: as above.
-            unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut l) };
+            unsafe { libc::getrlimit(RLIMIT_RTTIME, &mut l) };
             let rttime_ok = l.rlim_cur == 200_000;
             // A priority above the band is refused (no CAP_SYS_NICE, RLIMIT_RTPRIO 40).
             let param = libc::sched_param { sched_priority: 41 };

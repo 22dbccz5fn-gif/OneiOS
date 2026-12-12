@@ -527,10 +527,10 @@ now stop such a file on the build machine:
 
 1. **The link rule.** Every shared object of the runtime is linked by a `cargo rustc ... --crate-type cdylib`
    line in a runtime script that passes `-C link-arg=-Wl,-z,defs`: a symbol that no library named on the line has is
-   a link error (`ld.lld: error: undefined symbol: ...`). No Cargo.toml declares a `cdylib` crate-type (that would be
-   a link outside the rule). The runtime builds one shared object, `liboneios-display.so`
-   (`oneios-tool build runtime display`); a new one takes the same flag, and `runtime/package/elf-check-test.sh` fails
-   when a script's cdylib line has none or a Cargo.toml declares a cdylib. Executables need no flag: lld
+   a link error (`ld.lld: error: undefined symbol: ...`). This covers `liboneios-display.so`
+   (`oneios-tool build runtime display`) and the separately built ikernel Vulkan shim
+   (which sets the flag in its own `build.rs`). The test requires the flag in both places and rejects any other
+   Cargo manifest declaring a `cdylib` outside the Rust builder. Executables need no flag: lld
    fails on an undefined symbol in an executable by default, a static one (xnuhost, the phone checks) and a dynamic
    one (`oneios-audio`, `oneios-camera`, `camctl`) alike. The test links one of each with a missing symbol and expects
    the failure.

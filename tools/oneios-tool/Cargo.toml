@@ -4,9 +4,6 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-# crates/oneios-fwprep (the Rust port of iDroid's fwprep) has its own temporary [workspace] while it is written:
-# drop it here once it joins (docs/port-handoff/fwprep.md).
-exclude = ["crates/oneios-fwprep"]
 
 [workspace.package]
 version = "0.1.0"

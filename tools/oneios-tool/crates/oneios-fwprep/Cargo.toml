@@ -1,27 +1,41 @@
 # oneios-fwprep: a one-to-one Rust port of iDroid's tools/fwprep (Go; tiann/iDroid 2340844, GPL-3.0-or-later):
 # the iOS firmware root ikernel boots, made from the IPSW's members, on the host or on the phone.
-# README.md has the state and the API, PORTING.md the Go file -> Rust module map.
+# docs/port-handoff/fwprep.md has the state, the Go file -> Rust module map and the library entry points.
 [package]
 name = "oneios-fwprep"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 license = "GPL-3.0-or-later"
 description = "iDroid's fwprep in Rust: the firmware root ikernel boots"
-
-# Its own workspace while tools/oneios-tool's excludes it: remove this table when the crate joins the members.
-[workspace]
 
 [lib]
 name = "oneios_fwprep"
 path = "src/lib.rs"
 
-# Only what the compiled modules use so far. The AEA draft (src/aea/mod.rs, not compiled yet) needs, when it is
-# added: oneios-image (path ../oneios-image: aea_decrypt::unwrap_key, murmur64, testkit), serde_json, ureq 2,
-# lzfse_rust 0.2, zbitmap 0.1, flate2, lzma-rs 0.3, sha2 0.10, hkdf 0.12, hmac 0.12, aes 0.8, ctr 0.9; later
-# memmap2 (cache.go), crc32fast (localipsw.go), image 0.25 with "jpeg" (macos.go).
 [dependencies]
+libc.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, features = ["asm"] }
+memmap2.workspace = true
+# go-plist
 plist = { version = "1", default-features = false }
-libc = "0.2"
+# The HPKE open of the archive key (aea.go's DecryptFCS) is oneios-image's unwrap_key (MIT, our own code).
+oneios-image = { path = "../oneios-image" }
+# aea: the key service (net/http), HKDF/HMAC-SHA256, AES-256-CTR, the segment codecs (lzfse-cgo, xz, zlib).
+ureq = "2"
+hkdf = "0.12"
+hmac = "0.12"
+aes = "0.8"
+ctr = "0.9"
+lzfse_rust = "0.2"
+zbitmap = "0.1"
+flate2 = "1"
+lzma-rs = "0.3"
+# localipsw.go: archive/zip's CRC-32 check of the device tree member.
+crc32fast = "1"
+# macos.go: watermark JPEG encoding.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
-[profile.test]
-opt-level = 2
+[dev-dependencies]
+oneios-image = { path = "../oneios-image" }
+

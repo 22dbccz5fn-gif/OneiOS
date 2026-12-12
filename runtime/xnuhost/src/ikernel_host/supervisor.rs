@@ -228,6 +228,7 @@ pub fn wait(signals: &OwnedFd, first: libc::pid_t, graceful_ms: u32, on_stop: &d
             xh_core::logi!("ikernel: the graceful stop's {} ms are over: killing iOS's processes", graceful_ms);
             return Ok(End::Stopped);
         }
+        // SAFETY: signalfd_siginfo is plain integers; all zeros is a valid value.
         let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::signalfd_siginfo>();
         loop {

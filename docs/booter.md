@@ -2750,7 +2750,31 @@ S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M]
 or GPU level. The start line `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off
 return-reserve=NMiB realtime=on|off` is what a phone run is checked by.
 
-Tests: `cargo test -p xnuhost --lib ikernel` (the codecs, the settings, the command line and
+The session (`ikernel_host/run.rs`, entered from `session::main` right after the versions line; nothing of the hosted
+machine runs):
+
+1. Every online CPU (`/sys/devices/system/cpu/online`): the process's affinity is widened to all of them while it has
+   one thread, so ikernel and every iOS process inherit it (the cgroup's cpuset still bounds it). The resources line
+   above, then the realtime line: `ikernel: realtime band=1..40 rttime=200ms rt_runtime=R/P guard=50`, or
+   `ikernel: realtime off (rt_runtime=...)` with `ikernel-realtime=0` or with the kernel's RT throttling off.
+2. xnuhost becomes the child subreaper (`PR_SET_CHILD_SUBREAPER`); SIGTERM, SIGINT, SIGHUP, SIGQUIT and SIGCHLD are
+   blocked and read from one signalfd.
+3. The panel: `display::init` (DRM takeover at the panel's mode).
+4. The GPU host when set: `ikernel-gpuhost --scanout @oneios-scanout --mode WxH @oneios-ikernel-gpu`; xnuhost reads its
+   output until `gpu-host: listening on ...` (at most 15 s, a blocking poll with a deadline; then iOS starts without
+   it). Then ikernel with the command line above. Each child: stdin `/dev/null`, stdout and stderr to a pipe that a
+   thread copies into `xnuhost.log` (`ikernel: started, pid N`, then the child's lines), `PR_SET_PDEATHSIG` SIGKILL,
+   the realtime limits (`RLIMIT_RTPRIO` 40 or 0, `RLIMIT_RTTIME` 200 ms / 1 s, `RLIMIT_NICE` -8, `CAP_SYS_NICE`
+   dropped). Same namespace, cgroup, OOM score as xnuhost.
+5. The main thread is the return guard: SCHED_FIFO 50 (`SCHED_RESET_ON_FORK`) when the band is granted, else CFS, and
+   blocks in one poll on the signalfd and a timerfd.
+6. The end: launchd ending on its own ends the session (`ikernel: launchd ended (exit N|signal N)`; exit 0 when it
+   exited 0, else 4). The first stop signal sends SIGTERM to launchd and arms `return-graceful-ms`; the second signal or
+   the deadline stops at once. Then, always: every descendant of xnuhost (from `/proc`) gets SIGKILL and is reaped,
+   until none is left, the panel is given back, and `ikernel: end: N process(es) killed, exit C`.
+
+Tests: `cargo test -p xnuhost --lib ikernel` (the codecs, the settings, the command line, the CPU list and affinity,
+the child's limits and log pipe, the stop states, the process tree and
 `config::tests::ikernel_engine_has_no_ram_block_and_no_caps`).
 
 ## 3. What each XNU subsystem gets from the host

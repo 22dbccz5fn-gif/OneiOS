@@ -9,12 +9,23 @@ config/tests.rs,session.rs,session/bridges.rs}`, `runtime/native/`, `docs/booter
 1. Mode switch and settings: `engine=xnu|ikernel` (`--mode ikernel` sets it, `mode=takeover` kept), the `ikernel-*`
    keys (`ikernel_host/options.rs`), `finish_ikernel` (no kernel, disks or RAM sizing; display=drm), ikernel's command
    line, the `ikernel: cpus=...` resources line. Wire codecs of every ikernel host link (`ikernel_host/wire.rs`).
+2. Supervisor and resources (`run.rs`, `supervisor.rs`, `childlog.rs`, `realtime.rs`; entered from `session::main`
+   right after the versions line): every online CPU claimed by affinity, the resources and realtime lines, child
+   subreaper, the stop signals on a signalfd, the panel by `display::init`, the GPU host (waits for its listening
+   line, 15 s), ikernel spawned with the realtime limits and `PR_SET_PDEATHSIG`, each child's output to the log on
+   its own thread, the main thread as the return guard (FIFO 50 when granted), the graceful stop, then every
+   descendant killed and reaped, the panel closed, the exit code. docs/booter.md 2.10.
 
 ## In progress / next
 
-- Supervisor (spawn ikernel as a child, subreaper, stop signals, teardown) and the realtime policy.
-- Adapters: panel (frames via `display::scanout_write` with a parallel copy pool), touch and keys, sensors, battery,
-  torch, audio + volume, the GPU host's scanout link (receiving side).
+- Adapters (`run.rs` passes every link line to the `on_event` hook in `mod.rs::session_main`, now a no-op):
+  panel (IDFB frames into `display::scanout_write`, RGBA to the DRM frame's B,G,R,X on a parallel copy pool), touch
+  and keys (an `input::EventSink` that writes IDTC/IDKY; never grab event0/2/4), sensors, battery (IDBT from
+  `/sys/class/power_supply`), torch, audio + volume.
+- The GPU host's scanout link, receiving side (runtime/ikernel-gpuhost/PROTOCOL.md): listen on `@oneios-scanout`
+  before the GPU host starts, import each dma-buf (`kms::import_framebuffer`: PRIME_FD_TO_HANDLE + ADDFB2 with the
+  modifier; not written yet in display.rs's private `kms`), flip with an atomic commit carrying `IN_FENCE_FD`.
+- docs/architecture.md and docs/native-runtime.md still describe the earlier native-runtime plan, not this mode.
 
 ## Test commands
 
@@ -24,3 +35,5 @@ cargo fmt --all --check
 cargo test -p xnuhost --lib ikernel
 cargo clippy -p xnuhost
 ```
+
+Known on the dev host: 4 `config::tests` fail from low free RAM only (not ikernel's).

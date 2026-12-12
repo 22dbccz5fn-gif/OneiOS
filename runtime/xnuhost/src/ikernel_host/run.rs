@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT
+//! The session of `xnuhost --mode ikernel` (engine=ikernel), from the finished config to the exit code.
+//!
+//! 1. What iOS gets: every online CPU (this process's affinity widened to all of them before any thread or child
+//!    exists, so ikernel and every iOS process inherit it), no RAM block, no lock, no prefault, no CPU or GPU cap of
+//!    ours (options.rs `Resources`, the `ikernel: cpus=...` line), and the realtime policy (realtime.rs, its line).
+//! 2. xnuhost becomes the child subreaper and takes the stop signals and SIGCHLD on a signalfd, before any thread.
+//! 3. The panel by DRM takeover (display::init), at its own mode.
+//! 4. The GPU host when one is set (it says `gpu-host: listening on ...` before ikernel may connect), then ikernel
+//!    with the command line of options.rs. Each child's output goes to xnuhost.log on its own thread (childlog.rs).
+//! 5. The main thread is the return guard: SCHED_FIFO 50 when the realtime band is granted, blocked in one poll on
+//!    the signalfd and the graceful timer (supervisor::wait).
+//! 6. The end, always: every descendant killed and reaped, the panel given back, the exit code (supervisor.rs).
+
+use std::sync::Arc;
+
+use xh_core::{loge, logi};
+
+use super::childlog::{self, Event};
+use super::options::{self, Panel, Resources};
+use super::realtime::{self, Policy, Throttle};
+use super::supervisor::{self, End};
+use crate::config::Config;
+use crate::display;
+use crate::session::EXIT_SETUP;
+
+/// How long the GPU host may take to listen before ikernel starts without it (ms).
+pub const GPU_HOST_START_MS: u64 = 15_000;
+/// The scanout link's socket (abstract namespace): xnuhost listens, the GPU host connects (PROTOCOL.md).
+pub const SCANOUT_SOCKET: &str = "@oneios-scanout";
+
+/// The CPUs a `/sys/devices/system/cpu/online` list names ("0-7", "0,2-3").
+pub fn parse_cpu_list(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in text.trim().split(',').filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) else { continue };
+        if a <= b && b < libc::CPU_SETSIZE as usize {
+            out.extend(a..=b);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Every online CPU, and this thread's affinity (inherited by every thread and child made after) widened to all of
+/// them: a launcher's narrower mask never reaches iOS. The cgroup's cpuset still bounds it (xnuhost never leaves its
+/// cgroup). Returns the CPUs.
+pub fn claim_all_cpus() -> Vec<usize> {
+    let cpus =
+        std::fs::read_to_string("/sys/devices/system/cpu/online").map(|t| parse_cpu_list(&t)).unwrap_or_default();
+    let cpus = if cpus.is_empty() {
+        (0..std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)).collect()
+    } else {
+        cpus
+    };
+    // SAFETY: a local cpu_set_t filled with CPU_SET, then sched_setaffinity of this thread.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &c in &cpus {
+            libc::CPU_SET(c, &mut set);
+        }
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            loge!("ikernel: the affinity to every CPU: {}", std::io::Error::last_os_error());
+        }
+    }
+    cpus
+}
+
+/// The GPU host's command line: Vulkan for iOS on `GPU_SOCKET`, its frames to xnuhost's scanout link at the panel's
+/// mode (runtime/ikernel-gpuhost/PROTOCOL.md).
+pub fn gpu_host_argv(path: &str, panel: Panel) -> Vec<String> {
+    vec![
+        path.to_owned(),
+        "--scanout".into(),
+        SCANOUT_SOCKET.into(),
+        "--mode".into(),
+        format!("{}x{}", panel.width, panel.height),
+        options::GPU_SOCKET.into(),
+    ]
+}
+
+fn env() -> Vec<String> {
+    std::env::vars_os().filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?))).collect()
+}
+
+fn follow_thread(child_log: std::os::fd::OwnedFd, who: &'static str, on_event: Arc<dyn Fn(Event) + Send + Sync>) {
+    let spawned = std::thread::Builder::new()
+        .name(format!("xh-log-{who}"))
+        .spawn(move || childlog::follow(child_log, who, |e| on_event(e)));
+    if let Err(e) = spawned {
+        loge!("ikernel: the {} log thread: {}", who, e);
+    }
+}
+
+/// engine=ikernel: the whole session. `on_event` takes the link lines (the adapters connect on them).
+pub fn main(config: &Config, on_event: Arc<dyn Fn(Event) + Send + Sync>) -> i32 {
+    let s = &config.ikernel;
+    // 1. what iOS gets, while this process has one thread
+    let cpus = claim_all_cpus();
+    logi!("{}", Resources::of(s, cpus.len(), config.ram_session_reserve).line());
+    let throttle = Throttle::read("");
+    let policy = Policy::decide(s.realtime, throttle);
+    logi!("{}", policy.line(throttle));
+    // 2. the subreaper and the stop signals
+    if let Err(e) = supervisor::become_subreaper() {
+        loge!("ikernel: child subreaper: {}", e);
+        return EXIT_SETUP;
+    }
+    let signals = match supervisor::signal_fd() {
+        Ok(fd) => fd,
+        Err(e) => {
+            loge!("ikernel: signalfd: {}", e);
+            return EXIT_SETUP;
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&s.scratch) {
+        loge!("ikernel: the scratch folder {}: {}", s.scratch, e);
+        return EXIT_SETUP;
+    }
+    if !std::path::Path::new(&s.bin).is_file() {
+        loge!("ikernel: no ikernel at {} (ikernel-bin=)", s.bin);
+        return EXIT_SETUP;
+    }
+    // 3. the panel
+    let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
+    let panel = Panel { width, height, hz };
+    let code = run_children(config, &policy, &signals, panel, on_event);
+    display::close();
+    code
+}
+
+fn run_children(
+    config: &Config,
+    policy: &Policy,
+    signals: &std::os::fd::OwnedFd,
+    panel: Panel,
+    on_event: Arc<dyn Fn(Event) + Send + Sync>,
+) -> i32 {
+    let s = &config.ikernel;
+    let env = env();
+    // 4. the GPU host first: ikernel connects to it at its first Vulkan call
+    if let Some(path) = s.gpu_host() {
+        let argv = gpu_host_argv(path, panel);
+        logi!("ikernel: gpu host: {}", argv.join(" "));
+        match supervisor::spawn(&argv, &env, policy) {
+            Ok(gpu) => {
+                let up =
+                    childlog::wait_for(&gpu.log, GPU_HOST_START_MS, |l| childlog::parse(l) == Some(Event::GpuHost));
+                if up {
+                    on_event(Event::GpuHost);
+                } else {
+                    loge!("ikernel: the gpu host did not listen in {} ms: iOS starts without it", GPU_HOST_START_MS);
+                }
+                follow_thread(gpu.log, "gpu-host", on_event.clone());
+            }
+            Err(e) => loge!("ikernel: the gpu host {}: {}: iOS starts without it", path, e),
+        }
+    }
+    let argv = options::argv(s, panel);
+    logi!("ikernel: {}", argv.join(" "));
+    let ik = match supervisor::spawn(&argv, &env, policy) {
+        Ok(c) => c,
+        Err(e) => {
+            loge!("ikernel: cannot start {}: {}", s.bin, e);
+            let n = supervisor::kill_all();
+            logi!("ikernel: end: {} process(es) killed", n);
+            return EXIT_SETUP;
+        }
+    };
+    logi!("ikernel: started, pid {}", ik.pid);
+    follow_thread(ik.log, "ikernel", on_event);
+    // 5. the return guard
+    if let Some(prio) = policy.guard {
+        match realtime::set_this_thread_fifo(prio) {
+            Ok(()) => logi!("ikernel: return guard at SCHED_FIFO {}", prio),
+            Err(e) => loge!("ikernel: return guard stays CFS (errno {})", e),
+        }
+    }
+    let end = supervisor::wait(signals, ik.pid, config.return_graceful_ms, &|| {});
+    // 6. the end
+    let end = match end {
+        Ok(end) => end,
+        Err(e) => {
+            loge!("ikernel: the wait failed: {}", e);
+            End::Stopped
+        }
+    };
+    if let End::Exited(status) = end {
+        logi!("ikernel: launchd ended ({})", supervisor::status_text(status));
+    }
+    let n = supervisor::kill_all();
+    let code = supervisor::exit_code(end);
+    logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_lists() {
+        assert_eq!(parse_cpu_list("0-7\n"), (0..8).collect::<Vec<_>>());
+        assert_eq!(parse_cpu_list("0,2-3,5"), [0, 2, 3, 5]);
+        assert_eq!(parse_cpu_list("3-1,x,4"), [4]);
+        assert!(parse_cpu_list("").is_empty());
+    }
+
+    #[test]
+    fn all_cpus_claimed() {
+        let cpus = claim_all_cpus();
+        assert!(!cpus.is_empty());
+        // SAFETY: reads this thread's affinity into a local set.
+        let count = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            assert_eq!(libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set), 0);
+            libc::CPU_COUNT(&set) as usize
+        };
+        // A container's cpuset may hold fewer than /sys lists; never more.
+        assert!(count <= cpus.len() && count > 0);
+    }
+
+    #[test]
+    fn gpu_host_command_line() {
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", Panel { width: 1440, height: 3120, hz: 120 });
+        assert_eq!(
+            a.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
+        );
+    }
+}

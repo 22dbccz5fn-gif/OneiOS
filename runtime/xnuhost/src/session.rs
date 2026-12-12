@@ -699,6 +699,12 @@ pub fn main() -> i32 {
         "{}",
         VERSIONS.get_or_init(|| crate::imageset::versions_line(&config.runtime, &config.image, app.as_deref()))
     );
+    // engine=ikernel (`--mode ikernel`): no XNU, no vCPUs, no guest RAM; xnuhost supervises ikernel and bridges the
+    // phone's drivers to it (ikernel_host/run.rs). Nothing of the hosted machine below runs.
+    if config.engine == config::Engine::Ikernel {
+        session_file("xnuhost.pid", &format!("{}\n", std::process::id()));
+        return crate::ikernel_host::session_main(&config);
+    }
     // The switches (docs/switches.md): one line with each one's value, and each set where it acts, once, before any
     // device or bridge starts.
     logi!("{}", config.switches_line());

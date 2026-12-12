@@ -6,4 +6,5 @@
 pub mod display_link;
 pub mod frame_hint;
 pub mod gpulink;
+pub mod scanout;
 pub mod wire;

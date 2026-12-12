@@ -10,6 +10,7 @@ with no copy (`runtime/ikernel-gpuhost/PROTOCOL.md`).
   FORGET; xnuhost -> GPU host: READY, RELEASED with release fence). The xnuhost side is implemented from it.
 - The crate builds (`cargo check`, tests, clippy, `--target aarch64-linux-android` for `-p ikernel-gpuhost`); `wire.rs`, `gpulink.rs`, `display_link.rs` (the kernel headers' wire), `vulkan-shim/` (`vulkan_shim.c`, Rust cdylib; its Android link needs `ADRENOTOOLS_DIR`).
 - `src/frame_hint.rs`: `frame_hint.hpp` in full (APerformanceHint session over this process's threads, the halving fallback, the once-a-second line), with tests of the target, the idle pad and the fallback.
+- `src/scanout.rs`: the PROTOCOL.md sender: `fd:N`, `@name` or path addresses; HELLO at connect; per presented image a BUFFER (dma-buf as SCM_RIGHTS, once per connection) and a FRAME (acquire fence as SCM_RIGHTS); READY and RELEASED on the link's own thread; at most `--scanout-images` frames held (a condition wait, not a poll); reconnect at a frame at most once every 500 ms (never for `fd:N`); every held frame handed back at the link's end; the once-a-second `the scanout:` line. Images are a trait (`Image::release(fence)`), so display_out.rs plugs in its AImage. Tested over a socketpair standing in for xnuhost (buffer once, fences both ways, the ring's wait, a protocol error ending the link).
 
 ## In progress
 

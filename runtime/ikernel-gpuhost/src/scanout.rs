@@ -1,0 +1,805 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The scanout link (PROTOCOL.md): each presented frame goes to xnuhost's panel as the dma-buf it was drawn in, with
+//! its layout and acquire fence, over a SOCK_SEQPACKET unix socket with SCM_RIGHTS. Nothing reads, writes or copies a
+//! pixel here: per frame this sends one 64-byte packet (and, the first time a buffer of the ring is presented on a
+//! connection, one more with the buffer's dma-buf).
+//!
+//! OneiOS's replacement for display_out.hpp's link to iDroid's app. The images come from the same AImageReader ring
+//! (display_out.rs); this module only knows them as `Image`s: a buffer id, a dma-buf, a layout, and how to hand the
+//! image back to its queue with a release fence.
+
+use std::collections::{BTreeMap, HashSet};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub const PACKET_SIZE: usize = 64;
+pub const VERSION: u32 = 1;
+
+pub const HELLO: u32 = 0x4c48_534f; // "OSHL"
+pub const BUFFER: u32 = 0x4642_534f; // "OSBF"
+pub const FRAME: u32 = 0x5246_534f; // "OSFR"
+pub const FORGET: u32 = 0x4746_534f; // "OSFG"
+pub const READY: u32 = 0x4452_534f; // "OSRD"
+pub const RELEASED: u32 = 0x4c52_534f; // "OSRL"
+
+/// FRAME flags bit 0: an acquire fence is attached.
+pub const ACQUIRE_FENCE: u32 = 1 << 0;
+/// READY flags bit 0: xnuhost owns the panel and flips the frames it is sent.
+pub const SHOWING: u32 = 1 << 0;
+/// RELEASED flags bit 0: a release fence is attached.
+pub const RELEASE_FENCE: u32 = 1 << 0;
+
+pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241; // "AB24"
+pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258; // "XB24"
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub const DRM_FORMAT_MOD_QCOM_COMPRESSED: u64 = 0x0500_0000_0000_0001;
+/// Qualcomm's gralloc UBWC allocation bit (GRALLOC_USAGE_PRIVATE_ALLOC_UBWC, AHARDWAREBUFFER_USAGE_VENDOR_0).
+pub const USAGE_QCOM_UBWC: u64 = 1 << 28;
+
+pub const DEFAULT_ADDRESS: &str = "@oneios-scanout";
+pub const DEFAULT_IMAGES: usize = 4;
+/// The least time between two connection attempts.
+pub const RECONNECT: Duration = Duration::from_millis(500);
+
+/// The 64-byte packet, both ways.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Packet {
+    pub magic: u32,
+    pub version: u32,
+    pub buffer: u64,
+    pub seq: u32,
+    pub flags: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub fourcc: u32,
+    pub refresh_mhz: u32,
+    pub modifier: u64,
+    pub time_ns: u64,
+}
+
+impl Packet {
+    pub fn new(magic: u32) -> Packet {
+        Packet { magic, version: VERSION, ..Default::default() }
+    }
+
+    pub fn encode(&self) -> [u8; PACKET_SIZE] {
+        let mut b = [0u8; PACKET_SIZE];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4..8].copy_from_slice(&self.version.to_le_bytes());
+        b[8..16].copy_from_slice(&self.buffer.to_le_bytes());
+        b[16..20].copy_from_slice(&self.seq.to_le_bytes());
+        b[20..24].copy_from_slice(&self.flags.to_le_bytes());
+        b[24..28].copy_from_slice(&self.width.to_le_bytes());
+        b[28..32].copy_from_slice(&self.height.to_le_bytes());
+        b[32..36].copy_from_slice(&self.stride.to_le_bytes());
+        b[36..40].copy_from_slice(&self.offset.to_le_bytes());
+        b[40..44].copy_from_slice(&self.fourcc.to_le_bytes());
+        b[44..48].copy_from_slice(&self.refresh_mhz.to_le_bytes());
+        b[48..56].copy_from_slice(&self.modifier.to_le_bytes());
+        b[56..64].copy_from_slice(&self.time_ns.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Packet> {
+        if b.len() != PACKET_SIZE {
+            return None;
+        }
+        let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        Some(Packet {
+            magic: u32_at(0),
+            version: u32_at(4),
+            buffer: u64_at(8),
+            seq: u32_at(16),
+            flags: u32_at(20),
+            width: u32_at(24),
+            height: u32_at(28),
+            stride: u32_at(32),
+            offset: u32_at(36),
+            fourcc: u32_at(40),
+            refresh_mhz: u32_at(44),
+            modifier: u64_at(48),
+            time_ns: u64_at(56),
+        })
+    }
+}
+
+/// A buffer of the ring as xnuhost imports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    /// bytes per row
+    pub stride: u32,
+    pub offset: u32,
+    pub fourcc: u32,
+    pub modifier: u64,
+}
+
+/// The modifier of a gralloc buffer of `usage`, or `forced` where `--scanout-modifier` gave one.
+pub fn modifier_for(usage: u64, forced: Option<u64>) -> u64 {
+    forced.unwrap_or(if usage & USAGE_QCOM_UBWC != 0 { DRM_FORMAT_MOD_QCOM_COMPRESSED } else { DRM_FORMAT_MOD_LINEAR })
+}
+
+/// A presented image, held while xnuhost may show it.
+pub trait Image: Send {
+    /// Back to its queue, the next draw into it waiting for `fence` (-1: none) on the GPU. Takes the fence.
+    fn release(self: Box<Self>, fence: RawFd);
+}
+
+/// Where the link goes (`--scanout`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Address {
+    /// A filesystem path.
+    Path(String),
+    /// A name in the abstract namespace (`@name`).
+    Abstract(String),
+    /// A connected socket inherited across exec (`fd:N`): no reconnection.
+    Fd(RawFd),
+}
+
+impl Address {
+    pub fn parse(s: &str) -> Option<Address> {
+        if let Some(n) = s.strip_prefix("fd:") {
+            return n.parse().ok().filter(|&fd: &RawFd| fd >= 0).map(Address::Fd);
+        }
+        if let Some(name) = s.strip_prefix('@') {
+            return (!name.is_empty() && name.len() < 107).then(|| Address::Abstract(name.to_string()));
+        }
+        (!s.is_empty() && s.len() < 108).then(|| Address::Path(s.to_string()))
+    }
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Address::Path(p) => write!(f, "{p}"),
+            Address::Abstract(n) => write!(f, "@{n}"),
+            Address::Fd(n) => write!(f, "fd:{n}"),
+        }
+    }
+}
+
+fn errno_text() -> String {
+    std::io::Error::last_os_error().to_string()
+}
+
+fn connect(address: &Address) -> Result<OwnedFd, String> {
+    let (name, abstract_) = match address {
+        Address::Fd(fd) => return Ok(unsafe { OwnedFd::from_raw_fd(*fd) }),
+        Address::Path(p) => (p.as_bytes(), false),
+        Address::Abstract(n) => (n.as_bytes(), true),
+    };
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(errno_text());
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let at = usize::from(abstract_);
+        for (i, &c) in name.iter().enumerate() {
+            addr.sun_path[at + i] = c as libc::c_char;
+        }
+        let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + at + name.len();
+        if libc::connect(fd.as_raw_fd(), &addr as *const _ as *const libc::sockaddr, len as libc::socklen_t) != 0 {
+            return Err(errno_text());
+        }
+        Ok(fd)
+    }
+}
+
+/// One packet, with `fd` as SCM_RIGHTS where it is one (-1: none).
+pub fn send_packet(sock: RawFd, p: &Packet, fd: RawFd) -> bool {
+    let bytes = p.encode();
+    unsafe {
+        let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        // CMSG_SPACE(sizeof(int)) is 24 on LP64; u64 words keep it aligned for cmsghdr.
+        let mut control = [0u64; 4];
+        if fd >= 0 {
+            msg.msg_control = control.as_mut_ptr() as *mut _;
+            msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+            let cm = libc::CMSG_FIRSTHDR(&msg);
+            (*cm).cmsg_level = libc::SOL_SOCKET;
+            (*cm).cmsg_type = libc::SCM_RIGHTS;
+            (*cm).cmsg_len = libc::CMSG_LEN(4) as _;
+            std::ptr::copy_nonoverlapping(&fd as *const RawFd as *const u8, libc::CMSG_DATA(cm), 4);
+        }
+        loop {
+            let n = libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL);
+            if n < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            return n == PACKET_SIZE as isize;
+        }
+    }
+}
+
+/// One packet and the descriptors that came with it, or None at the link's end or a packet of another size.
+pub fn recv_packet(sock: RawFd) -> Option<(Packet, Vec<OwnedFd>)> {
+    let mut bytes = [0u8; PACKET_SIZE + 1];
+    unsafe {
+        let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr() as *mut _, iov_len: bytes.len() };
+        let mut control = [0u64; 8];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr() as *mut _;
+        msg.msg_controllen = std::mem::size_of_val(&control) as _;
+        let n = loop {
+            let n = libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC);
+            if n < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            break n;
+        };
+        let mut fds = Vec::new();
+        if n > 0 {
+            let mut c = libc::CMSG_FIRSTHDR(&msg);
+            while !c.is_null() {
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                    let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
+                    for i in 0..count {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            libc::CMSG_DATA(c).add(4 * i),
+                            &mut fd as *mut RawFd as *mut u8,
+                            4,
+                        );
+                        fds.push(OwnedFd::from_raw_fd(fd));
+                    }
+                }
+                c = libc::CMSG_NXTHDR(&msg, c);
+            }
+        }
+        if n != PACKET_SIZE as isize || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            return None;
+        }
+        Packet::decode(&bytes[..PACKET_SIZE]).map(|p| (p, fds))
+    }
+}
+
+/// The link's settings (`--scanout`, `--mode`, `--scanout-images`, `--scanout-modifier`).
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub address: Address,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub images: usize,
+    pub modifier: Option<u64>,
+}
+
+struct Held {
+    buffer: u64,
+    image: Box<dyn Image>,
+}
+
+struct State {
+    link: Option<Arc<OwnedFd>>,
+    /// bumped at each new connection, so a reader of an older one changes nothing of the new one's
+    generation: u64,
+    showing: bool,
+    over: bool,
+    last_try: Option<Instant>,
+    /// the buffers this connection's xnuhost knows
+    sent: HashSet<u64>,
+    /// the frames xnuhost has, by sequence
+    held: BTreeMap<u32, Held>,
+    seq: u32,
+    refresh_mhz: u32,
+    since: Option<Instant>,
+    frames: u32,
+    presented: u32,
+    released: u32,
+    dropped: u32,
+    waited: u32,
+}
+
+/// The GPU host's end of the scanout link.
+pub struct Scanout {
+    config: Config,
+    say: fn(&str),
+    state: Mutex<State>,
+    image_released: Condvar,
+}
+
+/// What `present` did with an image.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Presented {
+    /// Sent: xnuhost holds it until its RELEASED.
+    Sent,
+    /// Not sent (no link, not showing, or a send that failed): handed back to its queue.
+    Dropped,
+}
+
+impl Scanout {
+    pub fn new(config: Config, say: fn(&str)) -> Arc<Scanout> {
+        let refresh_mhz = config.refresh_mhz;
+        Arc::new(Scanout {
+            config,
+            say,
+            state: Mutex::new(State {
+                link: None,
+                generation: 0,
+                showing: false,
+                over: false,
+                last_try: None,
+                sent: HashSet::new(),
+                held: BTreeMap::new(),
+                seq: 0,
+                refresh_mhz,
+                since: None,
+                frames: 0,
+                presented: 0,
+                released: 0,
+                dropped: 0,
+                waited: 0,
+            }),
+            image_released: Condvar::new(),
+        })
+    }
+
+    pub fn images(&self) -> usize {
+        self.config.images
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether xnuhost flips what is presented now.
+    pub fn showing(&self) -> bool {
+        let s = self.lock();
+        s.link.is_some() && s.showing
+    }
+
+    /// Waits (on the state's condition) until xnuhost shows the frames or `timeout` passes: whether it does.
+    pub fn wait_showing(&self, timeout: Duration) -> bool {
+        let s = self.lock();
+        let (s, _) = self
+            .image_released
+            .wait_timeout_while(s, timeout, |s| !(s.link.is_some() && s.showing))
+            .unwrap_or_else(|e| e.into_inner());
+        s.link.is_some() && s.showing
+    }
+
+    /// The panel's refresh as xnuhost last said it (millihertz), or the configured one.
+    pub fn refresh_mhz(&self) -> u32 {
+        self.lock().refresh_mhz
+    }
+
+    /// A second's count, for the log: a present asked of the display.
+    pub fn note_presented(&self) {
+        self.lock().presented += 1;
+    }
+
+    /// Connects where there is no link, at most once every RECONNECT (never again after an `fd:N` link ended).
+    pub fn ensure_link(self: &Arc<Self>) {
+        let mut s = self.lock();
+        self.ensure_link_locked(&mut s);
+    }
+
+    fn ensure_link_locked(self: &Arc<Self>, s: &mut State) {
+        if s.link.is_some() || s.over {
+            return;
+        }
+        let now = Instant::now();
+        if s.last_try.is_some_and(|t| now.duration_since(t) < RECONNECT) {
+            return;
+        }
+        let first = s.last_try.is_none();
+        s.last_try = Some(now);
+        if matches!(self.config.address, Address::Fd(_)) {
+            s.over = true; // one connection only, made now
+        }
+        let sock = match connect(&self.config.address) {
+            Ok(sock) => Arc::new(sock),
+            Err(e) => {
+                if first {
+                    (self.say)(&format!(
+                        "the scanout: cannot connect to {} ({e}); trying again at a frame",
+                        self.config.address
+                    ));
+                }
+                return;
+            }
+        };
+        let mut hello = Packet::new(HELLO);
+        hello.width = self.config.width;
+        hello.height = self.config.height;
+        hello.fourcc = DRM_FORMAT_ABGR8888;
+        hello.refresh_mhz = self.config.refresh_mhz;
+        if !send_packet(sock.as_raw_fd(), &hello, -1) {
+            (self.say)(&format!("the scanout: no hello to {} ({})", self.config.address, errno_text()));
+            return;
+        }
+        s.generation += 1;
+        s.link = Some(sock.clone());
+        s.showing = false;
+        s.sent.clear();
+        (self.say)(&format!(
+            "the scanout: connected to {} ({}x{}, {} images)",
+            self.config.address, self.config.width, self.config.height, self.config.images
+        ));
+        let this = self.clone();
+        let generation = s.generation;
+        std::thread::Builder::new()
+            .name("scanout-link".into())
+            .spawn(move || this.link_loop(sock, generation))
+            .expect("the scanout's thread");
+    }
+
+    /// A frame presented in the buffer `layout` describes, whose dma-buf is `dmabuf` (borrowed: sent as a
+    /// duplicate the first time on a connection), drawn once `acquire` signals. `swap_ns` is the compositor's
+    /// SwapEnd (0 unknown). Waits while the whole ring is xnuhost's (the condition, not a poll).
+    pub fn present(
+        self: &Arc<Self>,
+        layout: &Layout,
+        dmabuf: RawFd,
+        acquire: Option<OwnedFd>,
+        image: Box<dyn Image>,
+        swap_ns: u64,
+    ) -> Presented {
+        let mut s = self.lock();
+        self.ensure_link_locked(&mut s);
+        if s.link.is_some() && s.held.len() >= self.config.images {
+            // The display engine may still be reading the oldest.
+            s.waited += 1;
+            let generation = s.generation;
+            s = self
+                .image_released
+                .wait_while(s, |s| s.link.is_some() && s.generation == generation && s.held.len() >= self.config.images)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        let Some(sock) = s.link.clone().filter(|_| s.showing) else {
+            s.dropped += 1;
+            drop(s);
+            image.release(acquire.map_or(-1, into_raw));
+            return Presented::Dropped;
+        };
+        let mut ok = true;
+        if !s.sent.contains(&layout.id) {
+            let mut p = Packet::new(BUFFER);
+            p.buffer = layout.id;
+            p.width = layout.width;
+            p.height = layout.height;
+            p.stride = layout.stride;
+            p.offset = layout.offset;
+            p.fourcc = layout.fourcc;
+            p.modifier = layout.modifier;
+            ok = send_packet(sock.as_raw_fd(), &p, dmabuf);
+            if ok {
+                s.sent.insert(layout.id);
+                (self.say)(&format!(
+                    "the scanout: buffer {:#x} {}x{} stride {} offset {} fourcc {:#x} modifier {:#x}",
+                    layout.id,
+                    layout.width,
+                    layout.height,
+                    layout.stride,
+                    layout.offset,
+                    layout.fourcc,
+                    layout.modifier
+                ));
+            }
+        }
+        s.seq = s.seq.wrapping_add(1).max(1);
+        let seq = s.seq;
+        if ok {
+            let mut p = Packet::new(FRAME);
+            p.buffer = layout.id;
+            p.seq = seq;
+            p.time_ns = swap_ns;
+            p.flags = if acquire.is_some() { ACQUIRE_FENCE } else { 0 };
+            ok = send_packet(sock.as_raw_fd(), &p, acquire.as_ref().map_or(-1, |f| f.as_raw_fd()));
+        }
+        if !ok {
+            // A BUFFER may have gone without its FRAME: the link starts again.
+            unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+            s.dropped += 1;
+            drop(s);
+            image.release(acquire.map_or(-1, into_raw));
+            return Presented::Dropped;
+        }
+        // The fence was xnuhost's from the send on (SCM_RIGHTS duplicated it); this copy closes here.
+        drop(acquire);
+        s.held.insert(seq, Held { buffer: layout.id, image });
+        s.frames += 1;
+        let now = Instant::now();
+        let since = *s.since.get_or_insert(now);
+        let t = now.duration_since(since).as_secs_f64();
+        if t >= 1.0 {
+            (self.say)(&format!(
+                "the scanout: {} frames to the panel in {:.2} s ({} presents asked, {} released, {} dropped, {} waits \
+                 for release, {} held)",
+                s.frames,
+                t,
+                s.presented,
+                s.released,
+                s.dropped,
+                s.waited,
+                s.held.len()
+            ));
+            s.since = Some(now);
+            s.frames = 0;
+            s.presented = 0;
+            s.released = 0;
+            s.dropped = 0;
+            s.waited = 0;
+        }
+        Presented::Sent
+    }
+
+    /// `buffer` will not be presented again on this connection (its queue was replaced).
+    pub fn forget(&self, buffer: u64) {
+        let mut s = self.lock();
+        if !s.sent.remove(&buffer) {
+            return;
+        }
+        if let Some(sock) = s.link.clone() {
+            let mut p = Packet::new(FORGET);
+            p.buffer = buffer;
+            send_packet(sock.as_raw_fd(), &p, -1);
+        }
+    }
+
+    /// The link's thread: READY and RELEASED, to the link's end.
+    fn link_loop(self: Arc<Self>, sock: Arc<OwnedFd>, generation: u64) {
+        let mut why = "closed";
+        loop {
+            let Some((p, mut fds)) = recv_packet(sock.as_raw_fd()) else { break };
+            let with_fence = p.magic == RELEASED && p.flags == RELEASE_FENCE;
+            let valid = p.version == VERSION
+                && match p.magic {
+                    RELEASED => (p.flags == 0 || with_fence) && fds.len() == usize::from(with_fence),
+                    READY => fds.is_empty(),
+                    _ => false,
+                };
+            if !valid {
+                why = "a protocol error";
+                break;
+            }
+            let mut s = self.lock();
+            if s.generation != generation {
+                return;
+            }
+            if p.magic == READY {
+                let showing = p.flags & SHOWING != 0;
+                if showing != s.showing {
+                    (self.say)(&format!(
+                        "the scanout: xnuhost {}",
+                        if showing { "shows it" } else { "has the panel off" }
+                    ));
+                }
+                s.showing = showing;
+                if p.refresh_mhz != 0 {
+                    s.refresh_mhz = p.refresh_mhz;
+                }
+                self.image_released.notify_all();
+                continue;
+            }
+            match s.held.remove(&p.seq) {
+                Some(held) if held.buffer == p.buffer || p.buffer == 0 => {
+                    s.released += 1;
+                    self.image_released.notify_all();
+                    drop(s);
+                    held.image.release(fds.pop().map_or(-1, into_raw));
+                }
+                Some(held) => {
+                    s.held.insert(p.seq, held);
+                    why = "a release of another buffer";
+                    break;
+                }
+                None => {}
+            }
+        }
+        unsafe { libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR) };
+        let held = {
+            let mut s = self.lock();
+            if s.generation != generation {
+                return;
+            }
+            (self.say)(&format!("the scanout: the link to {} ended ({why})", self.config.address));
+            s.link = None;
+            s.showing = false;
+            s.sent.clear();
+            self.image_released.notify_all();
+            std::mem::take(&mut s.held)
+        };
+        // Everything the connection held is back: xnuhost drops its framebuffers once they are off the glass.
+        for (_, h) in held {
+            h.image.release(-1);
+        }
+    }
+}
+
+/// This thread's errno.
+pub fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn into_raw(fd: OwnedFd) -> RawFd {
+    std::os::fd::IntoRawFd::into_raw_fd(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn magics_spell_their_names() {
+        assert_eq!(&HELLO.to_le_bytes(), b"OSHL");
+        assert_eq!(&BUFFER.to_le_bytes(), b"OSBF");
+        assert_eq!(&FRAME.to_le_bytes(), b"OSFR");
+        assert_eq!(&FORGET.to_le_bytes(), b"OSFG");
+        assert_eq!(&READY.to_le_bytes(), b"OSRD");
+        assert_eq!(&RELEASED.to_le_bytes(), b"OSRL");
+        assert_eq!(&DRM_FORMAT_ABGR8888.to_le_bytes(), b"AB24");
+        assert_eq!(&DRM_FORMAT_XBGR8888.to_le_bytes(), b"XB24");
+    }
+
+    #[test]
+    fn packet_layout_is_the_protocol_table() {
+        let p = Packet {
+            magic: FRAME,
+            version: 1,
+            buffer: 0x1122_3344_5566_7788,
+            seq: 9,
+            flags: 1,
+            width: 1440,
+            height: 3120,
+            stride: 5760,
+            offset: 0,
+            fourcc: DRM_FORMAT_ABGR8888,
+            refresh_mhz: 120_000,
+            modifier: DRM_FORMAT_MOD_QCOM_COMPRESSED,
+            time_ns: 77,
+        };
+        let b = p.encode();
+        assert_eq!(&b[0..4], b"OSFR");
+        assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 0x1122_3344_5566_7788);
+        assert_eq!(u32::from_le_bytes(b[44..48].try_into().unwrap()), 120_000);
+        assert_eq!(u64::from_le_bytes(b[48..56].try_into().unwrap()), DRM_FORMAT_MOD_QCOM_COMPRESSED);
+        assert_eq!(u64::from_le_bytes(b[56..64].try_into().unwrap()), 77);
+        assert_eq!(Packet::decode(&b), Some(p));
+        assert_eq!(Packet::decode(&b[..63]), None);
+    }
+
+    #[test]
+    fn addresses_parse() {
+        assert_eq!(Address::parse("@oneios-scanout"), Some(Address::Abstract("oneios-scanout".into())));
+        assert_eq!(Address::parse("fd:5"), Some(Address::Fd(5)));
+        assert_eq!(Address::parse("/dev/socket/x"), Some(Address::Path("/dev/socket/x".into())));
+        assert_eq!(Address::parse("fd:-1"), None);
+        assert_eq!(Address::parse("@"), None);
+        assert_eq!(Address::parse(""), None);
+    }
+
+    #[test]
+    fn ubwc_usage_picks_the_qualcomm_modifier() {
+        assert_eq!(modifier_for(USAGE_QCOM_UBWC | 0x100, None), DRM_FORMAT_MOD_QCOM_COMPRESSED);
+        assert_eq!(modifier_for(0x100, None), DRM_FORMAT_MOD_LINEAR);
+        assert_eq!(modifier_for(USAGE_QCOM_UBWC, Some(0)), 0);
+    }
+
+    /// Says through its channel that it went back, and whether with a fence.
+    struct TestImage(std::sync::mpsc::Sender<bool>);
+    impl Image for TestImage {
+        fn release(self: Box<Self>, fence: RawFd) {
+            if fence >= 0 {
+                unsafe { libc::close(fence) };
+            }
+            let _ = self.0.send(fence >= 0);
+        }
+    }
+
+    fn pipe_fd() -> (OwnedFd, OwnedFd) {
+        let mut p = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) }
+    }
+
+    fn say(_: &str) {}
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// xnuhost's side, as PROTOCOL.md describes it, over a socketpair given as `fd:N`.
+    #[test]
+    fn a_frame_goes_with_its_buffer_and_fences_and_comes_back() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let image = || Box::new(TestImage(tx.clone()));
+        let mut sv = [0; 2];
+        let made =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) };
+        assert_eq!(made, 0);
+        let xnuhost = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let config = Config {
+            address: Address::Fd(sv[0]),
+            width: 1440,
+            height: 3120,
+            refresh_mhz: 120_000,
+            images: 2,
+            modifier: None,
+        };
+        let scanout = Scanout::new(config, say);
+        scanout.ensure_link();
+        let (hello, fds) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+        assert_eq!((hello.magic, hello.width, hello.height, hello.fourcc), (HELLO, 1440, 3120, DRM_FORMAT_ABGR8888));
+        assert!(fds.is_empty());
+
+        let layout = Layout {
+            id: 42,
+            width: 1440,
+            height: 3120,
+            stride: 5760,
+            offset: 0,
+            fourcc: DRM_FORMAT_ABGR8888,
+            modifier: 0,
+        };
+        let (dmabuf, _w) = pipe_fd();
+        // Before READY with SHOWING: dropped, handed back with its fence.
+        let (fence, _fw) = pipe_fd();
+        assert_eq!(scanout.present(&layout, dmabuf.as_raw_fd(), Some(fence), image(), 0), Presented::Dropped);
+        assert_eq!(rx.recv_timeout(WAIT), Ok(true));
+
+        let mut ready = Packet::new(READY);
+        ready.flags = SHOWING;
+        ready.refresh_mhz = 60_000;
+        assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
+        assert!(scanout.wait_showing(WAIT));
+        assert_eq!(scanout.refresh_mhz(), 60_000);
+
+        let (fence, _fw) = pipe_fd();
+        assert_eq!(scanout.present(&layout, dmabuf.as_raw_fd(), Some(fence), image(), 99), Presented::Sent);
+        let (buffer, fds) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+        assert_eq!((buffer.magic, buffer.buffer, buffer.stride, fds.len()), (BUFFER, 42, 5760, 1));
+        let (frame, fds) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+        assert_eq!(
+            (frame.magic, frame.buffer, frame.seq, frame.flags, frame.time_ns),
+            (FRAME, 42, 1, ACQUIRE_FENCE, 99)
+        );
+        assert_eq!(fds.len(), 1);
+
+        // The same buffer again: no second BUFFER, and no fence.
+        assert_eq!(scanout.present(&layout, dmabuf.as_raw_fd(), None, image(), 0), Presented::Sent);
+        let (frame2, fds) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+        assert_eq!((frame2.magic, frame2.seq, frame2.flags, fds.len()), (FRAME, 2, 0, 0));
+
+        // Released with a release fence: the image goes back with it, and the third present (the ring holds 2,
+        // so it waits for that release on the condition) is sent.
+        let mut rl = Packet::new(RELEASED);
+        rl.buffer = 42;
+        rl.seq = 1;
+        rl.flags = RELEASE_FENCE;
+        let (rf, _rw) = pipe_fd();
+        assert!(send_packet(xnuhost.as_raw_fd(), &rl, rf.as_raw_fd()));
+        assert_eq!(scanout.present(&layout, dmabuf.as_raw_fd(), None, image(), 0), Presented::Sent);
+        assert_eq!(rx.recv_timeout(WAIT), Ok(true));
+        let (frame3, _) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+        assert_eq!(frame3.seq, 3);
+
+        // A RELEASED with a fence flag but no fence is a protocol error: the link ends and gives back every frame
+        // xnuhost held (2 and 3); an fd:N link is not made again.
+        let mut bad = Packet::new(RELEASED);
+        bad.buffer = 42;
+        bad.seq = 2;
+        bad.flags = RELEASE_FENCE;
+        assert!(send_packet(xnuhost.as_raw_fd(), &bad, -1));
+        assert_eq!(rx.recv_timeout(WAIT), Ok(false));
+        assert_eq!(rx.recv_timeout(WAIT), Ok(false));
+        assert!(!scanout.showing());
+        assert_eq!(scanout.present(&layout, dmabuf.as_raw_fd(), None, image(), 0), Presented::Dropped);
+        assert_eq!(rx.recv_timeout(WAIT), Ok(false));
+        // xnuhost sees the end too.
+        assert!(recv_packet(xnuhost.as_raw_fd()).is_none());
+    }
+}

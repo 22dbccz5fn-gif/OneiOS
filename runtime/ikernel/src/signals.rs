@@ -194,5 +194,4 @@ extern "C" {
     pub static idroid_guest_cas32_recover: [u8; 0];
 }
 
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(include_str!("entry.S"));
+// entry.S is kernel/entry.S verbatim, assembled by build.rs with the NDK clang and linked as libidroid_entry.a.

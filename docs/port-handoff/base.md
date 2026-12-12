@@ -29,6 +29,11 @@ Base drafts of the three (full ports, not committed; identity.rs has one line ma
 - identity: `configure_display(&CStr) -> bool`, `get() -> &'static Identity` (fields `panel_width`, `panel_height`,
   `panel_ppi: u32`), `mac() -> bool`. commpage: `absolute_time()` (trap.rs calls it).
 
+- `cargo build --release --target aarch64-linux-android` of the committed tree links a static aarch64 ELF (Android 30,
+  NDK r28c). entry.S's symbols are dropped by --gc-sections while main is todo! (nothing calls them yet).
+  signals.rs no longer `global_asm!`s entry.S (it has `#define`s now and would define the symbols twice).
+- `g_exe_path` lives in main.rs (`crate::g_exe_path`); G6: drop gpu.rs's copy (its TODO(base)).
+
 ## Next
 
 1. Shared types from kernel/*.h that more than one group needs: none requested yet (no `TODO(base)` notes in the

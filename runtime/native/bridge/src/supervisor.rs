@@ -9,7 +9,7 @@ use std::{
     io,
     net::Shutdown,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
     },
     process::{Child, Command, ExitStatus, Stdio},
@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const STARTING: u8 = 0;
@@ -49,6 +49,20 @@ pub struct Engine {
     startup: Arc<AtomicU8>,
 }
 
+/// How the foreground engine session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionExit {
+    /// The kernel reported the child exit before any shutdown exchange.
+    EngineExited(ExitStatus),
+    /// The host requested return, the engine acknowledged, and the child exited successfully.
+    ReturnCompleted(ExitStatus),
+}
+
+enum SessionEvent {
+    ChildExited,
+    ReturnRequested,
+}
+
 impl Engine {
     /// Starts the trusted engine with one end of a private socketpair as its
     /// duplex file descriptor 0. The engine must reserve fd 0 for lifecycle
@@ -73,6 +87,12 @@ impl Engine {
 
     pub fn state(&self) -> HostState {
         self.control.state()
+    }
+
+    /// The original status, available once this owner has reaped the child.
+    /// Also retained when startup or shutdown returns an error.
+    pub fn exit_status(&self) -> Option<ExitStatus> {
+        self.child.status
     }
 
     pub fn startup_cancellation(&self) -> io::Result<StartupCancellation> {
@@ -102,6 +122,40 @@ impl Engine {
             })
         };
         result.map_err(|error| self.fail(error))
+    }
+
+    /// Block after the lifecycle handshake until the child exits or the host's
+    /// return notification becomes readable. The caller owns the notification
+    /// FD and its contents. Supply a dedicated event FD or pipe whose readable
+    /// state means a return is requested. This method does not drain it.
+    ///
+    /// A known child exit takes precedence over a simultaneous return request.
+    /// A timely Stop/Stopped exchange and successful exit are required for
+    /// `ReturnCompleted`. Only the direct engine is reaped here. The caller
+    /// still owns cleanup of the guest's session cgroup and mount namespace.
+    /// This method does not create OneOS's first-frame ready marker.
+    pub fn run_until_return(
+        &mut self,
+        return_request: BorrowedFd<'_>,
+        stop_grace: Duration,
+    ) -> io::Result<SessionExit> {
+        if self.state() != HostState::Ready {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "native runtime is not ready"));
+        }
+        let event = wait_for_session_event(&self.pidfd, return_request).map_err(|error| self.fail(error))?;
+        let status = match event {
+            SessionEvent::ChildExited => self.child.wait().map(Some),
+            // The child may also have exited between poll and our return request.
+            SessionEvent::ReturnRequested => self.child.try_wait(),
+        };
+        if let Some(status) = status.map_err(|error| self.fail(error))? {
+            self.control.abort();
+            return Ok(SessionExit::EngineExited(status));
+        }
+        let deadline = Instant::now().checked_add(stop_grace).ok_or_else(|| {
+            self.fail(io::Error::new(io::ErrorKind::InvalidInput, "native runtime stop grace is too long"))
+        })?;
+        self.stop(deadline).map(SessionExit::ReturnCompleted)
     }
 
     /// Immediately closes the protocol and kills and reaps the direct child.
@@ -199,6 +253,36 @@ fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
     }
     // SAFETY: the successful syscall returned a fresh descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+#[allow(unsafe_code)]
+fn wait_for_session_event(pidfd: &OwnedFd, return_request: BorrowedFd<'_>) -> io::Result<SessionEvent> {
+    let mut entries = [
+        libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: return_request.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        // SAFETY: both descriptors are kept alive by their owners, and poll
+        // writes the two revents fields before returning.
+        if unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, -1) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        let [child, host] = entries;
+        if child.revents & libc::POLLIN != 0 {
+            return Ok(SessionEvent::ChildExited);
+        }
+        if child.revents != 0 {
+            return Err(io::Error::other(format!("unexpected native runtime pidfd event {:#x}", child.revents)));
+        }
+        if host.revents & libc::POLLIN != 0 {
+            return Ok(SessionEvent::ReturnRequested);
+        }
+        return Err(io::Error::other(format!("unexpected native runtime return event {:#x}", host.revents)));
+    }
 }
 
 #[allow(unsafe_code)]

@@ -6,4 +6,5 @@
 //! no vCPUs, no virtio, no guest RAM block. docs/booter.md "ikernel mode", docs/native-runtime.md.
 
 pub mod options;
+pub mod realtime;
 pub mod wire;

@@ -2,6 +2,7 @@ use super::*;
 use crate::Message;
 use std::{
     io::{Read, Write},
+    os::fd::AsFd,
     os::unix::process::ExitStatusExt,
     time::Duration,
 };
@@ -35,6 +36,13 @@ fn engine_fixture() {
             stream.write_all(b"ONRT").unwrap();
         } else {
             Message::Ready.write(&mut stream).unwrap();
+            if mode == "exit-without-stop" {
+                // The separate test gate controls the exact moment the engine
+                // exits. A plain exit still has no Stop/Stopped exchange.
+                let mut gate = UnixStream::from(std::io::stdout().as_fd().try_clone_to_owned().unwrap());
+                gate.read_exact(&mut [0; 1]).unwrap();
+                return;
+            }
             assert_eq!(Message::read(&mut stream).unwrap(), Message::Stop);
             Message::Stopped.write(&mut stream).unwrap();
             match mode.as_str() {
@@ -125,4 +133,57 @@ fn dropping_starting_engine_terminates_even_without_a_protocol_exchange() {
     let exit = engine.pidfd.try_clone().unwrap();
     drop(engine);
     wait_for_exit(&exit, deadline()).unwrap();
+}
+
+#[test]
+fn foreground_return_requests_and_reaps_an_acknowledged_stop() {
+    let mut engine = Engine::spawn(fixture("normal")).unwrap();
+    engine.wait_ready(deadline()).unwrap();
+    let (notice, mut trigger) = UnixStream::pair().unwrap();
+    trigger.write_all(b"r").unwrap();
+    let outcome = engine.run_until_return(notice.as_fd(), Duration::from_secs(3)).unwrap();
+    assert_eq!(outcome, SessionExit::ReturnCompleted(engine.exit_status().unwrap()));
+    assert_eq!(engine.state(), HostState::Stopped);
+}
+
+#[test]
+fn foreground_spontaneous_signal_is_reported_without_waiting_for_host_return() {
+    let mut engine = Engine::spawn(fixture("normal")).unwrap();
+    engine.wait_ready(deadline()).unwrap();
+    let (notice, _trigger) = UnixStream::pair().unwrap();
+    engine.child.child.kill().unwrap();
+    let outcome = engine.run_until_return(notice.as_fd(), Duration::from_secs(3)).unwrap();
+    let status = engine.exit_status().unwrap();
+    assert_eq!(outcome, SessionExit::EngineExited(status));
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert_eq!(engine.state(), HostState::Failed);
+}
+
+#[test]
+fn simultaneous_return_preserves_unsolicited_clean_exit() {
+    let (mut gate, child_gate) = UnixStream::pair().unwrap();
+    let mut command = fixture("exit-without-stop");
+    command.stdout(Stdio::from(OwnedFd::from(child_gate)));
+    let mut engine = Engine::spawn(command).unwrap();
+    engine.wait_ready(deadline()).unwrap();
+    gate.write_all(b"e").unwrap();
+    wait_for_exit(&engine.pidfd, deadline()).unwrap();
+
+    let (notice, mut trigger) = UnixStream::pair().unwrap();
+    trigger.write_all(b"r").unwrap();
+    let outcome = engine.run_until_return(notice.as_fd(), Duration::from_secs(3)).unwrap();
+    let status = engine.exit_status().unwrap();
+    assert_eq!(outcome, SessionExit::EngineExited(status));
+    assert!(status.success());
+}
+
+#[test]
+fn failed_return_preserves_original_exit_status() {
+    let mut engine = Engine::spawn(fixture("failing-exit")).unwrap();
+    engine.wait_ready(deadline()).unwrap();
+    let (notice, mut trigger) = UnixStream::pair().unwrap();
+    trigger.write_all(b"r").unwrap();
+    assert!(engine.run_until_return(notice.as_fd(), Duration::from_secs(3)).is_err());
+    assert_eq!(engine.exit_status().unwrap().code(), Some(17));
+    assert_eq!(engine.state(), HostState::Failed);
 }

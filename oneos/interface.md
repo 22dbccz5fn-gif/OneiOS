@@ -366,6 +366,14 @@ be written back`). At level 0 a node that cannot be written back is logged only,
   the fork to do.
 - **Return asked from inside** (a guest app, a shutdown): create `/data/session/return.request`
   (content free, one line is logged). The watcher sees it within a second.
+- **No realtime threads, but one bounded exception (owner decision 2026-12-12).** In the hosted engine nothing of
+  xnuhost's is realtime. In `--mode ikernel` (`engine=ikernel`, docs/booter.md 2.10) only the threads iOS itself
+  marks realtime (Mach `THREAD_TIME_CONSTRAINT_POLICY`, realtime QoS USER_INTERACTIVE) run SCHED_FIFO, in the band
+  1..40: the ikernel process tree runs without `CAP_SYS_NICE` and with `RLIMIT_RTPRIO` 40, `RLIMIT_RTTIME` 200 ms
+  (SIGXCPU; SIGKILL at 1 s), and the kernel's RT throttling stays on (`/proc/sys/kernel/sched_rt_runtime_us` is
+  read and checked, never written; with throttling off no realtime is granted). xnuhost's one thread that guards the
+  return (stop signals, the child's end, the teardown) runs at FIFO 50, above the band, and only blocks.
+  `ikernel-realtime=0` is the rollback. Side keys, `/sys/power` and reboots: unchanged, never.
 
 ## 6. Stop and return
 

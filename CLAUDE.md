@@ -103,7 +103,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   and anything built from them stay in `out/` and `inputs/` (git-ignored). `oneios-tool build package` refuses them.
 - **The way back to One UI must always work.** xnuhost and its helpers never grab the side keys (event0, event2,
   event4), run realtime threads, leave their namespace or cgroup, lower their OOM score, write under `/sys/power`, or
-  reboot (`oneos/interface.md`). Phone tools run as root beside One UI and restore what they change.
+  reboot (`oneos/interface.md`). Phone tools run as root beside One UI and restore what they change. The one
+  exception (owner decision 2026-12-12): realtime only in `--mode ikernel`, only for the threads iOS itself marks
+  realtime (Mach time-constraint, realtime USER_INTERACTIVE), SCHED_FIFO in the bounded band 1..40 (`RLIMIT_RTPRIO`,
+  `CAP_SYS_NICE` dropped), `RLIMIT_RTTIME` 200 ms, the kernel's RT throttling kept (`sched_rt_runtime_us` read, never
+  written), and xnuhost's return guard alone above the band (FIFO 50); `ikernel-realtime=0` turns it off
+  (`runtime/xnuhost/src/ikernel_host/realtime.rs`).
 - Do not send the owner's email address to any service.
 
 ## Keep the docs up to date (same commit)

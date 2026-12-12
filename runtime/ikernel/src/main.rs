@@ -21,6 +21,7 @@ macro_rules! todo_port {
 
 #[macro_use]
 mod log;
+mod battery;
 mod bsd;
 mod bsd_fd;
 mod bsd_fs;
@@ -31,11 +32,17 @@ mod bsd_net;
 mod bsd_proc;
 mod bsd_sysctl;
 mod codesign;
+mod commpage;
 mod darwin;
 mod gen;
 mod global;
+mod gpu;
 mod hostlink;
+mod identity;
+mod iokit;
+mod iosurface;
 mod ipc;
+mod isa_compat;
 mod kevent;
 mod loader;
 mod lock;
@@ -49,6 +56,7 @@ mod shm;
 mod signals;
 mod sys;
 mod threads;
+mod torch;
 mod trap;
 mod vm;
 

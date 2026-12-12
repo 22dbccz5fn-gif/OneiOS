@@ -40,7 +40,8 @@ impl Lock {
         while c != 0 {
             // Waits are bounded only for diagnosis: a lock held for seconds is a kernel bug.
             let ts = libc::timespec { tv_sec: 5, tv_nsec: 0 };
-            if futex_call(self.s_.as_ptr().cast(), libc::FUTEX_WAIT_PRIVATE, 2, &ts) != 0 && errno() == libc::ETIMEDOUT
+            if futex_call(self.s_.as_ptr().cast(), crate::sys::FUTEX_WAIT_PRIVATE, 2, &ts) != 0
+                && errno() == libc::ETIMEDOUT
             {
                 waits += 1;
                 if waits == 1 {
@@ -59,7 +60,7 @@ impl Lock {
 
     pub fn unlock(&self) {
         if self.s_.swap(0, Ordering::Release) == 2 {
-            futex_call(self.s_.as_ptr().cast(), libc::FUTEX_WAKE_PRIVATE, 1, core::ptr::null());
+            futex_call(self.s_.as_ptr().cast(), crate::sys::FUTEX_WAKE_PRIVATE, 1, core::ptr::null());
         }
     }
 }

@@ -84,12 +84,12 @@ pub fn log_init() {
             path[n as usize] = 0;
             let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_APPEND | libc::O_CLOEXEC);
             if fd >= 0 {
-                libc::dup3(fd, kLogFd, libc::O_CLOEXEC);
+                crate::sys::dup3(fd, kLogFd, libc::O_CLOEXEC);
                 libc::close(fd);
                 return;
             }
         }
-        libc::dup3(2, kLogFd, libc::O_CLOEXEC);
+        crate::sys::dup3(2, kLogFd, libc::O_CLOEXEC);
     }
 }
 

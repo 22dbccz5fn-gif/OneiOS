@@ -25,6 +25,8 @@ pub struct mcontext_t {
     pub sp: u64,
     pub pc: u64,
     pub pstate: u64,
+    /// The C header aligns __reserved to 16 (`__attribute__((__aligned__(16)))`).
+    pub __pad: u64,
     pub __reserved: [u8; 4096],
 }
 
@@ -146,4 +148,17 @@ unsafe fn errno_location() -> *mut c_int {
 unsafe fn errno_location() -> *mut c_int {
     // SAFETY: glibc's/musl's __errno_location() has no precondition.
     unsafe { libc::__errno_location() }
+}
+
+// <linux/futex.h>: the libc crate does not export the _PRIVATE ops on Android.
+pub const FUTEX_WAIT_PRIVATE: c_int = libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG;
+pub const FUTEX_WAKE_PRIVATE: c_int = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+
+/// dup3(2), which the libc crate does not export on Android.
+///
+/// # Safety
+/// Plain system call.
+pub unsafe fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int {
+    // SAFETY: the caller's.
+    unsafe { libc::syscall(libc::SYS_dup3, oldfd, newfd, flags) as c_int }
 }

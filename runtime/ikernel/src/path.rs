@@ -24,7 +24,7 @@ static g_cwd: Global<[u8; kMax]> = Global::new({
 
 fn root_bytes() -> &'static [u8] {
     // SAFETY: the root is set once at start-up (set_root), before any guest code runs.
-    unsafe { &(*g_root.get())[..*g_root_len.get()] }
+    unsafe { &(&*g_root.get())[..*g_root_len.get()] }
 }
 
 // Appends component c to the guest path buffer p (length *len).
@@ -160,7 +160,7 @@ pub fn chdir(guest: &CStr) -> c_int {
     }
     let n = cstrlen(&resolved);
     // SAFETY: as the C++'s strcpy into g_cwd.
-    unsafe { (*g_cwd.get())[..=n].copy_from_slice(&resolved[..=n]) };
+    unsafe { (&mut *g_cwd.get())[..=n].copy_from_slice(&resolved[..=n]) };
     0
 }
 

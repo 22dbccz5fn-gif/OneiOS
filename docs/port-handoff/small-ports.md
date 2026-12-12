@@ -12,3 +12,12 @@
   errors in the concurrent GPU, shared-memory, and thread ports. The shared crate's `cargo fmt --all --check`
   reported formatting in `gpu.rs`. `rustfmt --edition 2021 --check src/isa_compat.rs` passed.
 - Remaining integration: call `init` at startup and `emulate` from guest SIGILL dispatch. Phone boot pending.
+
+## Commpage and firmware identity
+
+- `runtime/ikernel/src/commpage.rs` ports iDroid's two commpage mappings, Darwin CPU capability fields, wall-clock offset, and 24 MHz guest timebase from commit `2340844`. It keeps the reference offsets, page protections, and load log.
+- `runtime/ikernel/src/identity.rs` ports the firmware identity layout, default values, one-time file load, platform detection, and phone display modes from the same commit. Call `configure_display` during startup before retaining identity references or starting other threads.
+
+Both modules are complete. The process port still needs to call `commpage::install` at the reference setup point in `proc.cpp`, after VM reservation. Once integrated, compare the `commpage caps … ncpu … mem … timebase 125/3` line with the reference on the same phone. Not booted.
+
+From `runtime/ikernel`, run `cargo fmt --all --check`, `cargo check --target aarch64-linux-android`, and `cargo test --bin ikernel --offline`. The two files passed formatting, a standalone Android target check, and a Linux smoke test for identity-file parsing, display overrides, and monotonic guest time. The smoke test did not exercise fixed-address commpage mapping. The shared crate's formatting check reported changes in `gpu.rs`. Its Android target check was blocked by the in-progress GPU/IOSurface and thread ports, and the Linux test suite could not compile. The Android check with `--features main` also depends on unfinished device modules.

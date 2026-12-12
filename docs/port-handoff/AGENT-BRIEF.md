@@ -47,3 +47,11 @@ shared memory. The ikernel is built static for `aarch64-linux-android` with `pan
 
 When usage runs low, or you are done: commit what compiles, write your handoff note (done, in progress, next step,
 exact test commands, known failures), push. Your last message: the commits you pushed and what is left.
+
+## Central record of agents (local)
+
+Every agent has a folder in `/home/akshay/Documents/GitHub/OneiOS/out/agents/<name>/` (git-ignored), listed in
+`out/agents/REGISTRY.md` with its provider, owned files, T3 thread id and transcript path. Keep
+`out/agents/<name>/status.md` current after every unit (done, in progress, next step, commits, test commands,
+failures, your transcript path) and put scratch files, logs and drafts in `out/agents/<name>/files/`, not in `/tmp`.
+To take over a stopped agent, follow `out/agents/README.md`.

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Rust port of iDroid's `gpu/host` (tiann/iDroid 2340844): the GPU's host process for ikernel's guests, and the
+//! scanout link that hands each presented frame to xnuhost as a dma-buf (PROTOCOL.md).
+
+pub mod display_link;
+pub mod gpulink;
+pub mod wire;

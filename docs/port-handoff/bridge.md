@@ -16,12 +16,14 @@ config/tests.rs,session.rs,session/bridges.rs}`, `runtime/native/`, `docs/booter
    its own thread, the main thread as the return guard (FIFO 50 when granted), the graceful stop, then every
    descendant killed and reaped, the panel closed, the exit code. docs/booter.md 2.10.
 
+3. Adapters part 1 (`bridge.rs`, `panel.rs`, `strips.rs`, `touch.rs`, `sensors.rs`): the panel link (IDFB frames into
+   `display::scanout_write`, RGBA to B,G,R,X on the persistent strip pool), touch and side keys (no grab), motion
+   sensors at the rates iOS asks. `on_event` connects the panel link on its line.
+
 ## In progress / next
 
-- Adapters (`run.rs` passes every link line to the `on_event` hook in `mod.rs::session_main`, now a no-op):
-  panel (IDFB frames into `display::scanout_write`, RGBA to the DRM frame's B,G,R,X on a parallel copy pool), touch
-  and keys (an `input::EventSink` that writes IDTC/IDKY; never grab event0/2/4), sensors, battery (IDBT from
-  `/sys/class/power_supply`), torch, audio + volume.
+- Adapters part 2: battery (IDBT from `/sys/class/power_supply`), torch (IDTS/IDTR), audio (IDAU + PCM to the
+  speaker) + volume (IDVL). `IDPW` is logged only (not driven to the backlight yet).
 - The GPU host's scanout link, receiving side (runtime/ikernel-gpuhost/PROTOCOL.md): listen on `@oneios-scanout`
   before the GPU host starts, import each dma-buf (`kms::import_framebuffer`: PRIME_FD_TO_HANDLE + ADDFB2 with the
   modifier; not written yet in display.rs's private `kms`), flip with an atomic commit carrying `IN_FENCE_FD`.

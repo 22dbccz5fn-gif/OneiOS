@@ -2773,6 +2773,24 @@ machine runs):
    the deadline stops at once. Then, always: every descendant of xnuhost (from `/proc`) gets SIGKILL and is reaped,
    until none is left, the panel is given back, and `ikernel: end: N process(es) killed, exit C`.
 
+The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped first at the end):
+
+- Panel link (`panel.rs`): at `ikernel: panel link on ADDR` in ikernel's output xnuhost connects once (no timer; a
+  server that restarts says the line again). Each `IDFB` frame's RGBA is read into one buffer kept for the session and
+  written into the panel's next DRM buffer by `display::scanout_write`, converted to B,G,R,X on a persistent strip pool
+  (`strips.rs`: one worker per CPU less the caller, at most 3, plus the caller; never one thread per frame). A frame of
+  another size is drawn at the top left, cut to the panel. Every 10 s: `ikernel: panel frames N in 10 s (seq S, D not
+  shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|off, refresh N Hz` (logged only; the
+  backlight is not driven from it yet). Writes to the link time out after 100 ms and end it.
+- Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
+  still reach One UI's switch readers). Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
+  stamp) and one `IDTC` per slot that changed (finger = slot, x and y 0..1 from the axis ranges); after SYN_DROPPED
+  the slots are read again (EVIOCGMTSLOTS) and the difference sent. Volume up/down and power: `IDKY` (consumer page
+  0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch|keys, not grabbed`.
+- Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
+  what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
+  g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla.
+
 Tests: `cargo test -p xnuhost --lib ikernel` (the codecs, the settings, the command line, the CPU list and affinity,
 the child's limits and log pipe, the stop states, the process tree and
 `config::tests::ikernel_engine_has_no_ram_block_and_no_caps`).

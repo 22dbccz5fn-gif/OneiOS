@@ -5,16 +5,19 @@
 //! touch and the side keys, the motion sensors, the battery, the torch, the speaker and the GPU host's frames. No XNU,
 //! no vCPUs, no virtio, no guest RAM block. docs/booter.md "ikernel mode", docs/native-runtime.md.
 
+pub mod bridge;
 pub mod childlog;
 pub mod options;
+pub mod panel;
 pub mod realtime;
 pub mod run;
+pub mod sensors;
+pub mod strips;
 pub mod supervisor;
+pub mod touch;
 pub mod wire;
-
-use std::sync::Arc;
 
 /// session.rs's entry for engine=ikernel: the whole session, its exit code.
 pub fn session_main(config: &crate::config::Config) -> i32 {
-    run::main(config, Arc::new(|_| {}))
+    run::main(config)
 }

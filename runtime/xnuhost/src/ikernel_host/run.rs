@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use xh_core::{loge, logi};
 
+use super::bridge::Bridge;
 use super::childlog::{self, Event};
 use super::options::{self, Panel, Resources};
 use super::realtime::{self, Policy, Throttle};
@@ -94,8 +95,8 @@ fn follow_thread(child_log: std::os::fd::OwnedFd, who: &'static str, on_event: A
     }
 }
 
-/// engine=ikernel: the whole session. `on_event` takes the link lines (the adapters connect on them).
-pub fn main(config: &Config, on_event: Arc<dyn Fn(Event) + Send + Sync>) -> i32 {
+/// engine=ikernel: the whole session.
+pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
     // 1. what iOS gets, while this process has one thread
     let cpus = claim_all_cpus();
@@ -126,7 +127,13 @@ pub fn main(config: &Config, on_event: Arc<dyn Fn(Event) + Send + Sync>) -> i32 
     // 3. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let panel = Panel { width, height, hz };
-    let code = run_children(config, &policy, &signals, panel, on_event);
+    // the adapters (bridge.rs): the device readers now, each link when its line comes
+    let bridge = Bridge::new(cpus.len());
+    bridge.start_devices();
+    let b = bridge.clone();
+    let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
+    let code = run_children(config, &policy, &signals, panel, on_event, &bridge);
+    bridge.stop();
     display::close();
     code
 }
@@ -137,6 +144,7 @@ fn run_children(
     signals: &std::os::fd::OwnedFd,
     panel: Panel,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
+    bridge: &Bridge,
 ) -> i32 {
     let s = &config.ikernel;
     let env = env();
@@ -178,7 +186,7 @@ fn run_children(
             Err(e) => loge!("ikernel: return guard stays CFS (errno {})", e),
         }
     }
-    let end = supervisor::wait(signals, ik.pid, config.return_graceful_ms, &|| {});
+    let end = supervisor::wait(signals, ik.pid, config.return_graceful_ms, &|| bridge.stop());
     // 6. the end
     let end = match end {
         Ok(end) => end,

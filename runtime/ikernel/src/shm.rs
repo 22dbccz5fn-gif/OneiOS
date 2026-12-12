@@ -47,9 +47,8 @@ fn class_of(n: usize) -> c_int {
     -1
 }
 
-// <linux/futex.h> FUTEX_WAITERS, FUTEX_TID_MASK (the libc crate has them only for some targets).
-const kWaiters: u32 = 0x8000_0000;
-const kTid: u32 = 0x3fff_ffff;
+const kWaiters: u32 = crate::sys::FUTEX_WAITERS;
+const kTid: u32 = crate::sys::FUTEX_TID_MASK;
 // How long a locker sleeps before it looks whether the owner still exists.
 const kOwnerCheckNs: c_long = 100 * 1000 * 1000;
 const kLookUs: u64 = 4; // brief spin for short critical sections without starving preempted holders

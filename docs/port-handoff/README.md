@@ -53,3 +53,17 @@ iDroid's iOS-side helpers in `guest/` (run inside iOS, built as they are).
 Nothing here is booted yet. The phone proof is `oneios-tool phone ikernel diff` (the C++ reference and the Rust port
 give the same log on the same program), then a launchd boot, then SpringBoard at 1440x3120 @120 Hz with confirmed KMS
 flips, then the matched A/B against hosted XNU.
+
+## Who runs what (2026-12-13)
+
+Antigravity's Claude-model quota ran out minutes after ten agents started (5-hour limit). The parts were restarted:
+
+- Claude Opus 5.5 medium: base, bridge, G3, G4, G5, G6 (gpu, iosurface, iokit), G7, GPU host.
+- Codex GPT-6.2 Sol medium, one or two files each: `bsd.rs`; `bsd_sysctl.rs` + `bsd_misc.rs`; `bsd_fs.rs`; `bsd_net.rs`;
+  `bsd_if.rs`; `commpage.rs` + `identity.rs`; `isa_compat.rs` (done, 0ef35b8a); `battery.rs` + `torch.rs`; oneios-tool
+  compile fix and `build ikernel`; fwprep in four slices (A aea + small files and `lib.rs`, B cache + registry, C macos,
+  D launchd + image + install + data + camera).
+- Codex GPT-6.2 Astra low: `guest.md` (done), `coverage.md` (done: 85 of 898 C++ functions had a Rust function at
+  05af5cea), `gpu-patches.md`.
+
+Uncommitted edits of the stopped Antigravity runs are archived in `out/session-logs/agents-wip-20261213/antigravity-quota/`.

@@ -745,7 +745,7 @@ pub fn realtime_request(host_tid: c_int, r: RealtimeRequest) -> bool {
     const SCHED_RESET_ON_FORK: c_int = 0x40000000;
     let (policy, prio) = match realtime_priority(r) {
         Some(p) => (libc::SCHED_FIFO, p),
-        None => (libc::SCHED_NORMAL, 0),
+        None => (crate::sys::SCHED_OTHER, 0),
     };
     let param = libc::sched_param { sched_priority: prio };
     // SAFETY: plain system call (the raw one: bionic's sched_setscheduler takes a pid, the kernel's takes any tid).

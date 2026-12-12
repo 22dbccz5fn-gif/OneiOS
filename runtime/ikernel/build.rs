@@ -3,6 +3,7 @@
 //! Generates `gen/trap_names.rs` and `gen/mig_names.rs` (in OUT_DIR) from the C++ tables `gen/trap_names.inc` and
 //! `gen/mig_names.inc` (copies of iDroid's kernel/gen/*.inc, which tools/gen_*.py made from XNU's syscalls.master,
 //! syscall_sw.c and .defs files). Same tables, same names, same values.
+//! It also assembles src/entry.S (kernel/entry.S) with the NDK clang into a static library.
 
 use std::env;
 use std::fmt::Write as _;
@@ -125,6 +126,47 @@ fn mig_names(src: &str) -> String {
     out
 }
 
+/// The NDK root the way runtime/ndk-cc finds it: $NDK, $ANDROID_NDK_ROOT, $ANDROID_NDK_HOME, else the SDK's
+/// ndk/28.2.13676358.
+fn ndk_root() -> std::path::PathBuf {
+    for v in ["NDK", "ANDROID_NDK_ROOT", "ANDROID_NDK_HOME"] {
+        println!("cargo:rerun-if-env-changed={v}");
+        if let Ok(p) = env::var(v) {
+            return p.into();
+        }
+    }
+    let home = env::var("HOME").expect("HOME");
+    let sdk = if cfg!(target_os = "macos") { "Library/Android/sdk" } else { "Android/Sdk" };
+    Path::new(&home).join(sdk).join("ndk/28.2.13676358")
+}
+
+/// kernel/entry.S, assembled as the C++ build does (CMake ASM with the NDK clang) and linked in as a static library.
+fn assemble_entry(out: &str) {
+    println!("cargo:rerun-if-changed=src/entry.S");
+    let host = if cfg!(target_os = "macos") { "darwin-x86_64" } else { "linux-x86_64" };
+    let bin = ndk_root().join("toolchains/llvm/prebuilt").join(host).join("bin");
+    let obj = Path::new(out).join("entry.o");
+    let lib = Path::new(out).join("libidroid_entry.a");
+    let ok = std::process::Command::new(bin.join("aarch64-linux-android30-clang"))
+        .args(["-c", "src/entry.S", "-o"])
+        .arg(&obj)
+        .status()
+        .expect("run the NDK clang")
+        .success();
+    assert!(ok, "entry.S: the NDK clang failed");
+    let _ = fs::remove_file(&lib);
+    let ok = std::process::Command::new(bin.join("llvm-ar"))
+        .arg("crs")
+        .arg(&lib)
+        .arg(&obj)
+        .status()
+        .expect("run the NDK llvm-ar")
+        .success();
+    assert!(ok, "entry.S: llvm-ar failed");
+    println!("cargo:rustc-link-search=native={out}");
+    println!("cargo:rustc-link-lib=static:+whole-archive=idroid_entry");
+}
+
 fn main() {
     let out = env::var("OUT_DIR").unwrap();
     for (inc, rs, f) in [
@@ -134,5 +176,11 @@ fn main() {
         println!("cargo:rerun-if-changed={inc}");
         let src = fs::read_to_string(inc).unwrap();
         fs::write(Path::new(&out).join(rs), f(&src)).unwrap();
+    }
+    // Host builds (unit tests on x86_64) have no guest entry: entry.S is arm64 only.
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android")
+    {
+        assemble_entry(&out);
     }
 }

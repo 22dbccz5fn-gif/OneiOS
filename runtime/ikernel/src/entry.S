@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Verbatim copy of kernel/entry.S (tiann/iDroid 2340844). build.rs assembles it with the NDK clang
+// (aarch64-linux-android30-clang -c, as the C++ build's CMake ASM language does) into libidroid_entry.a.
 
 // Entering guest code and coming back on a signal or fast userspace svc trampoline.
 //
@@ -13,23 +15,20 @@
 // The host values live in the ThreadHost block at the base of the alternate stack.
 
     .text
-//
-// Rust port: assembled by rustc's global_asm! (signals.rs), which runs no C preprocessor, so the C++ file's
-// #define offsets are .set symbols here. Nothing else differs from kernel/entry.S.
     .p2align 2
 
-    .set TH_MAGIC, 0
-    .set TH_X18, 8
-    .set TH_TPIDR, 48
-    .set TH_TMP15, 64
-    .set TH_TMP16, 72
-    .set TH_FAST_Q, 80
-    .set TH_FAST_UC, 592
-    .set TH_FAST_MC, (TH_FAST_UC + 176)
-    .set MC_REGS, 8
-    .set MC_SP, 256
-    .set MC_PC, 264
-    .set MC_PSTATE, 272
+#define TH_MAGIC    0
+#define TH_X18      8
+#define TH_TPIDR    48
+#define TH_TMP15    64
+#define TH_TMP16    72
+#define TH_FAST_Q   80
+#define TH_FAST_UC  592
+#define TH_FAST_MC  (TH_FAST_UC + 176)
+#define MC_REGS     8
+#define MC_SP       256
+#define MC_PC       264
+#define MC_PSTATE   272
 
 // void idroid_enter_guest_regs(const uint64_t regs[11])  x0..x7, sp, pc, x18
     .globl idroid_enter_guest_regs

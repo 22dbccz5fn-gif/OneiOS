@@ -9,7 +9,7 @@ realtime threads for the threads iOS marks realtime.
 
 ## How to resume
 
-1. `git fetch origin && git checkout native-runtime/ikernel-rust` (worktree `out/wt-native-runtime`).
+1. `git fetch origin && git checkout native-runtime/ikernel-rust` (worktree `out/wt-native-runtime`). Every agent reads `AGENT-BRIEF.md` first.
 2. Read the table below, then the handoff note of the part you take over (`docs/port-handoff/<part>.md`): what is done,
    what is in progress, the next step, and the exact test commands.
 3. Work only in that part's paths. Commit with a pathspec, push after every finished unit (below).
@@ -31,18 +31,18 @@ realtime threads for the threads iOS marks realtime.
 
 | Part | Paths owned | Handoff note | State |
 |---|---|---|---|
-| Base: shared contract, trap entry, small core files | `runtime/ikernel/` (until G1-G7 start) | `base.md` | In progress |
+| Base: shared contract, trap entry, small core files (`main`, `build.rs`, `entry.S`, `global`, `sys`, `lock`, `log`, `path`, `macho`, `commpage`, `identity`, `isa_compat`) | `runtime/ikernel/` contract files (AGENT-BRIEF.md) | `base.md` | In progress |
 | Driver bridge: `xnuhost --mode ikernel`, full resources, realtime | `runtime/xnuhost/src/ikernel_host/`, hooks in xnuhost, `runtime/native/`, `docs/booter.md`, `docs/architecture.md`, `docs/native-runtime.md`, `CLAUDE.md` + `oneos/interface.md` (realtime rule) | `bridge.md` | In progress |
 | Build and phone tooling | `tools/oneios-tool/` (not `crates/oneios-fwprep`), `docs/building.md`, `docs/references.md`, `.gitmodules`, `external/ikernel-oneios` | `tooling.md` | In progress |
 | GPU host port (`gpu/host`, 3,413 lines) + zero-copy presentation | `runtime/ikernel-gpuhost/` | `gpuhost.md` | In progress |
 | fwprep port (Go, 8,669 lines) | `tools/oneios-tool/crates/oneios-fwprep/` | `fwprep.md` | In progress |
-| G1 BSD core | `bsd.rs`, `bsd_lock.rs`, `bsd_fd.rs`, `bsd_sysctl.rs`, `bsd_proc.rs`, `bsd_misc.rs` | `g1.md` | Waits for the base |
-| G2 BSD fs/net | `bsd_fs.rs`, `bsd_net.rs`, `bsd_if.rs` | `g2.md` | Waits for the base |
-| G3 Mach IPC | `ipc.rs`, `mach.rs`, `mig.rs` | `g3.md` | Waits for the base |
-| G4 memory/process | `memobj.rs`, `shm.rs`, `proc.rs`, `vm.rs` | `g4.md` | Waits for the base |
-| G5 events/threads/host link | `kevent.rs`, `threads.rs`, `hostlink.rs` | `g5.md` | Waits for the base |
-| G6 IOKit/graphics/devices | `iokit.rs`, `iosurface.rs`, `gpu.rs`, `battery.rs`, `torch.rs` | `g6.md` | Waits for the base |
-| G7 image/traps/signals | `loader.rs`, `darwin.rs`, `trap.rs`, `signals.rs`, `codesign.rs` | `g7.md` | Waits for the base |
+| G1 BSD core | `bsd.rs`, `bsd_lock.rs`, `bsd_fd.rs`, `bsd_sysctl.rs`, `bsd_proc.rs`, `bsd_misc.rs` | `g1.md` | In progress (2026-12-13) |
+| G2 BSD fs/net | `bsd_fs.rs`, `bsd_net.rs`, `bsd_if.rs` | `g2.md` | In progress (2026-12-13) |
+| G3 Mach IPC | `ipc.rs`, `mach.rs`, `mig.rs` | `g3.md` | In progress (2026-12-13) |
+| G4 memory/process | `memobj.rs`, `shm.rs`, `proc.rs`, `vm.rs` | `g4.md` | In progress (2026-12-13) |
+| G5 events/threads/host link | `kevent.rs`, `threads.rs`, `hostlink.rs` | `g5.md` | In progress (2026-12-13) |
+| G6 IOKit/graphics/devices | `iokit.rs`, `iosurface.rs`, `gpu.rs`, `battery.rs`, `torch.rs` | `g6.md` | In progress (2026-12-13) |
+| G7 image/traps/signals | `loader.rs`, `darwin.rs`, `trap.rs`, `signals.rs`, `codesign.rs` | `g7.md` | In progress (2026-12-13) |
 
 G1-G7 paths are under `runtime/ikernel/src/`. Not ported to Rust on purpose: reims-vgpu, metal2vulkan, Mesa (pinned
 source plus iDroid's 56 GPU patches, built by oneios-tool); iDroid's Android app (replaced by the xnuhost bridge);

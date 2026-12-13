@@ -1,0 +1,116 @@
+From 8d1263d0a2f251ada3224103cbd99abe0871dc32 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 19:44:17 +0530
+Subject: [PATCH] OneiOS: set rasterization-order blend flag on dynamic
+ [[color(n)]] pipelines (rt 0030)
+
+floor.rs already enables VK_EXT_rasterization_order_attachment_access (core.raster_order),
+but render.rs previously only set RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT for own-inputs
+subpasses (inputs && self.pass.is_some()), leaving it clear on Turnip dynamic rendering.
+Set the flag on dynamic-rendering pipelines whose fragment function fetches [[color(n)]]
+(!self.draws.fetched.is_empty()) with at least one color attachment so Turnip emits
+GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP for overlapping RenderBox and QuartzCore
+framebuffer-fetch primitives.
+---
+ crates/metal2vulkan-runtime/src/render.rs | 78 ++++++++++++++++++++---
+ 1 file changed, 70 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index b082a77..027c22c 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2942,14 +2942,20 @@ impl RenderCompiled {
+         if let Some(op) = fixed.logic_op {
+             blend = blend.logic_op_enable(true).logic_op(op);
+         }
+-        // Of the own inputs form on a device with the rasterization-order feature: the flag its
+-        // subpass's matches (`crate::render_pass`), under which a fragment's colour read answers
+-        // every earlier fragment of its own draw that covers its pixel, as Metal's does.
+-        let ordered_blend = inputs && self.pass.is_some() && core.raster_order;
+-        if ordered_blend {
+-            blend = blend.flags(
+-                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+-            );
++        // Of the own inputs form, or a dynamic-rendering pipeline whose fragment function fetches
++        // `[[color(n)]]` (`Draws::fetched`) on a device with the rasterization-order feature: the
++        // flag under which overlapping fragments of the same draw execute in rasterization order
++        // (e.g. Turnip's `GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP` on Adreno 750).
++        let has_color = fixed.colors.iter().any(|&f| f != vk::Format::UNDEFINED);
++        let blend_flags = color_blend_flags(
++            core.raster_order,
++            inputs && self.pass.is_some(),
++            self.pass.is_none(),
++            !self.draws.fetched.is_empty(),
++            has_color,
++        );
++        if !blend_flags.is_empty() {
++            blend = blend.flags(blend_flags);
+         }
+         // A state without rasterization takes its discard as dynamic state, which the encoder sets
+         // at each bind: a static discard would leave the fragment shader and output state out of
+@@ -3044,6 +3050,62 @@ impl RenderCompiled {
+     }
+ }
+ 
++/// The `VkPipelineColorBlendStateCreateFlags` of a render pipeline:
++/// `RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` when the device enabled
++/// `VK_EXT_rasterization_order_attachment_access` (`raster_order`) and either the pipeline targets
++/// an own-inputs subpass (`inputs_pass`) or dynamic rendering (`dynamic_rendering`) with a
++/// fragment function that fetches `[[color(n)]]` (`fetches_color`) and at least one color
++/// attachment (`has_color_attachments`); empty otherwise.
++pub(crate) fn color_blend_flags(
++    raster_order: bool,
++    inputs_pass: bool,
++    dynamic_rendering: bool,
++    fetches_color: bool,
++    has_color_attachments: bool,
++) -> vk::PipelineColorBlendStateCreateFlags {
++    match raster_order
++        && (inputs_pass || (dynamic_rendering && fetches_color && has_color_attachments))
++    {
++        true => vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
++        false => vk::PipelineColorBlendStateCreateFlags::empty(),
++    }
++}
++
++#[cfg(test)]
++mod blend_flag_tests {
++    use super::color_blend_flags;
++    use ash::vk;
++
++    #[test]
++    fn rasterization_order_color_blend_flag_applies_to_inputs_and_dynamic_color_fetch() {
++        for raster_order in [false, true] {
++            for inputs_pass in [false, true] {
++                for dynamic_rendering in [false, true] {
++                    for fetches_color in [false, true] {
++                        for has_color in [false, true] {
++                            let got = color_blend_flags(
++                                raster_order,
++                                inputs_pass,
++                                dynamic_rendering,
++                                fetches_color,
++                                has_color,
++                            );
++                            let expected = if raster_order
++                                && (inputs_pass || (dynamic_rendering && fetches_color && has_color))
++                            {
++                                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
++                            } else {
++                                vk::PipelineColorBlendStateCreateFlags::empty()
++                            };
++                            assert_eq!(got.as_raw(), expected.as_raw());
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
+ /// The module of `stage`, its specialization constants fixed at the content's values: the
+ /// descriptor's raster `samples`, `SpecKey::TexelBufferWords` true for the words twin
+ /// (`words`), and a mesh state's object and mesh workgroups (`mesh`): each that many threads in
+-- 
+2.56.1
+

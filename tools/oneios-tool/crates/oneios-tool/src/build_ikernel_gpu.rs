@@ -178,13 +178,16 @@ fn sorted_patch_files(patch_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(patches)
 }
 
-/// Stable stamp over the upstream commit plus every file in `gpu/patches/<name>` and any
-/// OneiOS overlay patches in `runtime/ikernel-gpuhost/patches/<name>`.
-fn source_stamp(commit: &str, patch_dir: &Path, overlay_dir: &Path) -> Result<String> {
+/// Stable stamp over the upstream commit plus every file in `gpu/patches/<name>`,
+/// `runtime/ikernel-gpuhost/patches/<name>`, and optional `userland/metal/ikernel-patches/<name>`.
+fn source_stamp(commit: &str, patch_dir: &Path, overlay_dir: &Path, metal_patch_dir: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(commit.as_bytes());
     hasher.update(b"\n");
-    for dir in [patch_dir, overlay_dir] {
+    for (idx, dir) in [patch_dir, overlay_dir, metal_patch_dir].into_iter().enumerate() {
+        if idx == 2 && !dir.is_dir() {
+            continue;
+        }
         if dir.is_dir() {
             let mut entries = Vec::new();
             for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
@@ -243,11 +246,14 @@ fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &Sourc
     let dir = gpu_src_root.join(&pin.name);
     let patch_dir = idroid_src.join("gpu/patches").join(&pin.name);
     let overlay_dir = ctx.root.join("runtime/ikernel-gpuhost/patches").join(&pin.name);
+    let metal_patch_dir = ctx.root.join("userland/metal/ikernel-patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
-    let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir)?;
+    let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir, &metal_patch_dir)?;
     let mut patches = sorted_patch_files(&patch_dir)?;
-    // OneiOS overlays run after the iDroid series. Their bytes and filenames also invalidate the source stamp.
+    // OneiOS overlays run after the iDroid series, followed by ported Metal/render-correctness
+    // patches under userland/metal/ikernel-patches/<name>. Every layer invalidates the stamp.
     patches.extend(sorted_patch_files(&overlay_dir)?);
+    patches.extend(sorted_patch_files(&metal_patch_dir)?);
     let has_patches = (patch_dir.is_dir() && patch_dir.join("prepare.sh").is_file()) || !patches.is_empty();
 
     // Fast path: already prepared at this exact commit + patch series with a clean tree.
@@ -395,7 +401,10 @@ fn android_gpu_cargo_env(cmd: &mut Command, tools: &Path) {
     let cc = tools.join(format!("aarch64-linux-android{GPU_API}-clang"));
     let cxx = tools.join(format!("aarch64-linux-android{GPU_API}-clang++"));
     let ar = tools.join("llvm-ar");
-    cmd.env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &cc)
+    cmd.env_remove("CARGO")
+        .env_remove("RUSTC")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &cc)
         .env("CC_aarch64_linux_android", &cc)
         .env("CXX_aarch64_linux_android", &cxx)
         .env("AR_aarch64_linux_android", &ar)
@@ -1354,6 +1363,83 @@ int main() {}
         let plist = "<dict><key>CFBundleIdentifier</key>\n<string>dev.idroid.reims</string></dict>";
         assert_eq!(parse_bundle_id(plist, "fallback"), "dev.idroid.reims");
         assert_eq!(parse_bundle_id("<dict/>", "fallback"), "fallback");
+    }
+
+    /// OneiOS's ported Control Center, Liquid Glass backdrop, widget-open, and Lock Screen clock
+    /// fixes live in `userland/metal/ikernel-patches/{metal2vulkan,reims-vgpu}` as numbered mail
+    /// patches applied on top of iDroid's series and `runtime/ikernel-gpuhost/patches`.
+    #[test]
+    fn metal_ikernel_patches_carry_cc_widget_and_clock_fixes() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let m2v_dir = repo.join("userland/metal/ikernel-patches/metal2vulkan");
+        let m2v = sorted_patch_files(&m2v_dir).unwrap();
+        let m2v_names: Vec<_> = m2v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            m2v_names,
+            [
+                "0001-OneiOS-set-rasterization-order-blend-flag-on-dynamic.patch",
+                "0002-OneiOS-add-RenderCommandEncoder-texture_barrier-rt-0.patch",
+                "0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch",
+                "0004-OneiOS-protect-active-pass-attachments-from-mid-pass.patch",
+                "0005-OneiOS-allow-swizzled-unknown-usage-textures-and-1D-.patch",
+            ]
+        );
+        for (patch, marker) in m2v.iter().zip([
+            "color_blend_flags",
+            "pub fn texture_barrier",
+            "feedback_barrier_owed",
+            "before_skipping",
+            "view_type_check",
+        ]) {
+            let body = fs::read_to_string(patch).unwrap();
+            assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
+            assert!(body.contains(marker), "{}: {marker}", patch.display());
+            let checked =
+                Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(patch).output().unwrap();
+            assert!(checked.status.success() && !checked.stdout.is_empty(), "{}", patch.display());
+        }
+
+        let rvg_dir = repo.join("userland/metal/ikernel-patches/reims-vgpu");
+        let rvg = sorted_patch_files(&rvg_dir).unwrap();
+        let rvg_names: Vec<_> = rvg.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            rvg_names,
+            [
+                "0001-OneiOS-map-nil-MTLStencilDescriptor-to-Always-instea.patch",
+                "0002-OneiOS-route-MTLBarrierScopeRenderTargets-to-RenderC.patch",
+            ]
+        );
+        for (patch, marker) in rvg.iter().zip(["MTLCompareFunctionAlways", "texture_barrier"]) {
+            let body = fs::read_to_string(patch).unwrap();
+            assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
+            assert!(body.contains(marker), "{}: {marker}", patch.display());
+            let checked =
+                Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(patch).output().unwrap();
+            assert!(checked.status.success() && !checked.stdout.is_empty(), "{}", patch.display());
+        }
+    }
+
+    #[test]
+    fn source_stamp_invalidates_on_metal_ikernel_patches() {
+        let base = std::env::temp_dir().join(format!("oneios-gpu-stamp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let patch_dir = base.join("idroid");
+        let overlay_dir = base.join("overlay");
+        let metal_dir = base.join("metal");
+        fs::create_dir_all(&patch_dir).unwrap();
+        fs::create_dir_all(&overlay_dir).unwrap();
+        fs::write(patch_dir.join("0001-a.patch"), b"a").unwrap();
+
+        let without = source_stamp("deadbeef", &patch_dir, &overlay_dir, &metal_dir).unwrap();
+        fs::create_dir_all(&metal_dir).unwrap();
+        fs::write(metal_dir.join("0001-m.patch"), b"m1").unwrap();
+        let with_v1 = source_stamp("deadbeef", &patch_dir, &overlay_dir, &metal_dir).unwrap();
+        fs::write(metal_dir.join("0001-m.patch"), b"m2").unwrap();
+        let with_v2 = source_stamp("deadbeef", &patch_dir, &overlay_dir, &metal_dir).unwrap();
+
+        assert_ne!(without, with_v1);
+        assert_ne!(with_v1, with_v2);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

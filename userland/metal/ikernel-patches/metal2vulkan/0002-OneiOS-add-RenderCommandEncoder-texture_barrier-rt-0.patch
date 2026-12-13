@@ -1,0 +1,154 @@
+From 0b82485caf192c050183fc05bf22908fa59ae0db Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sun, 13 Dec 2026 19:44:54 +0530
+Subject: [PATCH] OneiOS: add RenderCommandEncoder::texture_barrier (rt 0020)
+
+Split RenderCommandEncoder::memory_barrier and texture_barrier via a shared
+barrier_plan helper so Metal's textureBarrier / MTLBarrierScopeRenderTargets
+orders render-target reads without splitting the pass on prior buffer writes,
+while preserving shadow barrier and in-place ordering behavior.
+---
+ .../src/render_encoder.rs                     | 49 +++++++++++++++++--
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |  1 +
+ .../src/tests/texture_barrier.rs              | 41 ++++++++++++++++
+ 3 files changed, 87 insertions(+), 4 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 5956605..7403e1b 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2710,19 +2710,36 @@ impl RenderCommandEncoder {
+     /// memory while a visibility result's query counts the draws, the encoder as it was;
+     /// [`Error::Vulkan`] where the command buffer cannot record.
+     pub fn memory_barrier(&mut self) -> Result<(), Error> {
+-        if self.wrote && self.results.counting() {
++        self.barrier(false)
++    }
++
++    /// `textureBarrier` and `memoryBarrierWithScope:` of `MTLBarrierScopeRenderTargets` alone:
++    /// what earlier draws rendered is ordered before what later draws read of the attachments
++    /// through textures, and nothing else. Never splits the rendering even after a draw that wrote
++    /// memory (which Metal orders only by a barrier of the buffer or texture scope,
++    /// [`memory_barrier`](Self::memory_barrier)): after draws, every shadow records its barrier
++    /// and in-place / feedback barriers are owed to the next attachment-reading draw.
++    pub fn texture_barrier(&mut self) -> Result<(), Error> {
++        self.barrier(true)
++    }
++
++    /// A barrier after the encoder's draws so far, of the render targets alone (`render_targets`)
++    /// or of memory too ([`barrier_plan`]).
++    fn barrier(&mut self, render_targets: bool) -> Result<(), Error> {
++        let plan = barrier_plan(render_targets, self.wrote, self.drew, !self.moved.is_empty());
++        if plan.split && self.results.counting() {
+             return Err(self.interrupt_refused());
+         }
+-        if self.drew {
++        if plan.clear_shadows {
+             for shadowed in &mut self.shadowed {
+                 shadowed.barrier();
+             }
+             self.in_place_owed = true;
+         }
+-        if self.wrote {
++        if plan.split {
+             return self.ordered();
+         }
+-        self.owed |= self.drew && !self.moved.is_empty();
++        self.owed |= plan.owe;
+         Ok(())
+     }
+ 
+@@ -6173,6 +6190,30 @@ fn around(
+     .collect()
+ }
+ 
++/// What a barrier does to a render encoder's draws so far ([`barrier_plan`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct BarrierPlan {
++    /// Every shadow marks a barrier and in-place reads owe one: there were draws.
++    pub(crate) clear_shadows: bool,
++    /// The rendering ends, one global memory barrier is recorded and it begins again.
++    pub(crate) split: bool,
++    /// The barrier is owed to the next draw that reads an attachment through a texture.
++    pub(crate) owe: bool,
++}
++
++/// What a barrier does after draws (`drew`) of which one wrote memory (`wrote`), in a pass that
++/// moved an image to the feedback layout (`moved`): of memory, a split where a draw wrote it;
++/// of the render targets alone (`render_targets`, `textureBarrier`), never a split, as Metal
++/// orders no buffer or storage write by it.
++pub(crate) fn barrier_plan(render_targets: bool, wrote: bool, drew: bool, moved: bool) -> BarrierPlan {
++    let split = wrote && !render_targets;
++    BarrierPlan {
++        clear_shadows: drew,
++        split,
++        owe: !split && drew && moved,
++    }
++}
++
+ /// A store action an encoder sets for an attachment its pass left unknown, `target` where the
+ /// pass has that attachment: the pass stores it whatever the action, and resolves it where it
+ /// names a resolve texture, so only an action the rendering could not have begun with is
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 17f67c6..06a0ce0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -192,6 +192,7 @@ mod swizzle;
+ mod take_split;
+ mod texture;
+ mod texture_accesses;
++mod texture_barrier;
+ mod texture_buffer_views;
+ mod texture_buffer_words;
+ mod texture_buffers;
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+new file mode 100644
+index 0000000..22abe72
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
+@@ -0,0 +1,41 @@
++//! Render-target barriers (`textureBarrier`, `memoryBarrierWithScope:` of
++//! `MTLBarrierScopeRenderTargets`) and dynamic feedback-loop planning unit tests.
++
++use crate::render_encoder::{barrier_plan, BarrierPlan};
++
++#[test]
++fn a_texture_barrier_never_splits_the_pass() {
++    for (wrote, drew, moved) in [
++        (true, true, false),
++        (true, true, true),
++        (false, true, true),
++        (false, true, false),
++        (true, false, false),
++        (false, false, false),
++    ] {
++        let plan = barrier_plan(true, wrote, drew, moved);
++        assert!(!plan.split, "wrote {wrote}, drew {drew}, moved {moved}");
++        assert_eq!(plan.clear_shadows, drew);
++        assert_eq!(plan.owe, drew && moved);
++    }
++    assert_eq!(
++        barrier_plan(true, true, true, true),
++        BarrierPlan {
++            clear_shadows: true,
++            split: false,
++            owe: true,
++        }
++    );
++}
++
++#[test]
++fn a_memory_barrier_splits_after_a_draw_that_wrote_memory_as_before() {
++    let plan = barrier_plan(false, true, true, true);
++    assert!(plan.split && plan.clear_shadows && !plan.owe);
++    let plan = barrier_plan(false, false, true, true);
++    assert!(!plan.split && plan.clear_shadows && plan.owe);
++    let plan = barrier_plan(false, false, true, false);
++    assert!(!plan.split && plan.clear_shadows && !plan.owe);
++    let plan = barrier_plan(false, false, false, true);
++    assert!(!plan.split && !plan.clear_shadows && !plan.owe);
++}
+-- 
+2.56.1
+

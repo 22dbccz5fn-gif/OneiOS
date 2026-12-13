@@ -270,30 +270,42 @@ mod tests {
 
     #[test]
     fn child_limits_take_effect() {
-        // A forked child applies the policy; its limits and its lost CAP_SYS_NICE are then what it reads back.
-        let p = Policy::decide(true, Some(Throttle { runtime_us: 950_000, period_us: 1_000_000 }));
+        // CI has no CAP_SYS_RESOURCE; its hard RTPRIO and NICE limits can both be zero. Lower the fixture's
+        // requested limits to what this host can set. Production policy still fails if its limits cannot be set.
+        let mut p = Policy::decide(true, Some(Throttle { runtime_us: 950_000, period_us: 1_000_000 }));
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit fills a valid local struct.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_RTPRIO, &mut limit) }, 0);
+        p.rtprio = p.rtprio.min(u32::try_from(limit.rlim_max).unwrap_or(u32::MAX));
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut limit) }, 0);
+        p.nice_limit = p.nice_limit.min(limit.rlim_max);
         // SAFETY: fork in a test; the child only makes system calls and _exits.
         let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
         if pid == 0 {
             // SAFETY: the child before exec (it never execs).
             let ok = unsafe { apply_in_child(&p) }.is_ok();
             let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             // SAFETY: getrlimit fills `l`.
-            unsafe { libc::getrlimit(libc::RLIMIT_RTPRIO, &mut l) };
-            let rtprio_ok = l.rlim_cur == 40;
+            let rtprio_ok = unsafe { libc::getrlimit(libc::RLIMIT_RTPRIO, &mut l) } == 0
+                && (l.rlim_cur, l.rlim_max) == (p.rtprio as libc::rlim_t, p.rtprio as libc::rlim_t);
             // SAFETY: as above.
-            unsafe { libc::getrlimit(RLIMIT_RTTIME, &mut l) };
-            let rttime_ok = l.rlim_cur == 200_000;
-            // A priority above the band is refused (no CAP_SYS_NICE, RLIMIT_RTPRIO 40).
-            let param = libc::sched_param { sched_priority: 41 };
+            let rttime_ok = unsafe { libc::getrlimit(RLIMIT_RTTIME, &mut l) } == 0
+                && (l.rlim_cur, l.rlim_max) == (RTTIME_SOFT_US as libc::rlim_t, RTTIME_HARD_US as libc::rlim_t);
+            // SAFETY: as above.
+            let nice_ok = unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut l) } == 0
+                && (l.rlim_cur, l.rlim_max) == (p.nice_limit as libc::rlim_t, p.nice_limit as libc::rlim_t);
+            // A priority above the applied limit is refused (no CAP_SYS_NICE).
+            let param = libc::sched_param { sched_priority: p.rtprio as i32 + 1 };
             // SAFETY: sched_setscheduler on this process.
             let above = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) } == 0;
             // SAFETY: _exit in the forked child.
-            unsafe { libc::_exit(if ok && rtprio_ok && rttime_ok && !above { 0 } else { 1 }) };
+            unsafe { libc::_exit(if ok && rtprio_ok && rttime_ok && nice_ok && !above { 0 } else { 1 }) };
         }
         let mut status = 0;
         // SAFETY: waits for our child.
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status:#x}");
     }
 }

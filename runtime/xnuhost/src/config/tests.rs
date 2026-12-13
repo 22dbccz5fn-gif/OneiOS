@@ -2863,6 +2863,7 @@ fn the_catalog() {
         ("stop-loop", StopLoop::ALL.iter().map(|v| v.as_str()).collect()),
         ("session-mode", SessionMode::ALL.iter().map(|v| v.as_str()).collect()),
         ("vm-backend", VmBackend::ALL.iter().map(|v| v.as_str()).collect()),
+        ("engine", Engine::ALL.iter().map(|v| v.as_str()).collect()),
         ("sensors", Sensors::ALL.iter().map(|v| v.as_str()).collect()),
         ("display-format", DisplayFormat::ALL.iter().map(|v| v.as_str()).collect()),
         ("gpu", Gpu::ALL.iter().map(|v| v.as_str()).collect()),

@@ -3933,3 +3933,19 @@ fn s25_ultra_perf_defaults_are_scoped_and_reversible() {
     }
     fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn s26_cellular_is_explicit_and_master_off_wins() {
+    let mut config = Config::new();
+    assert!(!config.s26_cellular);
+    args(&mut config, &["--set", "s26-cellular=1"]).unwrap();
+    assert!(config.s26_cellular);
+    assert!(config.set("s26-cellular", "maybe").is_err());
+    assert!(!Config::new().s26_cellular);
+    for native in [None, Some(true), Some(false)] {
+        assert_eq!(native_cellular_request(false, false, native), native);
+        assert_eq!(native_cellular_request(false, true, native), native);
+        assert_eq!(native_cellular_request(true, false, native), Some(false));
+        assert_eq!(native_cellular_request(true, true, native), Some(native != Some(false)));
+    }
+}

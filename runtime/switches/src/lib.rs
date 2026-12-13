@@ -1081,6 +1081,7 @@ pub const KEYS: &[Key] = &[
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
     flag("native-cellular"),
+    flag("s26-cellular"),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),

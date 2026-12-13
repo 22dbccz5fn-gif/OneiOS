@@ -685,6 +685,7 @@ const GIVEN_KEYS: &[&str] = &[
     "wifi-cell-if-no-wifi",
     "cell-iradio",
     "native-cellular",
+    "s26-cellular",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -979,6 +980,8 @@ pub struct Config {
     pub cell_iradio: Option<bool>,
     /// None selects native radio automatically on supported Takeover sessions; false keeps the legacy path.
     pub native_cellular: Option<bool>,
+    /// Explicit session opt-in for the SM-S948B native baseband experiment.
+    pub s26_cellular: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1443,6 +1446,7 @@ impl Config {
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
             native_cellular: None,
+            s26_cellular: false,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1726,6 +1730,7 @@ impl Config {
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "native-cellular" => self.native_cellular = Some(flag(value)?),
+            "s26-cellular" => self.s26_cellular = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2271,6 +2276,7 @@ impl Config {
         }
         take!(self, image, "cell-iradio", cell_iradio);
         take!(self, image, "native-cellular", native_cellular);
+        take!(self, image, "s26-cellular", s26_cellular);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
@@ -3006,7 +3012,8 @@ impl Config {
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
-            | "cell-iradio" => self.given(key) || image.given(key),
+            | "cell-iradio"
+            | "s26-cellular" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -3018,6 +3025,14 @@ impl Config {
                     || one.one.iter().zip(over.one.iter()).any(|(a, b)| *a != Backend::Unset && *b != Backend::Unset)
             }
         }
+    }
+
+    pub(crate) fn s26_ultra_cellular_profile(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s26-ultra")
+    }
+
+    pub(crate) fn native_cellular_request(&self) -> Option<bool> {
+        native_cellular_request(self.s26_ultra_cellular_profile(), self.s26_cellular, self.native_cellular)
     }
 
     fn keystore_boot_arg(&mut self) -> Result<(), ConfigError> {
@@ -3104,6 +3119,14 @@ sched_preemption_disable_debug_mode=0 wdt=-1 native-source-storage=1 vgpu-3d=1 d
 /// kernel's own mask without the argument is 0x188 (realtime, UI, above-UI).
 pub const MI_A3_CPUFREQ_CLASSES: &str = "oneios-cpufreq-classes=0x3c8";
 
+fn native_cellular_request(s26_ultra: bool, s26_opt_in: bool, native: Option<bool>) -> Option<bool> {
+    if s26_ultra {
+        Some(s26_opt_in && native != Some(false))
+    } else {
+        native
+    }
+}
+
 fn device_key(key: &str) -> bool {
     matches!(
         key,
@@ -3148,6 +3171,7 @@ fn device_key(key: &str) -> bool {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "s26-cellular"
     ) || key.starts_with("hw-backend")
 }
 

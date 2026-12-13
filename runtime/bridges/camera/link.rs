@@ -6,7 +6,7 @@ use crate::msg::{self, Kind, Msg};
 use crate::pod::Pod;
 use crate::proto::{OcCamera, OcFrame, OC_MAX_CAMERAS};
 use crate::ring::{ReadError, RingReader, CAM_RING_VERSION};
-use crate::spawn::{reap_nowait, spawn_with_fd3};
+use crate::spawn::{reap_graceful, spawn_with_fd3};
 use crate::util::strerror;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -30,7 +30,11 @@ struct State {
     /// once the helper's hello came
     ring: Option<RingReader>,
     listed: bool,
+    running: bool,
     gone: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
     cameras: Vec<OcCamera>,
     /// the newest frame read
     last: u64,
@@ -111,6 +115,16 @@ impl Shared {
                     logi!("camera: the helper has {count} cameras");
                 }
                 Some(Kind::State) => {
+                    let is_running = message.status == 0 && message.a != 0;
+                    {
+                        let mut st = self.lock();
+                        st.running = is_running;
+                        if is_running {
+                            (st.width, st.height, st.fps) = (message.b, message.c, message.d);
+                        } else {
+                            (st.width, st.height, st.fps) = (0, 0, 0);
+                        }
+                    }
                     if message.status != 0 {
                         loge!("camera: the helper's stream ended: {}", strerror(message.status as i32));
                     } else if message.a != 0 {
@@ -123,6 +137,7 @@ impl Shared {
             }
         }
         let mut state = self.lock();
+        state.running = false;
         state.gone = true;
         state.listed = true;
         self.changed.notify_all();
@@ -160,21 +175,58 @@ impl Camera {
                 return None;
             }
         };
-        let state = State { ring: None, listed: false, gone: false, cameras: Vec::new(), last: 0, listener: None };
+        let Some(camera) = Camera::from_socket(ours, pid) else {
+            reap_graceful(pid, Duration::from_millis(200), Duration::from_millis(200));
+            return None;
+        };
+        logi!("camera: helper {path} (pid {pid})");
+        Some(camera)
+    }
+
+    /// Attaches a camera link to an already-connected `SOCK_SEQPACKET` descriptor (`pid == 0` when in-process /
+    /// caller-owned). Used by [`Camera::helper`] and host tests.
+    pub fn from_socket(ours: OwnedFd, pid: libc::pid_t) -> Option<Camera> {
+        let state = State {
+            ring: None,
+            listed: false,
+            running: false,
+            gone: false,
+            width: 0,
+            height: 0,
+            fps: 0,
+            cameras: Vec::new(),
+            last: 0,
+            listener: None,
+        };
         let shared = Arc::new(Shared { socket: ours, state: Mutex::new(state), changed: Condvar::new() });
         let receiver = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("camera-link".into()).spawn(move || receiver.receive());
         let Ok(thread) = thread else {
             loge!("camera: off: no thread for the helper");
-            return None; // the helper exits when its socket closes
+            return None;
         };
-        logi!("camera: helper {path} (pid {pid})");
         Some(Camera { shared, pid, thread: Mutex::new(Some(thread)) })
     }
 
     /// The helper's process id.
     pub fn pid(&self) -> libc::pid_t {
         self.pid
+    }
+
+    /// True while the helper last reported an active capture stream (`Kind::State` with `status == 0` and `a != 0`).
+    pub fn is_running(&self) -> bool {
+        self.shared.lock().running
+    }
+
+    /// Negotiated `(width, height, fps)` of the active capture stream, or `(0, 0, 0)` when idle.
+    pub fn active_mode(&self) -> (u32, u32, u32) {
+        let st = self.shared.lock();
+        (st.width, st.height, st.fps)
+    }
+
+    /// True once the helper's control socket has ended (`EPIPE` / closed).
+    pub fn is_gone(&self) -> bool {
+        self.shared.lock().gone
     }
 
     /// Who hears of frames and state changes (`br_camera_listen`); None: nobody.
@@ -269,9 +321,11 @@ impl Camera {
         unsafe { libc::shutdown(self.shared.socket.as_raw_fd(), libc::SHUT_RDWR) };
         let _ = thread.join();
         self.shared.lock().ring = None;
-        // The helper needs a moment to close the camera; it is not waited for (PR_SET_PDEATHSIG and the session's
-        // cgroup end it in any case).
-        reap_nowait(self.pid);
+        // Wait briefly for a clean HAL close + torch-off exit, then escalate SIGTERM -> SIGKILL and reap
+        // so a wedged helper never leaks an open Android HAL camera session or zombie process.
+        if self.pid > 0 {
+            reap_graceful(self.pid, Duration::from_millis(800), Duration::from_millis(500));
+        }
     }
 }
 

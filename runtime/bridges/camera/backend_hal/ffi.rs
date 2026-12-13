@@ -11,15 +11,21 @@ use crate::cam_log;
 use crate::convert::Yuv;
 use crate::core::{Backend, FrameSink};
 use crate::meta::{
-    set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_FLASH_MODE,
-    FLASH_MODE_OFF, FLASH_MODE_TORCH,
+    find as meta_find, set_i32, set_u8, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
+    CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT, CAM_TAG_FLASH_MODE, FLASH_MODE_OFF, FLASH_MODE_TORCH,
 };
 use crate::util::verbose;
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::io::Write;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+fn flush_stderr() {
+    let _ = std::io::stderr().flush();
+}
 
 macro_rules! opaque {
     ($($name:ident),*) => { $( #[repr(C)] pub struct $name { _p: [u8; 0] } )* };
@@ -293,6 +299,7 @@ fn call_with_status(
     }
     if rc != STATUS_OK {
         cam_log!("hal: {what}: binder status {rc}");
+        flush_stderr();
         if !input.is_null() {
             // SAFETY: a parcel transact did not take.
             unsafe { AParcel_delete(input) };
@@ -304,6 +311,7 @@ fn call_with_status(
     // SAFETY: the reply parcel; the status is deleted below.
     if unsafe { AParcel_readStatusHeader(output, &mut status) } != STATUS_OK || status.is_null() {
         cam_log!("hal: {what}: no status in the reply");
+        flush_stderr();
         return Err(CallFailure::Transport);
     }
     // SAFETY: the status read above, deleted once.
@@ -316,6 +324,7 @@ fn call_with_status(
         let code = AStatus_getServiceSpecificError(status);
         AStatus_delete(status);
         cam_log!("hal: {what}: exception {exception}, camera status {code}");
+        flush_stderr();
         Err(CallFailure::Service { exception, status: code })
     }
 }
@@ -554,6 +563,31 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             reply_ok(out);
             AParcelRef(out).write_string(DEVICE_V3_HASH);
         }
+        other => {
+            static UNKNOWN_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !UNKNOWN_LOGGED.swap(true, Ordering::Relaxed) {
+                cam_log!("hal: callback: unknown transaction code {code} (method {other})");
+                flush_stderr();
+            }
+            return STATUS_UNKNOWN_TRANSACTION;
+        }
+    }
+    STATUS_OK
+}
+
+/// Minimal `ICameraProviderCallback` registered in takeover mode (when `cameraserver` is stopped) so vendor
+/// HALs that notify provider callbacks on camera open/torch changes see a live v3 callback instead of DEAD_OBJECT.
+extern "C" fn provider_callback_transact(_: *mut AIBinder, code: u32, _: *const AParcel, out: *mut AParcel) -> i32 {
+    match code.wrapping_sub(FIRST_CALL_TRANSACTION) {
+        0..=2 => reply_ok(out), // cameraDeviceStatusChange, torchModeStatusChange, physicalCameraDeviceStatusChange
+        METHOD_INTERFACE_VERSION => {
+            reply_ok(out);
+            AParcelRef(out).write_i32(3);
+        }
+        METHOD_INTERFACE_HASH => {
+            reply_ok(out);
+            AParcelRef(out).write_string(PROVIDER_V3_HASH);
+        }
         _ => return STATUS_UNKNOWN_TRANSACTION,
     }
     STATUS_OK
@@ -632,8 +666,16 @@ pub struct HalBackend {
     device_class: usize,
     session_class: usize,
     provider: usize,
+    provider_callback: usize,
     callback: usize,
     devices: Vec<(String, usize)>,
+    /// Cameras advertising `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_SESSION_CONFIGURABLE` (AIDL v2/v3).
+    session_configurable: Vec<String>,
+    /// Retained FMQ reply parcels so the HAL's request/result metadata queue FDs stay alive until `SESSION_CLOSE`.
+    req_queue: Option<Reply>,
+    res_queue: Option<Reply>,
+    streams_configured: bool,
+    stream_config_counter: i32,
     submitter: Option<JoinHandle<()>>,
     /// Camera id currently holding an AIDL torch lock (so Drop always turns it OFF cleanly).
     torch_device_id: Option<String>,
@@ -669,10 +711,15 @@ impl HalBackend {
                 AIBinder_Class_define(name.as_ptr(), class_create, class_destroy, transact)
             };
             let provider_class = define(PROVIDER, no_transact);
+            let provider_cb_class = define(PROVIDER_CALLBACK, provider_callback_transact);
             let device_class = define(DEVICE, no_transact);
             let session_class = define(SESSION, no_transact);
             let callback_class = define(CALLBACK, callback_transact);
-            if provider_class.is_null() || device_class.is_null() || session_class.is_null() || callback_class.is_null()
+            if provider_class.is_null()
+                || provider_cb_class.is_null()
+                || device_class.is_null()
+                || session_class.is_null()
+                || callback_class.is_null()
             {
                 return Err(libc::ENOMEM);
             }
@@ -708,8 +755,23 @@ impl HalBackend {
                 return Err(libc::ENOMEM);
             }
             vintf(callback); // a vendor process may call it only with this
+            let mut provider_callback: *mut AIBinder = null_mut();
+            // In takeover mode cameraserver is stopped (so its old provider callback is dead); register a live
+            // no-op ICameraProviderCallback so vendor HAL status/torch callbacks never hit DEAD_OBJECT.
+            if !crate::core::cameraserver_running() {
+                let pcb = AIBinder_new(provider_cb_class, null_mut());
+                if !pcb.is_null() {
+                    vintf(pcb);
+                    if call(provider, PROVIDER_SET_CALLBACK, "setCallback", |p| p.write_binder(pcb)).is_some() {
+                        provider_callback = pcb;
+                    } else {
+                        AIBinder_decStrong(pcb);
+                    }
+                }
+            }
             (self.device_class, self.session_class) = (device_class as usize, session_class as usize);
-            (self.provider, self.callback) = (provider as usize, callback as usize);
+            (self.provider, self.provider_callback, self.callback) =
+                (provider as usize, provider_callback as usize, callback as usize);
         }
         self.ready = true;
         Ok(())
@@ -717,12 +779,17 @@ impl HalBackend {
 
     fn teardown(&mut self) {
         let session = std::mem::replace(&mut stream().session, null_mut());
+        let configured = std::mem::replace(&mut self.streams_configured, false);
         if !session.is_null() {
-            drop(call(session, SESSION_FLUSH, "flush", |_| {}));
+            if configured {
+                drop(call(session, SESSION_FLUSH, "flush", |_| {}));
+            }
             drop(call(session, SESSION_CLOSE, "close", |_| {})); // returns when the HAL holds nothing of ours
                                                                  // SAFETY: our reference to the session, given back once.
             unsafe { AIBinder_decStrong(session) };
         }
+        self.req_queue = None;
+        self.res_queue = None;
         let mut st = stream();
         while st.copying > 0 {
             st = WAKE.wait(st).unwrap_or_else(PoisonError::into_inner);
@@ -740,6 +807,21 @@ impl HalBackend {
 
     /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
     fn open(&mut self, camera: &CamInfo, device: *mut AIBinder, fps: [i32; 2]) -> Result<(), &'static str> {
+        let (width, height) = {
+            let st = stream();
+            (st.width as i32, st.height as i32)
+        };
+        let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
+        cam_log!(
+            "hal: opening cam {} (parent='{}', phys='{}') {width}x{height}@{}-{}",
+            camera.id,
+            camera.parent,
+            physical_id,
+            fps[0],
+            fps[1]
+        );
+        flush_stderr();
+
         let callback = self.callback as *mut AIBinder;
         let reply = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).ok_or("")?;
         let session = AParcelRef(reply.0 .0).read_binder().ok_or("open")?;
@@ -749,10 +831,13 @@ impl HalBackend {
         if !unsafe { AIBinder_associateClass(session, self.session_class as *const AIBinderClass) } {
             return Err("open");
         }
-        // cameraserver takes both metadata queues before anything else; a HAL may expect them made. They are not
-        // used: settings go in the request, and a result's metadata is not needed.
-        drop(call(session, SESSION_REQUEST_QUEUE, "getCaptureRequestMetadataQueue", |_| {}));
-        drop(call(session, SESSION_RESULT_QUEUE, "getCaptureResultMetadataQueue", |_| {}));
+        let session_version = call(session, METHOD_INTERFACE_VERSION, "getInterfaceVersion", |_| {})
+            .and_then(|r| AParcelRef(r.0 .0).read_i32())
+            .unwrap_or(1);
+        // Keep both FMQ reply parcels alive for the entire session lifetime (matching AOSP AidlCamera3Device) so
+        // the underlying ashmem/memfd descriptors stay valid until SESSION_CLOSE.
+        self.req_queue = call(session, SESSION_REQUEST_QUEUE, "getCaptureRequestMetadataQueue", |_| {});
+        self.res_queue = call(session, SESSION_RESULT_QUEUE, "getCaptureResultMetadataQueue", |_| {});
 
         let step = "constructDefaultRequestSettings";
         let reply = call(session, SESSION_DEFAULT_SETTINGS, step, |p| p.write_i32(1)).ok_or(step)?; // PREVIEW
@@ -761,6 +846,7 @@ impl HalBackend {
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
             cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
         }
+        let session_params = settings.clone();
         {
             let mut st = stream();
             st.base_settings = settings.clone();
@@ -769,41 +855,94 @@ impl HalBackend {
             }
             st.settings = settings;
         }
+        let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
+        let session_configurable = self.session_configurable.iter().any(|id| id == open_id || id == &camera.id);
+        cam_log!(
+            "hal: opened cam {} (session v{session_version}, session_cfg={}, template={}B)",
+            camera.id,
+            i32::from(session_configurable),
+            session_params.len()
+        );
+        flush_stderr();
 
         let step = "configureStreams";
-        let (width, height) = {
-            let st = stream();
-            (st.width as i32, st.height as i32)
-        };
-        let physical_id = if !camera.parent.is_empty() { camera.id.as_str() } else { "" };
-        let reply = call_with_status(session, SESSION_CONFIGURE_STREAMS, step, |p| {
-            write_configuration_for(p, width, height, physical_id)
-        })
-        .map_err(|failure| {
-            if preview_configuration_refused(failure) {
-                "unsupported stream configuration"
-            } else {
-                step
+        let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
+        let mut configured: Option<(HalStream, ConfigureAttempt)> = None;
+        let mut last_failure: Option<CallFailure> = None;
+        let mut skip_v2 = false;
+        for attempt in plan {
+            if attempt.use_v2 && skip_v2 {
+                continue;
             }
-        })?;
-        let Some(hal) = read_hal_stream(&mut AParcelRef(reply.0 .0)) else {
-            cam_log!("hal: configureStreams: the answer could not be read");
-            return Err(step);
-        };
-        drop(reply);
-        let mut st = stream();
-        st.hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
-        st.max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
-        let count = st.max_inflight + 1;
-        if verbose() != 0 {
-            let format = if hal.format == 0 { "0".into() } else { format!("{:#x}", hal.format) };
-            let producer = if hal.producer == 0 { "0".into() } else { format!("{:#x}", hal.producer) };
-            cam_log!(
-                "hal: stream format {format}, producer usage {producer}, at most {} buffers, HAL buffer management {}",
-                hal.max_buffers,
-                i32::from(st.hal_buffers)
-            );
+            self.stream_config_counter = self.stream_config_counter.wrapping_add(1).max(1);
+            let params_slice = if attempt.use_session_params { session_params.as_slice() } else { &[] };
+            let spec = StreamConfigSpec {
+                width,
+                height,
+                physical_camera_id: physical_id,
+                dataspace: attempt.dataspace,
+                session_params: params_slice,
+                stream_config_counter: self.stream_config_counter,
+            };
+            let (method, name) = if attempt.use_v2 {
+                (SESSION_CONFIGURE_STREAMS_V2, "configureStreamsV2")
+            } else {
+                (SESSION_CONFIGURE_STREAMS, step)
+            };
+            match call_with_status(session, method, name, |p| write_stream_configuration(p, &spec)) {
+                Ok(reply) => {
+                    let parsed = if attempt.use_v2 {
+                        read_configure_streams_ret(&mut AParcelRef(reply.0 .0))
+                    } else {
+                        read_hal_stream(&mut AParcelRef(reply.0 .0))
+                    };
+                    drop(reply);
+                    let Some(hal) = parsed else {
+                        cam_log!("hal: {name}: the answer could not be read");
+                        flush_stderr();
+                        return Err(step);
+                    };
+                    configured = Some((hal, attempt));
+                    break;
+                }
+                Err(failure) => {
+                    last_failure = Some(failure);
+                    if attempt.use_v2
+                        && matches!(failure, CallFailure::Transport | CallFailure::Service { exception: -8, status: 4 })
+                    {
+                        skip_v2 = true;
+                    }
+                    if !configure_attempt_retryable(failure, attempt.use_v2) {
+                        break;
+                    }
+                }
+            }
         }
+        let Some((hal, used_attempt)) = configured else {
+            flush_stderr();
+            return Err(match last_failure {
+                Some(f) if preview_configuration_refused(f) => "unsupported stream configuration",
+                _ => step,
+            });
+        };
+        self.streams_configured = true;
+        let hal_buffers = resolve_hal_buffers(hal.hal_buffers, camera.hal_buffers);
+        let max_inflight = (hal.max_buffers.max(1) as usize).min(MAX_BUFFERS - 1);
+        let count = max_inflight + 1;
+        cam_log!(
+            "hal: configured cam {} {width}x{height} fmt={:#x} usage={:#x}/{:#x} max_buf={} hal_buf={} (v2={}, ds={:#x}, params={}B)",
+            camera.id,
+            hal.format,
+            hal.producer as u64,
+            hal.consumer as u64,
+            hal.max_buffers,
+            i32::from(hal_buffers),
+            i32::from(used_attempt.use_v2),
+            used_attempt.dataspace as u32,
+            if used_attempt.use_session_params { session_params.len() } else { 0 }
+        );
+        flush_stderr();
+        // Allocate AHardwareBuffers outside the STREAM mutex so gralloc binder calls never block HAL callbacks.
         let mut desc = HardwareBufferDesc {
             width: width as u32,
             height: height as u32,
@@ -814,9 +953,10 @@ impl HalBackend {
             rfu0: 0,
             rfu1: 0,
         };
+        let mut allocated: Vec<Buffer> = Vec::with_capacity(count);
         for i in 0..count {
             let mut buffer = null_mut();
-            // SAFETY: a buffer description; the buffer is released at the teardown.
+            // SAFETY: a buffer description; the buffer is released at the teardown (or on error below).
             let mut rc = unsafe { AHardwareBuffer_allocate(&desc, &mut buffer) };
             // Some vendor HALs (e.g. QTI/Samsung) report a private overrideFormat or vendor usage bit that
             // AHardwareBuffer_allocate refuses; fall back cleanly to standard YCbCr_420_888 / CAMERA_OUTPUT.
@@ -852,13 +992,36 @@ impl HalBackend {
                     desc.format,
                     desc.usage
                 );
+                flush_stderr();
+                for b in allocated {
+                    // SAFETY: releasing buffers allocated earlier in this failed open().
+                    unsafe { AHardwareBuffer_release(b.buffer) };
+                }
                 return Err("AHardwareBuffer_allocate");
             }
-            st.buffers.push(Buffer { buffer, state: BufferState::default() });
+            allocated.push(Buffer { buffer, state: BufferState::default() });
             if handle_of(buffer).is_none() {
+                cam_log!("hal: AHardwareBuffer_getNativeHandle returned null for buffer {i}");
+                flush_stderr();
+                for b in allocated {
+                    // SAFETY: releasing buffers allocated earlier in this failed open().
+                    unsafe { AHardwareBuffer_release(b.buffer) };
+                }
                 return Err("AHardwareBuffer_allocate");
             }
         }
+        cam_log!(
+            "hal: allocated {} buffers for cam {} ({width}x{height} fmt={:#x} usage={:#x})",
+            allocated.len(),
+            camera.id,
+            desc.format,
+            desc.usage
+        );
+        flush_stderr();
+        let mut st = stream();
+        st.hal_buffers = hal_buffers;
+        st.max_inflight = max_inflight;
+        st.buffers = allocated;
         Ok(())
     }
 }
@@ -886,6 +1049,12 @@ impl Backend for HalBackend {
             // SAFETY: our references to the devices of the last list.
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
         }
+        self.session_configurable.clear();
+        let is_session_configurable = |meta: &[u8]| {
+            meta_find(meta, CAM_TAG_BUFFER_MANAGEMENT).ok().is_some_and(|e| {
+                e.ty == CAM_META_BYTE && e.count >= 1 && e.data[0] == BUFFER_MANAGEMENT_SESSION_CONFIGURABLE
+            })
+        };
         let mut out = Vec::new();
         let mut logical_parents: Vec<(String, *mut AIBinder, Vec<String>)> = Vec::new();
         let limit = max.min(CAM_MAX_LIST);
@@ -920,6 +1089,9 @@ impl Backend for HalBackend {
             };
             let mut c = CamInfo::named(&id, "");
             c.read(&meta[..]);
+            if is_session_configurable(&meta[..]) {
+                self.session_configurable.push(c.id.clone());
+            }
             if c.logical {
                 let phys = CamInfo::physical_ids(&meta[..]);
                 if !phys.is_empty() {
@@ -949,6 +1121,9 @@ impl Backend for HalBackend {
                 let Some(meta) = meta else { continue };
                 let mut c = CamInfo::named(&phys_id, &parent);
                 c.read(&meta[..]);
+                if is_session_configurable(&meta[..]) {
+                    self.session_configurable.push(c.id.clone());
+                }
                 out.push(c);
             }
         }
@@ -1001,6 +1176,7 @@ impl Backend for HalBackend {
             }
         };
         cam_log!("hal: camera {}: {failed} failed", camera.id);
+        flush_stderr();
         stream().sink = None;
         self.teardown();
         Err(if failed == "unsupported stream configuration" { libc::EOPNOTSUPP } else { libc::EIO })
@@ -1073,17 +1249,20 @@ impl Backend for HalBackend {
             }
             return Err(libc::EIO);
         }
-        let device = device.ok_or(libc::ENODEV)?;
+        // No opened device for this camera (its open failed this boot): the sysfs fallback below, not ENODEV before it
+        // was tried (issue #248, a flashlight that worked only on some boots).
         let strength = torch_strength_level(level, camera.flash_max_level);
-        let aidl_ok = if camera.flash_max_level > 1 {
-            call(device, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
-                write_torch_strength(p, strength)
-            })
-            .is_some()
-                || call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
-        } else {
-            call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
-        };
+        let aidl_ok = device.is_some_and(|device| {
+            if camera.flash_max_level > 1 {
+                call(device, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
+                    write_torch_strength(p, strength)
+                })
+                .is_some()
+                    || call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+            } else {
+                call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+            }
+        });
         if aidl_ok {
             self.torch_device_id = Some(torch_id.to_owned());
             cam_log!(
@@ -1103,6 +1282,7 @@ impl Backend for HalBackend {
 
 impl Drop for HalBackend {
     fn drop(&mut self) {
+        self.stop();
         let mut aidl_ok = true;
         if let Some(id) = self.torch_device_id.take() {
             aidl_ok =

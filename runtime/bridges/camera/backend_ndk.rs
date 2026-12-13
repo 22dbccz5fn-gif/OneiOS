@@ -528,7 +528,7 @@ mod ffi {
         let (w, h) = (width.max(0) as usize, height.max(0) as usize);
         let (ys, cs, step_u) = (y_stride.max(0) as usize, c_stride.max(0) as usize, step.max(0) as usize);
         let (luma, chroma) = Yuv::spans(ys, cs, step_u, w, h);
-        let fits = luma <= ylen as usize && chroma <= cblen as usize && chroma <= crlen as usize;
+        let fits = luma <= ylen.max(0) as usize && chroma <= cblen.max(0) as usize && chroma <= crlen.max(0) as usize;
         if ok && fits {
             // SAFETY: the planes are the image's, at least as long as the geometry needs (checked), alive until
             // AImage_delete below.
@@ -668,6 +668,7 @@ mod ffi {
         target: *mut ACameraOutputTarget,
         request: *mut ACaptureRequest,
         session: *mut ACameraCaptureSession,
+        running: bool,
         torch_sysfs: Option<String>,
     }
 
@@ -686,6 +687,7 @@ mod ffi {
                 target: null_mut(),
                 request: null_mut(),
                 session: null_mut(),
+                running: false,
                 torch_sysfs: None,
             }
         }
@@ -822,6 +824,13 @@ mod ffi {
             };
             // SAFETY: NDK calls on objects this back end owns (teardown frees them); the callback tables are statics.
             unsafe {
+                cam_log!(
+                    "ndk: opening cam {} (open_id={open_id}) {width}x{height}@{}-{}",
+                    camera.id,
+                    range[0],
+                    range[1]
+                );
+                let _ = std::io::Write::flush(&mut std::io::stderr());
                 check(
                     "openCamera",
                     ACameraManager_openCamera(self.manager, open_c.as_ptr(), &DEVICE, &mut self.device),
@@ -883,10 +892,13 @@ mod ffi {
                     "createCaptureSession",
                     ACameraDevice_createCaptureSession(self.device, self.outputs, &SESSION, &mut self.session),
                 )?;
-                if verbose() != 0 {
-                    let kind = if physical { "physical" } else { "plain" };
-                    cam_log!("ndk: session made: one {kind} YUV_420_888 stream {width}x{height}, CPU-read usage");
-                }
+                let kind = if physical { "physical" } else { "plain" };
+                cam_log!(
+                    "ndk: configured cam {} {width}x{height} fmt={:#x} ({kind})",
+                    camera.id,
+                    AIMAGE_FORMAT_YUV_420_888
+                );
+                let _ = std::io::Write::flush(&mut std::io::stderr());
                 let mut sequence = -1;
                 let step = "setRepeatingRequest";
                 check(
@@ -1020,7 +1032,10 @@ mod ffi {
                     self.open_stream(camera, width, height, [fps_lo, fps_hi], sink)
                 }
             };
-            let Err(Failed(step, status, media)) = result else { return Ok(()) };
+            let Err(Failed(step, status, media)) = result else {
+                self.running = true;
+                return Ok(());
+            };
             cam_log!(
                 "ndk: {step} failed for camera {}: status {status} {}, media status {media}{}",
                 camera.id,
@@ -1037,6 +1052,10 @@ mod ffi {
         }
 
         fn stop(&mut self) {
+            if !self.running {
+                return;
+            }
+            self.running = false;
             *sink() = None; // from here no frame is handed on
             for line in summary(&counters().counts(), verbose()) {
                 cam_log!("{line}");
@@ -1065,6 +1084,7 @@ mod ffi {
 
     impl Drop for NdkBackend {
         fn drop(&mut self) {
+            self.stop();
             if let Some(path) = self.torch_sysfs.take() {
                 crate::backend_hal::set_sysfs_torch(0, Some(&path));
             }

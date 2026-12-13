@@ -127,20 +127,32 @@ fn helper_process() {
     // A start after a stop does not hand out the old run's last frame.
     assert_eq!(camera.start(OC_ROLE_WIDE, 320, 240, 30), Ok(()));
     assert_eq!(events.state(4), Some(0));
+    assert!(camera.is_running());
     assert!(next_frame(&camera, &mut f, &mut picture));
     assert!(f.sequence > sequence && f.width == 320 && f.role == OC_ROLE_WIDE);
-    drop(camera); // with the camera running: the helper stops it and exits
+    let helper_pid = camera.pid();
+    drop(camera); // with the camera running: the helper stops it, exits, and is reaped
+                  // SAFETY: kill(pid, 0) checks the helper process was cleanly reaped (no leaked/zombie process).
+    assert_eq!(unsafe { libc::kill(helper_pid, 0) }, -1);
+    assert_eq!(xh_core::sys::errno(), libc::ESRCH);
 
     // A helper that dies: the bridge says so and stays usable (no frames).
     let camera = Camera::helper(HELPER, Some("test")).expect("the helper starts");
     let events = Events::listen(&camera);
     assert_eq!(camera.list(OC_MAX_CAMERAS as usize, Duration::from_secs(5)).len(), 5);
     let states = events.states();
+    let killed_pid = camera.pid();
     // SAFETY: kill(2) of our own child.
-    assert_eq!(unsafe { libc::kill(camera.pid(), libc::SIGKILL) }, 0);
+    assert_eq!(unsafe { libc::kill(killed_pid, libc::SIGKILL) }, 0);
     assert_eq!(events.state(states + 1), Some(libc::EPIPE));
+    assert!(camera.is_gone());
+    assert!(!camera.is_running());
     assert_eq!(camera.start(OC_ROLE_WIDE, 320, 240, 30), Err(libc::EPIPE));
     assert_eq!(camera.frame(&mut f, &mut picture), Err(ReadError::Again));
+    camera.close();
+    // SAFETY: kill(pid, 0) checks the killed child was reaped cleanly.
+    assert_eq!(unsafe { libc::kill(killed_pid, 0) }, -1);
+    assert_eq!(xh_core::sys::errno(), libc::ESRCH);
 }
 
 // ---- the virtio device against a guest of plain memory ----------------------------------------------------------

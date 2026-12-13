@@ -17,27 +17,44 @@
 //! tested); the binder calls and the buffers are Android's only (`ffi`).
 
 #[cfg(any(target_os = "android", test))]
-#[derive(Clone, Copy)]
-enum CallFailure {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallFailure {
     Transport,
     Service { exception: i32, status: i32 },
 }
 
 #[cfg(any(target_os = "android", test))]
-fn preview_configuration_refused(failure: CallFailure) -> bool {
+pub(crate) fn preview_configuration_refused(failure: CallFailure) -> bool {
     // AIDL EX_SERVICE_SPECIFIC with camera.common.Status ILLEGAL_ARGUMENT
     // or OPERATION_NOT_SUPPORTED. Transport, permission and busy errors
     // must not be turned into a mode retry.
     matches!(failure, CallFailure::Service { exception: -8, status: 1 | 4 })
 }
 
+/// Whether a failed `configureStreams` / `configureStreamsV2` attempt should advance to the next
+/// compatibility configuration (e.g. `configureStreamsV2` -> `configureStreams`, `DATASPACE_UNKNOWN` ->
+/// `DATASPACE_JFIF`, or preview `sessionParams` -> empty `sessionParams`). Never retries `CAMERA_IN_USE (2)`,
+/// `MAX_CAMERAS_IN_USE (3)`, `CAMERA_DISCONNECTED (5)`, or transport failures on v1 `configureStreams`.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn configure_attempt_retryable(failure: CallFailure, use_v2: bool) -> bool {
+    match failure {
+        CallFailure::Transport => use_v2,
+        CallFailure::Service { exception: -8, status: 1 | 4 | 6 } => true,
+        CallFailure::Service { .. } => false,
+    }
+}
+
 pub const PROVIDER: &str = "android.hardware.camera.provider.ICameraProvider";
+pub const PROVIDER_CALLBACK: &str = "android.hardware.camera.provider.ICameraProviderCallback";
 pub const DEVICE: &str = "android.hardware.camera.device.ICameraDevice";
 pub const SESSION: &str = "android.hardware.camera.device.ICameraDeviceSession";
 pub const CALLBACK: &str = "android.hardware.camera.device.ICameraDeviceCallback";
+/// The AIDL hash of android.hardware.camera.provider version 3 (aidl_api/.../3/.hash).
+pub const PROVIDER_V3_HASH: &str = "261437c3d7d6ad09d5560eee5196a28c0b27106e";
 /// The AIDL hash of android.hardware.camera.device version 3 (aidl_api/.../3/.hash).
 pub const DEVICE_V3_HASH: &str = "ac7c7f74993871015f73daff1ea0c7f4d4f85ca7";
 
+pub const PROVIDER_SET_CALLBACK: u32 = 0;
 pub const PROVIDER_GET_ID_LIST: u32 = 2;
 pub const PROVIDER_GET_DEVICE: u32 = 3;
 pub const DEVICE_GET_CHARACTERISTICS: u32 = 0;
@@ -56,6 +73,8 @@ pub const SESSION_FLUSH: u32 = 3;
 pub const SESSION_REQUEST_QUEUE: u32 = 4;
 pub const SESSION_RESULT_QUEUE: u32 = 5;
 pub const SESSION_PROCESS_REQUEST: u32 = 7;
+/// `ICameraDeviceSession::configureStreamsV2(StreamConfiguration) -> ConfigureStreamsRet` (AIDL v3+).
+pub const SESSION_CONFIGURE_STREAMS_V2: u32 = 11;
 pub const CALLBACK_NOTIFY: u32 = 0;
 pub const CALLBACK_RESULT: u32 = 1;
 pub const CALLBACK_REQUEST_BUFFERS: u32 = 2;
@@ -65,7 +84,10 @@ pub const METHOD_INTERFACE_VERSION: u32 = 16_777_214;
 pub const METHOD_INTERFACE_HASH: u32 = 16_777_213;
 pub const FIRST_CALL_TRANSACTION: u32 = 1;
 pub const FORMAT_YCBCR_420_888: i32 = 0x23;
+pub const DATASPACE_UNKNOWN: i32 = 0;
 pub const DATASPACE_JFIF: i32 = 0x08c2_0000;
+/// `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_SESSION_CONFIGURABLE` (AIDL v2+/v3 `configureStreamsV2`).
+pub const BUFFER_MANAGEMENT_SESSION_CONFIGURABLE: u8 = 1;
 pub const MAX_BUFFERS: usize = 12;
 const USAGE_CPU_READ_OFTEN: i64 = 3;
 /// Android BufferUsage::CAMERA_OUTPUT / GRALLOC_USAGE_HW_CAMERA_WRITE (1 << 17).
@@ -188,13 +210,26 @@ pub fn force_sysfs_torch_off(active_path: Option<&str>) -> bool {
 /// Best-effort sysfs torch fallback when AIDL/NDK torch control is unavailable. Returns the sysfs path written
 /// (`Some(path)`) so callers can always restore it to `0` on turn-off or exit.
 pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<String> {
+    set_sysfs_torch_at("", level_milli, active_path)
+}
+
+/// [`set_sysfs_torch`] under `root` (`""` on the device, a temp dir in unit tests). On a Qualcomm flash driver
+/// (`led:switch_N` beside `led:torch_N`: S23, S24, S25, S26) `torch_N/brightness` only sets the current and the switch
+/// lights the LED: before 2026-12-13 the fallback wrote the current alone, so the flashlight lit only on boots where
+/// the HAL's `setTorchMode` answered (issue #248, Galaxy S25 "flashlight (some boots)"). The switch is then the path
+/// returned, so turning off clears the switch and leaves the torch current One UI's HAL set (issue #121).
+pub fn set_sysfs_torch_at(root: &str, level_milli: u32, active_path: Option<&str>) -> Option<String> {
     if level_milli == 0 {
-        let _ = force_sysfs_torch_off(active_path);
+        let _ = force_sysfs_torch_off_at(root, active_path);
         return None;
     }
+    let switch = SYSFS_TORCH_SWITCHES
+        .iter()
+        .map(|dir| format!("{root}{dir}/brightness"))
+        .find(|p| std::path::Path::new(p).is_file());
     for dir in SYSFS_TORCH_LEDS {
-        let brightness = format!("{dir}/brightness");
-        let max_path = format!("{dir}/max_brightness");
+        let brightness = format!("{root}{dir}/brightness");
+        let max_path = format!("{root}{dir}/max_brightness");
         let max = std::fs::read_to_string(&max_path)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -202,11 +237,17 @@ pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<St
             .unwrap_or(100);
         let val = sysfs_torch_brightness(level_milli, max);
         if std::fs::write(&brightness, format!("{val}\n")).is_ok() {
+            if let Some(switch) = switch {
+                if std::fs::write(&switch, "1\n").is_ok() {
+                    return Some(switch);
+                }
+            }
             return Some(brightness);
         }
     }
-    if std::fs::write(SYSFS_SAMSUNG_REAR_FLASH, "1\n").is_ok() {
-        return Some(SYSFS_SAMSUNG_REAR_FLASH.to_owned());
+    let rear_flash = format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}");
+    if std::fs::write(&rear_flash, "1\n").is_ok() {
+        return Some(rear_flash);
     }
     None
 }
@@ -307,21 +348,79 @@ pub fn put_stream_buffer(p: &mut impl Parcel, stream: i32, id: i64, h: Option<&N
     put_end(p, s);
 }
 
-/// configureStreams' StreamConfiguration: one YCbCr_420_888 output stream of width x height that the CPU reads,
-/// optionally targeting `physical_camera_id` (empty string for a standalone or logical camera stream).
-pub fn write_configuration_for(p: &mut impl Parcel, width: i32, height: i32, physical_camera_id: &str) {
+/// Parameters for writing an AIDL `StreamConfiguration` for one YCbCr_420_888 output stream.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamConfigSpec<'a> {
+    pub width: i32,
+    pub height: i32,
+    pub physical_camera_id: &'a str,
+    pub dataspace: i32,
+    pub session_params: &'a [u8],
+    pub stream_config_counter: i32,
+}
+
+/// One stream-configuration attempt in [`configure_stream_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigureAttempt {
+    pub use_v2: bool,
+    pub dataspace: i32,
+    pub use_session_params: bool,
+}
+
+/// Ordered `configureStreams*` attempts matching AOSP `AidlCamera3Device` / VTS `CameraAidlTest`:
+/// - On AIDL v3 with `SESSION_CONFIGURABLE`, tries `configureStreamsV2` first with `DATASPACE_UNKNOWN`
+///   and the preview template as `sessionParams` (exact AOSP VTS path), then retries with `DATASPACE_JFIF`
+///   or empty `sessionParams`, then falls back to `configureStreams` v1/v2.
+/// - On AIDL v1/v2 (or non-session-configurable cameras), calls `configureStreams` with `DATASPACE_UNKNOWN` +
+///   preview `sessionParams` first, falling back to `DATASPACE_JFIF` and empty `sessionParams`.
+pub fn configure_stream_plan(
+    session_version: i32,
+    session_configurable: bool,
+    has_session_params: bool,
+) -> Vec<ConfigureAttempt> {
+    let mut plan = Vec::with_capacity(5);
+    let mut push_unique = |a: ConfigureAttempt| {
+        if !plan.contains(&a) {
+            plan.push(a);
+        }
+    };
+    if session_version >= 3 && session_configurable {
+        push_unique(ConfigureAttempt {
+            use_v2: true,
+            dataspace: DATASPACE_UNKNOWN,
+            use_session_params: has_session_params,
+        });
+        push_unique(ConfigureAttempt {
+            use_v2: true,
+            dataspace: DATASPACE_JFIF,
+            use_session_params: has_session_params,
+        });
+        push_unique(ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: false });
+    }
+    push_unique(ConfigureAttempt {
+        use_v2: false,
+        dataspace: DATASPACE_UNKNOWN,
+        use_session_params: has_session_params,
+    });
+    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: has_session_params });
+    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
+    plan
+}
+
+/// Writes an AIDL `StreamConfiguration` parcelable for one YCbCr_420_888 CPU-readable output stream.
+pub fn write_stream_configuration(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>) {
     let config = put_begin(p); // StreamConfiguration
     p.write_i32(1); //   streams: one
     let stream = put_begin(p); //   Stream
     p.write_i32(0); //     id
     p.write_i32(0); //     streamType OUTPUT
-    p.write_i32(width);
-    p.write_i32(height);
+    p.write_i32(spec.width);
+    p.write_i32(spec.height);
     p.write_i32(FORMAT_YCBCR_420_888);
     p.write_i64(USAGE_CPU_READ_OFTEN); //     usage: the consumer's
-    p.write_i32(DATASPACE_JFIF);
+    p.write_i32(spec.dataspace);
     p.write_i32(0); //     rotation 0
-    p.write_string(physical_camera_id); //     physicalCameraId
+    p.write_string(spec.physical_camera_id); //     physicalCameraId
     p.write_i32(0); //     bufferSize
     p.write_i32(-1); //     groupId: none
     p.write_i32_array(&[0]); //     sensorPixelModesUsed: DEFAULT
@@ -330,11 +429,27 @@ pub fn write_configuration_for(p: &mut impl Parcel, width: i32, height: i32, phy
     p.write_i32(-1); //     colorSpace: unspecified
     put_end(p, stream);
     p.write_i32(0); //   operationMode NORMAL_MODE
-    put_metadata(p, &[]); //   sessionParams: none
-    p.write_i32(0); //   streamConfigCounter
+    put_metadata(p, spec.session_params); //   sessionParams
+    p.write_i32(spec.stream_config_counter); //   streamConfigCounter
     p.write_bool(false); //   multiResolutionInputImage
     p.write_i64(0); //   logId
     put_end(p, config);
+}
+
+/// configureStreams' StreamConfiguration: one YCbCr_420_888 output stream of width x height that the CPU reads,
+/// optionally targeting `physical_camera_id` (empty string for a standalone or logical camera stream).
+pub fn write_configuration_for(p: &mut impl Parcel, width: i32, height: i32, physical_camera_id: &str) {
+    write_stream_configuration(
+        p,
+        &StreamConfigSpec {
+            width,
+            height,
+            physical_camera_id,
+            dataspace: DATASPACE_JFIF,
+            session_params: &[],
+            stream_config_counter: 0,
+        },
+    );
 }
 
 /// configureStreams' StreamConfiguration: one YCbCr_420_888 output stream of width x height that the CPU reads.
@@ -604,6 +719,14 @@ pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
     Some(s)
 }
 
+/// configureStreamsV2's answer (AIDL v3+): `ConfigureStreamsRet { HalStream[] halStreams }`.
+pub fn read_configure_streams_ret(p: &mut impl Parcel) -> Option<HalStream> {
+    let end = get_begin(p)?;
+    let stream = read_hal_stream(p)?;
+    let _ = p.set_position(end);
+    Some(stream)
+}
+
 /// A camera's id from its provider name: "device@1.1/internal/0" -> "0" (what follows the last slash).
 pub fn camera_id(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
@@ -611,7 +734,8 @@ pub fn camera_id(name: &str) -> &str {
 
 /// Standard AIDL `ICameraProvider` instance suffixes tried in order when VINTF does not list others.
 /// `internal/0` stays first so Samsung / Qualcomm phones take the exact same first lookup.
-pub const DEFAULT_PROVIDER_INSTANCES: [&str; 4] = ["internal/0", "legacy/0", "default", "external/0"];
+pub const DEFAULT_PROVIDER_INSTANCES: [&str; 8] =
+    ["internal/0", "legacy/0", "default", "internal/1", "external/0", "qti/0", "mtk/0", "sec/0"];
 
 fn push_unique_service(out: &mut Vec<String>, svc: String) {
     if !svc.is_empty() && !out.iter().any(|existing| existing == &svc) {
@@ -708,8 +832,9 @@ fn parse_vintf_camera_providers(xml: &str) -> Vec<String> {
 /// Discovers candidate AIDL `ICameraProvider` service names for Project Treble devices:
 /// 1. Explicit `env_override` (`ONEIOS_CAMERA_PROVIDER`), if set;
 /// 2. `internal/0` first if declared in VINTF (or as first default), preserving S24 Ultra behavior;
-/// 3. Remaining AIDL `ICameraProvider/*` instances declared in `/vendor/etc/vintf` and `/odm/etc/vintf` under `root`;
-/// 4. Standard Treble fallbacks (`legacy/0`, `default`, `external/0`).
+/// 3. Remaining AIDL `ICameraProvider/*` instances declared in `/vendor/etc/vintf`, `/odm/etc/vintf`,
+///    `/system_ext/etc/vintf`, and `/product/etc/vintf` (including SKU `manifest_*.xml` and `manifest/*.xml`) under `root`;
+/// 4. Standard Treble & vendor fallbacks (`legacy/0`, `default`, `internal/1`, `external/0`, `qti/0`, `mtk/0`, `sec/0`).
 pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(over) = env_override.filter(|s| !s.trim().is_empty()) {
@@ -725,9 +850,26 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
             }
         }
     };
-    for base in ["/vendor/etc/vintf", "/odm/etc/vintf"] {
-        read_one(&std::path::PathBuf::from(format!("{root}{base}/manifest.xml")));
-        let frag_dir = std::path::PathBuf::from(format!("{root}{base}/manifest"));
+    for base in ["/vendor/etc/vintf", "/odm/etc/vintf", "/system_ext/etc/vintf", "/product/etc/vintf"] {
+        let base_dir = std::path::PathBuf::from(format!("{root}{base}"));
+        read_one(&base_dir.join("manifest.xml"));
+        // SKU-specific manifests such as manifest_kalama.xml / manifest_sun.xml (Qualcomm/Pixel/Xiaomi).
+        if let Ok(entries) = std::fs::read_dir(&base_dir) {
+            let mut sku_paths: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("manifest_") && n.ends_with(".xml"))
+                })
+                .collect();
+            sku_paths.sort();
+            for p in sku_paths.into_iter().take(64) {
+                read_one(&p);
+            }
+        }
+        let frag_dir = base_dir.join("manifest");
         if let Ok(entries) = std::fs::read_dir(&frag_dir) {
             let mut paths: Vec<std::path::PathBuf> = entries
                 .flatten()
@@ -1096,13 +1238,24 @@ pub(crate) mod tests {
                 "android.hardware.camera.provider.ICameraProvider/internal/0",
                 "android.hardware.camera.provider.ICameraProvider/legacy/0",
                 "android.hardware.camera.provider.ICameraProvider/default",
+                "android.hardware.camera.provider.ICameraProvider/internal/1",
                 "android.hardware.camera.provider.ICameraProvider/external/0",
+                "android.hardware.camera.provider.ICameraProvider/qti/0",
+                "android.hardware.camera.provider.ICameraProvider/mtk/0",
+                "android.hardware.camera.provider.ICameraProvider/sec/0",
             ]
         );
 
-        // Vendor VINTF declaring custom MediaTek/GSI provider instance alongside legacy/0.
-        let vintf_dir = dir.join("vendor/etc/vintf/manifest");
+        // SKU manifest (manifest_sku.xml) and vendor VINTF fragment declaring custom providers.
+        let vintf_root = dir.join("vendor/etc/vintf");
+        let vintf_dir = vintf_root.join("manifest");
         std::fs::create_dir_all(&vintf_dir).unwrap();
+        std::fs::write(
+            vintf_root.join("manifest_kalama.xml"),
+            "<manifest><hal format=\"aidl\"><name>android.hardware.camera.provider</name>\
+             <fqname>ICameraProvider/qti_sku/0</fqname></hal></manifest>",
+        )
+        .unwrap();
         std::fs::write(
             vintf_dir.join("camera.xml"),
             "<manifest><hal format=\"aidl\"><name>android.hardware.camera.provider</name>\
@@ -1111,8 +1264,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let found = discover_provider_instances(&root, None);
-        assert_eq!(found[0], "android.hardware.camera.provider.ICameraProvider/legacy/0");
-        assert_eq!(found[1], "android.hardware.camera.provider.ICameraProvider/mtk/0");
+        assert_eq!(found[0], "android.hardware.camera.provider.ICameraProvider/qti_sku/0");
+        assert_eq!(found[1], "android.hardware.camera.provider.ICameraProvider/legacy/0");
+        assert_eq!(found[2], "android.hardware.camera.provider.ICameraProvider/mtk/0");
         assert!(found.contains(&"android.hardware.camera.provider.ICameraProvider/internal/0".to_owned()));
 
         // Explicit ONEIOS_CAMERA_PROVIDER override always comes first.
@@ -1193,6 +1347,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn set_sysfs_torch_at_lights_the_switch_on_qualcomm_flash_drivers() {
+        let dir = std::env::temp_dir().join(format!("oneios-cam-torch-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.display().to_string();
+        let t0 = dir.join("sys/class/leds/led:torch_0");
+        let sw0 = dir.join("sys/class/leds/led:switch_0");
+        for p in [&t0, &sw0] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(t0.join("brightness"), "10\n").unwrap();
+        std::fs::write(t0.join("max_brightness"), "200\n").unwrap();
+        std::fs::write(sw0.join("brightness"), "0\n").unwrap();
+
+        // S25-style: the current goes to torch_0 and the switch lights it; the switch is the tracked path.
+        let active = set_sysfs_torch_at(&root, 500, None).unwrap();
+        assert_eq!(active, format!("{root}/sys/class/leds/led:switch_0/brightness"));
+        assert_eq!(std::fs::read_to_string(t0.join("brightness")).unwrap(), "100\n");
+        assert_eq!(std::fs::read_to_string(sw0.join("brightness")).unwrap(), "1\n");
+
+        // Off clears the switch and keeps the torch current (issue #121).
+        assert_eq!(set_sysfs_torch_at(&root, 0, Some(&active)), None);
+        assert_eq!(std::fs::read_to_string(sw0.join("brightness")).unwrap(), "0\n");
+        assert_eq!(std::fs::read_to_string(t0.join("brightness")).unwrap(), "100\n");
+
+        // No switch node: the torch brightness itself is the path (other flash drivers).
+        std::fs::remove_dir_all(&sw0).unwrap();
+        let active = set_sysfs_torch_at(&root, 1000, None).unwrap();
+        assert_eq!(active, format!("{root}/sys/class/leds/led:torch_0/brightness"));
+        assert_eq!(std::fs::read_to_string(t0.join("brightness")).unwrap(), "200\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch() {
         let dir = std::env::temp_dir().join(format!("oneios-cam-torch-off-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1228,5 +1415,88 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&t0).unwrap().trim(), "0");
         assert!(!force_sysfs_torch_off_at(&root, None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_configuration_with_session_params_and_v2_return() {
+        let params = [0x30u8; 48];
+        let mut p = Fake::default();
+        write_stream_configuration(
+            &mut p,
+            &StreamConfigSpec {
+                width: 1280,
+                height: 720,
+                physical_camera_id: "2",
+                dataspace: DATASPACE_UNKNOWN,
+                session_params: &params,
+                stream_config_counter: 7,
+            },
+        );
+        p.rewind();
+        let config_end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i32(), Some(1));
+        let stream_end = get_begin(&mut p).unwrap();
+        let ints: Vec<_> = (0..5).map(|_| p.read_i32().unwrap()).collect();
+        assert_eq!(ints, [0, 0, 1280, 720, FORMAT_YCBCR_420_888]);
+        assert_eq!(p.read_i64(), Some(USAGE_CPU_READ_OFTEN));
+        assert_eq!(p.read_i32(), Some(DATASPACE_UNKNOWN));
+        assert_eq!(p.read_i32(), Some(0)); // rotation
+        assert_eq!(p.read_string().as_deref(), Some("2"));
+        assert!(p.set_position(stream_end));
+        assert_eq!(p.read_i32(), Some(0)); // NORMAL_MODE
+        assert_eq!(get_metadata(&mut p).as_deref(), Some(params.as_slice()));
+        assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(7), Some(false), Some(0)));
+        assert_eq!(p.position(), config_end);
+
+        // ConfigureStreamsRet { HalStream[] halStreams } from AIDL v3 configureStreamsV2.
+        let mut r = Fake::default();
+        let ret_start = put_begin(&mut r);
+        r.write_i32(1); // one HalStream
+        let hs = put_begin(&mut r);
+        r.write_i32(0); // id
+        r.write_i32(FORMAT_YCBCR_420_888); // overrideFormat
+        r.write_i64(USAGE_CAMERA_OUTPUT as i64); // producerUsage
+        r.write_i64(USAGE_CPU_READ_OFTEN); // consumerUsage
+        r.write_i32(8); // maxBuffers
+        r.write_i32(DATASPACE_UNKNOWN); // overrideDataSpace
+        r.write_string(""); // physicalCameraId
+        r.write_bool(false); // supportOffline
+        r.write_bool(true); // enableHalBufferManager
+        put_end(&mut r, hs);
+        put_end(&mut r, ret_start);
+        r.rewind();
+        let parsed = read_configure_streams_ret(&mut r).expect("ConfigureStreamsRet");
+        assert_eq!(
+            parsed,
+            HalStream {
+                format: FORMAT_YCBCR_420_888,
+                producer: USAGE_CAMERA_OUTPUT as i64,
+                consumer: USAGE_CPU_READ_OFTEN,
+                max_buffers: 8,
+                hal_buffers: true,
+            }
+        );
+    }
+
+    #[test]
+    fn configure_stream_plan_prefers_v2_on_aidl_v3_session_configurable() {
+        let v3 = configure_stream_plan(3, true, true);
+        assert_eq!(v3[0], ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: true });
+        assert!(v3.iter().any(|a| !a.use_v2 && a.dataspace == DATASPACE_JFIF && !a.use_session_params));
+
+        let v2 = configure_stream_plan(2, true, true);
+        assert!(v2.iter().all(|a| !a.use_v2));
+        assert_eq!(v2[0], ConfigureAttempt { use_v2: false, dataspace: DATASPACE_UNKNOWN, use_session_params: true });
+
+        let no_params = configure_stream_plan(3, false, false);
+        assert!(no_params.iter().all(|a| !a.use_v2 && !a.use_session_params));
+
+        assert!(configure_attempt_retryable(CallFailure::Transport, true));
+        assert!(!configure_attempt_retryable(CallFailure::Transport, false));
+        assert!(configure_attempt_retryable(CallFailure::Service { exception: -8, status: 1 }, false));
+        assert!(configure_attempt_retryable(CallFailure::Service { exception: -8, status: 4 }, false));
+        assert!(configure_attempt_retryable(CallFailure::Service { exception: -8, status: 6 }, false));
+        assert!(!configure_attempt_retryable(CallFailure::Service { exception: -8, status: 2 }, true));
+        assert!(!configure_attempt_retryable(CallFailure::Service { exception: -8, status: 5 }, true));
     }
 }

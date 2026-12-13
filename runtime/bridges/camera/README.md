@@ -344,3 +344,10 @@ are at the top of this file.
     value)` in `return.log`); a lit switch node or `rear_flash` is still zeroed, and `torch_N` only on a phone without
     switch nodes. Host-tested (`force_sysfs_torch_off_at_keeps_torch_current_beside_a_switch`, the return's
     `torch_off` on a fake sysfs); not booted.
+    Since 2026-12-13 (issue #248, Galaxy S25 "flashlight (some boots)") the sysfs fallback (`set_sysfs_torch`, used by
+    the NDK back end always and by the HAL back end when `setTorchMode` fails or the camera device did not open that
+    boot) writes the torch current to `led:torch_N` **and** `1` to `led:switch_N` where one exists, and tracks the
+    switch, so turning off clears the switch and leaves the current alone. Before, it wrote the current alone and the
+    LED stayed dark on every boot where the HAL path did not answer; a missing HAL device also returned `ENODEV`
+    before the fallback was tried. Proof line on the phone: `torch 1000/1000 via sysfs /sys/class/leds/led:switch_0/brightness`.
+    Host-tested (`set_sysfs_torch_at_lights_the_switch_on_qualcomm_flash_drivers`); not booted.

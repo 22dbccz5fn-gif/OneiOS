@@ -2766,7 +2766,11 @@ machine runs):
    `libreims_vgpu.so` resolves to the staged patched library; `--driver DIR` is passed when `ikernel-gpu-driver`
    resolves to a directory (auto-detected when both `libvulkan_freedreno.so` and `libidroid_vulkan.so` are staged, or
    overridden by `ikernel-gpu-driver=off|DIR`), and `TU_DEBUG=nocb` is set by default when a custom driver is active
-   and `TU_DEBUG` is not already set (matching hosted `userland/metal/rt/RtSwitches.inc`). xnuhost reads its
+   and `TU_DEBUG` is not already set (matching hosted `userland/metal/rt/RtSwitches.inc`). `ikernel-gpuhost` itself
+   uses Turnip only on a Qualcomm Adreno 6xx or newer (`/dev/kgsl-3d0` there, `/sys/class/kgsl/kgsl-3d0/gpu_model`
+   not older than Adreno 6xx); elsewhere (Exynos Xclipse, Mali; issue #279) it logs `gpu-host: --driver DIR not used:
+   ...; Vulkan through the device's own driver`, and a shim that fails to load falls back the same way (`--driver DIR
+   failed to load`) instead of ending the GPU host (since 2026-12-13; host-tested only). xnuhost reads its
    output until `gpu-host: listening on ...` (at most 15 s, a blocking poll with a deadline; then iOS starts without
    it). Then ikernel with the command line above. Each child: stdin `/dev/null`, stdout and stderr to a pipe that a
    thread copies into `xnuhost.log` (`ikernel: started, pid N`, then the child's lines), `PR_SET_PDEATHSIG` SIGKILL,

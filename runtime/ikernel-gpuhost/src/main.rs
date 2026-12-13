@@ -223,6 +223,40 @@ fn exit_on_sigterm() {
     }
 }
 
+/// KGSL's device node and model file: Turnip (`libvulkan_freedreno.so`) drives only Qualcomm Adreno GPUs through KGSL.
+const KGSL_DEVICE: &str = "/dev/kgsl-3d0";
+const KGSL_GPU_MODEL: &str = "/sys/class/kgsl/kgsl-3d0/gpu_model";
+
+/// Why `--driver DIR` is not used on this phone, or `None` when Turnip can drive its GPU. Turnip knows Adreno 6xx,
+/// 7xx and 8xx (A830 SM8750, A840 SM8850 included); a phone without KGSL (Exynos Xclipse, MediaTek or Tensor Mali,
+/// issue #279) or with an older Adreno keeps the device's own Vulkan driver instead of a session that cannot draw.
+fn turnip_unsupported(kgsl_present: bool, gpu_model: Option<&str>) -> Option<String> {
+    if !kgsl_present {
+        return Some(format!("no {KGSL_DEVICE} (not a Qualcomm Adreno GPU)"));
+    }
+    let model = gpu_model.map(str::trim).unwrap_or("");
+    let digits: String = model
+        .to_ascii_lowercase()
+        .strip_prefix("adreno")
+        .map(|rest| {
+            rest.trim_start_matches(|c: char| !c.is_ascii_digit()).chars().take_while(char::is_ascii_digit).collect()
+        })
+        .unwrap_or_default();
+    match digits.parse::<u32>() {
+        Ok(n) if n < 600 => Some(format!("{model} is older than the Adreno 6xx Turnip drives")),
+        _ => None,
+    }
+}
+
+/// Clears what a failed `use_driver` set, so this process and its children load the device's own Vulkan driver.
+fn clear_driver_env() {
+    unsafe {
+        libc::unsetenv(c"IDROID_VULKAN_DRIVER_DIR".as_ptr());
+        libc::unsetenv(c"IDROID_VULKAN_HOOK_DIR".as_ptr());
+        libc::unsetenv(c"LD_PRELOAD".as_ptr());
+    }
+}
+
 /// `--driver DIR`: Vulkan through the driver in `DIR` (`libvulkan_freedreno.so`, Mesa's Turnip) in place of the
 /// device's own, by `libidroid_vulkan.so` beside this program.
 fn use_driver(dir: &str) -> bool {
@@ -510,8 +544,15 @@ fn main() {
         }
     }
     if let Some(ref driver) = cli.driver {
-        if !use_driver(driver) {
-            std::process::exit(1);
+        let model = std::fs::read_to_string(KGSL_GPU_MODEL).ok();
+        let kgsl = std::path::Path::new(KGSL_DEVICE).exists();
+        if let Some(why) = turnip_unsupported(kgsl, model.as_deref()) {
+            eprintln!("gpu-host: --driver {driver} not used: {why}; Vulkan through the device's own driver");
+        } else if !use_driver(driver) {
+            // A shim that does not load used to end the GPU host (and so the session's display); the device's own
+            // Vulkan driver still draws.
+            clear_driver_env();
+            eprintln!("gpu-host: --driver {driver} failed to load; Vulkan through the device's own driver");
         }
     }
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
@@ -586,6 +627,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turnip_only_on_kgsl_adreno_6xx_and_newer() {
+        // S24 Ultra (A750), S25 (A830), S26 (A840): Turnip.
+        assert_eq!(turnip_unsupported(true, Some("Adreno750v2\n")), None);
+        assert_eq!(turnip_unsupported(true, Some("Adreno830v2")), None);
+        assert_eq!(turnip_unsupported(true, Some("Adreno840v1")), None);
+        // KGSL with an unreadable or unknown model keeps Turnip (it reports what it cannot drive itself).
+        assert_eq!(turnip_unsupported(true, None), None);
+        assert_eq!(turnip_unsupported(true, Some("")), None);
+        // Exynos Xclipse / Mali (no KGSL) and pre-A6xx Adreno: the device's own Vulkan driver.
+        assert!(turnip_unsupported(false, None).is_some());
+        assert!(turnip_unsupported(true, Some("Adreno540v2")).is_some());
+    }
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|x| (*x).to_string()).collect()

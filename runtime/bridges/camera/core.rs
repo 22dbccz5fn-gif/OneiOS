@@ -61,14 +61,172 @@ pub fn backend_by_name(name: Option<&str>) -> Option<Box<dyn Backend>> {
     }
 }
 
+/// Tries a primary backend first and falls back transparently to a secondary backend whenever the primary cannot
+/// enumerate cameras (e.g. HIDL-only Android device with no AIDL `ICameraProvider`, or `cameraserver` stopped) or
+/// refuses access (`EACCES`/`EPERM`/`ENOENT`/`ENOSYS`/`ENODEV`). Preserves exact primary behavior on devices where
+/// the primary succeeds (e.g. S24 Ultra takeover -> AIDL HAL `internal/0`).
+pub struct FallbackBackend {
+    primary: Box<dyn Backend>,
+    secondary: Box<dyn Backend>,
+    allow_secondary: Box<dyn Fn() -> bool + Send>,
+    use_secondary: bool,
+    secondary_cameras: Vec<CamInfo>,
+}
+
+impl FallbackBackend {
+    pub fn new(primary: Box<dyn Backend>, secondary: Box<dyn Backend>) -> Self {
+        Self::with_gate(primary, secondary, Box::new(|| true))
+    }
+
+    pub fn with_gate(
+        primary: Box<dyn Backend>,
+        secondary: Box<dyn Backend>,
+        allow_secondary: Box<dyn Fn() -> bool + Send>,
+    ) -> Self {
+        Self { primary, secondary, allow_secondary, use_secondary: false, secondary_cameras: Vec::new() }
+    }
+
+    fn should_fallback_on_start(errno: i32) -> bool {
+        matches!(errno, libc::EACCES | libc::EPERM | libc::ENOENT | libc::ENOSYS | libc::ENODEV)
+    }
+
+    fn match_secondary(&self, camera: &CamInfo) -> Option<CamInfo> {
+        self.secondary_cameras
+            .iter()
+            .find(|c| c.role == camera.role && camera.role != Role::None && camera.role != Role::Other)
+            .or_else(|| self.secondary_cameras.iter().find(|c| c.facing == camera.facing))
+            .cloned()
+    }
+}
+
+impl Backend for FallbackBackend {
+    fn name(&self) -> &'static str {
+        if self.use_secondary {
+            self.secondary.name()
+        } else {
+            self.primary.name()
+        }
+    }
+
+    fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+        self.secondary_cameras.clear();
+        match self.primary.list(max) {
+            Ok(cams) if !cams.is_empty() => {
+                self.use_secondary = false;
+                Ok(cams)
+            }
+            primary_res => {
+                let reason = match &primary_res {
+                    Ok(_) => "0 cameras".to_owned(),
+                    Err(e) => strerror(*e),
+                };
+                if !(self.allow_secondary)() {
+                    cam_log!(
+                        "{}: unavailable ({reason}); skipping {} fallback (secondary service not running)",
+                        self.primary.name(),
+                        self.secondary.name()
+                    );
+                    self.use_secondary = false;
+                    return primary_res;
+                }
+                cam_log!("{}: unavailable ({reason}); trying {} fallback", self.primary.name(), self.secondary.name());
+                match self.secondary.list(max) {
+                    Ok(cams) if !cams.is_empty() => {
+                        self.use_secondary = true;
+                        Ok(cams)
+                    }
+                    Ok(empty) => {
+                        self.use_secondary = false;
+                        primary_res.or(Ok(empty))
+                    }
+                    Err(sec_err) => {
+                        cam_log!("{}: fallback failed: {}", self.secondary.name(), strerror(sec_err));
+                        self.use_secondary = false;
+                        primary_res
+                    }
+                }
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        camera: &CamInfo,
+        width: i32,
+        height: i32,
+        fps_lo: i32,
+        fps_hi: i32,
+        sink: Arc<dyn FrameSink>,
+    ) -> Result<(), i32> {
+        if self.use_secondary {
+            return self.secondary.start(camera, width, height, fps_lo, fps_hi, sink);
+        }
+        match self.primary.start(camera, width, height, fps_lo, fps_hi, Arc::clone(&sink)) {
+            Ok(()) => Ok(()),
+            Err(err) if Self::should_fallback_on_start(err) && (self.allow_secondary)() => {
+                cam_log!(
+                    "{}: start failed ({}); trying {} fallback",
+                    self.primary.name(),
+                    strerror(err),
+                    self.secondary.name()
+                );
+                let mut cams = match self.secondary.list(CAM_MAX_LIST) {
+                    Ok(c) if !c.is_empty() => c,
+                    _ => return Err(err),
+                };
+                cams.truncate(CAM_MAX_LIST);
+                assign_roles(&mut cams);
+                self.secondary_cameras = cams;
+                let Some(sec_cam) = self.match_secondary(camera) else {
+                    return Err(err);
+                };
+                let (w, h) = sec_cam.pick_size(width, height).unwrap_or((width, height));
+                let (lo, hi) = sec_cam.pick_fps(fps_hi).unwrap_or((fps_lo, fps_hi));
+                self.secondary.start(&sec_cam, w, h, lo, hi, sink)?;
+                self.use_secondary = true;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn stop(&mut self) {
+        if self.use_secondary {
+            self.secondary.stop();
+        } else {
+            self.primary.stop();
+        }
+    }
+
+    fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
+        if self.use_secondary {
+            let target = self.match_secondary(camera).unwrap_or_else(|| camera.clone());
+            self.secondary.set_torch(&target, level_milli)
+        } else {
+            self.primary.set_torch(camera, level_milli)
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 fn auto_backend() -> Box<dyn Backend> {
-    // With One UI's framework running, cameraserver's own way (it keeps its book of who has the camera). In a
-    // session cameraserver refuses every client (no permission service): the HAL.
+    // With Android's framework running, prefer Camera2 NDK (cameraserver tracks clients and works on both AIDL
+    // and HIDL devices) and fall back to direct AIDL ICameraProvider HAL if cameraserver denies access.
+    // In a takeover session (system_server stopped), prefer direct AIDL HAL and fall back to NDK if the device
+    // exposes only a HIDL camera provider while cameraserver is still up.
     if system_server_running() {
-        Box::new(crate::backend_ndk::NdkBackend::default())
+        Box::new(FallbackBackend::new(
+            Box::new(crate::backend_ndk::NdkBackend::default()),
+            Box::new(crate::backend_hal::HalBackend::default()),
+        ))
     } else {
-        Box::new(crate::backend_hal::HalBackend::default())
+        // In takeover mode, only fall back from AIDL HAL to Camera2 NDK if cameraserver is actually running
+        // (e.g. a HIDL-only device where cameraserver stayed up); never stall on a stopped cameraserver.
+        Box::new(FallbackBackend::with_gate(
+            Box::new(crate::backend_hal::HalBackend::default()),
+            Box::new(crate::backend_ndk::NdkBackend::default()),
+            Box::new(cameraserver_running),
+        ))
     }
 }
 
@@ -77,8 +235,15 @@ fn auto_backend() -> Box<dyn Backend> {
     Box::new(TestBackend::default())
 }
 
-/// Whether One UI's framework runs: a process whose first argument is "system_server" (`cam_system_server_running`).
-pub fn system_server_running() -> bool {
+pub(crate) fn process_cmdline_matches(cmdline: &[u8], expected: &[u8]) -> bool {
+    let first = &cmdline[..cmdline.len().min(256)];
+    let Some(arg0) = first.split(|&b| b == 0 || b == b'\n').next() else {
+        return false;
+    };
+    arg0 == expected || arg0.rsplit(|&b| b == b'/').next() == Some(expected)
+}
+
+fn process_running(expected: &[u8]) -> bool {
     let Ok(proc) = std::fs::read_dir("/proc") else { return false };
     proc.flatten().any(|e| {
         let name = e.file_name();
@@ -87,10 +252,18 @@ pub fn system_server_running() -> bool {
             return false;
         }
         let Ok(cmdline) = std::fs::read(e.path().join("cmdline")) else { return false };
-        // C read it with fgets into 32 bytes and compared up to the first NUL.
-        let first = &cmdline[..cmdline.len().min(31)];
-        first.split(|&b| b == 0 || b == b'\n').next() == Some(b"system_server".as_slice())
+        process_cmdline_matches(&cmdline, expected)
     })
+}
+
+/// Whether One UI's framework runs: a process whose first argument is "system_server" (`cam_system_server_running`).
+pub fn system_server_running() -> bool {
+    process_running(b"system_server")
+}
+
+/// Whether Android's `cameraserver` daemon is running (stopped in takeover mode on S24 Ultra).
+pub fn cameraserver_running() -> bool {
+    process_running(b"cameraserver")
 }
 
 // ---- the stream --------------------------------------------------------------------------------------------------
@@ -128,7 +301,7 @@ impl Stream {
 
 impl FrameSink for Stream {
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64) {
-        let sequence = {
+        let (sequence, first, w, h) = {
             let mut s = self.lock();
             let (w, h) = (picture.width, picture.height);
             if !s.running || w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
@@ -157,12 +330,17 @@ impl FrameSink for Stream {
             };
             s.ring.commit(slot, &frame);
             s.frames += 1;
-            if s.frames == 1 {
+            let first = s.frames == 1;
+            if first {
                 s.first_ns = timestamp_ns;
             }
             s.last_ns = timestamp_ns;
-            s.sequence
+            (s.sequence, first, w, h)
         };
+        if first && self.backend != "test" {
+            cam_log!("{}: first frame {w}x{h} (seq {sequence}, ts={timestamp_ns})", self.backend);
+            let _ = io::Write::flush(&mut io::stderr());
+        }
         if let Some(note) = &self.on_frame {
             note(sequence);
         }
@@ -322,6 +500,7 @@ impl Core {
         }
         (self.camera, self.width, self.height, self.fps) = (Some(index), w, h, hi);
         cam_log!("{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps", camera.id, camera.role.name());
+        let _ = io::Write::flush(&mut io::stderr());
         Ok(())
     }
 
@@ -405,10 +584,10 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        self.stop();
         if self.torch_level > 0 {
             let _ = self.set_torch(0, 0);
         }
-        self.stop();
     }
 }
 
@@ -760,5 +939,146 @@ mod tests {
         assert_eq!(core.torch_level(), 1000);
         assert_eq!(core.set_torch(0, 0), Ok(()));
         assert_eq!(core.torch_level(), 0);
+    }
+
+    #[test]
+    fn fallback_backend_handles_hal_or_ndk_unavailability() {
+        struct StubBackend {
+            name: &'static str,
+            list_res: Result<usize, i32>,
+            start_err: Option<i32>,
+            started: Arc<AtomicBool>,
+        }
+        impl Backend for StubBackend {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                match self.list_res {
+                    Ok(0) => Ok(Vec::new()),
+                    Ok(n) => Ok(TestBackend::default().list(max.min(n)).unwrap()),
+                    Err(e) => Err(e),
+                }
+            }
+            fn start(&mut self, _: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                if let Some(e) = self.start_err {
+                    return Err(e);
+                }
+                self.started.store(true, Ordering::Release);
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.started.store(false, Ordering::Release);
+            }
+        }
+
+        // Case 1: Primary HAL returns ENOENT (e.g. HIDL-only device without AIDL ICameraProvider) -> NDK fallback.
+        let p_started = Arc::new(AtomicBool::new(false));
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend { name: "hal", list_res: Err(libc::ENOENT), start_err: None, started: p_started }),
+            Box::new(StubBackend { name: "ndk", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(2));
+        assert_eq!(core.backend_name(), "ndk");
+        assert_eq!(core.start(core.find("wide").unwrap(), 1280, 720, 30), Ok(()));
+        assert!(s_started.load(Ordering::Acquire));
+        core.stop();
+        assert!(!s_started.load(Ordering::Acquire));
+
+        // Case 2: Primary NDK lists cameras but start() returns EACCES (permission denied) -> HAL fallback.
+        let p_started = Arc::new(AtomicBool::new(false));
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend { name: "ndk", list_res: Ok(2), start_err: Some(libc::EACCES), started: p_started }),
+            Box::new(StubBackend { name: "hal", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(2));
+        assert_eq!(core.backend_name(), "ndk");
+        assert_eq!(core.start(core.find("front").unwrap(), 1280, 720, 30), Ok(()));
+        assert_eq!(core.backend_name(), "hal");
+        assert!(s_started.load(Ordering::Acquire));
+        core.stop();
+
+        // Case 3: Primary start() returns EOPNOTSUPP -> must NOT switch backends (stays on primary for mode retry).
+        let p_started = Arc::new(AtomicBool::new(false));
+        let s_started = Arc::new(AtomicBool::new(false));
+        let fb = FallbackBackend::new(
+            Box::new(StubBackend {
+                name: "hal",
+                list_res: Ok(2),
+                start_err: Some(libc::EOPNOTSUPP),
+                started: p_started,
+            }),
+            Box::new(StubBackend { name: "ndk", list_res: Ok(2), start_err: None, started: Arc::clone(&s_started) }),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Ok(2));
+        assert_eq!(core.start(core.find("wide").unwrap(), 1280, 720, 30), Err(libc::EOPNOTSUPP));
+        assert_eq!(core.backend_name(), "hal");
+        assert!(!s_started.load(Ordering::Acquire));
+
+        // Case 4: Gate disabled (e.g. takeover mode with cameraserver stopped): HAL failure on list() or start()
+        // must NEVER touch the secondary NDK backend (avoids multi-second cameraserver hangs).
+        let sec_touched = Arc::new(AtomicBool::new(false));
+        struct PanicIfUsed {
+            touched: Arc<AtomicBool>,
+        }
+        impl Backend for PanicIfUsed {
+            fn name(&self) -> &'static str {
+                "ndk"
+            }
+            fn list(&mut self, _: usize) -> Result<Vec<CamInfo>, i32> {
+                self.touched.store(true, Ordering::Release);
+                Err(libc::EIO)
+            }
+            fn start(&mut self, _: &CamInfo, _: i32, _: i32, _: i32, _: i32, _: Arc<dyn FrameSink>) -> Result<(), i32> {
+                self.touched.store(true, Ordering::Release);
+                Err(libc::EIO)
+            }
+            fn stop(&mut self) {}
+        }
+        // 4a: HAL unavailable on list() with cameraserver stopped -> skips NDK.
+        let fb = FallbackBackend::with_gate(
+            Box::new(StubBackend {
+                name: "hal",
+                list_res: Err(libc::ENOENT),
+                start_err: None,
+                started: Arc::new(AtomicBool::new(false)),
+            }),
+            Box::new(PanicIfUsed { touched: Arc::clone(&sec_touched) }),
+            Box::new(|| false),
+        );
+        let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+        assert_eq!(core.list(), Err(libc::ENOENT));
+        assert!(!sec_touched.load(Ordering::Acquire));
+
+        // 4b: HAL enumerated cameras, start() fails with EIO or EACCES while cameraserver stopped -> skips NDK.
+        for err in [libc::EIO, libc::EBUSY, libc::EACCES, libc::ENODEV] {
+            let fb = FallbackBackend::with_gate(
+                Box::new(StubBackend {
+                    name: "hal",
+                    list_res: Ok(2),
+                    start_err: Some(err),
+                    started: Arc::new(AtomicBool::new(false)),
+                }),
+                Box::new(PanicIfUsed { touched: Arc::clone(&sec_touched) }),
+                Box::new(|| false),
+            );
+            let mut core = Core::with_backend(Box::new(fb), None, None).unwrap();
+            assert_eq!(core.list(), Ok(2));
+            assert_eq!(core.start(core.find("wide").unwrap(), 1280, 720, 30), Err(err));
+            assert_eq!(core.backend_name(), "hal");
+            assert!(!sec_touched.load(Ordering::Acquire));
+        }
+
+        // Case 5: process_cmdline_matches detects both bare and full-path argv[0].
+        assert!(process_cmdline_matches(b"system_server\0", b"system_server"));
+        assert!(process_cmdline_matches(b"/system/bin/cameraserver\0--foo\0", b"cameraserver"));
+        assert!(process_cmdline_matches(b"cameraserver\0", b"cameraserver"));
+        assert!(!process_cmdline_matches(b"/system/bin/cameraserver2\0", b"cameraserver"));
+        assert!(!process_cmdline_matches(b"", b"cameraserver"));
     }
 }

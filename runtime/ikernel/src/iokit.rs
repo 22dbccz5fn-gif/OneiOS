@@ -711,7 +711,7 @@ fn strtoull0(t: &[u8]) -> u64 {
 // ---- registry ---------------------------------------------------------------------------------
 
 use core::cell::Cell;
-use core::ffi::{c_char, c_int, c_uint, c_ulong, c_ulonglong, c_void, CStr};
+use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
 
@@ -1079,6 +1079,22 @@ fn find_mut<'a>(dict: &'a mut Value, key: &[u8]) -> Option<&'a mut Value> {
     dict.dict.iter_mut().find(|kv| kv.0 == key).map(|kv| &mut kv.1)
 }
 
+fn make_ios_refresh_dict(hz: u32) -> Value {
+    // Matches Apple's IOMobileFramebufferLegacy::setDisplayRefreshProperties() and hosted
+    // NativeLegacyDisplay.cpp (fixed 1/hz range: v0.1.44 vs v0.1.46 A/B on S24 Ultra showed
+    // variable 60..120 Hz caused 100+ ms CoreAnimation frame holds).
+    let interval_32_32 = (1u64 << 32) / u64::from(hz);
+    let mach_ticks = commpage::kFrequency / u64::from(hz);
+    let mut dict = Value { t: T::kDict, ..Default::default() };
+    set_prop(&mut dict, b"displayMinRefreshInterval", make_num(interval_32_32, 64));
+    set_prop(&mut dict, b"displayMinRefreshIntervalMachTime", make_num(mach_ticks, 64));
+    set_prop(&mut dict, b"displayMaxRefreshInterval", make_num(interval_32_32, 64));
+    set_prop(&mut dict, b"displayMaxRefreshIntervalMachTime", make_num(mach_ticks, 64));
+    set_prop(&mut dict, b"displayRefreshStep", make_num(0, 64));
+    set_prop(&mut dict, b"displayRefreshStepMachTime", make_num(0, 64));
+    dict
+}
+
 fn sync_display_timing() {
     let refresh_hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
     let (pw, ph) = (g_panel_width.load(Ordering::Relaxed), g_panel_height.load(Ordering::Relaxed));
@@ -1093,11 +1109,30 @@ fn sync_display_timing() {
         if n.cls != b"IOMobileFramebufferShim" {
             continue;
         }
-        {
-            let Some(timings) = find_mut(&mut n.props, b"TimingElements") else { continue };
-            if timings.t != T::kArray || timings.arr.is_empty() {
-                continue;
+        let has_timings =
+            find_mut(&mut n.props, b"TimingElements").is_some_and(|t| t.t == T::kArray && !t.arr.is_empty());
+        if !has_timings {
+            // iOS disp0 has no macOS TimingElements array: QuartzCore paces its CADisplay timer from
+            // IOMFBDisplayRefresh (6-key fixed-point/mach-time dictionary) when refresh > 60 Hz, and
+            // reads MaxNumLayers from the IOMFBNumLayers dictionary.
+            let num_layers_is_dict = find_mut(&mut n.props, b"IOMFBNumLayers").is_some_and(|v| v.t == T::kDict);
+            if !num_layers_is_dict {
+                let mut layers = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut layers, b"MaxNumLayers", make_num(1, 32));
+                set_prop(&mut layers, b"FullFrameRequired", vflag(true));
+                set_prop(&mut n.props, b"IOMFBNumLayers", layers);
             }
+            if hz > 60 && hz <= 240 {
+                let dict = make_ios_refresh_dict(hz);
+                set_prop(&mut n.props, b"IOMFBDisplayRefresh", dict);
+                logf!(
+                    "ikernel: display timing: IOMFBDisplayRefresh fixed %u Hz (interval %llu, mach %llu)",
+                    hz as c_uint,
+                    ((1u64 << 32) / u64::from(hz)) as c_ulonglong,
+                    (commpage::kFrequency / u64::from(hz)) as c_ulonglong
+                );
+            }
+            continue;
         }
         if pw != 0 && ph != 0 {
             {
@@ -1806,87 +1841,100 @@ fn front_unlock() {
 // so the panel link has nothing to read of it.
 static g_front_on_host: AtomicBool = AtomicBool::new(false);
 
-// `*copied` (with by_host): the host's display holds the picture in a buffer of its own, and
-// reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
-// the host times its part of the frame from (kernel/gpu_link.h's kPresent).
-fn present(swap_id: u32, surface_id: u32, by_host: bool, mut copied: Option<&mut bool>, since_ns: u64) {
-    if let Some(c) = copied.as_deref_mut() {
-        *c = false;
+struct SwapSurface {
+    id: u32,
+    layout: iosurface::Props,
+    base: usize,
+}
+
+impl SwapSurface {
+    fn hold(id: u32) -> Option<Self> {
+        let mut layout = iosurface::Props::default();
+        let mut base = core::ptr::null_mut();
+        (id != 0 && iosurface::hold(id, &mut layout, &mut base)).then(|| Self { id, layout, base: base as usize })
     }
-    if surface_id != front().id {
-        let mut lay = iosurface::Props::default();
-        let mut base: *mut c_void = core::ptr::null_mut();
-        if !iosurface::hold(surface_id, &mut lay, &mut base) {
-            ilog!(
-                kMissing,
-                "framebuffer: swap %u names surface %u, which does not exist",
-                swap_id as c_uint,
-                surface_id as c_uint
-            );
-            return;
-        }
-        let w = lay.width as u32;
-        let h = lay.height as u32;
-        let rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8; // RGhA
-        let bpp: u64 = if rgba16f { 8 } else { 4 };
-        let row_bytes = w as u64 * bpp;
-        let valid_layout = w != 0
-            && h != 0
-            && w <= 8192
-            && h <= 8192
-            && (rgba16f || lay.bytes_per_element == 4)
-            && lay.plane_count == 0
-            && lay.element_width == 1
-            && lay.element_height == 1
-            && lay.bytes_per_row >= row_bytes
-            && match (h as u64 - 1).checked_mul(lay.bytes_per_row) {
-                Some(tail_rows) => tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows,
-                None => false,
-            };
-        if !valid_layout {
-            ilog!(
-                kMissing,
-                "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
-                swap_id as c_uint,
-                surface_id as c_uint,
-                w as c_uint,
-                h as c_uint,
-                lay.bytes_per_element as c_uint,
-                lay.bytes_per_row as c_ulonglong,
-                lay.plane_count as c_uint,
-                lay.element_width as c_uint,
-                lay.element_height as c_uint,
-                lay.alloc_size as c_ulonglong
-            );
-            iosurface::unhold(surface_id);
-            return;
-        }
-        let old;
-        {
-            let mut f = front();
-            old = f.id;
-            f.id = surface_id;
-            f.picture = hostlink::Picture {
-                pixels: base as *const u8,
-                width: w,
-                height: h,
-                bytes_per_row: lay.bytes_per_row,
-                rgba16f,
-            };
-        }
-        if old != 0 {
-            iosurface::unhold(old);
+}
+
+impl Drop for SwapSurface {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            iosurface::unhold(self.id);
         }
     }
-    hostlink::set_scanout(front_lock, front_unlock);
-    // The GPU's picture, where the host shows those: the surface's pages are not read at all.
-    let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
-    let period_ns: u64 = if hz > 0 { 1000000000u64 / hz as u64 } else { 0 };
-    let on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
-    g_front_on_host.store(on_host, Ordering::SeqCst);
-    if !on_host {
-        hostlink::changed(false);
+}
+
+fn cpu_picture(surface: &SwapSurface) -> Option<hostlink::Picture> {
+    let lay = &surface.layout;
+    let bpp = match (lay.pixel_format, lay.bytes_per_element) {
+        (0x42475241, 4) => 4, // BGRA
+        (0x52476841, 8) => 8, // RGhA
+        _ => return None,
+    };
+    let (w, h) = (lay.width, lay.height);
+    if !(1..=8192).contains(&w)
+        || !(1..=8192).contains(&h)
+        || lay.plane_count != 0
+        || lay.element_width != 1
+        || lay.element_height != 1
+        || lay.bytes_per_row < w * bpp
+    {
+        return None;
     }
+    let bytes = (h - 1).checked_mul(lay.bytes_per_row)?.checked_add(w * bpp)?;
+    (bytes <= lay.alloc_size).then_some(hostlink::Picture {
+        pixels: surface.base as *const u8,
+        width: w as u32,
+        height: h as u32,
+        bytes_per_row: lay.bytes_per_row,
+        rgba16f: bpp == 8,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct SwapResult {
+    gpu_attempted: bool,
+    on_host: bool,
+    copied: bool,
+    has_cpu_front: bool,
+}
+
+fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
+    let Some(surface) = swap.surface.as_mut() else { return SwapResult::default() };
+    let mut result = SwapResult { gpu_attempted: by_host, ..Default::default() };
+    if by_host {
+        let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
+        let period_ns = 1_000_000_000u64.checked_div(hz.max(0) as u64).unwrap_or(0);
+        result.on_host = gpu::present_surface(surface.id, Some(&mut result.copied), swap.queued_ns, period_ns);
+    }
+    if result.on_host && !result.copied {
+        // Reims showed this surface without a copy notice. Keep the swap's hold instead
+        // of exposing the surface to the CPU reader while the GPU may still be reading it.
+        g_front_on_host.store(true, Ordering::SeqCst);
+        return result;
+    }
+    if let Some(picture) = cpu_picture(surface) {
+        let mut f = front();
+        if f.id != surface.id {
+            let old = f.id;
+            f.id = std::mem::take(&mut surface.id); // transfer the queued swap's hold to the CPU front
+            f.picture = picture;
+            drop(f);
+            if old != 0 {
+                iosurface::unhold(old);
+            }
+        } else {
+            drop(f);
+        }
+        hostlink::set_scanout(front_lock, front_unlock);
+        result.has_cpu_front = true;
+        if !result.on_host {
+            hostlink::changed(false);
+        }
+    }
+    if result.on_host || result.has_cpu_front {
+        g_front_on_host.store(result.on_host, Ordering::SeqCst);
+    }
+    result
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
@@ -1903,24 +1951,121 @@ struct SwapEvent {
     name: u64, // the event's port's
     value: u64,
 }
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Swap {
     id: u32,
-    surface: u32,
+    surface: Option<SwapSurface>,
     waits: Vec<SwapEvent>,
     signals: Vec<SwapEvent>,
+    unresolved_waits: u32,
+    unresolved_signals: u32,
     queued_ns: u64, // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
     blank: bool,    // no swap: the panel is turned off, and shows no surface
 }
-// How long a swap waits for its picture before it is shown as it is.
+impl Swap {
+    fn read(record: &[u8], mut resolve: impl FnMut(u32) -> u64) -> (Self, [u32; 4]) {
+        let word = |off| u32::from_le_bytes(record[off..off + 4].try_into().unwrap());
+        let mut swap = Self { id: word(0x98), ..Default::default() };
+        let layers = std::array::from_fn(|i| word(0x9c + 4 * i));
+        if record.len() >= 0x2d0 {
+            for slot in 0..5 {
+                for (port_at, value_at, events, unresolved) in [
+                    (0x2a8, 0x50, &mut swap.waits, &mut swap.unresolved_waits),
+                    (0x2bc, 0x78, &mut swap.signals, &mut swap.unresolved_signals),
+                ] {
+                    let port = word(port_at + 4 * slot);
+                    if port != 0 {
+                        let name = resolve(port);
+                        if name == 0 {
+                            *unresolved += 1;
+                        } else {
+                            let off = value_at + 8 * slot;
+                            let value = u64::from_le_bytes(record[off..off + 8].try_into().unwrap());
+                            events.push(SwapEvent { name, value });
+                        }
+                    }
+                }
+            }
+        }
+        (swap, layers)
+    }
+
+    fn ready_to_wait(&self) -> bool {
+        self.unresolved_waits == 0
+    }
+
+    fn needs_worker(&self, gpu_available: bool) -> bool {
+        !self.waits.is_empty() || !self.signals.is_empty() || (gpu_available && self.surface.is_some())
+    }
+}
+
+#[derive(Default)]
+struct SwapNote {
+    parsed: u64,
+    last_ns: u64,
+    attempts: u64,
+    ok: u64,
+    failed: u64,
+    idfb: u64,
+}
+
+// Each swap is counted at dispatch. Outcomes are counted when the worker finishes or the swap is skipped.
+static g_swap_parsed: AtomicU64 = AtomicU64::new(0);
+
+fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: SwapResult) {
+    let mut hold = swaps_lock();
+    let n = &mut hold.note;
+    n.attempts += u64::from(result.gpu_attempted);
+    n.ok += u64::from(result.on_host);
+    n.failed += u64::from(result.gpu_attempted && !result.on_host);
+    n.idfb += u64::from(result.has_cpu_front && !result.on_host);
+    let parsed = g_swap_parsed.load(Ordering::Relaxed);
+    if n.parsed != 0 && swap.queued_ns.saturating_sub(n.last_ns) < 1_000_000_000 {
+        return;
+    }
+    n.last_ns = swap.queued_ns;
+    n.parsed = parsed;
+    let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
+    logf!(
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications",
+        parsed as c_ulonglong,
+        swap.id,
+        surface_id,
+        fourcc.as_ptr() as *const c_char,
+        layout.pixel_format,
+        layout.plane_count,
+        swap.waits.len() as c_uint,
+        swap.unresolved_waits,
+        swap.signals.len() as c_uint,
+        swap.unresolved_signals,
+        n.attempts as c_ulonglong,
+        n.ok as c_ulonglong,
+        n.failed as c_ulonglong,
+        n.idfb as c_ulonglong
+    );
+}
+
+fn show_swap(swap: &mut Swap, by_host: bool, ready: bool) -> SwapResult {
+    let (id, layout) = swap.surface.as_ref().map(|s| (s.id, s.layout)).unwrap_or_default();
+    let result = if ready { present(swap, by_host) } else { SwapResult::default() };
+    swap_note(swap, id, layout, result);
+    result
+}
+
+// How long a swap waits for its acquire event before skipping the picture.
 const kSwapWaitMs: u32 = 1000;
 
 struct Swaps {
     g_swaps: VecDeque<Swap>,
+    note: SwapNote,
     g_swaps_pid: c_int, // the process whose thread shows them
 }
 /// g_swaps_lock (with what it guards) and g_swaps_changed, which a fork's child constructs again.
-static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps { g_swaps: VecDeque::new(), g_swaps_pid: 0 }));
+static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
+    g_swaps: VecDeque::new(),
+    note: SwapNote { parsed: 0, last_ns: 0, attempts: 0, ok: 0, failed: 0, idfb: 0 },
+    g_swaps_pid: 0,
+}));
 static g_swaps_changed: Global<Condvar> = Global::new(Condvar::new());
 
 fn swaps_lock() -> std::sync::MutexGuard<'static, Swaps> {
@@ -2029,8 +2174,9 @@ fn frames_note(taken_ms: u64, queued_ms: u64) {
 extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     let mut shown: Vec<SwapEvent> = Vec::new(); // the signals of the swap on the glass
     let mut settle = false;
+    let mut shown_surface = None; // the GPU can keep the source when it gives no copy notice
     loop {
-        let swap;
+        let mut swap;
         {
             let mut hold = swaps_lock();
             while hold.g_swaps.is_empty() {
@@ -2056,30 +2202,38 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
         }
         if swap.blank {
             // The GPU's host shows the surface no longer, so the compositor may let go of it.
-            if g_front_on_host.swap(false, Ordering::SeqCst) {
-                gpu::present_surface(0, None, 0, 0);
+            if (shown_surface.is_some() || g_front_on_host.load(Ordering::SeqCst))
+                && gpu::present_surface(0, None, 0, 0)
+            {
+                g_front_on_host.store(false, Ordering::SeqCst);
+                shown_surface = None;
+                for e in shown.drain(..) {
+                    gpu::event_signal(e.name, e.value);
+                }
             }
+            settle = false;
             continue;
         }
         let taken_ms = frames_now_ms();
-        for e in &swap.waits {
-            if !gpu::event_wait(e.name, e.value, kSwapWaitMs) {
-                ilog!(
-                    kMissing,
-                    "framebuffer: swap %u is shown before its event %llu reached %llu",
-                    swap.id as c_uint,
-                    e.name as c_ulonglong,
-                    e.value as c_ulonglong
-                );
-            }
+        let ready = swap.waits.iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
+        let result = show_swap(&mut swap, gpu::present(), ready);
+        if !ready {
+            continue;
         }
-        let mut copied = false;
-        if swap.surface != 0 {
-            present(swap.id, swap.surface, true, Some(&mut copied), swap.queued_ns);
+        if !result.on_host && !result.has_cpu_front {
+            // A skipped layer or a refused GPU-only surface did not replace the front.
+            for e in &swap.signals {
+                gpu::event_signal(e.name, e.value);
+            }
+            continue;
         }
         if log_on(Log::kFrames) {
             frames_note(taken_ms, swap.queued_ns / 1000000);
         }
+        if !result.on_host && shown_surface.is_some() && !gpu::present_surface(0, None, 0, 0) {
+            continue; // Keep the previous GPU source and its retire events until blank or replacement.
+        }
+        shown_surface = if result.on_host && !result.copied { swap.surface.take() } else { None };
         // The surfaces of the swap before are off the glass.
         for e in &shown {
             gpu::event_signal(e.name, e.value);
@@ -2091,13 +2245,13 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
         // showed; freed only as this swap is shown, that frame could not start on the GPU until
         // this one's picture was whole, and the GPU stood idle between frames. Freed here, the
         // next frame is on the GPU's queue behind this one's.
-        if copied {
+        if result.copied {
             for e in &shown {
                 gpu::event_signal(e.name, e.value);
             }
             shown.clear();
         }
-        settle = true;
+        settle = result.has_cpu_front;
     }
 }
 
@@ -2121,14 +2275,17 @@ fn swap_event_name(port: u32) -> u64 {
 }
 
 fn swap_end(mut swap: Swap) {
+    swap.queued_ns = frames_now_ns();
+    g_swap_parsed.fetch_add(1, Ordering::Relaxed);
+    if !swap.ready_to_wait() {
+        show_swap(&mut swap, false, false);
+        return;
+    }
     let mut hold = swaps_lock();
     if hold.g_swaps_pid != getpid() {
-        // No thread of this process shows swaps (yet, or it was a fork's parent's).
-        if swap.waits.is_empty() && swap.signals.is_empty() {
+        if !swap.needs_worker(gpu::present()) {
             drop(hold);
-            if swap.surface != 0 {
-                present(swap.id, swap.surface, false, None, 0);
-            }
+            show_swap(&mut swap, false, true);
             return;
         }
         hold.g_swaps.clear();
@@ -2136,26 +2293,28 @@ fn swap_end(mut swap: Swap) {
         if crate::signals::create_host_thread(&mut thread, core::ptr::null(), show_swaps, core::ptr::null_mut()) != 0 {
             logf!("ikernel: no thread for the display's swaps (errno %d)", crate::sys::errno());
             drop(hold);
-            if swap.surface != 0 {
-                present(swap.id, swap.surface, false, None, 0);
-            }
+            let ready = swap.waits.is_empty();
+            show_swap(&mut swap, false, ready);
             return;
         }
         // SAFETY: a thread just made.
         unsafe { libc::pthread_detach(thread) };
         hold.g_swaps_pid = getpid();
     }
-    swap.queued_ns = frames_now_ns();
     hold.g_swaps.push_back(swap);
     swaps_changed().notify_all();
 }
 
 /// In a fork's child: the display's swaps are shown by a thread of the parent's.
 pub fn reset_after_fork() {
+    g_swap_parsed.store(0, Ordering::Relaxed);
     // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
     // SAFETY: the child has one thread. The old lock and condition are forgotten, not dropped, as the C++ does.
     unsafe {
-        core::ptr::write(g_swaps_lock.get(), Mutex::new(Swaps { g_swaps: VecDeque::new(), g_swaps_pid: 0 }));
+        core::ptr::write(
+            g_swaps_lock.get(),
+            Mutex::new(Swaps { g_swaps: VecDeque::new(), note: SwapNote::default(), g_swaps_pid: 0 }),
+        );
         core::ptr::write(g_swaps_changed.get(), Condvar::new());
     }
 }
@@ -4365,70 +4524,19 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         }
                         logf!("  SwapEnd state: %s", line.as_ptr() as *const c_char);
                     }
-                    // The state IOMobileFramebuffer.framework builds between SwapBegin and SwapEnd:
-                    // the swap id at 0x98, then the IOSurface id of each of the 4 layers.
-                    // Where it names events (its 5 slots of them: the value to wait for at 0x50 and
-                    // the value to signal at 0x78, 8 bytes each; the two events' ports at 0x2a8 and
-                    // 0x2bc, 4 bytes each), the swap is shown once those it waits on are there.
-                    let mut ids = [0u32; 5];
-                    for (k, id) in ids.iter_mut().enumerate() {
-                        let off = 0x98 + 4 * k;
-                        *id = u32::from_le_bytes(inband[off..off + 4].try_into().unwrap());
-                    }
-                    let mut swap = Swap { id: ids[0], ..Default::default() };
-                    for l in 1..=4usize {
-                        if swap.surface != 0 {
-                            break;
-                        }
-                        if ids[l] == 0 {
+                    // The 24B156 SwapEnd record names a swap, four layers, and five event slots.
+                    let (mut swap, layers) = Swap::read(&inband, swap_event_name);
+                    for (layer, id) in layers.into_iter().enumerate() {
+                        let Some(surface) = SwapSurface::hold(id) else { continue };
+                        // Cursor-only swaps must not replace the primary scanout surface.
+                        if layer != 0
+                            && (surface.layout.width < u64::from(g_panel_width.load(Ordering::Relaxed) / 2)
+                                || surface.layout.height < u64::from(g_panel_height.load(Ordering::Relaxed) / 2))
+                        {
                             continue;
                         }
-                        if l > 1 {
-                            // Skip small overlay/cursor layers (e.g. 128x128 HW cursor on layer 2) on
-                            // cursor-only swaps so they do not replace the primary scanout surface.
-                            let mut lay = iosurface::Props::default();
-                            let mut base: *mut c_void = core::ptr::null_mut();
-                            if !iosurface::hold(ids[l], &mut lay, &mut base) {
-                                continue;
-                            }
-                            let full = lay.width >= (g_panel_width.load(Ordering::Relaxed) / 2) as u64
-                                && lay.height >= (g_panel_height.load(Ordering::Relaxed) / 2) as u64;
-                            if !full && !said_before(0xC0500000u64 | ((l as u64) << 16) | lay.width) {
-                                logf!(
-                                    "iokit: SwapEnd skipped overlay layer %d surf=%u (%lux%lu bpr=%lu)",
-                                    l as c_int,
-                                    ids[l] as c_uint,
-                                    lay.width as c_ulong,
-                                    lay.height as c_ulong,
-                                    lay.bytes_per_row as c_ulong
-                                );
-                            }
-                            iosurface::unhold(ids[l]);
-                            if !full {
-                                continue;
-                            }
-                        }
-                        swap.surface = ids[l];
-                    }
-                    if inband.len() >= 0x2d0 {
-                        for slot in 0..5usize {
-                            let p0 =
-                                u32::from_le_bytes(inband[0x2a8 + 4 * slot..0x2a8 + 4 * slot + 4].try_into().unwrap());
-                            let p1 =
-                                u32::from_le_bytes(inband[0x2bc + 4 * slot..0x2bc + 4 * slot + 4].try_into().unwrap());
-                            let v0 =
-                                u64::from_le_bytes(inband[0x50 + 8 * slot..0x50 + 8 * slot + 8].try_into().unwrap());
-                            let v1 =
-                                u64::from_le_bytes(inband[0x78 + 8 * slot..0x78 + 8 * slot + 8].try_into().unwrap());
-                            let name0 = swap_event_name(p0);
-                            if name0 != 0 {
-                                swap.waits.push(SwapEvent { name: name0, value: v0 });
-                            }
-                            let name1 = swap_event_name(p1);
-                            if name1 != 0 {
-                                swap.signals.push(SwapEvent { name: name1, value: v1 });
-                            }
-                        }
+                        swap.surface = Some(surface);
+                        break;
                     }
                     swap_end(swap);
                 }
@@ -4598,6 +4706,68 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framebuffer_reads_24b156_swap_state() {
+        let mut record = [0u8; 0x6e0];
+        record[0x98..0x9c].copy_from_slice(&9u32.to_le_bytes());
+        record[0x9c..0xa0].copy_from_slice(&77u32.to_le_bytes());
+        record[0xa8..0xac].copy_from_slice(&88u32.to_le_bytes());
+        record[0x70..0x78].copy_from_slice(&123u64.to_le_bytes());
+        record[0x78..0x80].copy_from_slice(&456u64.to_le_bytes());
+        record[0x2b8..0x2bc].copy_from_slice(&41u32.to_le_bytes());
+        record[0x2bc..0x2c0].copy_from_slice(&42u32.to_le_bytes());
+        let (swap, layers) = Swap::read(&record, |port| u64::from(port) + 1000);
+        assert_eq!(swap.id, 9);
+        assert_eq!(layers, [77, 0, 0, 88]);
+        assert_eq!((swap.waits[0].name, swap.waits[0].value), (1041, 123));
+        assert_eq!((swap.signals[0].name, swap.signals[0].value), (1042, 456));
+    }
+
+    #[test]
+    fn framebuffer_eventless_and_unresolved_acquire_are_distinct() {
+        let mut record = [0u8; 0x6e0];
+        let (mut swap, _) = Swap::read(&record, |_| 0);
+        // id 0 keeps this synthetic fixture's Drop from touching real IOSurface state.
+        swap.surface = Some(SwapSurface { id: 0, layout: iosurface::Props::default(), base: 0 });
+        assert!(swap.ready_to_wait());
+        assert!(swap.needs_worker(true));
+        assert!(!swap.needs_worker(false));
+        record[0x2a8..0x2ac].copy_from_slice(&41u32.to_le_bytes());
+        let (blocked, _) = Swap::read(&record, |_| 0);
+        assert!(blocked.waits.is_empty());
+        assert_eq!(blocked.unresolved_waits, 1);
+        assert!(!blocked.ready_to_wait());
+        record[0x2bc..0x2c0].copy_from_slice(&42u32.to_le_bytes());
+        let (signal_only, _) = Swap::read(&record, |port| if port == 41 { 141 } else { 0 });
+        assert!(signal_only.ready_to_wait());
+        assert_eq!(signal_only.unresolved_signals, 1);
+    }
+
+    #[test]
+    fn framebuffer_planar_surface_can_use_gpu_only() {
+        let layout = iosurface::Props {
+            width: 1440,
+            height: 3120,
+            pixel_format: u32::from_be_bytes(*b"b3a8"),
+            plane_count: 2,
+            bytes_per_element: 4,
+            element_width: 1,
+            element_height: 1,
+            bytes_per_row: 5888,
+            alloc_size: 5888 * 3120,
+            ..Default::default()
+        };
+        let mut surface = SwapSurface { id: 0, layout, base: 0 };
+        assert!(cpu_picture(&surface).is_none());
+        surface.layout.pixel_format = u32::from_be_bytes(*b"BGRA");
+        assert!(cpu_picture(&surface).is_none());
+        surface.layout.plane_count = 0;
+        assert!(cpu_picture(&surface).is_some());
+        surface.layout = layout;
+        let swap = Swap { surface: Some(surface), ..Default::default() };
+        assert!(swap.ready_to_wait() && swap.needs_worker(true));
+    }
 
     #[test]
     fn binary_and_xml_roundtrip() {
@@ -4828,5 +4998,17 @@ mod tests {
         assert!(serve(Kobj::kIoConnect, &rq4, &mut out4));
         assert_eq!(out4.ret, 0);
         assert_eq!(out4.payload[4 + 0x28], 0xb8);
+    }
+
+    #[test]
+    fn ios_display_refresh_dict_matches_120hz_fixed() {
+        let d = make_ios_refresh_dict(120);
+        assert_eq!(d.t, T::kDict);
+        assert_eq!(d.get(b"displayMinRefreshInterval").map(|v| (v.num, v.bits)), Some(((1u64 << 32) / 120, 64)));
+        assert_eq!(d.get(b"displayMinRefreshIntervalMachTime").map(|v| (v.num, v.bits)), Some((200_000, 64)));
+        assert_eq!(d.get(b"displayMaxRefreshInterval").map(|v| (v.num, v.bits)), Some(((1u64 << 32) / 120, 64)));
+        assert_eq!(d.get(b"displayMaxRefreshIntervalMachTime").map(|v| (v.num, v.bits)), Some((200_000, 64)));
+        assert_eq!(d.get(b"displayRefreshStep").map(|v| (v.num, v.bits)), Some((0, 64)));
+        assert_eq!(d.get(b"displayRefreshStepMachTime").map(|v| (v.num, v.bits)), Some((0, 64)));
     }
 }

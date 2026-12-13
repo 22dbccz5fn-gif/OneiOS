@@ -121,9 +121,18 @@ pub struct Layout {
     pub modifier: u64,
 }
 
-/// The modifier of a gralloc buffer of `usage`, or `forced` where `--scanout-modifier` gave one.
-pub fn modifier_for(usage: u64, forced: Option<u64>) -> u64 {
-    forced.unwrap_or(if usage & USAGE_QCOM_UBWC != 0 { DRM_FORMAT_MOD_QCOM_COMPRESSED } else { DRM_FORMAT_MOD_LINEAR })
+/// The modifier of a gralloc buffer: prefers `--scanout-modifier` override (`override_mod`), then Qualcomm
+/// `private_handle_t` UBWC inspection (`handle_ubwc`, matching Mesa Turnip's `u_gralloc_fallback.c`), falling back
+/// to the `USAGE_QCOM_UBWC` usage bit.
+pub fn modifier_for(usage: u64, handle_ubwc: Option<bool>, override_mod: Option<u64>) -> u64 {
+    override_mod.unwrap_or_else(|| {
+        let ubwc = handle_ubwc.unwrap_or((usage & USAGE_QCOM_UBWC) != 0);
+        if ubwc {
+            DRM_FORMAT_MOD_QCOM_COMPRESSED
+        } else {
+            DRM_FORMAT_MOD_LINEAR
+        }
+    })
 }
 
 /// A presented image, held while xnuhost may show it.
@@ -703,9 +712,18 @@ mod tests {
 
     #[test]
     fn ubwc_usage_picks_the_qualcomm_modifier() {
-        assert_eq!(modifier_for(USAGE_QCOM_UBWC | 0x100, None), DRM_FORMAT_MOD_QCOM_COMPRESSED);
-        assert_eq!(modifier_for(0x100, None), DRM_FORMAT_MOD_LINEAR);
-        assert_eq!(modifier_for(USAGE_QCOM_UBWC, Some(0)), 0);
+        // Qualcomm private_handle_t ('gmsm') UBWC flag overrides missing USAGE_QCOM_UBWC bit.
+        assert_eq!(modifier_for(0xb00, Some(true), None), DRM_FORMAT_MOD_QCOM_COMPRESSED);
+        assert_eq!(modifier_for(USAGE_QCOM_UBWC | 0xb00, Some(false), None), DRM_FORMAT_MOD_LINEAR);
+        // Non-'gmsm' fallback uses USAGE_QCOM_UBWC bit.
+        assert_eq!(modifier_for(USAGE_QCOM_UBWC | 0x100, None, None), DRM_FORMAT_MOD_QCOM_COMPRESSED);
+        assert_eq!(modifier_for(0x100, None, None), DRM_FORMAT_MOD_LINEAR);
+        // Explicit --scanout-modifier override always wins.
+        assert_eq!(modifier_for(USAGE_QCOM_UBWC, Some(true), Some(0)), 0);
+        assert_eq!(
+            modifier_for(0x100, Some(false), Some(DRM_FORMAT_MOD_QCOM_COMPRESSED)),
+            DRM_FORMAT_MOD_QCOM_COMPRESSED
+        );
     }
 
     /// Says through its channel that it went back, and whether with a fence.

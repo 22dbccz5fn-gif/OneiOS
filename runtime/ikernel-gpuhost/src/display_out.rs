@@ -29,6 +29,7 @@ use crate::ndk::{
 };
 use crate::rvg;
 use crate::scanout::{self, Layout, Scanout};
+use crate::scanout_window::ScanoutWindow;
 
 /// 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images in flight at once
 /// (`app/jni/display.c` caches up to `kBuffers = 16`).
@@ -82,8 +83,18 @@ struct ScanoutState {
 unsafe impl Send for ScanoutState {}
 
 enum Backend {
-    Relay { relay: String, lock: Mutex<RelayState>, image_released: Condvar },
-    Scanout { scanout: Arc<Scanout>, modifier: Option<u64>, last_swap_ns: AtomicU64, lock: Mutex<ScanoutState> },
+    Relay {
+        relay: String,
+        lock: Mutex<RelayState>,
+        image_released: Condvar,
+    },
+    Scanout {
+        scanout: Arc<Scanout>,
+        modifier: Option<u64>,
+        last_swap_ns: Arc<AtomicU64>,
+        _direct_window: Option<ScanoutWindow>,
+        lock: Mutex<ScanoutState>,
+    },
 }
 
 /// The GPU host's display output: owns the `AImageReader` whose `ANativeWindow` `libreims_vgpu` presents into.
@@ -176,6 +187,38 @@ impl DisplayOut {
         let images = config.images.clamp(2, 8) as i32;
         let modifier = config.modifier;
         let scanout = Scanout::new(config, say);
+        let last_swap_ns = Arc::new(AtomicU64::new(0));
+        // Prefer a direct gralloc ANativeWindow (`ScanoutWindow`) over `AImageReader`: on Samsung One UI,
+        // `AImageReader`'s `BufferQueueCore::queryFrameBoosterConfigLocked()` blocks forever waiting for
+        // `SurfaceFlinger` while SurfaceFlinger is stopped in OneiOS takeover mode.
+        if let Ok(direct_win) = ScanoutWindow::new(
+            ndk,
+            width,
+            height,
+            images as usize,
+            scanout.clone(),
+            modifier,
+            last_swap_ns.clone(),
+            say,
+        ) {
+            let window = direct_win.as_native_window() as usize;
+            let out = Arc::new(DisplayOut {
+                say,
+                ndk,
+                width,
+                height,
+                window,
+                backend: Backend::Scanout {
+                    scanout: scanout.clone(),
+                    modifier,
+                    last_swap_ns,
+                    _direct_window: Some(direct_win),
+                    lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
+                },
+            });
+            scanout.ensure_link();
+            return Some(out);
+        }
         let out = Arc::new(DisplayOut {
             say,
             ndk,
@@ -185,7 +228,8 @@ impl DisplayOut {
             backend: Backend::Scanout {
                 scanout: scanout.clone(),
                 modifier,
-                last_swap_ns: AtomicU64::new(0),
+                last_swap_ns,
+                _direct_window: None,
                 lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
             },
         });
@@ -315,7 +359,7 @@ impl DisplayOut {
     /// The reader's thread (`--scanout`): acquire the next `AImage` (waiting on `scanout.wait_slot()` if the whole
     /// ring is held by xnuhost) and hand its dma-buf + acquire fence to `scanout::Scanout::present` with no copy.
     fn image_available_scanout(&self, source: *mut AImageReader) {
-        let Backend::Scanout { ref scanout, modifier, ref last_swap_ns, ref lock } = self.backend else { return };
+        let Backend::Scanout { ref scanout, modifier, ref last_swap_ns, ref lock, .. } = self.backend else { return };
         scanout.wait_slot();
         let mut image: *mut AImage = std::ptr::null_mut();
         let mut fence: c_int = -1;
@@ -335,7 +379,8 @@ impl DisplayOut {
             return;
         }
         let get_handle = self.ndk.ahb_get_native_handle.unwrap();
-        let dmabuf = unsafe { ndk::native_handle_dmabuf(get_handle(buffer)) };
+        let handle = unsafe { get_handle(buffer) };
+        let dmabuf = unsafe { ndk::native_handle_dmabuf(handle) };
         let Some(dmabuf) = dmabuf else {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             s.dmabuf_failures += 1;
@@ -345,6 +390,7 @@ impl DisplayOut {
             unsafe { (self.ndk.image_delete_async)(image, fence) };
             return;
         };
+        let handle_ubwc = unsafe { ndk::native_handle_qcom_ubwc(handle) };
         let mut id: u64 = 0;
         let mut desc = AHardwareBufferDesc::default();
         unsafe {
@@ -358,7 +404,7 @@ impl DisplayOut {
             stride: desc.stride.saturating_mul(4),
             offset: 0,
             fourcc: scanout::DRM_FORMAT_ABGR8888,
-            modifier: scanout::modifier_for(desc.usage, modifier),
+            modifier: scanout::modifier_for(desc.usage, handle_ubwc, modifier),
         };
         let acquire = if fence >= 0 { Some(unsafe { OwnedFd::from_raw_fd(fence) }) } else { None };
         let swap_ns = last_swap_ns.swap(0, Ordering::AcqRel);

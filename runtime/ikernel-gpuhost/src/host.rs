@@ -474,6 +474,7 @@ struct SurfaceBlock {
     poster: bool,
     making: bool,
     releasing: bool,
+    quarantined: bool,
     cpu_gen: u64,
     syncing: bool,
     written: bool,
@@ -507,6 +508,7 @@ struct Client {
     calls: i32,
     has_context: bool,
     context: u32,
+    context_created_ns: u64,
     first_unit: u32,
     units: u32,
     blocks: BTreeMap<u64, u64>,
@@ -525,6 +527,7 @@ struct Client {
     lat_sum_ms: u64,
     lat_max_ms: u64,
     lat_run_ns: u64,
+    lat_rejected: u32,
     lat_first_ns: u64,
     calls_noted: BTreeMap<u64, (u64, u64)>,
     submits_noted: BTreeMap<u32, u64>,
@@ -692,16 +695,33 @@ struct SurfaceState {
     waits_out: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PresentReply {
+    Copied,
+    Shown,
+    Rejected,
+}
+
 #[derive(Default)]
 struct PresentState {
-    copies: BTreeMap<u64, bool>,
+    replies: BTreeMap<u64, Option<PresentReply>>,
     present_ids: u32,
-    presents: BTreeMap<u64, u32>,
-    refused_surface: u32,
+    presents: BTreeMap<u64, (u32, u64)>,
     shown_surface: u32,
     shown_seqno: u64,
     shown_block: u64,
+    blank_seqno: Option<u64>,
     presents_refused: u32,
+}
+
+impl PresentState {
+    fn note_shown(&mut self, seqno: u64, surface: u32, block: u64) {
+        if seqno >= self.shown_seqno {
+            self.shown_seqno = seqno;
+            self.shown_surface = surface;
+            self.shown_block = block;
+        }
+    }
 }
 
 type SizeDescKey = [u8; SIZEOF_RgfxTextureDescriptor];
@@ -1147,8 +1167,11 @@ impl Host {
                     let seqno = get(&bytes, RgfxMsgHeader_seqno);
                     if h_type == K_PRESENT_COPIED {
                         let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(done) = p.copies.get_mut(&seqno) {
-                            *done = true;
+                        if let Some(&(surface, block)) = p.presents.get(&seqno) {
+                            p.note_shown(seqno, surface, block);
+                        }
+                        if let Some(reply) = p.replies.get_mut(&seqno) {
+                            *reply = Some(PresentReply::Copied);
                             self.copy_changed.notify_all();
                         }
                         continue;
@@ -1552,7 +1575,7 @@ impl Host {
                     rp.scalars_out = 1;
                     let since_ns = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
                     let period_ns = if rq.scalars_in > 2 { rq.input[2] } else { 0 };
-                    rp.result = self.present(rq.input[0] as u32, &mut rp.out[0], since_ns, period_ns);
+                    rp.result = self.present(fd, rq.input[0] as u32, &mut rp.out[0], since_ns, period_ns);
                 }
                 gpulink::SURFACE_RAM => {
                     if !s.surfaces_in_place {
@@ -1684,6 +1707,7 @@ impl Host {
             calls: 0,
             has_context: false,
             context: 0,
+            context_created_ns: 0,
             first_unit: 0,
             units: 0,
             blocks: BTreeMap::new(),
@@ -1699,6 +1723,7 @@ impl Host {
             lat_sum_ms: 0,
             lat_max_ms: 0,
             lat_run_ns: 0,
+            lat_rejected: 0,
             lat_first_ns: 0,
             calls_noted: BTreeMap::new(),
             submits_noted: BTreeMap::new(),
@@ -1774,15 +1799,37 @@ impl Host {
         if !had {
             return;
         }
-        self.surface_let_go_all(c.id, context);
+        // Reims can wait for the display's source while draining the last context that holds it.
+        // Leave shared sources on screen for surviving clients.
+        let blank_last_surface = || {
+            self.present_none_if(Some("the display surface's last context is closing"), |surface, _| {
+                self.surface_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .surfaces
+                    .get(&surface)
+                    .is_some_and(|b| b.holds.len() == 1 && b.holds.contains_key(&c.id))
+            })
+        };
+        let mut blanked = blank_last_surface();
         for q in &queues {
             self.post_fire(object_destroy(q.create.obj_id));
         }
         let mut close_msg = message(RGFX_CMD_CONTEXT_CLOSE, SIZEOF_RgfxContextClose);
         set(&mut close_msg, RgfxContextClose_context, context as u64);
         let mut reply = Vec::new();
-        self.post_wait(close_msg, RGFX_EVT_COMPLETE, &mut reply);
+        self.post_with(close_msg, RGFX_EVT_COMPLETE, Some(&mut reply), None, || {
+            if !blanked {
+                blanked = blank_last_surface();
+            }
+            false
+        });
         let status = status_of(&reply);
+        if status != RGFX_STATUS_OK {
+            self.say(&format!("context {context}: its close was answered {status}; its blocks stay held"));
+            return;
+        }
+        self.surface_let_go_all(c.id, context);
         let s = self.started();
         let block_count = blocks.len();
         if !blocks.is_empty() {
@@ -1790,9 +1837,6 @@ impl Host {
             for (offset, bytes) in blocks {
                 reclaim.give_block(s.region(), offset, bytes);
             }
-        }
-        if status != RGFX_STATUS_OK {
-            self.say(&format!("context {context}: its close was answered {status}"));
         }
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         rgfx_id_chunks_hand(&mut st.id_owners, c.id, 0);
@@ -1985,6 +2029,7 @@ impl Host {
                     cl.first_unit = first;
                     cl.units = want;
                     cl.context = ctx;
+                    cl.context_created_ns = record_now_ns();
                     cl.has_context = true;
                     self.verbose(&format!("client {}: context {ctx} at unit {first} ({want} units)", c.id));
                 }
@@ -2839,6 +2884,9 @@ impl Host {
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         let offset = loop {
             if let Some(b) = surf.surfaces.get_mut(&surface) {
+                if b.quarantined {
+                    return K_IO_RETURN_ABORTED;
+                }
                 if b.making || b.releasing {
                     let (guard, _) = self
                         .surface_changed
@@ -2999,7 +3047,10 @@ impl Host {
             if !b.holds.is_empty() {
                 let n_holds = b.holds.len() as u32;
                 let (b_offset, b_size) = (b.offset, b.size);
-                self.post_fire(block_grant(RGFX_CMD_BLOCK_UNSHARE, context, b_offset, b_size));
+                // CONTEXT_CLOSE already revoked this context's grant.
+                if !all {
+                    self.post_fire(block_grant(RGFX_CMD_BLOCK_UNSHARE, context, b_offset, b_size));
+                }
                 unsafe { store32(s.region().add((b_offset + K_SURFACE_CLIENTS_AT) as usize), n_holds) };
                 return K_IO_RETURN_SUCCESS;
             }
@@ -3008,41 +3059,48 @@ impl Host {
         };
         let release = block_release(context, offset, K_SURFACE_TOTAL);
         let mut reply = Vec::new();
-        let mut asked = false;
+        let blank = || self.present_none(Some("releasing a displayed surface block"), offset);
+        let mut blanked = blank();
         self.post_with(release, RGFX_EVT_COMPLETE, Some(&mut reply), None, || {
-            if !asked {
-                asked = self.present_none(Some("a surface block's release waits"), offset);
+            if !blanked {
+                blanked = blank();
             }
             false
         });
-        if status_of(&reply) == RGFX_STATUS_OK {
+        let status = status_of(&reply);
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let result = if status == RGFX_STATUS_OK {
+            surf.surfaces.remove(&surface);
+            drop(surf);
             let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
             blocks.give_block(s.region(), offset, K_SURFACE_TAKEN);
+            K_IO_RETURN_SUCCESS
         } else {
+            if let Some(b) = surf.surfaces.get_mut(&surface) {
+                b.releasing = false;
+                b.quarantined = true;
+            }
             self.say(&format!(
-                "surface {surface}: the release of its block at {offset:#x} was answered {}; it stays held",
-                status_of(&reply)
+                "surface {surface}: block {offset:#x} release answered {status}; its pages are quarantined"
             ));
-        }
-        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-        surf.surfaces.remove(&surface);
+            K_IO_RETURN_ABORTED
+        };
         self.surface_changed.notify_all();
-        K_IO_RETURN_SUCCESS
+        result
     }
 
     fn surface_let_go_all(&self, client_id: u64, context: u32) {
-        loop {
-            let offset = {
-                let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-                surf.surfaces
-                    .values()
-                    .find(|b| b.holds.contains_key(&client_id) && !b.making && !b.releasing)
-                    .map(|b| b.offset)
-            };
-            let Some(offset) = offset else { return };
-            if self.surface_let_go(client_id, context, offset, true) != K_IO_RETURN_SUCCESS {
-                return;
-            }
+        let offsets: Vec<u64> = self
+            .surface_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .surfaces
+            .values()
+            .filter(|b| b.holds.contains_key(&client_id))
+            .map(|b| b.offset)
+            .collect();
+        for offset in offsets {
+            self.surface_let_go(client_id, context, offset, true);
         }
     }
 
@@ -3054,6 +3112,9 @@ impl Host {
             let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let Some(b) = surf.surfaces.get(&surface) else { return K_IO_RETURN_SUCCESS };
+                if b.quarantined {
+                    return K_IO_RETURN_ABORTED;
+                }
                 if !b.making && !b.releasing && !b.syncing {
                     break;
                 }
@@ -3167,7 +3228,10 @@ impl Host {
         let deadline = Instant::now() + Duration::from_secs(3);
         let peer_check = Duration::from_millis(100);
         let mut next_check = Instant::now() + peer_check;
-        while surf.surfaces.contains_key(&surface) {
+        while let Some(block) = surf.surfaces.get(&surface) {
+            if block.quarantined {
+                return K_IO_RETURN_ABORTED;
+            }
             let now = Instant::now();
             if now >= deadline {
                 return K_IO_RETURN_TIMEOUT;
@@ -3365,80 +3429,102 @@ impl Host {
         K_IO_RETURN_SUCCESS
     }
 
-    fn present(&self, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64) -> i32 {
+    fn present(&self, fd: RawFd, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64) -> i32 {
         *copied = 0;
         let Some(ref display_out) = self.started().display_out else { return K_IO_RETURN_UNSUPPORTED };
-        if surface == 0 || !display_out.showing() {
-            self.present_none(if surface == 0 { None } else { Some("the app shows nothing") }, 0);
-            return if surface == 0 { K_IO_RETURN_SUCCESS } else { K_IO_RETURN_UNSUPPORTED };
+        if surface != 0 && !display_out.showing() {
+            self.present_none(Some("the app shows nothing"), 0);
+            return K_IO_RETURN_UNSUPPORTED;
         }
-        let drawn = {
-            let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if surface == p.refused_surface {
-                return K_IO_RETURN_UNSUPPORTED;
-            }
-            let seqno = self.post_present_locked(&mut p, surface);
-            p.copies.insert(seqno, false);
+        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let seqno = match self.post_present_locked(&mut p, surface) {
+            Some(seqno) => seqno,
+            None => return K_IO_RETURN_UNSUPPORTED,
+        };
+        p.replies.insert(seqno, None);
+        if surface != 0 {
             display_out.note_presented(since_ns);
-            let (mut p, _) = self
-                .copy_changed
-                .wait_timeout_while(p, Duration::from_millis(K_PRESENT_DRAWN_MS), |p| {
-                    !p.copies.get(&seqno).copied().unwrap_or(false)
-                })
-                .unwrap_or_else(|e| e.into_inner());
-            let drawn = p.copies.remove(&seqno).unwrap_or(false);
-            if drawn {
-                *copied = 1;
-            } else {
-                let n = self.presents_not_drawn.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= 10 || n.is_multiple_of(256) {
-                    self.say(&format!(
-                        "the display: no copy of surface {surface}'s present after {K_PRESENT_DRAWN_MS} ms ({n} so far)"
-                    ));
+        }
+        let pending = |p: &mut PresentState| p.replies.get(&seqno).is_some_and(Option::is_none);
+        let (guard, timeout) = self
+            .copy_changed
+            .wait_timeout_while(p, Duration::from_millis(K_PRESENT_DRAWN_MS), pending)
+            .unwrap_or_else(|e| e.into_inner());
+        p = guard;
+        if timeout.timed_out() {
+            let n = self.presents_not_drawn.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 10 || n.is_multiple_of(256) {
+                self.say(&format!(
+                    "the display: surface {surface}'s present is still in flight after {K_PRESENT_DRAWN_MS} ms ({n} so far)"
+                ));
+            }
+            // SwapEnd is asynchronous. Keep this RPC and the guest's surface hold until Reims
+            // answers. A timeout is neither a safe fallback nor a compositor release fence.
+            while pending(&mut p) {
+                p = self
+                    .copy_changed
+                    .wait_timeout_while(p, Duration::from_millis(200), pending)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                if pending(&mut p) && peer_gone(fd) {
+                    break;
                 }
             }
-            drawn
-        };
-        if drawn && since_ns != 0 && period_ns != 0 && self.config.frame_hint {
-            let now = monotonic_ns();
-            if now > since_ns {
-                self.frame_hint.report((now - since_ns) as i64, period_ns as i64);
-            }
         }
-        K_IO_RETURN_SUCCESS
+        let reply = p.replies.remove(&seqno).flatten();
+        drop(p);
+        match reply {
+            Some(PresentReply::Rejected) => K_IO_RETURN_UNSUPPORTED,
+            Some(PresentReply::Shown) => K_IO_RETURN_SUCCESS,
+            Some(PresentReply::Copied) => {
+                *copied = 1;
+                if since_ns != 0 && period_ns != 0 && self.config.frame_hint {
+                    let now = monotonic_ns();
+                    if now > since_ns {
+                        self.frame_hint.report((now - since_ns) as i64, period_ns as i64);
+                    }
+                }
+                K_IO_RETURN_SUCCESS
+            }
+            None => K_IO_RETURN_ABORTED, // Peer went away; Reims still owns the pending present.
+        }
     }
 
     fn present_none(&self, why: Option<&str>, releasing: u64) -> bool {
+        self.present_none_if(why, |_, block| releasing == 0 || releasing == block)
+    }
+
+    fn present_none_if(&self, why: Option<&str>, matches: impl Fn(u32, u64) -> bool) -> bool {
         let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.shown_surface == 0 {
+        if p.blank_seqno.is_some() {
             return false;
         }
-        if releasing != 0 && p.shown_block != 0 && releasing != p.shown_block {
+        let target = p.presents.last_key_value().map(|(_, &target)| target).unwrap_or((0, 0));
+        let (surface, block) = if target.0 != 0 { target } else { (p.shown_surface, p.shown_block) };
+        if surface == 0 || !matches(surface, block) {
             return false;
         }
         if let Some(w) = why {
-            self.verbose(&format!("the display lets go of surface {}: {w}", p.shown_surface));
+            self.verbose(&format!("the display lets go of surface {surface}: {w}"));
         }
-        self.post_present_locked(&mut p, 0);
-        true
+        self.post_present_locked(&mut p, 0).is_some()
     }
 
-    fn post_present_locked(&self, p: &mut PresentState, surface: u32) -> u64 {
-        p.present_ids = p.present_ids.wrapping_add(1);
-        let tx_id = p.present_ids;
-        let mut cached = false;
-        let mut cpu_gen = 0u64;
-        p.shown_block = 0;
+    fn post_present_locked(&self, p: &mut PresentState, surface: u32) -> Option<u64> {
+        let mut block = 0;
+        let mut cpu_gen = 0;
         if surface != 0 {
             let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(b) = surf.surfaces.get(&surface) {
-                if !b.making && !b.releasing {
-                    cached = true;
-                    p.shown_block = b.offset;
-                    cpu_gen = b.cpu_gen;
+                if b.making || b.releasing || b.quarantined {
+                    return None;
                 }
+                block = b.offset;
+                cpu_gen = b.cpu_gen;
             }
         }
+        let cached = block != 0;
+        p.present_ids = p.present_ids.wrapping_add(1);
         let msg_size = if cached {
             RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen
         } else {
@@ -3446,35 +3532,43 @@ impl Host {
         };
         let mut msg = message(RGFX_CMD_PRESENT_SURFACE, msg_size);
         set(&mut msg, RgfxPresentSurface_iosurface_id, surface as u64);
-        set(&mut msg, RgfxPresentSurface_transaction_id, tx_id as u64);
+        set(&mut msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
         if cached {
             set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);
         }
         let mut seqno = 0u64;
-        self.post_with(msg, 0, None, Some(&mut seqno), || false);
-        p.presents.insert(seqno, surface);
-        p.shown_surface = surface;
-        p.shown_seqno = seqno;
-        seqno
+        if self.post_with(msg, 0, None, Some(&mut seqno), || false) != K_IO_RETURN_SUCCESS {
+            return None;
+        }
+        p.presents.insert(seqno, (surface, block));
+        if surface == 0 {
+            p.blank_seqno = Some(seqno);
+        }
+        Some(seqno)
     }
 
     fn present_answered(&self, seqno: u64, status: u32) -> bool {
         let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(surface) = p.presents.remove(&seqno) else { return false };
-        if status == RGFX_STATUS_OK {
-            p.refused_surface = 0;
+        let Some((surface, block)) = p.presents.remove(&seqno) else { return false };
+        if p.blank_seqno == Some(seqno) {
+            p.blank_seqno = None;
+        }
+        let answer = if status == RGFX_STATUS_OK {
+            p.note_shown(seqno, surface, block);
+            PresentReply::Shown
         } else {
-            if seqno == p.shown_seqno {
-                p.shown_block = 0;
-            }
-            p.refused_surface = surface;
-            p.presents_refused += 1;
+            p.presents_refused = p.presents_refused.saturating_add(1);
             if p.presents_refused <= 10 || p.presents_refused.is_multiple_of(256) {
                 self.say(&format!(
                     "the display: the present of surface {surface} was answered {status} ({} so far)",
                     p.presents_refused
                 ));
             }
+            PresentReply::Rejected
+        };
+        if let Some(reply) = p.replies.get_mut(&seqno) {
+            *reply = reply.or(Some(answer));
+            self.copy_changed.notify_all();
         }
         true
     }
@@ -4006,24 +4100,28 @@ impl Host {
     /// The host cannot tell such a buffer apart: it does not offer `RGFX_FEATURE_CB_PARTS`, so no
     /// `RGFX_CMD_COMMAND_BUFFER_PART` reaches it.
     fn note_delivery(&self, c: &mut Client, start_ns: u64, end_ns: u64) {
-        if end_ns == 0 || end_ns < start_ns {
-            return;
-        }
         self.note_delivery_at(c, start_ns, end_ns, record_now_ns());
     }
 
     fn note_delivery_at(&self, c: &mut Client, start_ns: u64, end_ns: u64, now: u64) {
-        if end_ns == 0 || end_ns < start_ns || now < end_ns {
-            return;
+        if start_ns == 0 || end_ns < start_ns {
+            return; // The producer did not provide a run.
         }
-        let gap_ms = (now - end_ns) / 1_000_000;
-        c.lat_count += 1;
-        c.lat_sum_ms += gap_ms;
-        if gap_ms > c.lat_max_ms {
-            c.lat_max_ms = gap_ms;
+        // The context's creation predates every possible submission, even on a directly published ring.
+        // A common offset on both timestamps leaves an independently plausible duration intact.
+        let run = end_ns - start_ns;
+        if run <= now.saturating_sub(c.context_created_ns) {
+            c.lat_run_ns = c.lat_run_ns.saturating_add(run);
         }
-        c.lat_ms[gap_ms.min(255) as usize] += 1;
-        c.lat_run_ns += end_ns - start_ns;
+        if start_ns < c.context_created_ns || end_ns > now {
+            c.lat_rejected = c.lat_rejected.saturating_add(1);
+        } else {
+            let gap_ms = (now - end_ns) / 1_000_000;
+            c.lat_count += 1;
+            c.lat_sum_ms += gap_ms;
+            c.lat_max_ms = c.lat_max_ms.max(gap_ms);
+            c.lat_ms[gap_ms.min(255) as usize] += 1;
+        }
         if c.lat_first_ns == 0 {
             c.lat_first_ns = now;
         }
@@ -4056,8 +4154,8 @@ impl Host {
         }
         self.say(&format!(
             "delivery (an upper bound: a buffer split between encoders counts its later parts): {}: {} completions \
-             over a {:.1} s window, the GPU ran {:.1} ms of them, each seen this long after the GPU ended it: p50 \
-             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms",
+             over a {:.1} s window, the GPU ran {:.1} ms, placed samples seen this long after the GPU ended it: p50 \
+             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected",
             c.shared.name,
             c.lat_count,
             (now - c.lat_first_ns) as f64 / 1e9,
@@ -4066,7 +4164,8 @@ impl Host {
             p95,
             p99,
             c.lat_max_ms,
-            c.lat_sum_ms / c.lat_count.max(1)
+            c.lat_sum_ms / c.lat_count.max(1),
+            c.lat_rejected
         ));
         c.lat_first_ns = now;
         c.lat_ms.fill(0);
@@ -4074,6 +4173,7 @@ impl Host {
         c.lat_sum_ms = 0;
         c.lat_max_ms = 0;
         c.lat_run_ns = 0;
+        c.lat_rejected = 0;
     }
 
     fn note_gpu_time(&self, c: &mut Client, start_ns: u64, end_ns: u64) {
@@ -4224,6 +4324,37 @@ impl Host {
                 }
             }
         }
+        {
+            let p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for (&seqno, &(surface, _)) in &p.presents {
+                self.say(&format!("  the present of surface {surface} (control message {seqno}) is not answered"));
+            }
+        }
+        {
+            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.say(&format!(
+                "surfaces: {} blocks in place; {} made, {} locks, {} downloads",
+                surf.surfaces.len(),
+                surf.serials,
+                surf.locks,
+                surf.downloads
+            ));
+            for (&id, b) in &surf.surfaces {
+                self.say(&format!(
+                    "  surface {id}: block {:#x}, {} KiB at {:#x}, {} holders, generation {}{}{}{}{}, {} writes pending",
+                    b.offset,
+                    b.length >> 10,
+                    b.ram_offset,
+                    b.holds.len(),
+                    b.cpu_gen,
+                    if b.making { ", making" } else { "" },
+                    if b.releasing { ", releasing" } else { "" },
+                    if b.quarantined { ", quarantined" } else { "" },
+                    if b.written { ", written" } else { "" },
+                    b.writes.len()
+                ));
+            }
+        }
         let raised = *self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
         let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -4243,36 +4374,6 @@ impl Host {
                 "  control message {seqno} (type {}) waits for its answer (type {})",
                 w.sent_type, w.type_
             ));
-        }
-        {
-            let p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-            for (&seqno, &surface) in &p.presents {
-                self.say(&format!("  the present of surface {surface} (control message {seqno}) is not answered"));
-            }
-        }
-        {
-            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.say(&format!(
-                "surfaces: {} blocks in place; {} made, {} locks, {} downloads",
-                surf.surfaces.len(),
-                surf.serials,
-                surf.locks,
-                surf.downloads
-            ));
-            for (&id, b) in &surf.surfaces {
-                self.say(&format!(
-                    "  surface {id}: block {:#x}, {} KiB at {:#x}, {} holders, generation {}{}{}{}, {} writes pending",
-                    b.offset,
-                    b.length >> 10,
-                    b.ram_offset,
-                    b.holds.len(),
-                    b.cpu_gen,
-                    if b.making { ", making" } else { "" },
-                    if b.releasing { ", releasing" } else { "" },
-                    if b.written { ", written" } else { "" },
-                    b.writes.len()
-                ));
-            }
         }
         for (&id, c) in &st.clients {
             self.say(&format!(
@@ -4871,6 +4972,111 @@ mod tests {
     }
 
     #[test]
+    fn context_close_releases_only_unshared_blocks_and_quarantines_refusals() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let host = &h.host;
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(host);
+        let control = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&control);
+        let refusal = Arc::new(AtomicU64::new(0));
+        let refused = Arc::clone(&refusal);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, msg| {
+                recorded.lock().unwrap().push(ty);
+                if matches!(ty, RGFX_CMD_CONTEXT_CLOSE | RGFX_CMD_BLOCK_RELEASE | RGFX_CMD_SURFACE_PAGES) {
+                    let status = if ty == RGFX_CMD_BLOCK_RELEASE
+                        && get(msg, RgfxBlockRelease_offset) == refused.load(Ordering::Relaxed)
+                    {
+                        RGFX_STATUS_REFUSED
+                    } else {
+                        RGFX_STATUS_OK
+                    };
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, u64::from(status));
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+
+        let open = || {
+            let client = host.new_client(-1);
+            let rq = gpulink::Request {
+                op: gpulink::METHOD,
+                selector: kRgfxAccelMethodOpenContext,
+                scalars_out: 6,
+                ..Default::default()
+            };
+            assert_eq!(
+                host.dispatch(&client, -1, &rq, &[], &mut gpulink::Reply::default(), &mut Vec::new()),
+                K_IO_RETURN_SUCCESS
+            );
+            client
+        };
+        let first = open();
+        let second = open();
+        let hold = |client: &Arc<ClientShared>, id: u32, ram: u64| {
+            let mut inp = [0; gpulink::SCALARS];
+            inp[2..8].copy_from_slice(&[K_SURFACE_SPAN, 1, u64::from(id), 1, ram, K_PAGE]);
+            let mut rp = gpulink::Reply::default();
+            let result = host.surface_block(client, &inp, &[], &mut rp, || false);
+            (result, rp.out[0])
+        };
+        let shared = hold(&first, 77, 0);
+        assert_eq!(shared.0, K_IO_RETURN_SUCCESS);
+        assert_eq!(hold(&second, 77, 0), shared);
+        let refused = hold(&first, 78, K_PAGE);
+        assert_eq!(refused.0, K_IO_RETURN_SUCCESS);
+        assert_eq!(hold(&first, 79, 2 * K_PAGE).0, K_IO_RETURN_SUCCESS);
+        refusal.store(refused.1, Ordering::Relaxed);
+        control.lock().unwrap().clear();
+
+        host.close_context(&first);
+        assert_eq!(*control.lock().unwrap(), [RGFX_CMD_CONTEXT_CLOSE, RGFX_CMD_BLOCK_RELEASE, RGFX_CMD_BLOCK_RELEASE]);
+        {
+            let surf = host.surface_lock.lock().unwrap();
+            assert_eq!(surf.surfaces[&77].holds.keys().copied().collect::<Vec<_>>(), [second.id]);
+            assert_eq!(surf.surfaces[&78].offset, refused.1);
+            assert!(surf.surfaces[&78].quarantined);
+            assert!(!surf.surfaces.contains_key(&79));
+        }
+        assert_eq!(hold(&second, 78, K_PAGE).0, K_IO_RETURN_ABORTED);
+        assert_eq!(host.surface_gone(-1, 78), K_IO_RETURN_ABORTED);
+        assert_eq!(host.surface_gone(-1, 79), K_IO_RETURN_SUCCESS);
+
+        host.close_context(&second);
+        assert_eq!(host.surface_gone(-1, 77), K_IO_RETURN_SUCCESS);
+        assert_eq!(host.surface_gone(-1, 78), K_IO_RETURN_ABORTED);
+    }
+
+    #[test]
+    fn a_rejected_present_resolves_only_its_waiter_and_keeps_the_previous_source() {
+        let host = Host::new(HostConfig::default(), quiet);
+        {
+            let mut p = host.present_lock.lock().unwrap();
+            p.note_shown(9, 77, 0x4000);
+            p.presents.insert(10, (78, 0x8000));
+            p.presents.insert(11, (79, 0xc000));
+            p.replies.insert(10, None);
+            p.replies.insert(11, None);
+        }
+        assert!(host.present_answered(10, RGFX_STATUS_REFUSED));
+        {
+            let p = host.present_lock.lock().unwrap();
+            assert_eq!(p.replies[&10], Some(PresentReply::Rejected));
+            assert_eq!(p.replies[&11], None);
+            assert_eq!((p.shown_surface, p.shown_block), (77, 0x4000));
+            assert_eq!(p.presents[&11], (79, 0xc000));
+        }
+        assert!(host.present_answered(11, RGFX_STATUS_OK));
+        let p = host.present_lock.lock().unwrap();
+        assert_eq!(p.replies[&11], Some(PresentReply::Shown));
+        assert_eq!((p.shown_surface, p.shown_block), (79, 0xc000));
+    }
+
+    #[test]
     fn surface_ram_block_lock_and_release_flow() {
         let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
         let dev_cb = Arc::clone(&h.dev);
@@ -5225,6 +5431,7 @@ mod tests {
             calls: 0,
             has_context: false,
             context: 0,
+            context_created_ns: 0,
             first_unit: 0,
             units: 0,
             blocks: BTreeMap::new(),
@@ -5240,6 +5447,7 @@ mod tests {
             lat_sum_ms: 0,
             lat_max_ms: 0,
             lat_run_ns: 0,
+            lat_rejected: 0,
             lat_first_ns: 0,
             calls_noted: BTreeMap::new(),
             submits_noted: BTreeMap::new(),
@@ -5254,11 +5462,12 @@ mod tests {
             dispatches: 0,
         };
 
-        let t0 = 10_000_000_000u64;
-        // Invalid records are ignored.
+        let offset_ns = 182_695_681_000_000;
+        let t0 = offset_ns + 10_000_000_000;
+        client.context_created_ns = t0 - 10_000_000;
+        // Missing or reversed timestamps carry no duration.
         host.note_delivery_at(&mut client, 100, 0, t0);
         host.note_delivery_at(&mut client, 200, 100, t0);
-        host.note_delivery_at(&mut client, t0, t0 + 5_000_000, t0);
         assert_eq!(client.lat_count, 0);
 
         // 4 samples over a 1.0 s window:
@@ -5266,7 +5475,7 @@ mod tests {
         // - gap 0 ms (sub-ms, bucket 0), run 3 ms
         // - gap 5 ms, run 1 ms
         // - gap 400 ms (clamped to bucket 255, max stays 400), run 4 ms
-        // Total run = 10.0 ms, sum = 405 ms, mean = 101 ms; n = 4 -> want50 = 2 (0 ms), want95 = 4 (255 ms), want99 = 4 (255 ms).
+        // Total run including the misplaced sample = 14.0 ms, sum = 405 ms, mean = 101 ms; n = 4 -> want50 = 2 (0 ms), want95 = 4 (255 ms), want99 = 4 (255 ms).
         host.note_delivery_at(&mut client, t0 - 2_500_000, t0 - 500_000, t0);
         host.note_delivery_at(&mut client, t0 + 100_000_000 - 3_200_000, t0 + 100_000_000 - 200_000, t0 + 100_000_000);
         host.note_delivery_at(
@@ -5275,6 +5484,15 @@ mod tests {
             t0 + 500_000_000 - 5_000_000,
             t0 + 500_000_000,
         );
+        host.note_delivery_at(
+            &mut client,
+            t0 + 500_000_000 - 9_000_000 - offset_ns,
+            t0 + 500_000_000 - 5_000_000 - offset_ns,
+            t0 + 500_000_000,
+        );
+        assert_eq!(client.lat_rejected, 1);
+        assert_eq!(client.lat_run_ns, 10_000_000);
+        assert_eq!(client.lat_sum_ms, 5);
         assert!(DELIVER_LINES.lock().unwrap().is_empty());
 
         let t1 = t0 + 1_000_000_000;
@@ -5285,8 +5503,8 @@ mod tests {
         assert_eq!(
             lines[0],
             "delivery (an upper bound: a buffer split between encoders counts its later parts): SpringBoard: 4 \
-             completions over a 1.0 s window, the GPU ran 10.0 ms of them, each seen this long after the GPU ended \
-             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms"
+             completions over a 1.0 s window, the GPU ran 14.0 ms, placed samples seen this long after the GPU ended \
+             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms; 1 placements rejected"
         );
         // Window reset retains lat_first_ns = now and zeros counters/buckets.
         assert_eq!(client.lat_first_ns, t1);

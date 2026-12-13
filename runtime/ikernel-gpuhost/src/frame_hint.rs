@@ -236,6 +236,26 @@ impl State {
                 say("the frame hint: this Android has no performance hints");
                 return false;
             }
+            // APerformanceHint_getManager() calls AServiceManager_waitForService("performance_hint"), which blocks
+            // forever on Binder when system_server is stopped (OneiOS takeover mode). Probe non-blockingly first.
+            let binder_lib = libc::dlopen(c"libbinder_ndk.so".as_ptr(), libc::RTLD_NOW);
+            if !binder_lib.is_null() {
+                let check = libc::dlsym(binder_lib, c"AServiceManager_checkService".as_ptr());
+                let dec = libc::dlsym(binder_lib, c"AIBinder_decStrong".as_ptr());
+                if !check.is_null() {
+                    let check_fn: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut c_void =
+                        std::mem::transmute(check);
+                    let svc = check_fn(c"performance_hint".as_ptr());
+                    if svc.is_null() {
+                        say("the frame hint: performance_hint service is not running");
+                        return false;
+                    }
+                    if !dec.is_null() {
+                        let dec_fn: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(dec);
+                        dec_fn(svc);
+                    }
+                }
+            }
             let get_manager = std::mem::transmute::<*mut c_void, GetManager>(get_manager);
             self.manager = get_manager();
         }

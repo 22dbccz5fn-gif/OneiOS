@@ -11,8 +11,10 @@ pub type MediaStatus = i32;
 
 pub const AMEDIA_OK: MediaStatus = 0;
 pub const AIMAGE_FORMAT_RGBA_8888: i32 = 0x1;
+pub const AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM: u32 = 0x1;
 
 pub const AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
+pub const AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT: u64 = 1 << 9;
 pub const AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY: u64 = 1 << 11;
 
 /// Opaque Android `AImageReader`.
@@ -99,6 +101,10 @@ pub type AhbDescribeFn = unsafe extern "C" fn(buffer: *const AHardwareBuffer, ou
 pub type AhbGetIdFn = unsafe extern "C" fn(buffer: *const AHardwareBuffer, out_id: *mut u64) -> c_int;
 pub type AhbSendHandleFn = unsafe extern "C" fn(buffer: *const AHardwareBuffer, socket_fd: c_int) -> c_int;
 pub type AhbGetNativeHandleFn = unsafe extern "C" fn(buffer: *const AHardwareBuffer) -> *const NativeHandle;
+pub type AhbAllocateFn =
+    unsafe extern "C" fn(desc: *const AHardwareBufferDesc, out_buffer: *mut *mut AHardwareBuffer) -> c_int;
+pub type AhbReleaseFn = unsafe extern "C" fn(buffer: *mut AHardwareBuffer);
+pub type AhbToAnwbFn = unsafe extern "C" fn(buffer: *mut AHardwareBuffer) -> *mut c_void;
 
 /// Resolved NDK display/buffer symbols from `libmediandk.so` and `libnativewindow.so`.
 pub struct Ndk {
@@ -114,6 +120,11 @@ pub struct Ndk {
     pub ahb_send_handle_to_unix_socket: AhbSendHandleFn,
     /// Platform/VNDK symbol in `libnativewindow.so`, used by `--scanout` to extract the buffer's dma-buf fd.
     pub ahb_get_native_handle: Option<AhbGetNativeHandleFn>,
+    /// Direct gralloc allocation (`libnativewindow.so`), used by `--scanout` without `libgui.so` / SurfaceFlinger.
+    pub ahb_allocate: Option<AhbAllocateFn>,
+    pub ahb_release: Option<AhbReleaseFn>,
+    /// Converts `AHardwareBuffer*` to its underlying `ANativeWindowBuffer*` (`libnativewindow.so`).
+    pub ahb_to_anwb: Option<AhbToAnwbFn>,
 }
 
 static NDK: OnceLock<Result<Ndk, String>> = OnceLock::new();
@@ -191,6 +202,13 @@ fn load_table() -> Result<Ndk, String> {
             ahb_get_id: req!(&ahb_libs, c"AHardwareBuffer_getId", AhbGetIdFn),
             ahb_send_handle_to_unix_socket: req!(&ahb_libs, c"AHardwareBuffer_sendHandleToUnixSocket", AhbSendHandleFn),
             ahb_get_native_handle: opt!(&ahb_libs, c"AHardwareBuffer_getNativeHandle", AhbGetNativeHandleFn),
+            ahb_allocate: opt!(&ahb_libs, c"AHardwareBuffer_allocate", AhbAllocateFn),
+            ahb_release: opt!(&ahb_libs, c"AHardwareBuffer_release", AhbReleaseFn),
+            ahb_to_anwb: opt!(
+                &ahb_libs,
+                c"_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer",
+                AhbToAnwbFn
+            ),
         })
     }
 }
@@ -213,6 +231,32 @@ pub unsafe fn native_handle_dmabuf(handle: *const NativeHandle) -> Option<RawFd>
     }
     let fd = (*handle).data.as_ptr().read();
     (fd >= 0).then_some(fd)
+}
+
+/// Inspects a Qualcomm gralloc `private_handle_t` (`magic == 'gmsm'`) for `PRIV_FLAGS_UBWC_ALIGNED` (bit 27).
+/// Matches Mesa `u_gralloc_fallback.c` so KMS gets the same UBWC/linear modifier that Turnip rendered with.
+/// Returns `None` if the handle is null or not a Qualcomm `gmsm` private handle.
+///
+/// # Safety
+/// `handle` must be null or point to a valid `native_handle_t` with at least `num_fds + num_ints` ints in `data`.
+pub unsafe fn native_handle_qcom_ubwc(handle: *const NativeHandle) -> Option<bool> {
+    const QCOM_GRALLOC_MAGIC: u32 = 0x676d_736d; // "gmsm"
+    const PRIV_FLAGS_UBWC_ALIGNED: u32 = 0x0800_0000;
+    if handle.is_null() {
+        return None;
+    }
+    let num_fds = (*handle).num_fds;
+    let num_ints = (*handle).num_ints;
+    if num_fds < 0 || num_ints < 2 {
+        return None;
+    }
+    let ints = (*handle).data.as_ptr().add(num_fds as usize);
+    let magic = ints.read() as u32;
+    if magic != QCOM_GRALLOC_MAGIC {
+        return None;
+    }
+    let flags = ints.add(1).read() as u32;
+    Some((flags & PRIV_FLAGS_UBWC_ALIGNED) != 0)
 }
 
 #[cfg(test)]
@@ -248,6 +292,40 @@ mod tests {
             assert_eq!(native_handle_dmabuf(&h.hdr), Some(17));
             assert_eq!(native_handle_dmabuf(&empty.hdr), None);
             assert_eq!(native_handle_dmabuf(&bad.hdr), None);
+        }
+    }
+
+    #[test]
+    fn native_handle_detects_qcom_ubwc_flag() {
+        #[repr(C)]
+        struct FakeQcomHandle {
+            hdr: NativeHandle,
+            data: [c_int; 4],
+        }
+        const GMSM: c_int = 0x676d_736d_u32 as c_int;
+        const UBWC: c_int = 0x0800_0000_u32 as c_int;
+        let ubwc = FakeQcomHandle {
+            hdr: NativeHandle { version: 12, num_fds: 2, num_ints: 2, data: [] },
+            data: [17, 19, GMSM, UBWC | 0x4],
+        };
+        let linear = FakeQcomHandle {
+            hdr: NativeHandle { version: 12, num_fds: 2, num_ints: 2, data: [] },
+            data: [17, 19, GMSM, 0x4],
+        };
+        let other = FakeQcomHandle {
+            hdr: NativeHandle { version: 12, num_fds: 1, num_ints: 2, data: [] },
+            data: [17, 0x1234_5678, UBWC, 0],
+        };
+        let short = FakeQcomHandle {
+            hdr: NativeHandle { version: 12, num_fds: 2, num_ints: 1, data: [] },
+            data: [17, 19, GMSM, UBWC],
+        };
+        unsafe {
+            assert_eq!(native_handle_qcom_ubwc(std::ptr::null()), None);
+            assert_eq!(native_handle_qcom_ubwc(&ubwc.hdr), Some(true));
+            assert_eq!(native_handle_qcom_ubwc(&linear.hdr), Some(false));
+            assert_eq!(native_handle_qcom_ubwc(&other.hdr), None);
+            assert_eq!(native_handle_qcom_ubwc(&short.hdr), None);
         }
     }
 }

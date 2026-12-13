@@ -178,28 +178,32 @@ fn sorted_patch_files(patch_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(patches)
 }
 
-/// Stable stamp over the upstream commit plus every file in `gpu/patches/<name>`.
-fn source_stamp(commit: &str, patch_dir: &Path) -> Result<String> {
+/// Stable stamp over the upstream commit plus every file in `gpu/patches/<name>` and any
+/// OneiOS overlay patches in `runtime/ikernel-gpuhost/patches/<name>`.
+fn source_stamp(commit: &str, patch_dir: &Path, overlay_dir: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(commit.as_bytes());
     hasher.update(b"\n");
-    if patch_dir.is_dir() {
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(patch_dir).map_err(|e| format!("{}: {e}", patch_dir.display()))? {
-            let path = entry.map_err(|e| format!("{}: {e}", patch_dir.display()))?.path();
-            if path.is_file() {
-                entries.push(path);
+    for dir in [patch_dir, overlay_dir] {
+        if dir.is_dir() {
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+                if path.is_file() {
+                    entries.push(path);
+                }
             }
-        }
-        entries.sort();
-        for path in entries {
-            if let Some(name) = path.file_name() {
-                hasher.update(name.to_string_lossy().as_bytes());
+            entries.sort();
+            for path in entries {
+                if let Some(name) = path.file_name() {
+                    hasher.update(name.to_string_lossy().as_bytes());
+                    hasher.update(b"\0");
+                }
+                hasher.update(fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?);
                 hasher.update(b"\0");
             }
-            hasher.update(fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?);
-            hasher.update(b"\0");
         }
+        hasher.update(b"---\n");
     }
     Ok(oneios_common::hex(&hasher.finalize()))
 }
@@ -238,10 +242,12 @@ fn prepare_note(name: &str, patch_dir: &Path) -> Result<String> {
 fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &SourcePin) -> Result<PathBuf> {
     let dir = gpu_src_root.join(&pin.name);
     let patch_dir = idroid_src.join("gpu/patches").join(&pin.name);
+    let overlay_dir = ctx.root.join("runtime/ikernel-gpuhost/patches").join(&pin.name);
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
-    let want_stamp = source_stamp(&pin.commit, &patch_dir)?;
-    let patches = sorted_patch_files(&patch_dir)?;
-    let has_patches = patch_dir.is_dir() && (!patches.is_empty() || patch_dir.join("prepare.sh").is_file());
+    let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir)?;
+    let mut patches = sorted_patch_files(&patch_dir)?;
+    patches.extend(sorted_patch_files(&overlay_dir)?);
+    let has_patches = (patch_dir.is_dir() && patch_dir.join("prepare.sh").is_file()) || !patches.is_empty();
 
     // Fast path: already prepared at this exact commit + patch series with a clean tree.
     if dir.join(".git").is_dir() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(want_stamp.as_str()) {
@@ -1007,12 +1013,21 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     for mm in mm_files {
         units.push((mm, true));
     }
+    let dl_inc = ctx.root.join("userland/metal/DisplayLinks.inc");
+    if dl_inc.is_file() {
+        let dl_mm = obj_dir.join("OneiOSDisplayLinks.mm");
+        fs::write(&dl_mm, format!("#include \"{}\"\n", dl_inc.display()))
+            .map_err(|e| format!("{}: {e}", dl_mm.display()))?;
+        units.push((dl_mm, true));
+    }
 
     job::step("compile reims-graphics.bundle (iOS arm64e)");
     let progress = job::Progress::new("compile reims-graphics.bundle", "objects", units.len() as u64);
     let wire_inc = rvg.join("crates/reims-vgpu-graphics/include");
     let src_inc = bundle_src.join("src");
     let prefix_hdr = compat.join("RgfxIOSPrefix.h");
+    let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
+    let has_sdk_compat = sdk_compat_hdr.is_file();
 
     let compile_result = run_parallel(&units, ctx.jobs, |(src_path, is_objc)| {
         let stem = src_path
@@ -1054,6 +1069,9 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
                 "-include",
             ])
             .arg(&prefix_hdr);
+            if has_sdk_compat {
+                cmd.arg("-include").arg(&sdk_compat_hdr);
+            }
         }
         cmd.arg("-c").arg(src_path).arg("-o").arg(&obj);
         logged(&mut cmd, &log, &format!("ios-clang++ ({stem})"), |_| {})?;
@@ -1085,7 +1103,6 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
             "-target",
             &target,
             "-fobjc-arc",
-            "-Wl,-objc_stubs_small",
             "-bundle",
             "-undefined",
             "dynamic_lookup",

@@ -2,14 +2,15 @@
 
 //! kernel/bsd_net.cpp (iDroid 2340844): Darwin sockets and network path queries.
 
-use core::ffi::{c_int, c_void, CStr};
-use core::mem::{offset_of, size_of, zeroed};
+use core::ffi::{c_int, CStr};
+use core::mem::{offset_of, size_of, size_of_val, zeroed};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use libc::*;
 use std::ffi::CString;
 
 use crate::darwin as d;
+use crate::global::cbuf;
 use crate::sys::{dup3, errno, set_errno};
 use crate::trap::Sys;
 use crate::{kevent, path, vm};
@@ -900,6 +901,444 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
             | (if truncated { 0x20 } else { 0 });
         (&raw mut (*header).flags).write_unaligned(flags);
         Sys::ok(r as u64)
+    }
+}
+
+fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
+    if domain == 2 || domain == 30 {
+        if (ty != SOCK_STREAM && ty != SOCK_DGRAM)
+            || (protocol != 0 && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)
+        {
+            return Sys::fail(d::EPROTONOSUPPORT_);
+        }
+        let fd = unsafe { socket(if domain == 2 { AF_INET } else { AF_INET6 }, ty, protocol) };
+        if fd >= 0 {
+            set_inert_ctl(fd, false);
+        }
+        return host(fd);
+    }
+    // Local sockets: their addresses are paths under the root (Address).
+    if domain == 1 {
+        if ty != SOCK_STREAM && ty != SOCK_DGRAM && ty != SOCK_SEQPACKET {
+            return Sys::fail(d::err(EPROTOTYPE));
+        }
+        if protocol != 0 {
+            return Sys::fail(d::EPROTONOSUPPORT_);
+        }
+        let fd = unsafe { socket(AF_UNIX, ty, 0) };
+        if fd >= 0 {
+            set_inert_ctl(fd, false);
+        }
+        return host(fd);
+    }
+    if domain == 17 {
+        return open_route_socket(ty); // Darwin PF_ROUTE
+    }
+    // PF_SYSTEM: configd needs an event socket even when no events arrive.
+    if domain == 32 && protocol == 1 {
+        let fd = unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) };
+        if fd >= 0 {
+            set_inert_ctl(fd, false);
+        }
+        return host(fd);
+    }
+    if domain == 32 && protocol == 2 {
+        // Keep the other end of the inert kernel control socket outside the guest's fd range.
+        let mut pair = [0 as c_int; 2];
+        unsafe {
+            if socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair.as_mut_ptr()) != 0 {
+                return Sys::fail(d::err(errno()));
+            }
+            let keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
+            close(pair[1]);
+            if keep < 0 {
+                close(pair[0]);
+                return Sys::fail(d::EMFILE_);
+            }
+        }
+        set_inert_ctl(pair[0], true);
+        return Sys::ok(pair[0] as u64);
+    }
+    let exe = cbuf(unsafe { &*crate::g_exe_path.get() });
+    ilog!(kMissing, "socket domain %d type %d protocol %d (%s)", domain, ty, protocol, exe.as_ptr());
+    Sys::fail(d::EAFNOSUPPORT_)
+}
+
+// Listening sockets take connections from inside the device only. Bound to the loopback
+// interface where the host allows it; accept_socket turns away what arrives where it does not.
+fn listen_socket(fd: c_int, backlog: c_int) -> Sys {
+    if matches!(get_socket_int(fd, SO_DOMAIN), Some(AF_INET | AF_INET6))
+        && unsafe { setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, c"lo".as_ptr().cast(), 3) } != 0
+    {
+        let err = unsafe { strerror(errno()) };
+        ilog!(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, err);
+    }
+    host(unsafe { listen(fd, backlog) })
+}
+
+// (fd, sockaddr* peer, socklen_t* len)
+fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
+    if dst != 0
+        && (!vm::range_in_guest(len, 4)
+            || !vm::range_in_guest(dst, u64::from(unsafe { gp::<u32>(len).read_unaligned() }.min(ADDRESS_MAX))))
+    {
+        return Sys::fail(d::EFAULT_);
+    }
+    unsafe {
+        let mut peer = Address::default();
+        let conn = accept(fd, peer.ptr(), &mut peer.len);
+        if conn < 0 {
+            return Sys::fail(d::err(errno()));
+        }
+        // Through the loopback interface everything is the device's own, whatever address it used.
+        let mut dev = [0u8; 16];
+        let mut dev_len = dev.len() as socklen_t;
+        let local = getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev.as_mut_ptr().cast(), &mut dev_len) == 0
+            && before_nul(&dev) == b"lo";
+        if !local && !loopback(&peer.storage) {
+            close(conn);
+            return Sys::fail(d::err(ECONNABORTED));
+        }
+        set_inert_ctl(conn, false);
+        // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
+        let flags = fcntl(fd, F_GETFL);
+        if flags >= 0 && flags & O_NONBLOCK != 0 {
+            fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
+        }
+        if dst != 0 {
+            peer.write(gp(dst), gp(len));
+        }
+        Sys::ok(conn as u64)
+    }
+}
+
+fn connect_socket(fd: c_int, dst: &mut Address) -> Sys {
+    let result = host(unsafe { connect(fd, dst.ptr(), dst.len) });
+    if result.err == 0 || result.err == d::EINPROGRESS_ {
+        kevent::socket_connecting(fd);
+    }
+    result
+}
+
+unsafe fn advisory_option(a: &[u64], get: bool) -> Sys {
+    if get && a[3] != 0 && a[4] != 0 {
+        if !vm::range_in_guest(a[4], size_of::<u32>() as u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let n = gp::<u32>(a[4]).read_unaligned().min(4096);
+        if n != 0 && !vm::range_in_guest(a[3], u64::from(n)) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if n != 0 {
+            ptr::write_bytes(gp::<u8>(a[3]), 0, n as usize);
+        }
+    }
+    Sys::ok(0)
+}
+
+// Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DarwinTimeval {
+    sec: i64,
+    usec: i32,
+    pad: i32,
+}
+
+const _: () = assert!(size_of::<DarwinTimeval>() == 16);
+
+fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
+    let mut level = a[1] as c_int;
+    let mut opt = a[2] as c_int;
+    unsafe {
+        let mut domain: c_int = 0;
+        let mut domain_len = size_of::<c_int>() as socklen_t;
+        if getsockopt(fd, SOL_SOCKET, SO_DOMAIN, ptr::from_mut(&mut domain).cast(), &mut domain_len) < 0 {
+            if errno() == EBADF {
+                return Sys::fail(d::EBADF_);
+            }
+            // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
+            return advisory_option(a, get);
+        }
+        // A private loopback socket (lo_convert) has its socket-level options, time limits included.
+        if domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)
+        {
+            // Local socket pairs and inert control sockets have advisory options.
+            return advisory_option(a, get);
+        }
+        let out_if = get && level == IPPROTO_IP && opt == IP_OUT_IF;
+        let mut nosigpipe = false;
+        let mut policy = false; // advisory Darwin options: set is accepted, get answers 0
+        let mut is_timeval = false;
+        if level == 0xffff {
+            level = SOL_SOCKET;
+            match opt {
+                4 => opt = SO_REUSEADDR,
+                8 => opt = SO_KEEPALIVE,
+                0x20 => opt = SO_BROADCAST,
+                0x200 => opt = SO_REUSEPORT,
+                0x1001 => opt = SO_SNDBUF,
+                0x1002 => opt = SO_RCVBUF,
+                0x1005 => {
+                    opt = SO_SNDTIMEO;
+                    is_timeval = true;
+                }
+                0x1006 => {
+                    opt = SO_RCVTIMEO;
+                    is_timeval = true;
+                }
+                0x1007 => opt = SO_ERROR,
+                0x1008 => opt = SO_TYPE,
+                0x1022 => {
+                    if !get {
+                        return Sys::ok(0); // send uses MSG_NOSIGNAL
+                    }
+                    nosigpipe = true;
+                }
+                // SO_RESTRICTIONS and SO_OPPORTUNISTIC: Darwin's network policy, which the one
+                // interface here has nothing to apply to. lockdownd closes its listener if it fails.
+                0x1081 | 0x1102 => {
+                    if !get {
+                        return Sys::ok(0);
+                    }
+                    policy = true;
+                }
+                _ => return Sys::fail(d::ENOPROTOOPT_),
+            }
+        } else if level == IPPROTO_IP && opt == 3 {
+            opt = IP_TOS;
+        } else if level == IPPROTO_TCP && opt == 1 {
+            opt = TCP_NODELAY;
+        } else if level == IPPROTO_IPV6 && opt == 27 {
+            opt = IPV6_V6ONLY;
+        } else if !out_if {
+            return Sys::fail(d::ENOPROTOOPT_);
+        }
+        if is_timeval {
+            if !get {
+                if a[4] != size_of::<DarwinTimeval>() as u64 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                if !vm::range_in_guest(a[3], size_of::<DarwinTimeval>() as u64) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                let dtv = gp::<DarwinTimeval>(a[3]).read_unaligned();
+                let ltv = timeval { tv_sec: dtv.sec as _, tv_usec: dtv.usec as _ };
+                return host(setsockopt(fd, level, opt, ptr::from_ref(&ltv).cast(), size_of::<timeval>() as socklen_t));
+            }
+            if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
+                return Sys::fail(d::EFAULT_);
+            }
+            let len_ptr = gp::<socklen_t>(a[4]);
+            if (len_ptr.read_unaligned() as usize) < size_of::<DarwinTimeval>() {
+                return Sys::fail(d::EINVAL_);
+            }
+            if !vm::range_in_guest(a[3], size_of::<DarwinTimeval>() as u64) {
+                return Sys::fail(d::EFAULT_);
+            }
+            let mut ltv: timeval = zeroed();
+            let mut llen = size_of::<timeval>() as socklen_t;
+            if getsockopt(fd, level, opt, ptr::from_mut(&mut ltv).cast(), &mut llen) < 0 {
+                return Sys::fail(d::err(errno()));
+            }
+            let dtv = DarwinTimeval { sec: ltv.tv_sec as i64, usec: ltv.tv_usec as i32, pad: 0 };
+            gp::<DarwinTimeval>(a[3]).write_unaligned(dtv);
+            len_ptr.write_unaligned(size_of::<DarwinTimeval>() as socklen_t);
+            return Sys::ok(0);
+        }
+        if !get {
+            if a[4] != 0 && !vm::range_in_guest(a[3], a[4]) {
+                return Sys::fail(d::EFAULT_);
+            }
+            return host(setsockopt(fd, level, opt, gp(a[3]), a[4] as socklen_t));
+        }
+        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let len_ptr = gp::<socklen_t>(a[4]);
+        if out_if || nosigpipe || policy || (level == SOL_SOCKET && opt == SO_ERROR) {
+            if !vm::range_in_guest(a[3], size_of::<c_int>() as u64) {
+                return Sys::fail(d::EFAULT_);
+            }
+            if (len_ptr.read_unaligned() as usize) < size_of::<c_int>() {
+                return Sys::fail(d::EINVAL_);
+            }
+            let mut value: c_int = 0;
+            let mut out_len = size_of::<c_int>() as socklen_t;
+            len_ptr.write_unaligned(out_len);
+            if nosigpipe {
+                value = 1;
+            } else if policy {
+                value = 0;
+            } else if out_if {
+                // Network.framework associates a connected socket with its NECP path.
+                let mut peer: sockaddr_storage = zeroed();
+                let mut size = size_of::<sockaddr_storage>() as socklen_t;
+                if getpeername(fd, ptr::from_mut(&mut peer).cast(), &mut size) == 0 {
+                    value = INTERFACE_INDEX as c_int;
+                } else if errno() != ENOTCONN {
+                    return Sys::fail(d::err(errno()));
+                }
+            } else {
+                let r = getsockopt(fd, level, opt, ptr::from_mut(&mut value).cast(), &mut out_len);
+                len_ptr.write_unaligned(out_len);
+                if r < 0 {
+                    return Sys::fail(d::err(errno()));
+                }
+                if value != 0 {
+                    value = d::err(value);
+                }
+            }
+            gp::<c_int>(a[3]).write_unaligned(value);
+            return Sys::ok(0);
+        }
+        let mut out_len = len_ptr.read_unaligned();
+        if out_len != 0 && !vm::range_in_guest(a[3], u64::from(out_len)) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let r = getsockopt(fd, level, opt, gp(a[3]), &mut out_len);
+        len_ptr.write_unaligned(out_len);
+        host(r)
+    }
+}
+
+// A UDP connect selects a route without sending any packets.
+fn ipv4_route() -> bool {
+    unsafe {
+        let fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return false;
+        }
+        let mut dst: sockaddr_in = zeroed();
+        dst.sin_family = AF_INET as sa_family_t;
+        dst.sin_port = 80u16.to_be();
+        dst.sin_addr.s_addr = 0xc0000201u32.to_be();
+        let ok = connect(fd, ptr::from_ref(&dst).cast(), size_of::<sockaddr_in>() as socklen_t) == 0;
+        close(fd);
+        ok
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NecpInterface {
+    name: [u8; 16],
+    index: u32,
+    generation: u32,
+    ty: u32,
+    delegate: u32,
+    flags: u32,
+    mtu: u32,
+}
+
+const _: () = assert!(size_of::<NecpInterface>() == 40);
+
+// NECP results use packed TLVs with a one-byte type and a native 32-bit length.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct NecpField {
+    ty: u8,
+    length: u32,
+    value: u32,
+}
+
+const _: () = assert!(size_of::<[NecpField; 4]>() == 36);
+
+fn necp_interface(
+    name: &[u8],
+    index: u32,
+    generation: u32,
+    ty: u32,
+    delegate: u32,
+    flags: u32,
+    mtu: u32,
+) -> NecpInterface {
+    let mut raw_name = [0u8; 16];
+    raw_name[..name.len()].copy_from_slice(name);
+    NecpInterface { name: raw_name, index, generation, ty, delegate, flags, mtu }
+}
+
+fn necp_action(a: &[u64]) -> Sys {
+    unsafe {
+        if fcntl(a[0] as c_int, F_GETFD) < 0 {
+            return Sys::fail(d::EBADF_);
+        }
+        let id = gp::<u8>(a[2]);
+        let buf = gp::<u8>(a[4]);
+        let size = a[5] as usize;
+        if a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if size != 0 && !vm::range_in_guest(a[4], a[5]) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if a[1] == 9 {
+            // COPY_INTERFACE
+            if a[3] != 4 || size < size_of::<NecpInterface>() {
+                return Sys::fail(d::EINVAL_);
+            }
+            let req_index = id.cast::<u32>().read_unaligned();
+            let iface = if req_index == INTERFACE_INDEX {
+                necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, 0x1400, 1500)
+            } else if req_index == 1 {
+                necp_interface(b"lo0", 1, 1, 1, 0, 0, 16384)
+            } else {
+                return Sys::fail(d::ENOENT_);
+            };
+            ptr::write_bytes(buf, 0, size);
+            ptr::copy_nonoverlapping(ptr::from_ref(&iface).cast::<u8>(), buf, size_of::<NecpInterface>());
+            return Sys::ok(0);
+        }
+        if a[3] != 16 {
+            return Sys::fail(d::EINVAL_);
+        }
+        match a[1] {
+            1 => {
+                // ADD
+                let mut raw = [0u8; 16];
+                if !fill_random(&mut raw) {
+                    return Sys::fail(d::EIO_);
+                }
+                raw[9] &= !1;
+                ptr::copy_nonoverlapping(raw.as_ptr(), id, raw.len());
+                Sys::ok(0)
+            }
+            2 | 18 => Sys::ok(0),
+            4 | 16 | 26 => {
+                let mut cur = [0u8; 16];
+                ptr::copy_nonoverlapping(id, cur.as_mut_ptr(), cur.len());
+                if cur == [0u8; 16] {
+                    return Sys::fail(d::ENOENT_);
+                }
+                let up = ipv4_route();
+                let result = [
+                    NecpField { ty: 7, length: 4, value: if up { 0x24 } else { 0 } },
+                    NecpField { ty: 2, length: 4, value: 1 },
+                    NecpField { ty: 5, length: 4, value: INTERFACE_INDEX },
+                    NecpField { ty: 10, length: 4, value: 1500 },
+                ];
+                let need = size_of_val(&result);
+                if size < need {
+                    return Sys::fail(d::ERANGE_);
+                }
+                ptr::copy_nonoverlapping(result.as_ptr().cast::<u8>(), buf, need);
+                Sys::ok(need as u64)
+            }
+            17 => {
+                // ADD_FLOW
+                if size < 36 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                let mut flow = [0u8; 16];
+                if !fill_random(&mut flow) {
+                    return Sys::fail(d::EIO_);
+                }
+                flow[9] |= 1;
+                ptr::copy_nonoverlapping(flow.as_ptr(), buf.add(16), flow.len());
+                Sys::ok(0)
+            }
+            _ => Sys::fail(d::ENOTSUP_),
+        }
     }
 }
 

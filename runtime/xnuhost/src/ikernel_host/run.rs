@@ -85,6 +85,7 @@ pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<Stri
         SCANOUT_SOCKET.into(),
         "--mode".into(),
         format!("{}x{}", panel.width, panel.height),
+        "--no-frame-hint".into(),
     ];
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
@@ -94,9 +95,21 @@ pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<Stri
     argv
 }
 
-/// Child environment for `ikernel-gpuhost`: prepends `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present)
-/// to `LD_LIBRARY_PATH` so `libreims_vgpu.so` resolves to the staged patched library before any system path.
-pub fn gpu_host_env(base_env: &[String], runtime: &str, has_dir: &dyn Fn(&str) -> bool) -> Vec<String> {
+/// Default `TU_DEBUG` for staged Mesa Turnip (`ikernel-gpu-driver`) on Adreno 750, matching hosted
+/// `userland/metal/rt/RtSwitches.inc` (disables concurrent binning while letting Turnip select GMEM/sysmem).
+pub const DEFAULT_TURNIP_TU_DEBUG: &str = "nocb";
+
+/// Child environment for `ikernel-gpuhost`:
+/// - prepends `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) to `LD_LIBRARY_PATH` so
+///   `libreims_vgpu.so` resolves to the staged patched library before any system path;
+/// - sets `TU_DEBUG=nocb` (hosted S24 Ultra Turnip default) when `custom_driver` (`ikernel-gpu-driver`) is active
+///   and the caller did not already specify `TU_DEBUG`.
+pub fn gpu_host_env(
+    base_env: &[String],
+    runtime: &str,
+    custom_driver: bool,
+    has_dir: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let rt = runtime.trim_end_matches('/');
     let mut prefixes = Vec::new();
     if !rt.is_empty() {
@@ -106,30 +119,39 @@ pub fn gpu_host_env(base_env: &[String], runtime: &str, has_dir: &dyn Fn(&str) -
             prefixes.push(gpu_lib);
         }
     }
-    if prefixes.is_empty() {
+    let has_tu_debug = base_env.iter().any(|e| e.starts_with("TU_DEBUG="));
+    let add_tu_debug = custom_driver && !has_tu_debug;
+    if prefixes.is_empty() && !add_tu_debug {
         return base_env.to_vec();
     }
-    let mut out = Vec::with_capacity(base_env.len() + 1);
+    let mut out = Vec::with_capacity(base_env.len() + 2);
     let mut existing = Vec::new();
     for entry in base_env {
-        if let Some(val) = entry.strip_prefix("LD_LIBRARY_PATH=") {
-            existing.extend(val.split(':').filter(|p| !p.is_empty()));
-        } else {
-            out.push(entry.clone());
+        if !prefixes.is_empty() {
+            if let Some(val) = entry.strip_prefix("LD_LIBRARY_PATH=") {
+                existing.extend(val.split(':').filter(|p| !p.is_empty()));
+                continue;
+            }
         }
+        out.push(entry.clone());
     }
-    let mut combined: Vec<String> = Vec::with_capacity(prefixes.len() + existing.len());
-    for dir in prefixes {
-        if !combined.iter().any(|d| d == &dir) {
-            combined.push(dir);
+    if !prefixes.is_empty() {
+        let mut combined: Vec<String> = Vec::with_capacity(prefixes.len() + existing.len());
+        for dir in prefixes {
+            if !combined.iter().any(|d| d == &dir) {
+                combined.push(dir);
+            }
         }
-    }
-    for dir in existing {
-        if !combined.iter().any(|d| d == dir) {
-            combined.push(dir.to_owned());
+        for dir in existing {
+            if !combined.iter().any(|d| d == dir) {
+                combined.push(dir.to_owned());
+            }
         }
+        out.push(format!("LD_LIBRARY_PATH={}", combined.join(":")));
     }
-    out.push(format!("LD_LIBRARY_PATH={}", combined.join(":")));
+    if add_tu_debug {
+        out.push(format!("TU_DEBUG={DEFAULT_TURNIP_TU_DEBUG}"));
+    }
     out
 }
 
@@ -138,9 +160,21 @@ fn env() -> Vec<String> {
 }
 
 fn follow_thread(child_log: std::os::fd::OwnedFd, who: &'static str, on_event: Arc<dyn Fn(Event) + Send + Sync>) {
-    let spawned = std::thread::Builder::new()
-        .name(format!("xh-log-{who}"))
-        .spawn(move || childlog::follow(child_log, who, |e| on_event(e)));
+    follow_thread_with_exit(child_log, who, on_event, None);
+}
+
+fn follow_thread_with_exit(
+    child_log: std::os::fd::OwnedFd,
+    who: &'static str,
+    on_event: Arc<dyn Fn(Event) + Send + Sync>,
+    on_exit: Option<Box<dyn FnOnce() + Send>>,
+) {
+    let spawned = std::thread::Builder::new().name(format!("xh-log-{who}")).spawn(move || {
+        childlog::follow(child_log, who, |e| on_event(e));
+        if let Some(cb) = on_exit {
+            cb();
+        }
+    });
     if let Err(e) = spawned {
         loge!("ikernel: the {} log thread: {}", who, e);
     }
@@ -184,8 +218,12 @@ pub fn main(config: &Config) -> i32 {
         scratch: s.scratch.clone(),
         battery_socket: s.battery_socket(),
         torch_socket: s.torch_socket(),
+        haptic_socket: s.haptic_socket(),
+        camera_socket: s.camera_socket(),
         scanout_socket: SCANOUT_SOCKET.to_owned(),
         panel_hz: panel.hz,
+        gpu_level: config.gpu_level,
+        gpu_anim_hold_ms: config.gpu_anim_hold_ms,
     };
     let bridge = Bridge::new(cpus.len(), paths);
     bridge.start_devices();
@@ -207,25 +245,38 @@ fn run_children(
 ) -> i32 {
     let s = &config.ikernel;
     let env = env();
+    bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
+    let mut scanout_active = false;
+    let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
-        let argv = gpu_host_argv(path, panel, s.gpu_driver());
-        let gpu_env = gpu_host_env(&env, &config.runtime, &|d| std::path::Path::new(d).is_dir());
+        let gpu_driver = s.gpu_driver();
+        let argv = gpu_host_argv(path, panel, gpu_driver);
+        let gpu_env = gpu_host_env(&env, &config.runtime, gpu_driver.is_some(), &|d| std::path::Path::new(d).is_dir());
         logi!("ikernel: gpu host: {}", argv.join(" "));
         match supervisor::spawn(&argv, &gpu_env, policy) {
             Ok(gpu) => {
+                gpu_pid = Some(gpu.pid);
                 let up =
                     childlog::wait_for(&gpu.log, GPU_HOST_START_MS, |l| childlog::parse(l) == Some(Event::GpuHost));
                 if up {
                     on_event(Event::GpuHost);
+                    scanout_active = super::scanout_link::drm_listening();
                 } else {
                     loge!("ikernel: the gpu host did not listen in {} ms: iOS starts without it", GPU_HOST_START_MS);
                 }
-                follow_thread(gpu.log, "gpu-host", on_event.clone());
+                let panel_on_exit = bridge.panel.clone();
+                follow_thread_with_exit(
+                    gpu.log,
+                    "gpu-host",
+                    on_event.clone(),
+                    Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
+                );
             }
             Err(e) => loge!("ikernel: the gpu host {}: {}: iOS starts without it", path, e),
         }
     }
+    bridge.panel.set_scanout_active(scanout_active);
     let argv = options::argv(s, panel);
     logi!("ikernel: {}", argv.join(" "));
     let ik = match supervisor::spawn(&argv, &env, policy) {
@@ -246,7 +297,8 @@ fn run_children(
             Err(e) => loge!("ikernel: return guard stays CFS (errno {})", e),
         }
     }
-    let end = supervisor::wait(signals, ik.pid, config.return_graceful_ms, &|| bridge.stop());
+    let watched = gpu_pid.map(|pid| ("gpu-host", pid));
+    let end = supervisor::wait(signals, ik.pid, watched, config.return_graceful_ms, &|| bridge.stop());
     // 6. the end
     let end = match end {
         Ok(end) => end,
@@ -298,29 +350,44 @@ mod tests {
         let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, None);
         assert_eq!(
             a.join(" "),
-            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint @oneios-ikernel-gpu"
         );
         let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, Some("/rt/lib"));
         assert_eq!(
             with_driver.join(" "),
-            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
         );
     }
 
     #[test]
     fn gpu_host_ld_library_path_prepends_runtime_libs() {
         let base = vec!["PATH=/system/bin".to_owned()];
-        let env_plain = gpu_host_env(&base, "/data/runtime", &|_| false);
+        let env_plain = gpu_host_env(&base, "/data/runtime", false, &|_| false);
         assert!(env_plain.contains(&"PATH=/system/bin".to_owned()));
         assert!(env_plain.contains(&"LD_LIBRARY_PATH=/data/runtime/lib".to_owned()));
+        assert!(!env_plain.iter().any(|e| e.starts_with("TU_DEBUG=")));
 
         let base_existing =
             vec!["HOME=/data".to_owned(), "LD_LIBRARY_PATH=/vendor/lib64:/data/runtime/lib:/system/lib64".to_owned()];
-        let env_with_subdir = gpu_host_env(&base_existing, "/data/runtime/", &|d| d == "/data/runtime/lib/ikernel-gpu");
+        let env_with_subdir =
+            gpu_host_env(&base_existing, "/data/runtime/", false, &|d| d == "/data/runtime/lib/ikernel-gpu");
         assert!(env_with_subdir.contains(&"HOME=/data".to_owned()));
         assert_eq!(
             env_with_subdir.iter().find(|e| e.starts_with("LD_LIBRARY_PATH=")).map(String::as_str),
             Some("LD_LIBRARY_PATH=/data/runtime/lib:/data/runtime/lib/ikernel-gpu:/vendor/lib64:/system/lib64")
         );
+    }
+
+    #[test]
+    fn gpu_host_env_sets_hosted_turnip_tu_debug_default_without_overwriting() {
+        let base = vec!["PATH=/system/bin".to_owned()];
+        let env_turnip = gpu_host_env(&base, "/data/runtime", true, &|_| false);
+        assert!(env_turnip.contains(&format!("TU_DEBUG={DEFAULT_TURNIP_TU_DEBUG}")));
+
+        let base_override = vec!["PATH=/system/bin".to_owned(), "TU_DEBUG=sysmem,nocb".to_owned()];
+        let env_override = gpu_host_env(&base_override, "/data/runtime", true, &|_| false);
+        let tu_entries: Vec<&str> =
+            env_override.iter().filter(|e| e.starts_with("TU_DEBUG=")).map(String::as_str).collect();
+        assert_eq!(tu_entries, vec!["TU_DEBUG=sysmem,nocb"]);
     }
 }

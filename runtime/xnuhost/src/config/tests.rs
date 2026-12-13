@@ -2748,7 +2748,22 @@ fn the_catalog() {
         let names = line.split("=>").next().unwrap().split(" if ").next().unwrap();
         parsed.extend(names.split('|').map(|n| n.trim().trim_matches('"')));
     }
-    assert!(parsed.len() > 100 && parsed.contains(&"astc") && parsed.contains(&"data-store"), "{parsed:?}");
+    // plus every `ikernel-*` key of `ikernel_host::options::Settings::set`
+    let ik_source = include_str!("../ikernel_host/options.rs");
+    let ik_start = ik_source.find("    pub fn set(&mut self, key: &str, value: &str)").expect("ikernel set");
+    let ik_body = &ik_source[ik_start..ik_start + ik_source[ik_start..].find("\n    }\n").expect("ikernel set's end")];
+    for line in ik_body.lines().filter(arm).map(str::trim) {
+        let names = line.split("=>").next().unwrap().split(" if ").next().unwrap();
+        parsed.extend(names.split('|').map(|n| n.trim().trim_matches('"')));
+    }
+    assert!(
+        parsed.len() > 100
+            && parsed.contains(&"astc")
+            && parsed.contains(&"data-store")
+            && parsed.contains(&"ikernel-root")
+            && parsed.contains(&"ikernel-gpu-driver"),
+        "{parsed:?}"
+    );
     let conf_switches: Vec<&str> = SWITCHES.iter().filter(|s| s.place == Place::Conf).map(|s| s.name).collect();
     for name in &parsed {
         assert!(
@@ -2842,7 +2857,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 16] = [
+    const LOOSE: [&str; 19] = [
         "host-device",
         "panel-fallback",
         "text-fixup",
@@ -2860,6 +2875,10 @@ fn the_catalog() {
         "identity-model",
         "identity-ecid",
         "identity-udid-version",
+        // ikernel_host/options.rs enforces leading '/', non-empty, or [A-Za-z0-9,] beyond Text max_len
+        "ikernel-program",
+        "ikernel-gpu-driver",
+        "ikernel-log",
     ];
     for k in KEYS {
         let rule = k.rule();

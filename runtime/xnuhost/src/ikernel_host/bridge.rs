@@ -11,8 +11,13 @@ use onebridges::audio::{AudioBackend, AudioHelper};
 use onebridges::brightness::{self as bright, Bright};
 use xh_core::{loge, logi};
 
+use crate::config::GpuLevel;
+
+use super::camera_link::CameraServer;
 use super::childlog::Event;
 use super::devices::{self, Battery, Volume};
+use super::haptic::HapticServer;
+use super::kgsl_boost::KgslBoost;
 use super::panel::Panel;
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
@@ -20,7 +25,7 @@ use super::touch::Reader;
 use super::unixlink::{self, Watch};
 
 /// Where the bridge finds its helpers and ikernel's sockets.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Paths {
     /// `<runtime>/bin`: oneios-audio, oneios-camera
     pub bin: String,
@@ -28,10 +33,35 @@ pub struct Paths {
     pub scratch: String,
     pub battery_socket: String,
     pub torch_socket: String,
+    /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
+    pub haptic_socket: String,
+    /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
+    pub camera_socket: String,
     /// GPU host zero-copy scanout link (`@oneios-scanout`; empty to disable in tests)
     pub scanout_socket: String,
     /// Panel refresh rate in Hz (reported in scanout `READY` as `refresh_mhz`)
     pub panel_hz: u32,
+    /// GPU clock floor policy (`gpu-level=hold|deadline|governor`)
+    pub gpu_level: GpuLevel,
+    /// Animation boost hold duration in milliseconds (`gpu-anim-hold-ms`)
+    pub gpu_anim_hold_ms: u32,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Self {
+            bin: String::new(),
+            scratch: String::new(),
+            battery_socket: String::new(),
+            torch_socket: String::new(),
+            haptic_socket: String::new(),
+            camera_socket: String::new(),
+            scanout_socket: String::new(),
+            panel_hz: 0,
+            gpu_level: GpuLevel::Governor,
+            gpu_anim_hold_ms: 0,
+        }
+    }
 }
 
 pub struct Bridge {
@@ -39,11 +69,14 @@ pub struct Bridge {
     paths: Paths,
     rates: Arc<Rates>,
     bright: Arc<Mutex<Option<Bright>>>,
+    kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>>,
     input: Mutex<Option<Reader>>,
     sensors: Mutex<Option<Sensors>>,
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
     audio: Arc<Mutex<Option<AudioHelper>>>,
+    haptic: Mutex<Option<HapticServer>>,
+    camera: Mutex<Option<CameraServer>>,
     scanout: Mutex<Option<ScanoutReceiver>>,
     watch_stop: Mutex<Option<OwnedFd>>,
 }
@@ -58,12 +91,17 @@ impl Bridge {
         let r = rates.clone();
         let bright: Arc<Mutex<Option<Bright>>> = Arc::new(Mutex::new(None));
         let br = bright.clone();
+        let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
+        let kg = kgsl.clone();
         let panel = Panel::new(
             cpus,
             Box::new(move |s, us| Sensors::on_rate(&r, s, us)),
             Box::new(move |on, _hz| {
                 if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     b.display(on, Some("ikernel IDPW"));
+                }
+                if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    k.on_display_power(on);
                 }
             }),
         );
@@ -72,11 +110,14 @@ impl Bridge {
             paths,
             rates,
             bright,
+            kgsl,
             input: Mutex::new(None),
             sensors: Mutex::new(None),
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
             audio: Arc::new(Mutex::new(None)),
+            haptic: Mutex::new(None),
+            camera: Mutex::new(None),
             scanout: Mutex::new(None),
             watch_stop: Mutex::new(None),
         })
@@ -86,8 +127,10 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        let boost = KgslBoost::start(self.paths.gpu_level, self.paths.gpu_anim_hold_ms);
+        *self.kgsl.lock().unwrap_or_else(|e| e.into_inner()) = boost.clone();
         if !self.paths.scanout_socket.is_empty() {
-            match ScanoutReceiver::start_drm(&self.paths.scanout_socket, self.paths.panel_hz) {
+            match ScanoutReceiver::start_drm(&self.paths.scanout_socket, self.paths.panel_hz, boost.clone()) {
                 Ok(rx) => *self.scanout.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
                 Err(e) => loge!("ikernel: scanout: cannot listen on {}: {}", self.paths.scanout_socket, e),
             }
@@ -101,9 +144,25 @@ impl Bridge {
                 b.key();
             }
         });
-        *self.input.lock().unwrap_or_else(|e| e.into_inner()) = Reader::start(self.panel.clone(), on_power_key);
+        let kg_touch = boost;
+        let on_touch = Box::new(move || {
+            if let Some(k) = &kg_touch {
+                k.on_touch();
+            }
+        });
+        *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
+            Reader::start(self.panel.clone(), on_power_key, on_touch);
         let s = Sensors::start_with_rates(self.panel.clone(), self.rates.clone());
         *self.sensors.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+        if !self.paths.haptic_socket.is_empty() {
+            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) =
+                HapticServer::start(self.paths.haptic_socket.clone());
+        }
+        if !self.paths.camera_socket.is_empty() {
+            let helper = format!("{}/oneios-camera", self.paths.bin);
+            *self.camera.lock().unwrap_or_else(|e| e.into_inner()) =
+                CameraServer::start(self.paths.camera_socket.clone(), helper);
+        }
         self.start_watch();
     }
 
@@ -197,8 +256,17 @@ impl Bridge {
         }
         self.sensors.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.battery.lock().unwrap_or_else(|e| e.into_inner()).close();
+        if let Some(mut c) = self.camera.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            c.stop();
+        }
+        if let Some(mut h) = self.haptic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            h.stop();
+        }
         if let Some(a) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = a.stop(true);
+        }
+        if let Some(k) = self.kgsl.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            k.stop();
         }
         if let Some(b) = self.bright.lock().unwrap_or_else(|e| e.into_inner()).take() {
             b.shutdown();

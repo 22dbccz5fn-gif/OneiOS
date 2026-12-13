@@ -118,6 +118,14 @@ where_is() {
 
 # 3. Each dynamic file: its NEEDED libraries, then its undefined symbols against what those define.
 while IFS="$TAB" read -r index name path; do
+  # Mesa Turnip ICD (libvulkan_freedreno.so) is loaded by libidroid_vulkan.so via libadrenotools into a custom linker
+  # namespace with /vendor/lib64 and /system/lib64 access (libhardware.so, libsync.so, libnativewindow.so).
+  case "$name" in
+    libvulkan_freedreno.so|*/libvulkan_freedreno.so)
+      echo "elf-check: $name: skipped (adrenotools-loaded Vulkan ICD)"
+      continue
+      ;;
+  esac
   sed -n 's/^.*(NEEDED).*\[\(.*\)\][[:space:]]*$/\1/p' "$W/dyn.$index" > "$W/needed"
   : > "$W/have"
   bad=0

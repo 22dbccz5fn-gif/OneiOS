@@ -2736,7 +2736,7 @@ given; `display=shm` is refused).
 |---|---|---|
 | `engine` | `xnu` | `ikernel` selects this mode |
 | `ikernel-bin` | `<runtime>/bin/ikernel` | the executable |
-| `ikernel-root` | `<image>/ikernel-root` | the firmware root iOS's files are read from |
+| `ikernel-root` | `<parent of image>/ikernel-root` (e.g. `/data/ikernel-root`) | the firmware root iOS's files are read from (outside read-only manifest-sealed `image/`) |
 | `ikernel-scratch` | `<data>/ikernel-scratch` | shared memory objects and the battery and torch sockets |
 | `ikernel-program` | `/sbin/launchd` | the first program (a guest path) |
 | `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host; ikernel gets `--gpu @oneios-ikernel-gpu` |
@@ -2765,7 +2765,8 @@ machine runs):
    with `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) prepended to `LD_LIBRARY_PATH` so
    `libreims_vgpu.so` resolves to the staged patched library; `--driver DIR` is passed when `ikernel-gpu-driver`
    resolves to a directory (auto-detected when both `libvulkan_freedreno.so` and `libidroid_vulkan.so` are staged, or
-   overridden by `ikernel-gpu-driver=off|DIR`). xnuhost reads its
+   overridden by `ikernel-gpu-driver=off|DIR`), and `TU_DEBUG=nocb` is set by default when a custom driver is active
+   and `TU_DEBUG` is not already set (matching hosted `userland/metal/rt/RtSwitches.inc`). xnuhost reads its
    output until `gpu-host: listening on ...` (at most 15 s, a blocking poll with a deadline; then iOS starts without
    it). Then ikernel with the command line above. Each child: stdin `/dev/null`, stdout and stderr to a pipe that a
    thread copies into `xnuhost.log` (`ikernel: started, pid N`, then the child's lines), `PR_SET_PDEATHSIG` SIGKILL,
@@ -2781,8 +2782,12 @@ machine runs):
 The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped first at the end):
 
 - Panel link (`panel.rs`): at `ikernel: panel link on ADDR` in ikernel's output xnuhost connects once (no timer; a
-  server that restarts says the line again). Each `IDFB` frame's RGBA is read into one buffer kept for the session and
-  written into the panel's next DRM buffer by `display::scanout_write`, converted to B,G,R,X on a persistent strip pool
+  server that restarts says the line again). When `@oneios-scanout` and `ikernel-gpuhost` are active, `panel.rs`
+  immediately sends `IDNP(1)` (`wire::no_pictures(true)`) so `ikernel` skips GPU-shown CPU downloads (`changed(true)`),
+  and sends `IDNP(0)` if the GPU host exits; while `scanout_link` holds a DMA-BUF frame on KMS, `panel.rs` also skips
+  `display::scanout_write` so software `IDFB` frames never contend for KMS planes. Otherwise each `IDFB` frame's RGBA is
+  read into one buffer kept for the session and written into the panel's next DRM buffer by `display::scanout_write`,
+  converted to B,G,R,X on a persistent strip pool
   (`strips.rs`: one worker per CPU less the caller, at most 3, plus the caller; never one thread per frame). A frame of
   another size is drawn at the top left, cut to the panel. Every 10 s: `ikernel: panel frames N in 10 s (seq S, D not
   shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|off, refresh N Hz`, forwarded to
@@ -2809,11 +2814,15 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   Replies `READY` (`SHOWING` + panel `refresh_mhz`) to `HELLO`; imports each `BUFFER` dma-buf once via
   `PRIME_FD_TO_HANDLE` + `ADDFB2` (with modifier when non-linear, AB24 -> XB24 fallback, modifier logged once per
-  buffer) and caches it by 64-bit buffer id; flips each `FRAME` via non-blocking atomic KMS with plane `IN_FENCE_FD`
-  and CRTC/connector out-fence (`display::flip_dma_buf`), releasing the replaced frame via `RELEASED` carrying the
-  replacing commit's out-fence (or mailbox-skipping an older pending frame on `EBUSY` with its own acquire fence);
-  destroys framebuffers and closes dma-buf fds on `FORGET`, disconnect, or stop (after restoring the dumb framebuffer).
-  No pixel is read, written, or copied on the CPU.
+  buffer) and caches it by 64-bit buffer id; flips each `FRAME` via non-blocking atomic KMS with plane acquire fence
+  (`IN_FENCE_FD`, falling back to Qualcomm `msm_drm`'s `input_fence`, resolved and logged once per plane) and
+  CRTC/connector out-fence (`display::flip_dma_buf`), releasing the replaced frame via `RELEASED` carrying the replacing
+  commit's out-fence (or mailbox-skipping an older pending frame on `EBUSY` with its own acquire fence, clearing any
+  already-signaled `last_out_fence` to back off instead of spinning); destroys framebuffers and closes dma-buf fds on
+  `FORGET`, disconnect, or stop (after restoring the dumb framebuffer). `ikernel-gpuhost` inspects Qualcomm gralloc's
+  `private_handle_t` (`magic == 'gmsm'`, `PRIV_FLAGS_UBWC_ALIGNED`) matching Mesa Turnip's `u_gralloc_fallback.c` so
+  UBWC buffers carry `DRM_FORMAT_MOD_QCOM_COMPRESSED` rather than `LINEAR`. No pixel is read, written, or copied on the
+  CPU.
 
 Tests: `cargo test -p xnuhost --lib ikernel` and `cargo test -p xnuhost --lib display::scanout_kms_tests` (the codecs,
 the settings, `--driver` auto-detection and `off`/directory overrides, `LD_LIBRARY_PATH` construction, the command line,

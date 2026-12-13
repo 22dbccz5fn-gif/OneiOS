@@ -190,8 +190,9 @@ fn arm(timer: RawFd, ms: u32) {
     unsafe { libc::timerfd_settime(timer, 0, &spec, std::ptr::null_mut()) };
 }
 
-/// Reaps every child that ended; Some(status) when `first` is one of them.
-fn reap(first: libc::pid_t) -> Option<i32> {
+/// Reaps every child that ended; Some(status) when `first` is one of them. Also logs if a watched auxiliary
+/// child (such as `gpu-host`) exits unexpectedly so crashes or signals are never swallowed silently.
+fn reap(first: libc::pid_t, watched: Option<(&str, libc::pid_t)>) -> Option<i32> {
     let mut found = None;
     loop {
         let mut status = 0;
@@ -202,13 +203,23 @@ fn reap(first: libc::pid_t) -> Option<i32> {
         }
         if pid == first {
             found = Some(status);
+        } else if let Some((name, wpid)) = watched {
+            if pid == wpid {
+                xh_core::loge!("ikernel: {name} (pid {pid}) ended ({})", status_text(status));
+            }
         }
     }
 }
 
 /// Blocks until launchd ends or the stop signals and the deadline end the session. `on_stop` runs at the first stop
 /// signal (the adapters' graceful part).
-pub fn wait(signals: &OwnedFd, first: libc::pid_t, graceful_ms: u32, on_stop: &dyn Fn()) -> io::Result<End> {
+pub fn wait(
+    signals: &OwnedFd,
+    first: libc::pid_t,
+    watched: Option<(&str, libc::pid_t)>,
+    graceful_ms: u32,
+    on_stop: &dyn Fn(),
+) -> io::Result<End> {
     let timer = timer_fd()?;
     let mut state = StopState::default();
     loop {
@@ -258,7 +269,7 @@ pub fn wait(signals: &OwnedFd, first: libc::pid_t, graceful_ms: u32, on_stop: &d
                 }
             }
         }
-        if let Some(status) = reap(first) {
+        if let Some(status) = reap(first, watched) {
             return Ok(if state.asked > 0 { End::Stopped } else { End::Exited(status) });
         }
     }

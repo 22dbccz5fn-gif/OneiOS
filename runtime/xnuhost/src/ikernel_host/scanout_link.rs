@@ -19,11 +19,12 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use xh_core::{loge, logi};
 
+use super::kgsl_boost::KgslBoost;
 use crate::display::{self, ImportedFb};
 
 /// Fixed packet size of the scanout protocol (bytes).
@@ -409,11 +410,12 @@ pub trait ScanoutBackend: Send + 'static {
 /// Real DRM/KMS backend backed by `crate::display`.
 pub struct DrmScanoutBackend {
     refresh_mhz: u32,
+    kgsl: Option<Arc<KgslBoost>>,
 }
 
 impl DrmScanoutBackend {
-    pub fn new(panel_hz: u32) -> Self {
-        Self { refresh_mhz: panel_hz.saturating_mul(1000) }
+    pub fn new(panel_hz: u32, kgsl: Option<Arc<KgslBoost>>) -> Self {
+        Self { refresh_mhz: panel_hz.saturating_mul(1000), kgsl }
     }
 }
 
@@ -444,7 +446,11 @@ impl ScanoutBackend for DrmScanoutBackend {
     }
 
     fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>> {
-        display::flip_dma_buf(fb_id, in_fence_fd)
+        let out = display::flip_dma_buf(fb_id, in_fence_fd)?;
+        if let Some(k) = &self.kgsl {
+            k.on_frame();
+        }
+        Ok(out)
     }
 
     fn restore(&mut self) -> Option<OwnedFd> {
@@ -526,10 +532,11 @@ struct Connection {
     waiting_busy: bool,
     flip_err_logged: bool,
     stats: ScanoutStats,
+    kms_owner: Arc<AtomicBool>,
 }
 
 impl Connection {
-    fn new(fd: OwnedFd) -> Self {
+    fn new(fd: OwnedFd, kms_owner: Arc<AtomicBool>) -> Self {
         Self {
             fd,
             hello_done: false,
@@ -544,6 +551,7 @@ impl Connection {
             waiting_busy: false,
             flip_err_logged: false,
             stats: ScanoutStats::default(),
+            kms_owner,
         }
     }
 
@@ -581,11 +589,15 @@ impl Connection {
         }
         if let Some(shown) = self.on_screen.take() {
             let restore_fence = backend.restore();
+            self.kms_owner.store(false, Ordering::Release);
             let _ = self.send_released(shown.buffer, shown.seq, shown.shown_ns, restore_fence.as_ref());
             if let Some(fbuf) = self.forgotten_active.remove(&shown.buffer) {
                 self.retiring.push(RetiringBuffer { buf: fbuf, fence: restore_fence });
             }
+        } else {
+            self.kms_owner.store(false, Ordering::Release);
         }
+        self.last_out_fence = None;
         self.waiting_busy = false;
     }
 
@@ -604,6 +616,7 @@ impl Connection {
                 return Ok(());
             }
         };
+        let had_acquire = p.acquire_fence.is_some();
         match backend.flip(fb_id, p.acquire_fence.as_ref().map(|f| f.as_raw_fd())) {
             Ok(out_fence) => {
                 // Close acquire fence after commit (dropped with `p`).
@@ -612,10 +625,17 @@ impl Connection {
                 self.flip_err_logged = false;
                 let now_ns = xh_core::time::monotonic_ns();
                 self.stats.flipped += 1;
-                if let Some(prev) =
-                    self.on_screen.replace(ShownFrame { buffer: p.buffer, seq: p.seq, shown_ns: now_ns })
-                {
-                    self.send_released(prev.buffer, prev.seq, prev.shown_ns, out_fence.as_ref())?;
+                self.kms_owner.store(true, Ordering::Release);
+                let prev = self.on_screen.replace(ShownFrame { buffer: p.buffer, seq: p.seq, shown_ns: now_ns });
+                if prev.is_none() && self.stats.flipped == 1 {
+                    logi!(
+                        "ikernel: scanout: first flip committed (fb={}, acquire_fence={}, out_fence={})",
+                        fb_id,
+                        if had_acquire { "yes" } else { "no" },
+                        if out_fence.is_some() { "yes" } else { "no" }
+                    );
+                }
+                if let Some(prev) = &prev {
                     if let Some(fbuf) = self.forgotten_active.remove(&prev.buffer) {
                         let retire_fence = out_fence.as_ref().and_then(|f| f.try_clone().ok());
                         self.retiring.push(RetiringBuffer { buf: fbuf, fence: retire_fence });
@@ -623,6 +643,9 @@ impl Connection {
                 }
                 self.last_out_fence = out_fence;
                 self.reap_retiring(backend);
+                if let Some(prev) = prev {
+                    self.send_released(prev.buffer, prev.seq, prev.shown_ns, self.last_out_fence.as_ref())?;
+                }
                 self.stats.maybe_log();
                 Ok(())
             }
@@ -808,9 +831,28 @@ impl Connection {
 
 // ---- Receiver thread & lifecycle -------------------------------------------------------------------------------------
 
+/// Process-wide flag set to `true` while the DRM `ScanoutReceiver` holds a DMA-BUF frame on KMS (`on_screen.is_some()`).
+/// Shared with `panel.rs` so `IDFB` software fallback frames never contend for KMS planes while scanout owns them.
+pub fn drm_kms_owner() -> Arc<AtomicBool> {
+    static OWNER: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    OWNER.get_or_init(|| Arc::new(AtomicBool::new(false))).clone()
+}
+
+fn drm_listening_flag() -> Arc<AtomicBool> {
+    static LISTENING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    LISTENING.get_or_init(|| Arc::new(AtomicBool::new(false))).clone()
+}
+
+/// True while a DRM `ScanoutReceiver` is listening on `@oneios-scanout`.
+pub fn drm_listening() -> bool {
+    drm_listening_flag().load(Ordering::Acquire)
+}
+
 /// The scanout link's listener and receiver thread.
 pub struct ScanoutReceiver {
     showing: Arc<AtomicBool>,
+    kms_owner: Arc<AtomicBool>,
+    listening: Option<Arc<AtomicBool>>,
     stop: OwnedFd,
     wake: OwnedFd,
     thread: Option<JoinHandle<()>>,
@@ -842,12 +884,26 @@ fn drain_eventfd(fd: RawFd) {
 impl ScanoutReceiver {
     /// Binds and listens on `addr` (`@oneios-scanout` or a filesystem path) synchronously before returning, then
     /// starts the receiver thread on the DRM KMS backend.
-    pub fn start_drm(addr: &str, panel_hz: u32) -> std::io::Result<Self> {
-        Self::start_with_backend(addr, Box::new(DrmScanoutBackend::new(panel_hz)))
+    pub fn start_drm(addr: &str, panel_hz: u32, kgsl: Option<Arc<KgslBoost>>) -> std::io::Result<Self> {
+        let listening = drm_listening_flag();
+        let mut rx =
+            Self::start_with_backend_owner(addr, Box::new(DrmScanoutBackend::new(panel_hz, kgsl)), drm_kms_owner())?;
+        listening.store(true, Ordering::Release);
+        rx.listening = Some(listening);
+        Ok(rx)
     }
 
     /// Starts the receiver on `addr` using a custom `ScanoutBackend` (for unit tests).
     pub fn start_with_backend(addr: &str, backend: Box<dyn ScanoutBackend>) -> std::io::Result<Self> {
+        Self::start_with_backend_owner(addr, backend, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Starts the receiver on `addr` using a custom `ScanoutBackend` and shared KMS-ownership flag.
+    pub fn start_with_backend_owner(
+        addr: &str,
+        backend: Box<dyn ScanoutBackend>,
+        kms_owner: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
         let listen = listen_seqpacket(addr)?;
         let stop = make_eventfd()?;
         let wake = make_eventfd()?;
@@ -855,15 +911,21 @@ impl ScanoutReceiver {
         let wake_rx = wake.try_clone()?;
         let showing = Arc::new(AtomicBool::new(true));
         let showing_rx = showing.clone();
+        let owner_rx = kms_owner.clone();
         let addr_owned = addr.to_owned();
         let unlink_path = (!addr.starts_with('@')).then(|| addr.to_owned());
 
         let thread = std::thread::Builder::new().name("xh-ik-scanout".into()).spawn(move || {
             logi!("ikernel: scanout: listening on {}", addr_owned);
-            receiver_main(listen, stop_rx, wake_rx, showing_rx, backend);
+            receiver_main(listen, stop_rx, wake_rx, showing_rx, owner_rx, backend);
         })?;
 
-        Ok(Self { showing, stop, wake, thread: Some(thread), unlink_path })
+        Ok(Self { showing, kms_owner, listening: None, stop, wake, thread: Some(thread), unlink_path })
+    }
+
+    /// Returns the shared atomic flag indicating whether this receiver currently holds a DMA-BUF on KMS.
+    pub fn kms_owner(&self) -> Arc<AtomicBool> {
+        self.kms_owner.clone()
     }
 
     /// Updates whether xnuhost currently owns the panel; wakes the receiver thread to send `READY` if connected.
@@ -876,10 +938,14 @@ impl ScanoutReceiver {
     /// panel framebuffer, and joins the thread. Twice is harmless.
     pub fn stop(&mut self) {
         self.showing.store(false, Ordering::Release);
+        if let Some(listening) = self.listening.take() {
+            listening.store(false, Ordering::Release);
+        }
         signal_eventfd(self.stop.as_raw_fd());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.kms_owner.store(false, Ordering::Release);
         if let Some(p) = self.unlink_path.take() {
             let _ = std::fs::remove_file(p);
         }
@@ -913,6 +979,7 @@ fn receiver_main(
     stop: OwnedFd,
     wake: OwnedFd,
     showing_flag: Arc<AtomicBool>,
+    kms_owner: Arc<AtomicBool>,
     mut backend: Box<dyn ScanoutBackend>,
 ) {
     let mut conn: Option<Connection> = None;
@@ -930,15 +997,21 @@ fn receiver_main(
         let mut fence_slot = None;
         let mut timeout_ms = -1i32;
 
-        if let Some(c) = conn.as_ref() {
+        if let Some(c) = conn.as_mut() {
             conn_slot = Some(nfds);
             fds[nfds] = libc::pollfd { fd: c.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             nfds += 1;
             if c.waiting_busy {
                 if let Some(f) = c.last_out_fence.as_ref() {
-                    fence_slot = Some(nfds);
-                    fds[nfds] = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                    nfds += 1;
+                    if backend.fence_completed(f.as_raw_fd()) {
+                        // Already signaled: do not poll it again or poll() would return immediately in a 0-ms spin.
+                        c.last_out_fence = None;
+                        timeout_ms = 8;
+                    } else {
+                        fence_slot = Some(nfds);
+                        fds[nfds] = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        nfds += 1;
+                    }
                 } else {
                     timeout_ms = 8;
                 }
@@ -988,7 +1061,7 @@ fn receiver_main(
                     drop(accepted);
                 } else {
                     logi!("ikernel: scanout: gpu host connected");
-                    conn = Some(Connection::new(accepted));
+                    conn = Some(Connection::new(accepted, kms_owner.clone()));
                 }
             }
         }
@@ -1034,13 +1107,19 @@ fn receiver_main(
         }
 
         // Out-fence signaled (or fallback timeout elapsed) while a pending frame waited after EBUSY.
-        let retry_busy = match fence_slot {
-            Some(idx) => fds[idx].revents != 0,
-            None => r == 0 && conn.as_ref().is_some_and(|c| c.waiting_busy),
+        let (retry_busy, fence_ready) = match fence_slot {
+            Some(idx) => {
+                let ready = fds[idx].revents != 0;
+                (ready, ready)
+            }
+            None => (r == 0 && conn.as_ref().is_some_and(|c| c.waiting_busy), false),
         };
         if retry_busy {
             let mut drop_conn = None;
             if let Some(c) = conn.as_mut() {
+                if fence_ready {
+                    c.last_out_fence = None;
+                }
                 c.waiting_busy = false;
                 let show = showing_flag.load(Ordering::Acquire) && backend.showing();
                 if let Err(e) = c.try_commit_pending(&mut *backend, show) {
@@ -1059,6 +1138,7 @@ fn receiver_main(
     if let Some(c) = conn.take() {
         c.teardown(&mut *backend, true);
     }
+    kms_owner.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -1096,6 +1176,8 @@ mod tests {
         next_fb: u32,
         fail_import_for_modifier: Option<u64>,
         ebusy_flips_left: usize,
+        ebusy_count: usize,
+        fence_completed_checks: usize,
         imported: Vec<(u32, u32, u32, u32, u64)>,
         destroyed: Vec<u32>,
         flipped: Vec<(u32, bool)>,
@@ -1157,6 +1239,7 @@ mod tests {
             let mut s = self.state.0.lock().unwrap();
             if s.ebusy_flips_left > 0 {
                 s.ebusy_flips_left -= 1;
+                s.ebusy_count += 1;
                 return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
             }
             s.flipped.push((fb_id, in_fence_fd.is_some()));
@@ -1174,6 +1257,7 @@ mod tests {
         }
 
         fn fence_completed(&self, fd: RawFd) -> bool {
+            self.state.0.lock().unwrap().fence_completed_checks += 1;
             let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             // SAFETY: non-blocking poll check on test eventfd.
             unsafe { libc::poll(&mut p, 1, 0) > 0 && (p.revents & libc::POLLIN) != 0 }
@@ -1547,5 +1631,83 @@ mod tests {
         // SAFETY: sends 16 bytes on our test socketpair.
         assert_eq!(unsafe { libc::send(a.as_raw_fd(), short.as_ptr().cast(), short.len(), 0) }, 16);
         assert!(matches!(recv_packet(b.as_raw_fd()), RecvPacket::Proto(ProtoError::BadLen(16))));
+    }
+
+    #[test]
+    fn pre_signaled_fence_on_ebusy_clears_last_out_fence_and_backs_off() {
+        let sock = format!("@oneios-scanout-test-ebusy-spin-{}", std::process::id());
+        let (backend, state) = FakeBackend::new(120_000);
+        let mut rx = ScanoutReceiver::start_with_backend(&sock, backend).unwrap();
+        let kms_owner = rx.kms_owner();
+        assert!(!kms_owner.load(Ordering::Acquire));
+
+        let client = connect_seqpacket(&sock).unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let _ = recv_blocking(client.as_raw_fd()); // READY
+
+        let d1 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 1,
+                width: 100,
+                height: 100,
+                stride: 400,
+                fourcc: 0x3432_4241,
+                ..Default::default()
+            },
+            Some(d1.as_raw_fd()),
+        )
+        .unwrap();
+
+        // Frame 1 commits and stores a pre-signaled eventfd (`dummy_fd()`) as `last_out_fence`.
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            while s.flipped.is_empty() {
+                s = state.1.wait(s).unwrap();
+            }
+            assert!(kms_owner.load(Ordering::Acquire));
+            // Force 3 consecutive EBUSY results on Frame 2; clearing `last_out_fence` on the first check must back
+            // off for 3 x 8 ms instead of busy-spinning at 0 ms.
+            s.ebusy_flips_left = 3;
+        }
+
+        let t0 = std::time::Instant::now();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 2, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (rel1, _) = recv_blocking(client.as_raw_fd());
+        let elapsed = t0.elapsed();
+        assert_eq!((rel1.magic, rel1.buffer, rel1.seq), (MAGIC_RELEASED, 1, 1));
+        assert!(
+            elapsed >= std::time::Duration::from_millis(15),
+            "expected 8 ms backoff after clearing pre-signaled fence, got {:?}",
+            elapsed
+        );
+        {
+            let s = state.0.lock().unwrap();
+            assert_eq!(s.ebusy_count, 3);
+            assert_eq!(s.fence_completed_checks, 1, "last_out_fence must be cleared on the first signaled check");
+            assert_eq!(s.flipped.len(), 2);
+        }
+
+        rx.stop();
+        assert!(!kms_owner.load(Ordering::Acquire));
     }
 }

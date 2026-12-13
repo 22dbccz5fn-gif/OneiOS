@@ -32,7 +32,7 @@ pub struct Settings {
     given: BTreeSet<&'static str>,
     /// ikernel-bin=PATH: the executable ("" = `<runtime>/bin/ikernel`)
     pub bin: String,
-    /// ikernel-root=DIR: the firmware root iOS's files are read from ("" = `<image>/ikernel-root`)
+    /// ikernel-root=DIR: the firmware root iOS's files are read from ("" = `<parent of image>/ikernel-root`)
     pub root: String,
     /// ikernel-scratch=DIR: POSIX shared memory and the link sockets ("" = `<data>/ikernel-scratch`)
     pub scratch: String,
@@ -90,6 +90,16 @@ fn path(value: &str) -> Result<String, KeyError> {
         Err(KeyError::Bad)
     } else {
         Ok(value.to_owned())
+    }
+}
+
+/// Default `ikernel-root`: `<parent of image>/ikernel-root` (e.g. `/data/ikernel-root` for `/data/image`), keeping
+/// writable guest state and `volume.sock` outside the read-only manifest-sealed `image/` mount.
+fn default_root(image: &str) -> String {
+    let trimmed = image.trim_end_matches('/');
+    match std::path::Path::new(trimmed).parent().and_then(|p| p.to_str()) {
+        Some(parent) if !parent.is_empty() => format!("{}/ikernel-root", parent.trim_end_matches('/')),
+        _ => format!("{trimmed}/ikernel-root"),
     }
 }
 
@@ -170,7 +180,7 @@ impl Settings {
             self.bin = format!("{rt}/bin/ikernel");
         }
         if self.root.is_empty() {
-            self.root = format!("{image}/ikernel-root");
+            self.root = default_root(image);
         }
         if self.scratch.is_empty() {
             self.scratch = if data.is_empty() {
@@ -225,6 +235,18 @@ impl Settings {
     pub fn volume_socket(&self) -> String {
         let parent = std::path::Path::new(&self.root).parent().map_or_else(|| ".".into(), |p| p.display().to_string());
         format!("{parent}/volume.sock")
+    }
+
+    /// Where xnuhost serves the haptic waveform link (`/dev/idroid-haptic`): `haptic.sock` beside the root.
+    pub fn haptic_socket(&self) -> String {
+        let parent = std::path::Path::new(&self.root).parent().map_or_else(|| ".".into(), |p| p.display().to_string());
+        format!("{parent}/haptic.sock")
+    }
+
+    /// Where xnuhost serves the camera stream link (`/dev/idroid-camera*-stream`): `camera.sock` beside the root.
+    pub fn camera_socket(&self) -> String {
+        let parent = std::path::Path::new(&self.root).parent().map_or_else(|| ".".into(), |p| p.display().to_string());
+        format!("{parent}/camera.sock")
     }
 }
 
@@ -393,25 +415,28 @@ mod tests {
     #[test]
     fn resolve_and_command_line() {
         let mut s = Settings::default();
-        s.resolve("/rt", "/img", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
+        s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
         assert_eq!(s.bin, "/rt/bin/ikernel");
-        assert_eq!(s.root, "/img/ikernel-root");
+        assert_eq!(s.root, "/data/ikernel-root");
         assert_eq!(s.scratch, "/data/ikernel-scratch");
         assert_eq!(s.gpu_host(), Some("/rt/bin/ikernel-gpuhost"));
-        assert_eq!(s.volume_socket(), "/img/volume.sock");
+        assert_eq!(s.volume_socket(), "/data/volume.sock");
         let a = argv(&s, Panel { width: 1440, height: 3120, hz: 120 });
         let line = a.join(" ");
         assert_eq!(
             line,
-            "/rt/bin/ikernel --root /img/ikernel-root --scratch /data/ikernel-scratch --panel-port 27042 \
+            "/rt/bin/ikernel --root /data/ikernel-root --scratch /data/ikernel-scratch --panel-port 27042 \
              --panel 1440x3120@505 --refresh 120 --battery-socket /data/ikernel-scratch/battery.sock \
              --torch-socket /data/ikernel-scratch/torch.sock --gpu @oneios-ikernel-gpu /sbin/launchd"
         );
         for cap in ["--ram", "--cpus", "--memory", "--gpu-level", "mlock", "taskset"] {
             assert!(!line.contains(cap), "no cap of ours on the command line: {cap}");
         }
+        // Trailing slash on `image` still resolves to `<parent>/ikernel-root`.
+        assert_eq!(default_root("/data/image/"), "/data/ikernel-root");
+        assert_eq!(default_root("image"), "image/ikernel-root");
         let mut off = Settings::default();
-        off.resolve("/rt", "/img", "", &|_| false);
+        off.resolve("/rt", "/data/image", "", &|_| false);
         assert_eq!(off.gpu_host(), None);
         assert!(!argv(&off, Panel { width: 1, height: 1, hz: 60 }).iter().any(|a| a == "--gpu"));
     }

@@ -183,20 +183,25 @@ the earlier standalone protocol/policy crates written before `xnuhost --mode ike
 
 ## Validation status
 
-- `xnuhost --mode ikernel` host tests (`cargo test -p xnuhost --lib ikernel`, 43 tests): codecs, settings/command line,
-  CPU affinity, realtime limits/throttling, child supervision/subreaper/teardown, strip pool, panel link, touch/keys,
-  motion sensors, unixlink inotify+flock, battery/torch/audio/volume (including odd TCP PCM splits), and zero-copy
-  scanout link (`HELLO`/`READY`, `BUFFER`/`FRAME`/`RELEASED`, `FORGET`, mailbox on `EBUSY`, protocol errors, reconnect,
-  `socketpair` + `SCM_RIGHTS`).
-- KMS scanout flip array test (`cargo test -p xnuhost --lib display::scanout_kms_tests`, 1 test) and existing display
-  suite (`cargo test -p xnuhost --lib display::`, 59 tests).
-- `cargo fmt --all --check`, `cargo clippy -p xnuhost --all-targets`, and `cargo check -p xnuhost --target
-  aarch64-linux-android` pass.
-- Standalone `runtime/native/` host tests (lifecycle, motion transport, memory admission, display retirement) remain
-  available.
-- The app and release entry points still default to hosted XNU (`engine=xnu`). Phone boot of `xnuhost --mode ikernel`,
-  UBWC modifier verification on the S24 Ultra panel, driver parity, performance, and return to One UI on hardware are
-  **not yet booted/verified on the phone**.
+- `xnuhost --mode ikernel` host tests (`cargo test -p xnuhost --lib ikernel`, 53 tests; `scanout`, 10 tests; `config`,
+  57 tests): codecs, settings/command line, CPU affinity, realtime limits/throttling, child supervision/subreaper/teardown,
+  strip pool, panel link, touch/keys, motion sensors, unixlink inotify+flock, battery/torch/audio/volume/haptics/camera/KGSL
+  boost adapters, and zero-copy scanout link (`HELLO`/`READY`, `BUFFER`/`FRAME`/`RELEASED`, `FORGET`, mailbox on `EBUSY`,
+  Qualcomm `input_fence` / `XB24` import, protocol errors, reconnect, `socketpair` + `SCM_RIGHTS`).
+- `ikernel-gpuhost` (48 tests: 44 lib + 4 bin), `ikernel` (host unit suite), `oneios-fwprep` (78 tests), and
+  `oneios-phone` (106 tests) all pass; `cargo fmt --all --check` passes on `runtime/` and `tools/oneios-tool/`.
+- **Phone-verified on Galaxy S24 Ultra (`SM-S928B`, Adreno 750) — Boots #12-#14 (2026-12-13, iOS 27.2.1 `24B156`, `iPhone18,2` / `V54AP`):**
+  - `xnuhost --mode ikernel` boots `launchd`, `backboardd`, `SpringBoard`, and user apps (`Camera`, `MapKit`, `WebKit`,
+    widgets, posters) end-to-end on Turnip Vulkan (`reims-vgpu` + `metal2vulkan` + `DisplayLinks.inc`) with zero-copy
+    KMS scanout (`input_fence` acquire fences + opaque `XB24` primary FB, fixing the top-of-screen flashing artifact),
+    `0 ms` p50/mean GPU completion delivery latency, `0` dropped frames, `0` CPU `IDFB` fallbacks, ~3.7 ms GPU frame time,
+    ~30.3% of 1 core total session CPU, and 31-34 C case temperature.
+  - Native audio (`iDroidAudio.driver` over AAudio MMAP exclusive, `IDVL` volume), Taptic haptics (`haptic.sock` ->
+    CS40L26A LRA `/dev/input/event5`), touch, motion sensors, and safe return to One UI (`Enforcing` restored) verified live.
+  - Remaining work before cutover: Wi-Fi / Cellular / DNS takeover uplink (`dev.idroid.dns` in `launchd.plist`), universal
+    Android camera provider (`V54` `AVCaptureSession.plist` path in `ISP.mediacapture`), Bluetooth / AirDrop / S Pen /
+    thermal bridge parity, and lifting the 53-59 FPS release-fence/3-buffer ceiling to 120 FPS.
+- The app and release entry points still default to hosted XNU (`engine=xnu`).
 
 ## Maintainer handoff
 
@@ -209,11 +214,10 @@ integration remain open.
 
 The `runtime/ikernel`, `runtime/ikernel-gpuhost`, `runtime/xnuhost` (`--mode
 ikernel`), `tools/oneios-tool/crates/oneios-fwprep`, and `app/` (`oneios`
-branch) implementations are all host-tested and cross-compiled for
-`aarch64-linux-android` at upstream iDroid `3bf37771`. Nothing has been booted
-on the phone yet. The next gate is `oneios-tool phone ikernel diff` followed by
-a `launchd` and SpringBoard boot of the latest supported **iOS 27.2.1 (24B156)**
-image on the S24 Ultra (`SM-S928B`).
+branch) implementations are host-tested, cross-compiled for
+`aarch64-linux-android` at upstream iDroid `3bf37771`, and phone-booted to
+SpringBoard on **iOS 27.2.1 (`24B156`, `iPhone18,2`)** on the S24 Ultra
+(`SM-S928B`).
 
 ## Current workstream status (2026-12-13)
 
@@ -225,13 +229,13 @@ CPU/GPU/RAM resource handoff, bounded realtime policy, hardware adapters, and
 zero-copy `@oneios-scanout` KMS receiver. The C++ reference remains available
 via `oneios-tool build ikernel ref` for differential tests.
 
-| Workstream | Current state (host-tested / ARM64 built) | Next phone gate |
+| Workstream | Current state | Next phone gate |
 |---|---|---|
-| `runtime/ikernel` | All 31 modules ported 1:1 from `3bf37771` with zero `todo!()`; `main` enabled by default; 88/88 host tests; static ARM64 Android 30 ELF built | Run `oneios-tool phone ikernel diff`, then boot `launchd` on iOS 27.2.1 (`24B156`) |
-| `runtime/ikernel-gpuhost` | Full 1:1 port of `gpu/host` synced to `3bf37771` (`#1047`, `#707`, `#1028`, `#1039`) + `@oneios-scanout` zero-copy DMA-BUF sender; 42/42 tests; Clippy clean; ARM64 ELF built | Verify `reims-vgpu` + 38 `metal2vulkan` patches + Turnip `--driver` and DMA-BUF modifiers on Adreno 750 |
-| `xnuhost` bridge & switch | Supervisor, all 8 CPUs, 100% on-demand RAM (no reserve cap), bounded `SCHED_FIFO` 1..40, return guard FIFO 50, panel/touch/sensor/battery/torch/audio/volume/backlight adapters, `@oneios-scanout` KMS `IN_FENCE_FD` flip, `oneios_switch.sh` `engine=ikernel`, `app/` runtime toggle (`d5e6c9c9`); 45/45 `ikernel` tests | Boot `xnuhost --mode ikernel` on SM-S928B; confirm `ikernel: cpus=8 ram=all gpu=uncapped`, KMS flips, and safe return to One UI |
-| `oneios-fwprep` & `oneios-tool` | All 4 `fwprep` slices ported & synced to `3bf37771` (73/73 tests); `build ikernel` Rust default, GPU stack builder (58 patches), guest helpers builder, `phone ikernel diff` (57/57 tests) | Build and stage full `--with-ikernel` package on SM-S928B |
-| Phone acceptance | Historical `24B156` hosted app benchmark (`ab-perf9-1`: 32.90 FPS, SoC 94.6 C) | Matched hosted vs `ikernel` runs on **iOS 27.2.1 (`24B156`)** on SM-S928B: launches, 1440x3120 @120 Hz KMS frame pacing, case/SoC temps, Wi-Fi, normal and failed return to One UI |
+| `runtime/ikernel` | All 31 modules ported 1:1 from `3bf37771` with zero `todo!()`; phone-booted to SpringBoard on `iPhone18,2` (`24B156`) | Native Wi-Fi/Cellular/DNS (`bsd_net`/`bsd_if`), Bluetooth HCI, and 120 Hz `SwapEnd` audit |
+| `runtime/ikernel-gpuhost` | Full 1:1 port of `gpu/host` + `@oneios-scanout` zero-copy DMA-BUF/UBWC sender + 11 S24 Ultra patches (`mesa`, `metal2vulkan`, `reims-vgpu`); 48/48 tests; phone-verified (`0 ms` p50 delivery, `0` drops, `0` CPU fallbacks) | Increase swapchain buffer depth from 3 to 5 for sustained 120 FPS |
+| `xnuhost` bridge & switch | Supervisor, all 8 CPUs, 100% on-demand RAM, bounded `SCHED_FIFO` 1..40, return guard FIFO 50, zero-copy KMS `input_fence` + `XB24` flip, audio/volume, haptics (CS40L26A), camera host bridge, KGSL boost, touch/sensors; 53/53 `ikernel` tests + 10/10 `scanout` tests; phone-verified Boots #12-#14 | Release-fence `prev.out_fence` 120 FPS fix, takeover Wi-Fi/Cellular uplink, BT/S Pen/thermal links |
+| `oneios-fwprep` & `oneios-tool` | `oneios-fwprep` V54 camera/registry/data/cache parity (78/78 tests); `oneios-phone` `ikernel update`, `sync-v54`, `bench` (106/106 tests); `build_ikernel_gpu` (`DisplayLinks.inc` + patch queue) and `build_ikernel_guest` (`iDroidAudio.driver`) | Patch `ISP.mediacapture` for dynamic `V54` plist lookup and wire `dev.idroid.dns` in `sync-v54` |
+| Phone acceptance | SpringBoard + Turnip GPU + zero-copy KMS + Audio + Haptics + safe One UI return verified on **iOS 27.2.1 (`24B156`)** (SM-S928B, 31-34 C case) | 120 FPS KMS pacing, Wi-Fi/Cellular/DNS, Camera live stream, Bluetooth, and matched hosted vs `ikernel` A/B |
 
 The first phone milestone is a supervised `launchd` and SpringBoard boot on
 **iOS 27.2.1 (`24B156`)**. Keep hosted XNU available through phone validation

@@ -16,6 +16,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,6 +81,11 @@ pub struct Panel {
     strips: Strips,
     on_rate: Box<dyn Fn(Sensor, u32) + Send + Sync>,
     on_power: Box<dyn Fn(bool, u32) + Send + Sync>,
+    /// True when `@oneios-scanout` + `ikernel-gpuhost` are active: sends `IDNP(1)` on connect so `ikernel` skips
+    /// GPU-shown CPU downloads (`changed(true)`), and `IDNP(0)` if scanout stops.
+    scanout_active: AtomicBool,
+    /// Shared flag owned by `scanout_link`: true while a DMA-BUF scanout frame is currently on KMS planes.
+    scanout_owns_kms: Mutex<Arc<AtomicBool>>,
 }
 
 impl Panel {
@@ -94,7 +100,29 @@ impl Panel {
             strips: Strips::for_cpus("xh-ik-px", cpus),
             on_rate,
             on_power,
+            scanout_active: AtomicBool::new(false),
+            scanout_owns_kms: Mutex::new(Arc::new(AtomicBool::new(false))),
         })
+    }
+
+    /// Binds the shared atomic scanout-owner flag from `scanout_link` so `present()` never competes for KMS planes
+    /// while zero-copy DMA-BUF scanout owns them.
+    pub fn set_scanout_owner(&self, owner: Arc<AtomicBool>) {
+        *self.scanout_owns_kms.lock().unwrap_or_else(|e| e.into_inner()) = owner;
+    }
+
+    /// True while zero-copy DMA-BUF scanout currently holds KMS planes.
+    pub fn scanout_owns_kms(&self) -> bool {
+        self.scanout_owns_kms.lock().unwrap_or_else(|e| e.into_inner()).load(Ordering::Acquire)
+    }
+
+    /// Sets whether `@oneios-scanout` is active. When a link is already connected and the state changes, sends
+    /// `IDNP(1)` (suppress GPU-shown `IDFB` readbacks) or `IDNP(0)` (re-enable all `IDFB` frames).
+    pub fn set_scanout_active(&self, active: bool) {
+        let prev = self.scanout_active.swap(active, Ordering::AcqRel);
+        if prev != active && self.connected() {
+            let _ = self.send(&wire::no_pictures(active));
+        }
     }
 
     /// Whether a link is up.
@@ -156,6 +184,9 @@ impl Panel {
             let _ = old.shutdown(std::net::Shutdown::Both);
         }
         logi!("ikernel: panel link: connected to {}", addr);
+        if self.scanout_active.load(Ordering::Acquire) {
+            let _ = self.send(&wire::no_pictures(true));
+        }
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("xh-ik-panel".into()).spawn(move || me.read_main(stream));
         if let Err(e) = spawned {
@@ -212,8 +243,11 @@ impl Panel {
         self.ended.1.notify_all();
     }
 
-    /// One RGBA frame onto the panel. False: no panel frame (headless) or a format it cannot take.
+    /// One RGBA frame onto the panel. False: no panel frame (headless), scanout owns KMS, or a format it cannot take.
     fn present(&self, src: &[u8], sw: usize, sh: usize) -> bool {
+        if self.scanout_owns_kms() {
+            return false;
+        }
         let Some(frame) = display::get() else { return false };
         let full = (0, 0, frame.width, frame.height);
         let strips = &self.strips;
@@ -375,5 +409,40 @@ mod tests {
         assert_eq!(key_usage(KEY_VOLUMEUP), Some(0xe9));
         assert_eq!(key_usage(KEY_POWER), Some(0x30));
         assert_eq!(key_usage(KEY_MUTE), None);
+    }
+
+    #[test]
+    fn scanout_active_sends_idnp_on_connect_and_on_stop() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        panel.set_scanout_active(true);
+        panel.connect(addr);
+        let (mut server, _) = l.accept().unwrap();
+
+        let mut got = [0u8; 20];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&got), Ok(Some((wire::ClientMsg::NoPictures(true), 20))));
+
+        panel.set_scanout_active(false);
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&got), Ok(Some((wire::ClientMsg::NoPictures(false), 20))));
+
+        panel.close();
+        drop(server);
+        let ended = panel.ended.0.lock().unwrap();
+        let (ended, _) = panel.ended.1.wait_timeout_while(ended, Duration::from_secs(5), |n| *n == 0).unwrap();
+        assert_eq!(*ended, 1);
+    }
+
+    #[test]
+    fn present_skips_when_scanout_owns_kms() {
+        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        let owner = Arc::new(AtomicBool::new(true));
+        panel.set_scanout_owner(owner.clone());
+        assert!(panel.scanout_owns_kms());
+        assert!(!panel.present(&[0u8; 16], 2, 2));
+        owner.store(false, Ordering::Release);
+        assert!(!panel.scanout_owns_kms());
     }
 }

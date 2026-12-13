@@ -207,7 +207,11 @@ pub struct Reader {
 
 impl Reader {
     /// Starts the reader; None when no device was found or no thread could be made.
-    pub fn start(panel: Arc<Panel>, on_power_key: Box<dyn Fn() + Send + Sync>) -> Option<Reader> {
+    pub fn start(
+        panel: Arc<Panel>,
+        on_power_key: Box<dyn Fn() + Send + Sync>,
+        on_touch: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Reader> {
         let devices = open_devices();
         if devices.is_empty() {
             logi!("ikernel: input: no touchscreen or side key under /dev/input");
@@ -224,7 +228,7 @@ impl Reader {
         let stop_raw = stop.as_raw_fd();
         let thread = std::thread::Builder::new()
             .name("xh-ik-input".into())
-            .spawn(move || read_main(devices, stop_raw, panel, on_power_key))
+            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, on_touch))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
         Some(Reader { stop, thread: Some(thread) })
@@ -246,7 +250,13 @@ impl Drop for Reader {
     }
 }
 
-fn read_main(mut devices: Vec<Device>, stop: RawFd, panel: Arc<Panel>, on_power_key: Box<dyn Fn() + Send + Sync>) {
+fn read_main(
+    mut devices: Vec<Device>,
+    stop: RawFd,
+    panel: Arc<Panel>,
+    on_power_key: Box<dyn Fn() + Send + Sync>,
+    on_touch: Box<dyn Fn() + Send + Sync>,
+) {
     let mut events = [InputEvent::default(); 64];
     loop {
         let mut fds: Vec<libc::pollfd> =
@@ -285,6 +295,9 @@ fn read_main(mut devices: Vec<Device>, stop: RawFd, panel: Arc<Panel>, on_power_
                         _ => key_record(e).map(|r| r.to_vec()).unwrap_or_default(),
                     };
                     if !out.is_empty() {
+                        if d.touch.is_some() && e.kind != EV_KEY {
+                            on_touch();
+                        }
                         panel.send(&out); // no link yet (or it ended): the event is not iOS's to see
                     }
                 }

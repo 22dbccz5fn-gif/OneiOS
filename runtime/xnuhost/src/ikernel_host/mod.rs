@@ -6,8 +6,11 @@
 //! no vCPUs, no virtio, no guest RAM block. docs/booter.md "ikernel mode", docs/native-runtime.md.
 
 pub mod bridge;
+pub mod camera_link;
 pub mod childlog;
 pub mod devices;
+pub mod haptic;
+pub mod kgsl_boost;
 pub mod options;
 pub mod panel;
 pub mod realtime;

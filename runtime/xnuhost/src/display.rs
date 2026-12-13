@@ -2646,7 +2646,9 @@ mod kms {
     }
 
     /// Imports a DMA-BUF fd as a DRM framebuffer (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier when non-linear).
-    /// Falls back from `DRM_FORMAT_ABGR8888` to `DRM_FORMAT_XBGR8888` if the driver rejects AB24.
+    /// Prefers opaque `DRM_FORMAT_XBGR8888` (`XB24`) for full-screen `ABGR8888` (`AB24`) primary scanout buffers
+    /// so zero-alpha regions (status bar / notch / rounded corners) never blend against the mixer background,
+    /// falling back to `DRM_FORMAT_ABGR8888` if the driver rejects `XB24`.
     #[allow(clippy::too_many_arguments)]
     pub fn import_framebuffer(
         raw: RawFd,
@@ -2663,11 +2665,12 @@ mod kms {
             return Err(std::io::Error::last_os_error());
         }
         let handle = prime.handle;
-        let mut actual_fourcc = fourcc;
-        let fb_res = try_addfb2(raw, handle, width, height, stride, offset, fourcc, modifier).or_else(|e| {
-            if fourcc == DRM_FORMAT_ABGR8888 {
-                actual_fourcc = DRM_FORMAT_XBGR8888;
-                try_addfb2(raw, handle, width, height, stride, offset, DRM_FORMAT_XBGR8888, modifier).map_err(|_| e)
+        let primary_fourcc = if fourcc == DRM_FORMAT_ABGR8888 { DRM_FORMAT_XBGR8888 } else { fourcc };
+        let mut actual_fourcc = primary_fourcc;
+        let fb_res = try_addfb2(raw, handle, width, height, stride, offset, primary_fourcc, modifier).or_else(|e| {
+            if primary_fourcc != fourcc {
+                actual_fourcc = fourcc;
+                try_addfb2(raw, handle, width, height, stride, offset, fourcc, modifier).map_err(|_| e)
             } else {
                 Err(e)
             }
@@ -2694,10 +2697,21 @@ mod kms {
         }
     }
 
-    /// Resolves the `IN_FENCE_FD` property ID for one plane, if the driver exposes it.
-    pub fn plane_in_fence_prop(raw: RawFd, plane: u32) -> Option<u32> {
+    /// Selects the plane acquire-fence property ID and name from a plane's property list:
+    /// prefers Qualcomm `msm_drm`'s `"input_fence"` (which `sde_plane_wait_input_fence` actually waits on when
+    /// both `"input_fence"` and mainline boilerplate `"IN_FENCE_FD"` are exposed, matching `/vendor/lib64/libsdedrm.so`),
+    /// falling back to standard DRM `"IN_FENCE_FD"` on non-Qualcomm drivers.
+    pub fn find_in_fence_prop(props: &[(u32, u64, String)]) -> Option<(u32, &'static str)> {
+        find_prop_opt(props, "input_fence")
+            .map(|(id, _)| (id, "input_fence"))
+            .or_else(|| find_prop_opt(props, "IN_FENCE_FD").map(|(id, _)| (id, "IN_FENCE_FD")))
+    }
+
+    /// Resolves the plane acquire-fence property ID and name (`IN_FENCE_FD` on mainline DRM, `input_fence` on
+    /// Qualcomm `msm_drm`), if the driver exposes either.
+    pub fn plane_in_fence_prop(raw: RawFd, plane: u32) -> Option<(u32, &'static str)> {
         let props = object_props(raw, plane, OBJECT_PLANE);
-        find_prop_opt(&props, "IN_FENCE_FD").map(|(id, _)| id)
+        find_in_fence_prop(&props)
     }
 
     /// Flat stack-allocated arrays for an atomic flip that optionally carries `IN_FENCE_FD` on the primary (and
@@ -4684,7 +4698,22 @@ fn resolve_in_fence_props(raw: RawFd, target: kms::AtomicTarget) -> (Option<u32>
     }
     let left = kms::plane_in_fence_prop(raw, target.plane);
     let right = target.split_plane.and_then(|(rp, _)| kms::plane_in_fence_prop(raw, rp));
-    let props = (left, right);
+    let fmt_prop = |p: Option<(u32, &'static str)>| match p {
+        Some((id, name)) => format!("{name}={id}"),
+        None => "none".to_string(),
+    };
+    if let Some((rp, _)) = target.split_plane {
+        logi!(
+            "display: scanout acquire fence props: L={} ({}), R={} ({})",
+            target.plane,
+            fmt_prop(left),
+            rp,
+            fmt_prop(right)
+        );
+    } else {
+        logi!("display: scanout acquire fence prop: plane {} ({})", target.plane, fmt_prop(left));
+    }
+    let props = (left.map(|(id, _)| id), right.map(|(id, _)| id));
     *cache = Some((target.plane, props));
     props
 }
@@ -5799,5 +5828,21 @@ mod scanout_kms_tests {
         assert_eq!(a2.count_props, [2, 2, 1]);
         assert_eq!(a2.props, [10, 55, 20, 66, 88]);
         assert_eq!(a2.values, [91, 15, 91, 15, 0x5678]);
+    }
+
+    #[test]
+    fn find_in_fence_prop_prefers_qcom_input_fence_and_falls_back_to_standard() {
+        let both =
+            vec![(10, 0, "FB_ID".to_string()), (67, 0, "input_fence".to_string()), (42, 0, "IN_FENCE_FD".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&both), Some((67, "input_fence")));
+
+        let qcom_only = vec![(10, 0, "FB_ID".to_string()), (67, 0, "input_fence".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&qcom_only), Some((67, "input_fence")));
+
+        let std_only = vec![(10, 0, "FB_ID".to_string()), (42, 0, "IN_FENCE_FD".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&std_only), Some((42, "IN_FENCE_FD")));
+
+        let none = vec![(10, 0, "FB_ID".to_string()), (11, 0, "CRTC_ID".to_string())];
+        assert_eq!(kms::find_in_fence_prop(&none), None);
     }
 }

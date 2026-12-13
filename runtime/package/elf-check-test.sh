@@ -151,8 +151,11 @@ for elf in liboneios-display.so oneios-audio oneios-camera camctl oneios-encoder
   grep -q "^elf-check: bin/$elf: NEEDED " "$T/build.log" || { cat "$T/build.log"; fail "the Rust runtime build did not check bin/$elf"; }
 done
 # The display worker must run under Android's dynamic linker; static xnuhost cannot dlopen Vulkan.
-"$READELF" -l "$T/stage/bin/oneios-drm-blit" | grep -q 'program interpreter: /system/bin/linker64' ||
-  fail "bin/oneios-drm-blit is not an Android dynamic executable"
+# Read the entire header first: grep -q can close a pipe early and make readelf fail with SIGPIPE.
+"$READELF" -l "$T/stage/bin/oneios-drm-blit" > "$T/drm-blit-headers" ||
+  fail "could not read program headers for bin/oneios-drm-blit"
+grep -Eq '^[[:space:]]*\[Requesting program interpreter: /system/bin/linker64\]$' "$T/drm-blit-headers" ||
+  { cat "$T/drm-blit-headers"; fail "bin/oneios-drm-blit is not an Android dynamic executable"; }
 grep -q '^elf-check: bin/liboneios-display.so: NEEDED .*libnativewindow.so' "$T/build.log" || fail "bin/liboneios-display.so does not need libnativewindow.so"
 grep -q '^elf-check: .* 0 failures$' "$T/build.log" || { cat "$T/build.log"; fail "the Rust runtime build: no summary of elf-check.sh"; }
 ok "oneios-tool build runtime STAGE: $(grep '^elf-check: .* 0 failures$' "$T/build.log" | sed 's/^elf-check: //')"

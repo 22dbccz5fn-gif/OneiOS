@@ -3251,11 +3251,16 @@ the "low volume". iOS's own volume could not lower or raise it (above).
 - **The host at full scale** (`runtime/bridges/audio/aaudio_helper.rs`, `runtime/bridges/README.md`): at the speaker's
   first open the helper sets the audio policy's index of USAGE_MEDIA on the speaker to its maximum through
   libaudioclient's `AudioSystem` (the call AudioService makes; looked up by mangled name, the Android 16 form with
-  `muted` first), and sets the index it found back when it ends (xnuhost closes its socket). One UI's saved volume is
-  in system_server's settings and is not written. [I] If the return kills the namespace before the helper ends,
-  system_server's AudioService sets every saved index again as it starts (AOSP's `checkAllAliasStreamVolumes`; not
-  read in One UI's build). `ONEIOS_AUDIO_HOST_VOLUME=keep`, or system_server running (`bridgectl audio` beside One
+  `muted` first), and restores the original index on socket closure or a handled termination signal. A failed
+  AudioSystem request is retried at the next speaker open. One UI's saved volume is not written. SIGKILL cannot
+  run cleanup. `ONEIOS_AUDIO_HOST_VOLUME=keep`, or system_server running (`bridgectl audio` beside One
   UI): not touched. Only the speaker device (`AUDIO_DEVICE_OUT_SPEAKER`): a headset keeps One UI's index.
+
+**S26 Ultra volume repair (host-tested, not phone-booted):** the guest accepts both scalar and list
+Speaker volume requests without changing the microphone path. Confirm on SM-S948B / 24B156 that
+`DroidVMAudio: speaker volume N of 128` follows the slider and
+`host volume: ... put back to index N of M (status 0)` appears on return.
+Adapted from [BlueOutside's audio fix](https://github.com/BlueOutside/OneiOS-S26U/commit/2ac379c576fce337a533994906587161216c4ebe).
 
 **The volume keys:** they go backboardd -> SpringBoard -> MediaExperience's volume up/down -> the same VAD volume set
 that threw; `Volume button client session: None` is normal (no app claimed the buttons). [I] With the control the

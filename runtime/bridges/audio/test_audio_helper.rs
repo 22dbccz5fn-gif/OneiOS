@@ -85,6 +85,9 @@ struct Knobs {
     media_index: i32,
     media_sets: u32,
     media_bad: u32,
+    /// The next `media_refuse` sets of the media index are answered -EIO (an audioserver that is not ready yet:
+    /// fix-audio-volume-restore's retry).
+    media_refuse: u32,
     last_out: Option<Arc<FakeStream>>,
     last_in: Option<Arc<FakeStream>>,
     out_opens: u32,
@@ -116,6 +119,7 @@ impl Knobs {
             media_index: 7,
             media_sets: 0,
             media_bad: 0,
+            media_refuse: 0,
             last_out: None,
             last_in: None,
             out_opens: 0,
@@ -526,6 +530,11 @@ impl AAudio for FakeAAudio {
     }
     fn set_volume_index(&self, index: i32) -> i32 {
         let mut k = self.0.k();
+        if k.media_refuse != 0 {
+            k.media_refuse -= 1;
+            k.media_bad += 1;
+            return -5;
+        }
         if !(0..=15).contains(&index) {
             k.media_bad += 1;
             return -22;
@@ -588,6 +597,16 @@ impl Run {
             }
             nap_s(0.002);
         }
+    }
+
+    /// The helper's own thread has left, its socket still open: the path a SIGTERM takes when xnuhost ends
+    /// (fix-audio-volume-restore). Returns its exit code.
+    fn wait_done(&mut self, within_s: f64) -> i32 {
+        let deadline = time::monotonic_s() + within_s;
+        while time::monotonic_s() < deadline && !self.thread.as_ref().is_some_and(|t| t.is_finished()) {
+            nap_s(0.002);
+        }
+        self.thread.take().expect("the helper's thread").join().expect("the helper's thread")
     }
 }
 
@@ -1538,4 +1557,110 @@ fn mic_slow_open_does_not_block_and_stop_during_open_closes() {
     run.down();
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+/// fix-audio-volume-restore (2026-12-12): the pin's promise is "One UI's media index is put back when the helper ends",
+/// and it was kept only when the run's tail ran. A helper killed by the SIGTERM that main_with's PR_SET_PDEATHSIG sends
+/// when xnuhost ends died inside AAudio, before the tail: One UI came back with its media volume at the maximum. Here
+/// the signal arrives with the socket still open (nobody closed it), so the receive loop must leave through its tail and
+/// the fake audio policy must show the index the pin found again.
+///
+/// A signal is process-wide, so this check runs in a process of its own: the test above spawns it with
+/// ONEIOS_AUDIO_KILL_CHILD=1, since every other helper of the test binary would see the flag and leave early.
+#[test]
+fn a_killed_helper_restores_one_uis_media_volume() {
+    if std::env::var("ONEIOS_AUDIO_KILL_CHILD").is_err() {
+        return; // driven by the_killed_helper_path_restores_one_uis_media_volume, in a child process
+    }
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0"); // a session: the pin is the helper's to do
+    std::env::remove_var("ONEIOS_AUDIO_HOST_VOLUME");
+    clear_terminated();
+    assert!(catch_termination(), "the SIGTERM handler installs");
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    let mut run = Run::up(&fake, "0");
+    run.header(AU_START, true, 2, 48000);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 5.0 && fake.k().media_sets == 0 {
+        nap_s(0.002);
+    }
+    assert_eq!(fake.k().media_sets, 1, "the pin ran once, at the speaker's first open");
+    assert_eq!(fake.k().media_index, 15, "One UI's media volume pinned to the speaker's maximum for the session");
+    // xnuhost ends: SIGTERM with this helper's socket still open
+    // SAFETY: raise(3) to this process; the handler installed above only stores to the flag.
+    unsafe { libc::raise(libc::SIGTERM) };
+    assert!(terminated(), "SIGTERM sets the flag instead of killing the process where it stands");
+    assert_eq!(run.wait_done(5.0), 0, "the receive loop left through its tail");
+    assert_eq!(fake.k().media_index, 7, "One UI's media volume put back to the index the pin found");
+    assert_eq!(fake.k().media_sets, 2, "one set to pin, one to put back");
+    let (index, sets) = {
+        let k = fake.k();
+        (k.media_index, k.media_sets)
+    };
+    println!("killed helper: pinned 15, put back to {index} ({sets} sets)");
+    clear_terminated();
+}
+
+/// Runs the killed-helper check in a process of its own: a signal is process-wide, and this test binary runs other
+/// helpers on other threads that must not see this one's flag (fix-audio-volume-restore, 2026-12-12).
+#[test]
+fn the_killed_helper_path_restores_one_uis_media_volume() {
+    if std::env::var("ONEIOS_AUDIO_KILL_CHILD").is_ok() {
+        return; // the child's run is a_killed_helper_restores_one_uis_media_volume
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    let out = std::process::Command::new(exe)
+        .args(["--exact", "audio::test_audio_helper::a_killed_helper_restores_one_uis_media_volume", "--nocapture"])
+        .env("ONEIOS_AUDIO_KILL_CHILD", "1")
+        .env("ONEIOS_AUDIO_SYSTEM_SERVER", "0")
+        .env_remove("ONEIOS_AUDIO_HOST_VOLUME")
+        .output()
+        .expect("the test binary runs");
+    let (out_s, err_s) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "the killed-helper check failed ({}):\n{out_s}\n{err_s}", out.status);
+    assert!(out_s.contains("1 passed"), "the child ran the check, not an empty filter:\n{out_s}");
+    assert!(
+        out_s.contains("killed helper: pinned 15, put back to 7 (2 sets)"),
+        "the child reached its last line, so the kill path ran and was not skipped:\n{out_s}"
+    );
+}
+
+/// fix-audio-volume-restore (2026-12-12): a pin the audio policy refused is asked for again at the next speaker open.
+/// It was one-shot for the run (the flag was set before the first question), so a session whose first open came before
+/// audioserver answered never pinned One UI's media index at all: the speaker then played at whatever One UI had, with
+/// iOS's guest-side gain the only volume.
+#[test]
+fn a_refused_media_pin_is_asked_for_again_at_the_next_open() {
+    let _env = env_lock();
+    for v in ["ONEIOS_AUDIO_HOST_VOLUME", "ONEIOS_AUDIO_PERF", "ONEIOS_AUDIO_MMAP"] {
+        std::env::remove_var(v);
+    }
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let fake = Arc::new(Fake { knobs: Mutex::new(Knobs::base()), host_late_max: AtomicU64::new(0) });
+    fake.k().media_refuse = 1; // the first set is refused (-EIO: the audio policy is not answering yet)
+    let run = Run::up(&fake, "0");
+    run.header(AU_START, true, 2, 48000);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 5.0 && fake.k().media_bad == 0 {
+        nap_s(0.002);
+    }
+    assert_eq!(fake.k().media_bad, 1, "the first pin was refused");
+    assert_eq!(fake.k().media_sets, 0);
+    assert_eq!(fake.k().media_index, 7, "One UI's index is the one it was");
+    // the guest's STOP closes the stream (linger 0); its next START opens one again, and that open asks again
+    run.header(AU_STOP, true, 0, 0);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 2.0 && run.helper.streams_open().0 {
+        nap_s(0.002);
+    }
+    run.header(AU_START, true, 2, 48000);
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 5.0 && fake.k().media_sets == 0 {
+        nap_s(0.002);
+    }
+    assert_eq!(fake.k().media_sets, 1, "the pin was asked for again and took");
+    assert_eq!(fake.k().media_index, 15, "One UI's media index at the speaker's maximum");
+    run.header(AU_STOP, true, 0, 0);
+    run.down();
+    assert_eq!(fake.k().media_index, 7, "and put back when the helper ended");
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
 }

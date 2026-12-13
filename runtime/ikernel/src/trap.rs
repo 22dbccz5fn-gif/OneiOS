@@ -22,7 +22,9 @@ use crate::signals::ThreadHost;
 use crate::sys::ucontext_t;
 
 pub use crate::bsd::{bsd, reset_sync_after_fork};
+#[allow(unused_imports)] // trap.h's namespace: callers may name these trap::...
 pub use crate::bsd_fs::{volume_dev, volume_dev_fd};
+#[allow(unused_imports)]
 pub use crate::bsd_lock::do_fcntl_lock;
 pub use crate::bsd_misc::audit_auid_of;
 pub use crate::bsd_sysctl::{copy_in, copy_out};

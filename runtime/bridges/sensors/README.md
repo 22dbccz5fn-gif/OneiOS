@@ -37,6 +37,9 @@ with SUID discovery but is interpreted only on the streaming sensor socket. See
 for the physical-rate status behavior.
 
 With coalescing selected by the host, one latest motion frame is kept for the guest.
+The explicit `motion-coalesce=1` opt-in selects this path on SM-S911B (base S23)
+and SM-S948B (S26 Ultra) only; `motion-coalesce=0` restores legacy delivery.
+The SM-S928B/U default and its independent `s24-motion-coalesce` rollback are unchanged.
 The first frame after display wake is offered without an extra cadence delay; later
 attempts are spaced by the configured `sensors-hz` period, including attempts that
 find a full ring. Superseded samples do not touch the guest. The pending frame

@@ -3251,11 +3251,16 @@ the "low volume". iOS's own volume could not lower or raise it (above).
 - **The host at full scale** (`runtime/bridges/audio/aaudio_helper.rs`, `runtime/bridges/README.md`): at the speaker's
   first open the helper sets the audio policy's index of USAGE_MEDIA on the speaker to its maximum through
   libaudioclient's `AudioSystem` (the call AudioService makes; looked up by mangled name, the Android 16 form with
-  `muted` first), and sets the index it found back when it ends (xnuhost closes its socket). One UI's saved volume is
-  in system_server's settings and is not written. [I] If the return kills the namespace before the helper ends,
-  system_server's AudioService sets every saved index again as it starts (AOSP's `checkAllAliasStreamVolumes`; not
-  read in One UI's build). `ONEIOS_AUDIO_HOST_VOLUME=keep`, or system_server running (`bridgectl audio` beside One
+  `muted` first), and restores the original index on socket closure or a handled termination signal. A failed
+  AudioSystem request is retried at the next speaker open. One UI's saved volume is not written. SIGKILL cannot
+  run cleanup. `ONEIOS_AUDIO_HOST_VOLUME=keep`, or system_server running (`bridgectl audio` beside One
   UI): not touched. Only the speaker device (`AUDIO_DEVICE_OUT_SPEAKER`): a headset keeps One UI's index.
+
+**S26 Ultra volume repair (host-tested, not phone-booted):** the guest accepts both scalar and list
+Speaker volume requests without changing the microphone path. Confirm on SM-S948B / 24B156 that
+`DroidVMAudio: speaker volume N of 128` follows the slider and
+`host volume: ... put back to index N of M (status 0)` appears on return.
+Adapted from [BlueOutside's audio fix](https://github.com/BlueOutside/OneiOS-S26U/commit/2ac379c576fce337a533994906587161216c4ebe).
 
 **The volume keys:** they go backboardd -> SpringBoard -> MediaExperience's volume up/down -> the same VAD volume set
 that threw; `Volume button client session: None` is normal (no app claimed the buttons). [I] With the control the
@@ -5601,6 +5606,15 @@ limits scaled to the host panel's 500 nits; a brightness default, so with an A/B
   no more. The S24 Ultra keeps 50. Not booted. Left: demand-driven reports (none while no client set a report
   interval), which needs a Report Interval feature in the motion devices' descriptors (`DroidVMMotionHid.inc`).
 
+**S23 and S26 Ultra motion cadence candidate.** [Issue #281](https://github.com/akshaynexus/OneiOS/issues/281) and
+[BlueOutside's S26 Ultra capture](https://github.com/BlueOutside/OneiOS/commit/7322048779af2e7d5482dea678d5cd62cea4d8fe)
+show more than 11,000 rejected guest motion deliveries per minute. This adapts the fork's pacing idea using the existing
+S24 cadence, but does not change the default on the two untested phones. Set `motion-coalesce=1` with
+`oneios-tool phone conf set motion-coalesce=1` on SM-S911B or SM-S948B; set `0` to restore legacy delivery. The hub
+requests, touch, and on-change sensors are unchanged. Host-tested only. With the same image, runtime options and workload,
+compare the `sensors: 60 s` frame/drop/coalesced counters and rotate the device before and after display sleep,
+then compare `frame:`, `touch:` and `thermal:` lines. The S23 boot or GPU issue is not established as fixed.
+
 ### iOS (`kernel/patches/oneios-hosted/hid`, `drivers/brightness`)
 
 - Motion (`oneios-motion=MASK`): UniXNU-droidvm's `AppleSPUHIDDevice`s (proven on iPadOS 27 24A446 there: locationd and
@@ -5670,3 +5684,7 @@ host whose cores are all P but of different speeds lends its slowest cores to th
 read-only phone probe (`tools/probe/s25-probe.sh`), and — for the S25 Ultra (SM-S938, pa3q) — the Adreno 830 fence
 default (`0007-a830`), `virgl_fence_table_init`, the host profile, `scripts/port/verify-host.sh`,
 `scripts/phone/ssh-forward.sh` and the guest shell builders ([s25.md](s25.md), "Galaxy S25 Ultra"). The S24 Ultra sections above stay as they were.
+
+### S26 Ultra baseband experiment
+
+The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.

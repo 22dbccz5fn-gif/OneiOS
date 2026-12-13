@@ -223,8 +223,9 @@ iOS's volume is the one that counts (applied in the guest, `drivers/audio/README
 sets the audio policy's index of USAGE_MEDIA on the speaker to its maximum (libaudioclient's `AudioSystem`, looked
 up by mangled name: `setVolumeIndexForAttributes` with `muted` (Android 16 and later) or without, `get...` and
 `getMaxVolumeIndexForAttributes`) and sets the index it found back when it ends. Only the audio policy's live index
-changes: One UI's saved volume (system_server's settings) is not written, and [I] system_server sets every saved
-index again as it starts, should the return kill the helper first. Lines: `oneios-audio: host volume: One UI's media
+changes: One UI's saved volume (system_server's settings) is not written. Socket closure or a handled SIGTERM,
+SIGINT, or SIGHUP brings the helper through the same restore code. If AudioSystem refuses the temporary
+pin, the helper tries again at the next speaker open. SIGKILL does not run cleanup. Lines: `oneios-audio: host volume: One UI's media
 volume on the speaker was index N of M; set to the maximum for the session: ...`, `... is at its maximum (index N)`,
 `... libaudioclient's AudioSystem volume calls not found (...)`, `... the audio policy did not say ...`, and at the
 end `... put back to index N of M (status S)`. `ONEIOS_AUDIO_HOST_VOLUME=keep`: not touched (One UI's media volume,

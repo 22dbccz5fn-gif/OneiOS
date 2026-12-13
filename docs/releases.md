@@ -239,8 +239,9 @@ package). `oneios-tool build package` runs `runtime/package/elf-check.sh` on the
 it on its own stage, and fails when the check does) and before the manifest: every NEEDED library of every dynamic arm64 ELF file
 (`bin/liboneios-display.so`, `bin/oneios-audio`, `bin/oneios-camera`, `bin/camctl`) must be one of the NDK's API 30
 stubs or a library in the package, and every undefined symbol must be defined by one of the file's NEEDED libraries
-([building.md](building.md) section 4 has the rule, the check and its tests). The refusal names the file, the symbol
-and the library that has it:
+([building.md](building.md) section 4 has the rule, the check and its tests). The host tests also verify that
+`bin/oneios-drm-blit` uses `/system/bin/linker64`, reading the full program header before matching the interpreter.
+The package refusal names the file, the symbol and the library that has it:
 
 ```
 bin/liboneios-display.so: symbol ANativeWindow_getBuffersDataSpace is in none of its NEEDED libraries (NEEDED: libandroid.so, libm.so, libdl.so, libc.so); it is in libnativewindow.so

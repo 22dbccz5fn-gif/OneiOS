@@ -267,6 +267,22 @@ Two separate things blocked the native radio on iOS 27.2.1 (24B156); neither is 
    What the 24B156 cache says about the matching side (read 2026-12-10, `out/dsc-24B156`): `libIOABP.dylib` holds the strings `AppleBasebandPCIInterface`, `ABPInterfaceProtocol` and `AppleBasebandPCIControl`, and `IOABPClass::start_nl` builds its matching dictionary from the first of them; **`ABPInterfaceUnit` is not a C string anywhere in that cache**, so 24B156's libIOABP does not put it in the dictionary. Our driver publishes both properties and compares them in `AppleBasebandPCIInterface::matchPropertyTable`; `IOService::compareProperty` answers true for a key the caller's dictionary does not carry, so a 24B156 lookup without `ABPInterfaceUnit` still matches by protocol, and nothing in the driver blocks it. `IOUserClientClass` is not a string of libIOABP either, so it opens through `newUserClient` as on 24A446. The kernel's own `oneios-iokit` diagnostic logged no `match`, `property`, `path` or `open` from `CommCenter` in that boot, which fits the model failure: `CommCenter` fell back to `NoBBRadioModule` before it looked for an interface. So this item is expected to fall with item 1; what a boot with the parsed model must show is `CommCenter opens interface qmux1 (user client type N)` and then `host state: link 1, stage 3`.
 
 
+### Opt-in native radio on the Galaxy S26 Ultra
+
+Adapted from [BlueOutside’s S26 Ultra baseband bring-up](https://github.com/BlueOutside/OneiOS-S26U/commit/8d61213ec801843d4fb48c3345998dba81678fc6). This experiment is specific to the physical
+SM-S948B / m3q / SM8850 on Android 17, exclusive Takeover, iOS 24B156 and a matching rebuilt baseband kernel.
+The session setting `s26-cellular=1` requests it; the default is off and `native-cellular=0` always wins.
+For other devices the existing cellular defaults and options are unchanged.
+`wifi=cell` selects the separate existing data path and cannot run alongside this native bridge.
+
+The guest gets one baseband descriptor, with the additional scalar fields and version expected for this candidate,
+only after the existing host worker starts. It does not load copied firmware, boot blobs or hardware-tree pointers,
+and does not read the Samsung handset's IMEI. The existing control/request policy is unchanged.
+This is host-tested only: guest modem open, carrier registration, mobile data, ordinary SMS and calls are not verified.
+On a test phone, confirm that the guest opens its modem channel, then check registration and data without Wi-Fi and
+ordinary calls/texts on a consenting test line. Verify the same functions after returning to One UI. Do not use the
+experiment for emergency or critical calls. To revert, set `s26-cellular=0` and start a new session.
+
 ### Read-only native eUICC discovery (Takeover)
 
 With this runtime staged and iOS already running in exclusive Takeover on a supported S24/S25 Ultra, run

@@ -663,6 +663,7 @@ const GIVEN_KEYS: &[&str] = &[
     "sensors",
     "sensors-hz",
     "s24-motion-coalesce",
+    "motion-coalesce",
     "sensors-light",
     "product-id",
     "memory-class",
@@ -693,6 +694,7 @@ const GIVEN_KEYS: &[&str] = &[
     "wifi-cell-if-no-wifi",
     "cell-iradio",
     "native-cellular",
+    "s26-cellular",
     "map-defer",
     "wifi-ring-wait",
     "wifi-send-wait",
@@ -925,6 +927,8 @@ pub struct Config {
     pub sensors_hz: u32,
     /// Rollback for cadence-limited delivery on positively identified SM-S928B / SM-S928U.
     s24_motion_coalesce: bool,
+    /// Opt in to cadence-limited delivery on the captured S23 and S26 Ultra models.
+    motion_coalesce: bool,
     /// sensors-light=N: the hub's Nth ambient_light sensor; unset (auto): the first that does not say "rear"
     pub sensors_light: Option<u32>,
     /// product-id=auto|off (auto): /product product-id of an iOS 27 set without an identity tree: the iPhone18,2's
@@ -991,6 +995,8 @@ pub struct Config {
     pub cell_iradio: Option<bool>,
     /// None selects native radio automatically on supported Takeover sessions; false keeps the legacy path.
     pub native_cellular: Option<bool>,
+    /// Explicit session opt-in for the SM-S948B native baseband experiment.
+    pub s26_cellular: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
     pub map_defer: bool,
     /// The switches of docs/switches.md (each one key, read once at the start; the defaults are main's behaviour):
@@ -1130,6 +1136,7 @@ pub struct Config {
     confirmed_s24_ultra_b: bool,
     native_touch_wake_host: bool,
     s24_motion_coalesce_host: bool,
+    motion_coalesce_candidate_host: bool,
     s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
     /// instead of refusing to boot the image.
@@ -1457,6 +1464,7 @@ impl Config {
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
             native_cellular: None,
+            s26_cellular: false,
             map_defer: true,
             wifi_ring_wait: true,
             wifi_send_wait: true,
@@ -1518,6 +1526,8 @@ impl Config {
             confirmed_s24_ultra_b: false,
             native_touch_wake_host: false,
             s24_motion_coalesce_host: false,
+            motion_coalesce_candidate_host: false,
+            motion_coalesce: false,
             s24_motion_coalesce: true,
             s25_plus_gpsd_loop_host: false,
             conf_warnings: Vec::new(),
@@ -1702,6 +1712,7 @@ impl Config {
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
             "s24-motion-coalesce" => self.s24_motion_coalesce = flag(value)?,
+            "motion-coalesce" => self.motion_coalesce = flag(value)?,
             "sensors-light" => {
                 self.sensors_light = if value == "auto" { None } else { Some(number(value, 0, 7)?) };
             }
@@ -1751,6 +1762,7 @@ impl Config {
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "native-cellular" => self.native_cellular = Some(flag(value)?),
+            "s26-cellular" => self.s26_cellular = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
             "wifi-send-wait" => self.wifi_send_wait = flag(value)?,
@@ -2056,6 +2068,7 @@ impl Config {
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
         take!(self, image, "s24-motion-coalesce", s24_motion_coalesce);
+        take!(self, image, "motion-coalesce", motion_coalesce);
         take!(self, image, "sensors-light", sensors_light);
         take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
@@ -2297,6 +2310,7 @@ impl Config {
         }
         take!(self, image, "cell-iradio", cell_iradio);
         take!(self, image, "native-cellular", native_cellular);
+        take!(self, image, "s26-cellular", s26_cellular);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
         }
@@ -2799,6 +2813,7 @@ impl Config {
         self.confirmed_s24_ultra_b = false;
         self.native_touch_wake_host = false;
         self.s24_motion_coalesce_host = false;
+        self.motion_coalesce_candidate_host = false;
         self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(|why| {
@@ -2845,6 +2860,9 @@ impl Config {
         self.native_touch_wake_host = native_touch_wake_host(entry, &facts);
         self.s24_motion_coalesce_host = entry.name == "galaxy-s24-ultra"
             && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model));
+        self.motion_coalesce_candidate_host = (entry.name == "galaxy-s23"
+            && facts.model.eq_ignore_ascii_case("SM-S911B"))
+            || (entry.name == "galaxy-s26-ultra" && facts.model.eq_ignore_ascii_case("SM-S948B"));
         self.s25_plus_gpsd_loop_host = (entry.name == "galaxy-s25-plus"
             && facts.model.eq_ignore_ascii_case("SM-S936B"))
             || (entry.name == "galaxy-s24-ultra"
@@ -2949,8 +2967,9 @@ impl Config {
         self.confirmed_s24_ultra_b
     }
 
-    pub(crate) fn s24_motion_coalesce(&self) -> bool {
-        self.s24_motion_coalesce_host && self.s24_motion_coalesce
+    pub(crate) fn coalesce_motion(&self) -> bool {
+        (self.s24_motion_coalesce_host && self.s24_motion_coalesce)
+            || (self.motion_coalesce_candidate_host && self.motion_coalesce)
     }
 
     /// Suppress the GNSS daemon that repeatedly aborts without a guest GNSS SPI service on this S25+.
@@ -3060,7 +3079,8 @@ impl Config {
             | "task-trim-idle"
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
-            | "cell-iradio" => self.given(key) || image.given(key),
+            | "cell-iradio"
+            | "s26-cellular" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
                 let mut one = HwSettings::default();
@@ -3072,6 +3092,14 @@ impl Config {
                     || one.one.iter().zip(over.one.iter()).any(|(a, b)| *a != Backend::Unset && *b != Backend::Unset)
             }
         }
+    }
+
+    pub(crate) fn s26_ultra_cellular_profile(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s26-ultra")
+    }
+
+    pub(crate) fn native_cellular_request(&self) -> Option<bool> {
+        native_cellular_request(self.s26_ultra_cellular_profile(), self.s26_cellular, self.native_cellular)
     }
 
     fn keystore_boot_arg(&mut self) -> Result<(), ConfigError> {
@@ -3158,6 +3186,14 @@ sched_preemption_disable_debug_mode=0 wdt=-1 native-source-storage=1 vgpu-3d=1 d
 /// kernel's own mask without the argument is 0x188 (realtime, UI, above-UI).
 pub const MI_A3_CPUFREQ_CLASSES: &str = "oneios-cpufreq-classes=0x3c8";
 
+fn native_cellular_request(s26_ultra: bool, s26_opt_in: bool, native: Option<bool>) -> Option<bool> {
+    if s26_ultra {
+        Some(s26_opt_in && native != Some(false))
+    } else {
+        native
+    }
+}
+
 fn device_key(key: &str) -> bool {
     matches!(
         key,
@@ -3202,6 +3238,7 @@ fn device_key(key: &str) -> bool {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "s26-cellular"
     ) || key.starts_with("hw-backend")
 }
 

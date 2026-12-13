@@ -40,6 +40,9 @@
 //!
 //! Volume (2026-11-22): iOS's volume is applied in the guest (the Speaker's hardware volume control); the helper sets
 //! One UI's media index on the speaker to its maximum for its run and back at its end (host_volume_full below).
+//! The way back (fix-audio-volume-restore, 2026-12-12): the index is put back on normal and handled-signal exits (the
+//! handler sets a flag; the receive loop leaves through the tail that restores it), and a pin the audio policy did not
+//! answer when the speaker opened is asked for again at the next open rather than given up for the run.
 //!
 //!
 //! The way back to One UI (docs/hardware.md section 6): no thread of this process may run realtime. AAudio makes a
@@ -666,7 +669,10 @@ impl Dir {
 /// One UI's media volume on the speaker, as the helper found and changed it.
 #[derive(Clone, Copy, Debug, Default)]
 struct HostVolume {
-    tried: bool,
+    /// Settled for this run: pinned, already at the maximum, or deliberately left alone (ONEIOS_AUDIO_HOST_VOLUME=keep,
+    /// system_server running, the AudioSystem calls missing). A pin the audio policy did not answer stays unsettled, so
+    /// the next speaker open asks again (fix-audio-volume-restore, 2026-12-12).
+    done: bool,
     changed: bool,
     found: i32,
     max: i32,
@@ -709,6 +715,55 @@ pub struct Helper {
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ---- the way back to One UI (fix-audio-volume-restore, 2026-12-12) -----------------------------------------------
+// The pin (host_volume_full) sets One UI's media index on the speaker to its maximum for the session, and its promise is
+// that the index is put back when the helper ends. It was only put back when the run's tail ran, and xnuhost gives this
+// process SIGTERM the moment it ends (main_with's PR_SET_PDEATHSIG), whose default disposition kills the process where
+// it stands: inside AAudio, inside binder, or in a write. A session that returned to One UI that way left its media
+// volume at the maximum until system_server next started (docs/hardware.md section 6 guessed AudioService would set
+// every saved index again; nothing guaranteed it). SIGTERM, SIGINT and SIGHUP now only set this flag, and the receive
+// loop leaves through the tail that puts the index back.
+static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a termination signal has arrived: the receive loop's check (and the test's).
+pub(crate) fn terminated() -> bool {
+    TERMINATED.load(Ordering::Acquire)
+}
+
+/// Forgets a signal (the tests: one process runs many helpers).
+#[cfg(test)]
+pub(crate) fn clear_terminated() {
+    TERMINATED.store(false, Ordering::Release);
+}
+
+/// The handler: the flag, nothing else. A signal handler may not take a lock or call into audioserver, so the restore
+/// itself runs in the receive loop, which is an ordinary thread by then.
+extern "C" fn on_terminate(_signo: libc::c_int) {
+    TERMINATED.store(true, Ordering::Release);
+}
+
+/// SIGTERM, SIGINT and SIGHUP set the flag; false when one of them kept its old disposition (logged by the caller).
+/// No SA_RESTART: poll then returns EINTR and the receive loop reads the flag at once, instead of waiting out its
+/// timeout. The blocking AAudio write and read are not cut short by a handler installed this way (AAudio loops on EINTR
+/// itself), and a signal that arrives while this process holds no stream only ends the loop.
+pub(crate) fn catch_termination() -> bool {
+    // SAFETY: sigaction with a one-argument handler whose body stores to an atomic; the mask is emptied first and no
+    // old action is read back.
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = on_terminate as *const () as usize;
+        act.sa_flags = 0;
+        libc::sigemptyset(&mut act.sa_mask);
+        let mut ok = true;
+        for signo in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            if libc::sigaction(signo, &act, std::ptr::null_mut()) != 0 {
+                ok = false;
+            }
+        }
+        ok
+    }
 }
 
 /// No realtime threads: every thread of the process found SCHED_FIFO or SCHED_RR is set back to SCHED_OTHER (logged).
@@ -1012,14 +1067,16 @@ impl Helper {
     // as it starts. The functions are looked up by their mangled names, which carry the parameter types, so a build
     // whose signature differs is not called. ONEIOS_AUDIO_HOST_VOLUME=keep: not touched (the path before 2026-11-22).
 
-    /// At the speaker's first open of this run: One UI's media index on the speaker to its maximum.
+    /// At the speaker's opens until it settles: One UI's media index on the speaker to its maximum. A pin the audio
+    /// policy did not answer (system_server's audioserver still coming up, a refused set) is asked for again at the next
+    /// open instead of being given up for the run (fix-audio-volume-restore, 2026-12-12).
     fn host_volume_full(&self) {
         let mut hv = locked(&self.host_volume);
-        if hv.tried {
+        if hv.done {
             return;
         }
-        hv.tried = true;
         if std::env::var("ONEIOS_AUDIO_HOST_VOLUME").is_ok_and(|v| v == "keep") {
+            hv.done = true;
             eprintln!(
                 "oneios-audio: host volume: kept (ONEIOS_AUDIO_HOST_VOLUME=keep): the speaker plays at One UI's media \
                  volume"
@@ -1028,6 +1085,7 @@ impl Helper {
         }
         if system_server_up() {
             // beside One UI (bridgectl): its volume is AudioService's
+            hv.done = true;
             eprintln!(
                 "oneios-audio: host volume: kept: system_server runs (One UI's media volume is its AudioService's)"
             );
@@ -1035,6 +1093,8 @@ impl Helper {
         }
         let calls = self.aaudio.volume_calls();
         if !calls.get || !calls.max || (!calls.set && !calls.set_muted) {
+            // libaudioclient's exports do not change under a running process: nothing to ask again about
+            hv.done = true;
             eprintln!(
                 "oneios-audio: host volume: libaudioclient's AudioSystem volume calls not found (get {}, max {}, set \
                  {}/{}): the speaker plays at One UI's media volume",
@@ -1049,13 +1109,14 @@ impl Helper {
         if rc_get != 0 || rc_max != 0 || index < 0 || max <= 0 {
             eprintln!(
                 "oneios-audio: host volume: the audio policy did not say One UI's media volume (index {index} status \
-                 {rc_get}, maximum {max} status {rc_max}): not changed"
+                 {rc_get}, maximum {max} status {rc_max}): not changed, asked again at the next open"
             );
             return;
         }
         hv.found = index;
         hv.max = max;
         if index >= max {
+            hv.done = true;
             eprintln!(
                 "oneios-audio: host volume: One UI's media volume on the speaker is at its maximum (index {index}): the \
                  stream plays at full scale, iOS's volume is the one that counts"
@@ -1063,19 +1124,20 @@ impl Helper {
             return;
         }
         let rc = self.aaudio.set_volume_index(max);
-        hv.changed = rc == 0;
-        eprintln!(
-            "oneios-audio: host volume: One UI's media volume on the speaker was index {index} of {max}; {} (One UI's \
-             saved volume is not changed; the index is put back when the helper ends)",
-            if rc != 0 {
-                "set to the maximum refused"
-            } else {
-                "set to the maximum for the session: the stream plays at full scale, iOS's volume is the one that counts"
-            }
-        );
         if rc != 0 {
-            eprintln!("oneios-audio: host volume: setVolumeIndexForAttributes(media, {max}, speaker): status {rc}");
+            eprintln!(
+                "oneios-audio: host volume: One UI's media volume on the speaker was index {index} of {max}; set to the \
+                 maximum refused (status {rc}), asked again at the next open"
+            );
+            return;
         }
+        hv.changed = true;
+        hv.done = true;
+        eprintln!(
+            "oneios-audio: host volume: One UI's media volume on the speaker was index {index} of {max}; set to the \
+             maximum for the session: the stream plays at full scale, iOS's volume is the one that counts (One UI's \
+             saved volume is not changed; the index is put back when the helper ends)"
+        );
     }
 
     /// When the helper ends: the index it found back.
@@ -2340,6 +2402,12 @@ impl Helper {
         let mut packet = vec![0u8; AU_HEADER + AU_MAX_FRAMES as usize * 4];
         let mut pcm_buf = Vec::with_capacity(AU_MAX_FRAMES as usize * 2);
         loop {
+            // fix-audio-volume-restore (2026-12-12): a SIGTERM leaves here, through the tail that puts One UI's media
+            // index back (catch_termination). Read first, so a signal that arrived while the loop was busy is not lost.
+            if terminated() {
+                eprintln!("oneios-audio: termination requested: leaving; One UI's media volume is put back");
+                break;
+            }
             let reopen = self.ring().reopen;
             if reopen != Reopen::None {
                 let rc = self.restart_speaker(reopen);
@@ -2360,7 +2428,11 @@ impl Helper {
             let poll_ms = if self.dir(false).is_some() { 100 } else { 1000 };
             let mut wait = libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
-            if unsafe { libc::poll(&mut wait, 1, poll_ms) } == 0 {
+            let polled = unsafe { libc::poll(&mut wait, 1, poll_ms) };
+            if polled < 0 && errno() == libc::EINTR {
+                continue; // a signal: its flag is read at the loop's head (the handler is installed without SA_RESTART)
+            }
+            if polled == 0 {
                 // a quiet second: close a stream that lingered long enough
                 let lingered = time::monotonic_s() - *locked(&self.idle_since) >= f64::from(s.linger_s);
                 if self.dir(true).is_some() && !self.ring().guest_on && lingered {
@@ -2447,7 +2519,15 @@ pub fn main_with(args: &[String], aaudio: Arc<dyn AAudio>) -> i32 {
         eprintln!("usage: oneios-audio SOCKET_FD (started by xnuhost)");
         return 2;
     }
-    // SAFETY: plain prctl(2): this process gets SIGTERM when xnuhost ends.
+    // fix-audio-volume-restore (2026-12-12): that SIGTERM, and any other request to leave, must not kill this process
+    // with One UI's media index still at the maximum the pin set: the flag it sets is the receive loop's way out.
+    if !catch_termination() {
+        eprintln!(
+            "oneios-audio: SIGTERM handler not installed: One UI's media volume could stay at the maximum if this \
+             process is killed"
+        );
+    }
+    // SAFETY: install the handler first, then request SIGTERM when xnuhost ends.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
     let fd: i32 = xh_core::parse::leading_i64(&args[1], 10).map_or(0, |(v, _)| v as i32);
     // SAFETY: the descriptor xnuhost handed this process (its end of the pair), owned from here.

@@ -19,19 +19,14 @@ require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
-### Experimental Rust ikernel build
+### Native Rust ikernel build (Alpha)
 
-Initialize the pinned `external/ikernel-oneios` submodule, then run
-`oneios-tool build ikernel [--out DIR]`. Cargo builds the Rust engine for
-Android ARM64 with the runtime's NDK and stages the executable at
-`DIR/bin/ikernel` (default `out/ikernel/bin/ikernel`). The build cache is
-`out/ikernel/cargo` and is shared with `oneios-tool build all --with-ikernel`,
-which runs this same command as one additional lane. Both commands honor
-`JOBS` and the CLI's job limit.
-
-The output is a separate development artifact. It is not added to the
-hosted runtime package, and a successful build does not imply phone boot
-readiness. Standard builds leave the native lane off.
+`oneios-tool build ikernel [--out DIR]` builds the native Rust iOS runtime (`runtime/ikernel` -> `bin/ikernel`,
+`runtime/ikernel-gpuhost` -> `bin/ikernel-gpuhost`, GPL-3.0-or-later ports of `tiann/iDroid`) for Android ARM64 with
+the runtime's pinned NDK. Both `.github/workflows/release.yml` and `scripts/release/release.sh` now pass
+`--with-ikernel` to `oneios-tool build package`, staging `bin/ikernel`, `bin/ikernel-gpuhost`, and `LICENSE.ikernel`
+into the release runtime archive alongside the hosted XNU runtime so users can opt into the alpha native runtime.
+`oneios-tool build all --with-ikernel` also builds the native lane with shared caches and honors `JOBS` / `--jobs`.
 
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).
@@ -2384,6 +2379,10 @@ event driver (by the frames line, not by the publish line's `edge wrapper N`) an
 formats, a session without the pen, a host that found none) and the malformed-lines test; run on the phone sessions of
 2026-11-22 (`kbd-debug/live2.log`: every host and guest stage up to backboardd, no event yet).
 
+`oneios-tool log mem LOG [--json | --csv]` (`crates/oneios-log/src/mem.rs`): reports guest RAM over time from
+`oneios-mem`, `oneios-wired`, `oneios-gpu-clients`, and per-process Metal `GM`/`GH`/`GK`/`GO`/`GP` rows, and notes the
+sample with the lowest memorystatus available RAM and its top holders.
+
 `oneios-tool log panic LOG [--kc PATH] [--kernel PATH]` prints the log's kernel panics named through `sym kernel`
 ("sym kernel" above), and `log stacks` ends with the same part when the log has a panic (`--no-sym` leaves it
 out). Without a collection (none given, none under `out/kernel`) the addresses are listed unnamed, with the reason.
@@ -2559,6 +2558,7 @@ oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then 
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
+oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted touch/wait benchmark sequence (e.g. bench/*.seq)
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)

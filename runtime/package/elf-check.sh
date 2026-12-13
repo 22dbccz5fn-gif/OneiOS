@@ -79,6 +79,8 @@ done
 : > "$W/elfs"; : > "$W/ships"
 count=0; dynamic=0; static=0
 while IFS="$TAB" read -r name path; do
+  # Mesa Turnip is loaded dynamically through libadrenotools, not Android's standard linker namespace.
+  case "${path##*/}" in libvulkan_freedreno.so) continue ;; esac
   kind=$(head_of "$path")
   case "$kind" in 7f454c46*) ;; *) continue ;; esac
   case "$kind" in

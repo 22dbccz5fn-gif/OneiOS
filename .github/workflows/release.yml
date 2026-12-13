@@ -183,6 +183,8 @@ jobs:
           set -euo pipefail
           command -v rustfmt > /dev/null || rustup component add rustfmt
           cargo fmt --manifest-path runtime/Cargo.toml --all --check
+          cargo fmt --manifest-path runtime/ikernel/Cargo.toml --all --check
+          cargo fmt --manifest-path runtime/ikernel-gpuhost/Cargo.toml --all --check
           cargo fmt --manifest-path tools/oneios-tool/Cargo.toml --all --check
           cargo fmt --manifest-path tools/oneios-gui/Cargo.toml --all --check
           cargo fmt --manifest-path tools/sapd/Cargo.toml --all --check
@@ -216,6 +218,8 @@ jobs:
           workspaces: |
             tools/oneios-tool
             runtime
+            runtime/ikernel
+            runtime/ikernel-gpuhost
           shared-key: host-tests
       - name: Cache pinned references (virglrenderer, XnuPrelink)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
@@ -236,6 +240,11 @@ jobs:
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-ios --lib addon::tests::release_
       - name: Test native phone benchmark tooling
         run: cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib benchmark::tests
+      - name: Test native ikernel and ikernel-gpuhost Rust crates
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads=1
+          cargo test --locked --manifest-path runtime/ikernel-gpuhost/Cargo.toml
       - name: Host tests (ELF check, kernel, runtime, drivers, userland)
         run: |
           set -euo pipefail
@@ -272,6 +281,8 @@ jobs:
           workspaces: |
             tools/oneios-tool
             runtime
+            runtime/ikernel
+            runtime/ikernel-gpuhost
           shared-key: runtime-pkg
       - name: Cache pinned references (virglrenderer, XnuPrelink)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
@@ -293,14 +304,17 @@ jobs:
         run: runtime/package/test.sh
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
-      - name: Package (refuses Apple files and what Android cannot load)
-        run: tools/oneios-tool/target/release/oneios-tool build package "$VERSION"
-      - name: The package's xnuhost and gpuctl have drm2kgsl
+      - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
+        run: tools/oneios-tool/target/release/oneios-tool build package --with-ikernel "$VERSION"
+      - name: The package's xnuhost and gpuctl have drm2kgsl and include ikernel
         run: |
           set -euo pipefail
           d=$(mktemp -d); zstd -dc out/release/oneios-runtime-$VERSION-arm64.tar.zst | tar -x -C "$d"
           for b in bin/xnuhost bin/gpuctl; do
             if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; exit 1; fi
+          done
+          for b in bin/ikernel bin/ikernel-gpuhost LICENSE.ikernel; do
+            test -s "$d/$b" || { echo "missing or empty $b in runtime package"; exit 1; }
           done
       - name: Android can load the package's libraries and dynamic helpers
         run: |

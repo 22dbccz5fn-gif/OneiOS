@@ -12,6 +12,7 @@ pub mod bt_link;
 pub mod camera_link;
 mod cell_link;
 pub mod childlog;
+pub mod control_link;
 pub mod devices;
 pub mod gnss_link;
 pub mod haptic;

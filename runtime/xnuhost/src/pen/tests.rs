@@ -106,7 +106,7 @@ fn the_s26_ultras_pen() {
     st.value = [5924, 10584, 0, 77, -1, 13];
     let s = sample_of(&d, 0, false, &st);
     assert!(s.in_range && !s.touch && s.pressure == 0 && s.distance == 77);
-    assert!(s.x == (5924 * 32767 / 7330) as _ && s.y == (10584 * 32767 / 15881) as _);
+    assert!(s.x == (5924 * 32767 / 7330) as i32 && s.y == (10584 * 32767 / 15881) as i32);
     st.touch = true;
     st.value[PRESSURE] = 156;
     st.value[DISTANCE] = 0;

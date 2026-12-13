@@ -276,8 +276,15 @@ pub fn im4p_payload(b: &[u8]) -> Result<Vec<u8>> {
 enum DeviceKind {
     Phone,
     PhoneV54,
+    PhoneV68,
     Watch,
     Pad,
+}
+
+impl DeviceKind {
+    fn is_ios27_oled_phone(self) -> bool {
+        matches!(self, Self::PhoneV54 | Self::PhoneV68)
+    }
 }
 
 /// Optional per-device identity overrides parsed from `xnuhost.conf` (`identity-serial`, `identity-mlb`,
@@ -496,6 +503,13 @@ fn device_fill(kind: DeviceKind, name: &str) -> Option<Vec<u8>> {
             "regulatory-model-number" => Some(b"A3257\0".to_vec()),
             _ => None,
         },
+        DeviceKind::PhoneV68 => match name {
+            // Experimental iPhone Duo (iPhone19,4, V68AP, T8160) syscfg placeholders for book-style foldables.
+            "chip-id" => Some(u32(0x8160)),
+            "board-id" => Some(u32(0x0e)),
+            "region-info" => Some(b"LL/A\0".to_vec()),
+            _ => None,
+        },
         DeviceKind::Watch => match name {
             "chip-id" => Some(u32(0x8310)),
             "board-id" => Some(u32(0x08)),
@@ -555,12 +569,20 @@ fn device_added(kind: DeviceKind, name: &str) -> Vec<Kv> {
             kv("island-notch-location", Value::Data(u32(144))),
         ];
     }
+    if name == "product" && kind == DeviceKind::PhoneV68 {
+        // Experimental iPhone Duo (V68AP): keep real DeviceTree subtype/notch traits when present, set sRGB @3x phone traits.
+        return vec![
+            kv("artwork-device-idiom", Value::Data(b"phone\0".to_vec())),
+            kv("artwork-scale-factor", Value::Data(u32(3))),
+            kv("artwork-display-gamut", Value::Data(b"sRGB\0".to_vec())),
+        ];
+    }
     if name != "chosen" {
         return Vec::new();
     }
     match kind {
         DeviceKind::Phone => phone_chosen_added(),
-        DeviceKind::PhoneV54 => {
+        DeviceKind::PhoneV54 | DeviceKind::PhoneV68 => {
             let mut chosen = phone_chosen_added();
             chosen.push(kv("display-scale", Value::Data(u32(3))));
             chosen.push(kv("display-rotation", Value::Data(u32(0))));
@@ -599,17 +621,18 @@ fn dt_to_nodes(n: &DtNode, id: &mut Ids, kind: DeviceKind) -> RegNode {
     for e in device_added(kind, &name) {
         props.set(e.k, e.v);
     }
-    if kind == DeviceKind::PhoneV54 && name == "product" {
+    if kind.is_ios27_oled_phone() && name == "product" {
         // Hosted OneiOS machine.rs:498: strip Apple SoC exclaves flags absent on Android hosts.
         props.del("exclaves-enabled");
         props.del("has-exclaves");
         // MobileGestalt's HWModelDescriptionForCamera reads /product unique-model to resolve
         // CMCapture.framework/<TARGET>/AVCaptureSession.plist (stripping trailing "AP").
-        // Real V54AP DeviceTrees already include unique-model="V54AP\0"; guarantee it on stripped trees.
+        // Real V54AP/V68AP DeviceTrees already include unique-model; guarantee it on stripped trees.
         if props.get("unique-model").is_none() {
-            props.set("unique-model", Value::Data(b"V54AP\0".to_vec()));
+            let unique = if kind == DeviceKind::PhoneV68 { b"V68AP\0".as_slice() } else { b"V54AP\0".as_slice() };
+            props.set("unique-model", Value::Data(unique.to_vec()));
         }
-        // Guarantee OLED / Always-On Display and UDID-v2 capabilities on V54AP (real V54AP trees already carry them).
+        // Guarantee OLED / Always-On Display and UDID-v2 capabilities (real trees already carry them).
         for (prop, val) in [
             ("oled-display", 1u32),
             ("supports-burnin-mitigation", 1u32),
@@ -731,6 +754,8 @@ pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &Identit
         DeviceKind::Pad
     } else if model_str == "iPhone18,2" {
         DeviceKind::PhoneV54
+    } else if model_str == "iPhone19,4" {
+        DeviceKind::PhoneV68
     } else {
         DeviceKind::Phone
     };
@@ -789,7 +814,7 @@ pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &Identit
     if camera {
         services.extend(camera_services(&mut id));
     }
-    if kind == DeviceKind::PhoneV54 {
+    if kind.is_ios27_oled_phone() {
         // Hosted OneiOS drivers/haptics/OneiOSButtonHaptics.cpp parity: ButtonResolver (BRInterfaceAOP) and
         // Haptics.framework (HAButtonHapticsLoader) match AppleSPUHapticsAudioDriver for Power/Side button readiness.
         services.push(service(
@@ -1013,9 +1038,14 @@ pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &Identit
             ),
             kv("DisplayPipePlaneBaseAlignment", Dict(VDict(vec![kv("PlaneBaseAlignmentLinear", U32(256))]))),
         ]);
-        if kind == DeviceKind::PhoneV54 {
-            // QuartzCore AppleDisplay constructor reads `primary` and `SupportsAOTPowerSaving` for AOD on OLED panels.
-            fb_props.set("primary", Bool(true));
+        if kind.is_ios27_oled_phone() {
+            // QuartzCore CA::WindowServer::AppleDisplay::AppleDisplay reads `SupportsAOTPowerSaving` via
+            // IOMobileFramebufferCopyProperty for OLED Always-On Display.
+            // Do NOT set `"primary"` on IOMobileFramebufferShim: in iOS 27 (24B156) IOMobileFramebuffer.framework,
+            // `_isServicingInternalSecondary` reads IORegistry key `"primary"` with CFNumberGetValue (which coerces
+            // kCFBooleanTrue to 1 via -[__NSCFBoolean _getValue:forType:]), renaming the display from `"primary"` to
+            // `"primary-1"` (`is_internal_secondary = 1`) so IOMobileFramebufferGetMainDisplay returns kIOReturnNoDevice
+            // and QuartzCore publishes zero displays (`SpringBoard: Invalid condition not satisfying: mainDisplay`).
             fb_props.set("SupportsAOTPowerSaving", Bool(true));
         }
         disp0.children.push(RegNode {
@@ -1033,8 +1063,8 @@ pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &Identit
             let svc = backlight_service(node, &mut id, false);
             node.children.push(svc);
         }
-    } else if kind == DeviceKind::PhoneV54 {
-        // Hosted OneiOS drivers/brightness/OneiOSBacklight.cpp parity: publish AppleARMBacklight on V54AP so
+    } else if kind.is_ios27_oled_phone() {
+        // Hosted OneiOS drivers/brightness/OneiOSBacklight.cpp parity: publish AppleARMBacklight on V54AP/V68AP so
         // CoreBrightness (BCAppleBacklightBrtControl) and Settings -> Display & Brightness initialize cleanly.
         if let Some(node) = find_mut(&mut tree, "backlight") {
             let svc = backlight_service(node, &mut id, true);
@@ -1978,10 +2008,14 @@ identity-regulatory-model=A3257
         assert_eq!(bb.props.get("device-imei"), Some(&Value::Data(padded32("352099001761481").unwrap())));
         assert_eq!(bb.props.get("baseband-firmware-version"), Some(&Value::Data(b"S928BXXS6EZJ1\0".to_vec())));
 
-        // disp0/IOMobileFramebufferShim carries primary + SupportsAOTPowerSaving for AOD.
+        // disp0/IOMobileFramebufferShim carries SupportsAOTPowerSaving for OLED AOD and MUST NOT carry `primary`
+        // (IOMobileFramebuffer.framework's `_isServicingInternalSecondary` treats non-zero `primary` as secondary).
         let disp0 = dt_root.children.iter().find(|c| c.name == "disp0").unwrap();
         let shim = disp0.children.iter().find(|c| c.class == "IOMobileFramebufferShim").unwrap();
-        assert_eq!(shim.props.get("primary"), Some(&Value::Bool(true)));
+        assert!(
+            shim.props.get("primary").is_none(),
+            "IOMobileFramebufferShim must not set `primary` (triggers _isServicingInternalSecondary -> primary-1)"
+        );
         assert_eq!(shim.props.get("SupportsAOTPowerSaving"), Some(&Value::Bool(true)));
 
         // backlight/AppleARMBacklight is published on V54AP with non-zero calibration & marketing table.
@@ -2053,6 +2087,71 @@ identity-regulatory-model=A3257
         let arm_io = dt_root.children.iter().find(|c| c.name == "arm-io").expect("arm-io missing");
         let names: Vec<&str> = arm_io.children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["disp0"], "all unbacked ext-display-subsystem / dispext nodes must be dropped");
-        assert!(arm_io.children[0].children.iter().any(|c| c.class == "IOMobileFramebufferShim"));
+        let shim = arm_io.children[0]
+            .children
+            .iter()
+            .find(|c| c.class == "IOMobileFramebufferShim")
+            .expect("IOMobileFramebufferShim missing under disp0");
+        // Boot #19 regression: none of the IOMobileFramebuffer.framework `_iomfb_match_callback` secondary/external/DFR
+        // properties may be set on the main internal display, or WindowServer creates zero displays.
+        for forbidden in ["primary", "dfr", "AppleTV", "external"] {
+            assert!(
+                shim.props.get(forbidden).is_none(),
+                "V54AP main IOMobileFramebufferShim must not carry `{forbidden}`"
+            );
+        }
+        assert_eq!(shim.props.get("IOMFBDisplayExternal"), Some(&Value::Bool(false)));
+        assert_eq!(shim.props.get("SupportsAOTPowerSaving"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn test_v68ap_iphone19_4_registry() {
+        let dt = DtNode {
+            props: vec![
+                DtProp { name: "name".into(), value: b"device-tree\0".to_vec(), placeholder: false },
+                DtProp { name: "model".into(), value: b"iPhone19,4\0".to_vec(), placeholder: false },
+                DtProp { name: "chip-id".into(), value: vec![0; 4], placeholder: true },
+                DtProp { name: "board-id".into(), value: vec![0; 4], placeholder: true },
+            ],
+            children: vec![
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"product\0".to_vec(), placeholder: false },
+                        DtProp { name: "exclaves-enabled".into(), value: u32(1), placeholder: false },
+                        DtProp { name: "has-exclaves".into(), value: u32(1), placeholder: false },
+                    ],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"arm-io\0".to_vec(), placeholder: false }],
+                    children: vec![DtNode {
+                        props: vec![DtProp { name: "name".into(), value: b"disp0\0".to_vec(), placeholder: false }],
+                        children: Vec::new(),
+                    }],
+                },
+            ],
+        };
+
+        let reg = build_registry(&dt, false);
+        let dt_root = &reg.children[1];
+        assert_eq!(dt_root.props.get("chip-id"), Some(&Value::Data(u32(0x8160))));
+        assert_eq!(dt_root.props.get("board-id"), Some(&Value::Data(u32(0x0e))));
+        let product = dt_root.children.iter().find(|c| c.name == "product").expect("product missing");
+        assert!(product.props.get("exclaves-enabled").is_none());
+        assert!(product.props.get("has-exclaves").is_none());
+        assert_eq!(product.props.get("unique-model"), Some(&Value::Data(b"V68AP\0".to_vec())));
+
+        let arm_io = dt_root.children.iter().find(|c| c.name == "arm-io").expect("arm-io missing");
+        let shim = arm_io.children[0]
+            .children
+            .iter()
+            .find(|c| c.class == "IOMobileFramebufferShim")
+            .expect("IOMobileFramebufferShim missing");
+        assert!(shim.props.get("primary").is_none(), "V68AP must never set forbidden `primary` key");
+        assert_eq!(shim.props.get("SupportsAOTPowerSaving"), Some(&Value::Bool(true)));
+
+        let svcs = &reg.children[0].children;
+        assert!(svcs.iter().any(|c| c.class == "AppleSPUHapticsAudioDriver"));
+        assert!(svcs.iter().any(|c| c.class == "AppleARMBacklight"));
     }
 }

@@ -710,6 +710,11 @@ static SOCK_PATH: Mutex<Option<String>> = Mutex::new(None);
 static STATE: Mutex<Option<(Instant, WifiState)>> = Mutex::new(None);
 const STATE_FRESH: Duration = Duration::from_millis(250);
 static NO_SOCKET_SAID: AtomicU64 = AtomicU64::new(0);
+static CTL_CONNECTED_SAID: AtomicBool = AtomicBool::new(false);
+static EV_CONNECTED_SAID: AtomicBool = AtomicBool::new(false);
+static FIRST_POWER_SAID: AtomicBool = AtomicBool::new(false);
+static FIRST_SCAN_SAID: AtomicBool = AtomicBool::new(false);
+static FIRST_JOIN_SAID: AtomicBool = AtomicBool::new(false);
 /// After a failed connect the next try waits this long (an xnuhost without the control: en0's flags are asked often).
 static RETRY_AT: Mutex<Option<Instant>> = Mutex::new(None);
 const RETRY_AFTER: Duration = Duration::from_secs(2);
@@ -849,6 +854,13 @@ fn call(op: u16, payload: &[u8]) -> Result<(i32, Vec<u8>), c_int> {
                 Ok(fd) => {
                     *retry = None;
                     *guard = Some(Conn { fd, pid, seq: 0 });
+                    if !CTL_CONNECTED_SAID.swap(true, Ordering::Relaxed) {
+                        if let Some(p) = sock_path() {
+                            if let Ok(c) = std::ffi::CString::new(p) {
+                                logf!("ikernel: wifi: connected to control socket %s", c.as_ptr());
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     *retry = Some(Instant::now() + RETRY_AFTER);
@@ -1050,6 +1062,9 @@ pub fn set(ty: i32, data: &[u8], req_len: u32) -> Result<(), c_int> {
                 return Err(d::EINVAL_);
             }
             let on = ne_u32_at(data, 8) != 0;
+            if !FIRST_POWER_SAID.swap(true, Ordering::Relaxed) {
+                logf!("ikernel: wifi: first POWER request (on=%d)", c_int::from(on));
+            }
             LOCAL_POWER.store(on, Ordering::Relaxed);
             match call(CTL_OP_SET_POWER, &[u8::from(on)]) {
                 // Without the control the switch is kept here (en0's flags and POWER answer it), as before.
@@ -1057,9 +1072,17 @@ pub fn set(ty: i32, data: &[u8], req_len: u32) -> Result<(), c_int> {
                 r => r,
             }
         }
-        IOC_SCAN_REQ | IOC_SCAN_REQ_MULTIPLE => call(CTL_OP_SCAN, &[0u8; 33]),
+        IOC_SCAN_REQ | IOC_SCAN_REQ_MULTIPLE => {
+            if !FIRST_SCAN_SAID.swap(true, Ordering::Relaxed) {
+                logf!("ikernel: wifi: first SCAN request (req=%d)", ty);
+            }
+            call(CTL_OP_SCAN, &[0u8; 33])
+        }
         IOC_ASSOCIATE => {
             let join = parse_associate(data, req_len)?;
+            if !FIRST_JOIN_SAID.swap(true, Ordering::Relaxed) {
+                logf!("ikernel: wifi: first JOIN request (ssid_len=%zu)", join.ssid.len());
+            }
             let wire = join.encode();
             let r = call(CTL_OP_JOIN, &wire);
             let mut wire = wire;
@@ -1163,6 +1186,40 @@ fn out(rq: &Apple80211Req, src: &[u8]) -> Result<(), c_int> {
     }
 }
 
+/// Answers an `IO80211Interface` UserClient selector 0 request (24B156 `IO80211.framework`
+/// `_Apple80211BindToInterfaceWithService` sends a 0x3c30-byte block with `ioctl_cmd` at `+0` and
+/// `struct apple80211req` at `+0x3c08`; its bind sanity check queries `IOC_DRIVER_VERSION` = 43).
+pub fn userclient_request(
+    set_req: bool,
+    req_type: i32,
+    req_len: u32,
+    in_payload: &[u8],
+    out_cap: usize,
+    fallback: impl FnOnce() -> WifiState,
+) -> Result<Vec<u8>, c_int> {
+    if set_req {
+        let len = if req_len != 0 { (req_len as usize).min(in_payload.len()) } else { 0 };
+        set(req_type, &in_payload[..len], req_len)?;
+        return Ok(Vec::new());
+    }
+    let st = state(fallback);
+    let mut bytes = match get(req_type, &st) {
+        Answer::Err(e) => return Err(e),
+        Answer::Value(v) => {
+            if out_cap >= 8 {
+                u32s(&[1, v])
+            } else {
+                v.to_ne_bytes().to_vec()
+            }
+        }
+        Answer::Out(b) | Answer::Bytes(b) => b,
+    };
+    if bytes.len() > out_cap {
+        bytes.truncate(out_cap);
+    }
+    Ok(bytes)
+}
+
 // ---- PF_SYSTEM / SYSPROTO_EVENT: kernel-event sockets ----
 
 const KEV_FD_BITS: usize = 4096;
@@ -1214,6 +1271,13 @@ pub fn open_event_socket() -> Option<c_int> {
     // SAFETY: clears FD_CLOEXEC on our new descriptor.
     unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
     kev_mark(fd, true);
+    if !EV_CONNECTED_SAID.swap(true, Ordering::Relaxed) {
+        if let Some(p) = sock_path() {
+            if let Ok(c) = std::ffi::CString::new(p) {
+                logf!("ikernel: wifi: connected event socket to %s", c.as_ptr());
+            }
+        }
+    }
     Some(fd)
 }
 
@@ -1672,6 +1736,27 @@ mod tests {
         LOCAL_POWER.store(true, Ordering::Relaxed);
         set_sock_path_for_test(None);
         drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sock_path_resolves_scratch_parent_and_userclient_answers_driver_version() {
+        let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-uc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        crate::path::set_shm_parent(&scratch);
+        set_sock_path_for_test(None);
+        assert_eq!(sock_path(), Some(dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned()));
+
+        let ver = userclient_request(false, IOC_DRIVER_VERSION, 0, &[], 0x180, WifiState::default).expect("driver ver");
+        assert!(ver.starts_with(b"oneios-ikernel-wifi 2\0"), "bind sanity test reads driver version C-string");
+        let caps =
+            userclient_request(false, IOC_CARD_CAPABILITIES, 23, &[], 23, WifiState::default).expect("card caps");
+        assert_eq!(caps.as_slice(), &card_caps());
+        assert_eq!(
+            userclient_request(true, IOC_POWER, 24, &u32s(&[1, 1, 1, 0, 0, 0]), 0, WifiState::default),
+            Ok(Vec::new())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

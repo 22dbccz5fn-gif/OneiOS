@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 
 use xh_core::{loge, logi};
 
+use super::control_link::ControlReporter;
 use super::kgsl_boost::KgslBoost;
 use crate::display::{self, ImportedFb};
 
@@ -708,7 +709,7 @@ struct ScanoutStats {
 }
 
 impl ScanoutStats {
-    fn maybe_log(&mut self) {
+    fn maybe_log(&mut self, control: Option<&ControlReporter>) {
         let now = xh_core::time::monotonic_ns();
         if self.since_ns == 0 {
             self.since_ns = now;
@@ -716,13 +717,17 @@ impl ScanoutStats {
         }
         if now.saturating_sub(self.since_ns) >= 10_000_000_000 {
             if self.flipped > 0 || self.skipped > 0 || self.dropped > 0 {
-                logi!(
+                let line = format!(
                     "ikernel: scanout: {} frames flipped ({} skipped, {} dropped, {} ebusy) in 10 s",
-                    self.flipped,
-                    self.skipped,
-                    self.dropped,
-                    self.ebusy
+                    self.flipped, self.skipped, self.dropped, self.ebusy
                 );
+                logi!("{}", line);
+                if let Some(c) = control {
+                    let elapsed_s = now.saturating_sub(self.since_ns) as f64 / 1_000_000_000.0;
+                    let fps = if elapsed_s > 0.0 { f64::from(self.flipped) / elapsed_s } else { 0.0 };
+                    c.record_line(&line);
+                    c.report(|r| r.display.fps = Some(fps));
+                }
             }
             *self = ScanoutStats { since_ns: now, ..Default::default() };
         }
@@ -732,17 +737,23 @@ impl ScanoutStats {
 struct ReadySignal {
     reported: bool,
     on_ready: Box<dyn FnMut() + Send>,
+    control: Option<ControlReporter>,
 }
 
 impl ReadySignal {
     fn new(on_ready: Box<dyn FnMut() + Send>) -> Self {
-        Self { reported: false, on_ready }
+        Self { reported: false, on_ready, control: None }
     }
 
     fn default_session() -> Self {
         Self::new(Box::new(|| {
             crate::session::guest_frame(true);
         }))
+    }
+
+    fn with_control(mut self, control: Option<ControlReporter>) -> Self {
+        self.control = control;
+        self
     }
 
     fn notify_once(&mut self) {
@@ -935,7 +946,7 @@ impl Connection {
                 } else {
                     self.reap_retiring(backend);
                 }
-                self.stats.maybe_log();
+                self.stats.maybe_log(ready.control.as_ref());
                 Ok(())
             }
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
@@ -1189,11 +1200,23 @@ impl ScanoutReceiver {
     /// Binds and listens on `addr` (`@oneios-scanout` or a filesystem path) synchronously before returning, then
     /// starts the receiver thread on the DRM KMS backend.
     pub fn start_drm(addr: &str, panel_hz: u32, kgsl: Option<Arc<KgslBoost>>) -> std::io::Result<Self> {
+        Self::start_drm_with_control(addr, panel_hz, kgsl, None)
+    }
+
+    /// Binds and listens on `addr` on the DRM KMS backend with an optional `ControlReporter` for FPS telemetry.
+    pub fn start_drm_with_control(
+        addr: &str,
+        panel_hz: u32,
+        kgsl: Option<Arc<KgslBoost>>,
+        control: Option<ControlReporter>,
+    ) -> std::io::Result<Self> {
         let listening = drm_listening_flag();
-        let mut rx = Self::start_with_backend_owner(
+        let ready = ReadySignal::default_session().with_control(control);
+        let mut rx = Self::start_with_backend_owner_ready(
             addr,
             Box::new(DrmScanoutBackend::new(panel_hz, kgsl.clone())),
             drm_kms_owner(),
+            ready,
         )?;
         listening.store(true, Ordering::Release);
         rx.listening = Some(listening);
@@ -1496,6 +1519,9 @@ fn receiver_main(
                 }
                 if let Some(why) = drop_conn {
                     logi!("ikernel: scanout: connection ended ({})", why);
+                    if let Some(c) = &ready.control {
+                        c.report(|r| r.display.fps = None);
+                    }
                     if let Some(old) = conn.take() {
                         old.teardown(&mut *backend, false);
                     }
@@ -1557,6 +1583,9 @@ fn receiver_main(
 
     if let Some(c) = conn.take() {
         c.teardown(&mut *backend, true);
+    }
+    if let Some(c) = &ready.control {
+        c.report(|r| r.display.fps = None);
     }
     kms_owner.store(false, Ordering::Release);
 }

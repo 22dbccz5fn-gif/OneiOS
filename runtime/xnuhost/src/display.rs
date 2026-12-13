@@ -817,6 +817,15 @@ pub fn is_headless() -> bool {
     DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
 }
 
+/// Whether the DRM display backend established hardware Samsung LTPO VRR / LFD (`Some(true)`), or `None` when
+/// unavailable or not using DRM.
+pub fn panel_vrr_active() -> Option<bool> {
+    DISPLAY
+        .get()
+        .and_then(|d| d.drm.as_ref())
+        .and_then(|drm| drm.lock().unwrap_or_else(|e| e.into_inner()).panel_vrr.as_ref().map(|_| true))
+}
+
 impl Client {
     /// Takes the frames up to `seq` (all of them: u64::MAX; or those posted before `older_than_us`) off the list into
     /// `done`, for the caller to answer once the lock is let go. Frames already answered at the send (display-ack=send)

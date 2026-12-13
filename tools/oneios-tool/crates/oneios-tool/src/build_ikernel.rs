@@ -66,6 +66,8 @@ pub enum GuestPart {
     Clipboard,
     Dns,
     Gpsd,
+    UltraIsland,
+    OneiosApp,
     Installer,
     Tests,
 }
@@ -81,7 +83,7 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,installer,tests; default: all)
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,oneios-app,installer,tests; default: all)
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
@@ -1111,7 +1113,7 @@ mod tests {
             "--skip",
             "gpu",
             "--guest-parts",
-            "audio,dns",
+            "audio,dns,oneios-app",
             "--fwprep-ref",
             "--out",
             "o",
@@ -1120,7 +1122,7 @@ mod tests {
         .unwrap();
         assert_eq!(t.a.targets, [Target::Ref, Target::Rust]);
         assert_eq!(t.a.skip, [Target::Gpu]);
-        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns]);
+        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns, GuestPart::OneiosApp]);
         assert!(t.a.fwprep_ref);
         assert_eq!(t.a.out.as_deref(), Some(Path::new("o")));
         assert!(t.a.rust_optional);

@@ -8,10 +8,13 @@ use std::path::Path;
 use plist::{Dictionary, Value};
 
 use crate::flags::FlagSet;
-use crate::plistx::{b, dict, marshal_binary, s, str_field, strs, unmarshal};
+use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
 const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v12\n";
+const COMMCENTER: &str = "com.apple.CommCenter";
+const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
+const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER];
 
 pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
@@ -123,8 +126,8 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.intelligentroutingd",
     "com.apple.milod",
     // Cellular / Telephony / FaceTime / iMessage / Voicemail.
-    "com.apple.CommCenter",
-    "com.apple.CommCenterMobileHelper",
+    COMMCENTER,
+    COMMCENTER_MOBILE_HELPER,
     "com.apple.telephonyutilities.callservicesd",
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
@@ -368,6 +371,50 @@ pub fn disabled_labels(watch: bool) -> Vec<&'static str> {
         .collect()
 }
 
+/// Refresh the native iPhone launchd policy for the staged session configuration.
+pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
+    let db = root.join("private/var/db/com.apple.xpc.launchd");
+    crate::data::disable_daemons(&db, false)?;
+    if !native_cellular {
+        return Ok(());
+    }
+
+    // A root prepared by fwprep may have had these job definitions pruned from its cache.
+    let xpc = root.join("System/Library/xpc");
+    let cache = xpc.join("launchd.plist");
+    let original = xpc.join("launchd.plist.orig");
+    if cache.is_file() && original.is_file() {
+        let mut current = parse_launchd_doc(&read_file(&cache)?)?;
+        let mut stock = parse_launchd_doc(&read_file(&original)?)?;
+        let jobs = current
+            .get_mut("LaunchDaemons")
+            .and_then(Value::as_dictionary_mut)
+            .ok_or_else(|| errorf!("launchd.plist has no LaunchDaemons"))?;
+        let stock_jobs = stock
+            .remove("LaunchDaemons")
+            .and_then(Value::into_dictionary)
+            .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
+        let mut changed = false;
+        for (key, job) in stock_jobs {
+            if CELLULAR_DISABLED_LABELS.contains(&str_field(&job, "Label").as_str()) && !jobs.contains_key(&key) {
+                jobs.insert(key, job);
+                changed = true;
+            }
+        }
+        if changed {
+            write_launchd_doc(&cache, current)?;
+        }
+    }
+
+    let path = db.join("disabled.plist");
+    let mut disabled =
+        unmarshal(&read_file(&path)?)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
+    for label in CELLULAR_DISABLED_LABELS {
+        disabled.remove(label);
+    }
+    write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
+}
+
 pub fn prune_launchd_doc(doc: &mut Dictionary) {
     prune_launchd_doc_for(doc, false);
 }
@@ -518,6 +565,49 @@ mod tests {
     use crate::util::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn test_sync_ikernel_daemons_toggles_cellular_and_restores_pruned_jobs() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        let xpc = root.join("System/Library/xpc");
+        fs::create_dir_all(&db).unwrap();
+        fs::create_dir_all(&xpc).unwrap();
+        let path = db.join("disabled.plist");
+        write_plist(&path, &dict([("com.example.user-disabled", b(true))])).unwrap();
+        let stock = dict([(
+            "LaunchDaemons",
+            dict([
+                ("cellular.plist", dict([("Label", s(COMMCENTER)), ("RunAtLoad", b(true))])),
+                ("noncellular.plist", dict([("Label", s(COMMCENTER))])),
+                ("helper.plist", dict([("Label", s(COMMCENTER_MOBILE_HELPER))])),
+                ("unrelated.plist", dict([("Label", s("com.apple.voicemail.vmd"))])),
+            ]),
+        )]);
+        write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
+        let cache = xpc.join("launchd.plist");
+        write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+
+        for native_cellular in [false, true, true, false] {
+            sync_ikernel_daemons(root, native_cellular).unwrap();
+            let disabled = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+            for label in CELLULAR_DISABLED_LABELS {
+                assert_eq!(disabled.get(*label), (!native_cellular).then_some(&Value::Boolean(true)));
+            }
+            assert_eq!(disabled.get("com.example.user-disabled"), Some(&b(true)));
+            assert_eq!(disabled.get("com.apple.voicemail.vmd"), Some(&b(true)));
+        }
+        let cache = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = cache["LaunchDaemons"].as_dictionary().unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(
+            jobs["cellular.plist"],
+            stock.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()["cellular.plist"]
+        );
+        assert!(jobs.contains_key("noncellular.plist"));
+        assert!(jobs.contains_key("helper.plist"));
+    }
 
     #[test]
     fn test_ensure_own_jobs() {

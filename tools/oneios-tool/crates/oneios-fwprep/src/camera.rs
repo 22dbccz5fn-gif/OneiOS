@@ -27,8 +27,10 @@ const DEFAULT_CAMERA_PROFILE: &str = "System/Library/PrivateFrameworks/CMCapture
 
 const CMCAPTURE_REL: &str = "System/Library/PrivateFrameworks/CMCapture.framework";
 
-/// ANE/Apple-ISP boolean capability flags disabled in both `AVCaptureDeviceCommonSettings` and per-device entries
-/// so `cameracaptured` uses clean 8-bit SDR NV12 passthrough without ANE/SmartStyle/SoftISP/RAW failures on Android.
+/// ANE/Apple-ISP/Prewarm boolean capability flags disabled in both `AVCaptureDeviceCommonSettings` and per-device
+/// entries (including nested sub-dictionaries) so `cameracaptured` stays idle at boot (no boot-time Metal compute
+/// shader prewarming of `StyleEngine::Apply`, `H13FastPostDemosaicProc`, or `PTEffect`) and uses clean 8-bit SDR NV12
+/// passthrough without ANE/SmartStyle/SoftISP/RAW failures on Android.
 const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "BackgroundBlurSupported",
     "BackgroundReplacementSupported",
@@ -37,26 +39,61 @@ const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "smartCameraSupported",
     "softISPSupported",
     "SoftISPSupported",
+    "SoftwareFlashRenderingSupported",
     "livePhotoVitalityScoringSupported",
     "objectDetectionSupported",
     "faceTrackingSupported",
     "SmartStyleRenderingSupported",
+    "SmartStyleReversibilitySupported",
+    "SmartStyleLearningSupported",
+    "StyleEngineSupported",
     "TextureStyleSupported",
+    "PhotographicStylesSupported",
+    "SemanticStylesSupported",
     "DeepFusionSupported",
+    "DeepZoomSupported",
+    "DemosaicSupported",
+    "LearnedFusionSupported",
+    "LearnedHRNRSupported",
+    "NightModeSupported",
+    "RawNightModeSupported",
+    "DepthSupported",
     "DepthDataDeliverySupported",
+    "DisparitySupported",
+    "PortraitModeSupported",
+    "PortraitLightingSupported",
+    "SDOFSupported",
     "DigitalFlashSupported",
     "ResponsiveShutterSupported",
     "ZeroShutterLagSupported",
+    "QuadraSupported",
     "QuadraHighResolutionStillImageCaptureEnabled",
     "ConstantColorSupported",
     "UltraHighResolutionZeroShutterLagSupported",
     "SpatialOverCaptureSupported",
+    "StereoPhotoCaptureSupported",
     "GeometricDistortionCorrectionSupported",
     "CinematicFramingSupported",
+    "CinematicVideoSupported",
+    "ActionModeSupported",
     "CenterStageSupported",
+    "TimeOfFlightSupported",
+    "LiDARSupported",
     "PortraitEffectsMatteDeliverySupported",
     "SemanticSegmentationMatteDeliverySupported",
     "DeferredProcessingSupported",
+    "DeferredPhotoProcessingSupported",
+    "AutoDeferredProcessingSupported",
+    "BackgroundDeferredProcessingSupported",
+    "PrewarmingSupported",
+    "PrewarmingEnabled",
+    "CameraLaunchPrewarmingSupported",
+    "DeferredPhotoProcessorPrewarmingSupported",
+    "ShaderPrewarmingEnabled",
+    "ShaderPrecompilationEnabled",
+    "ShaderPrecompilationSupported",
+    "DemosaicSupported",
+    "PrewarmShaders",
     "RAWCaptureSupported",
     "ProRAWSupported",
     "AppleProRAWSupported",
@@ -68,8 +105,65 @@ const DISABLED_BOOL_SETTINGS: &[&str] = &[
 ];
 
 /// ANE/Apple-ISP version integers zeroed when present in `AVCaptureDeviceCommonSettings` or per-device entries.
-const ZEROED_VERSION_SETTINGS: &[&str] =
-    &["SemanticRenderingVersion", "SmartStyleRenderingVersion", "TextureStyleRenderingVersion", "DeepFusionVersion"];
+const ZEROED_VERSION_SETTINGS: &[&str] = &[
+    "SemanticRenderingVersion",
+    "SemanticDevelopmentVersion",
+    "SmartStyleRenderingVersion",
+    "TextureStyleRenderingVersion",
+    "PhotographicStylesVersion",
+    "DeepFusionVersion",
+    "NRFVersion",
+    "SoftISPVersion",
+    "SoftwareFlashRenderingVersion",
+    "DemosaicVersion",
+    "PortraitRenderingVersion",
+    "SDOFRenderingVersion",
+    "DeferredProcessingVersion",
+];
+
+/// High-impact common settings explicitly written into `AVCaptureDeviceCommonSettings` even when absent from the
+/// model's base plist (CMCapture defaults several of these to enabled when omitted).
+const FORCED_COMMON_DISABLED_BOOLS: &[&str] = &[
+    "SmartStyleRenderingSupported",
+    "TextureStyleSupported",
+    "PhotographicStylesSupported",
+    "SoftISPSupported",
+    "softISPSupported",
+    "SoftwareFlashRenderingSupported",
+    "DeepFusionSupported",
+    "DeferredProcessingSupported",
+    "DeferredPhotoProcessingSupported",
+    "PrewarmingSupported",
+    "CameraLaunchPrewarmingSupported",
+    "DeferredPhotoProcessorPrewarmingSupported",
+    "ShaderPrewarmingEnabled",
+    "ShaderPrecompilationEnabled",
+    "BackgroundBlurSupported",
+    "BackgroundReplacementSupported",
+    "StudioLightingSupported",
+    "ReactionEffectsSupported",
+];
+
+const FORCED_COMMON_ZEROED_VERSIONS: &[&str] = &[
+    "SemanticRenderingVersion",
+    "SmartStyleRenderingVersion",
+    "TextureStyleRenderingVersion",
+    "DeepFusionVersion",
+    "SoftISPVersion",
+];
+
+fn supported_lens_name(name: &str) -> bool {
+    matches!(name, "Back Camera" | "Front Camera" | "Back Ultra Wide Camera" | "Back Telephoto Camera")
+}
+
+fn lens_port_and_role(name: &str) -> (&'static str, i64) {
+    match name {
+        "Front Camera" => ("PortTypeFront", 2),
+        "Back Ultra Wide Camera" => ("PortTypeBackSuperWide", 3),
+        "Back Telephoto Camera" => ("PortTypeBackTelephoto", 4),
+        _ => ("PortTypeBack", 1),
+    }
+}
 
 /// Fallback session preset names if an iOS 27 device plist delegates all presets to `deviceInfoBase`
 /// and no sibling device carries presets.
@@ -100,10 +194,18 @@ fn disable_ane_isp_keys(d: &mut Dictionary) {
             d.insert(k.into(), int(0));
         }
     }
+    for (k, v) in d.iter_mut() {
+        if k == "iDroidLensProperties" {
+            continue;
+        }
+        if let Some(sub) = v.as_dictionary_mut() {
+            disable_ane_isp_keys(sub);
+        }
+    }
 }
 
 /// Resolves `CMCapture.framework/<TARGET>/AVCaptureSession.plist` from `System/Library/Caches/idroid/identity`
-/// (`target_type=V54` or `board=V54AP` on iPhone18,2 -> `V54/AVCaptureSession.plist`), falling back to `V54`, `D27`,
+/// (`target_type=V54` or `board=V54AP` on iPhone18,2 -> `V54/AVCaptureSession.plist`), falling back to `D27`, `V54`, `V68`,
 /// or any `<dir>/AVCaptureSession.plist` present under `CMCapture.framework`.
 pub fn camera_profile_path(root: &Path) -> PathBuf {
     let cm_root = root.join(CMCAPTURE_REL);
@@ -128,6 +230,9 @@ pub fn camera_profile_path(root: &Path) -> PathBuf {
                         if stripped != val && !stripped.is_empty() {
                             candidates.push(stripped.to_string());
                         }
+                        if stripped.bytes().any(|b| b.is_ascii_lowercase()) {
+                            candidates.push(stripped.to_ascii_uppercase());
+                        }
                     }
                 }
             }
@@ -139,7 +244,7 @@ pub fn camera_profile_path(root: &Path) -> PathBuf {
         }
     }
 
-    for fallback in ["D27", "V54"] {
+    for fallback in ["D27", "V54", "V68"] {
         if let Some(cand) = candidate_for(fallback) {
             return cand;
         }
@@ -204,7 +309,7 @@ pub fn camera_cmd(args: &[String]) -> Result<()> {
     let inventory = read_file(&args[2])?;
     let lenses = parse_lenses(&inventory)?;
     for (name, lens) in &lenses {
-        if (name != "Front Camera" && name != "Back Camera")
+        if !supported_lens_name(name)
             || lens.width <= 0
             || lens.height <= 0
             || lens.width > 4096
@@ -305,8 +410,9 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 }
             }
         }
-        let port_type = if name == "Front Camera" { "PortTypeFront" } else { "PortTypeBack" };
+        let (port_type, role_id) = lens_port_and_role(&name);
         device.insert("iDroidPortType".into(), s(port_type));
+        device.insert("iDroidCameraRole".into(), int(role_id));
         let mut presets = device
             .get("MultiStream")
             .and_then(PlistValue::as_dictionary)
@@ -395,17 +501,25 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         return Err(errorf!("no matching camera profile for the available lenses"));
     }
     profile.insert("AVCaptureDevices".into(), PlistValue::Array(active));
-    // Trim the firmware's large initial camera memory pools and turn off Apple-ISP/Neural
-    // effects (Portrait blur/lighting, SmartStyle/TextureStyle, SemanticRendering, SoftISP, SmartCamera)
-    // that NV12 passthrough never uses, so cameracaptured fits on Android without ANE/shader failures.
+    // Trim the firmware's large initial camera memory pools and turn off Apple-ISP/Neural/Prewarm
+    // effects (Portrait blur/lighting, SmartStyle/TextureStyle, SemanticRendering, SoftISP, DeepFusion,
+    // Demosaic, DeferredProcessing, boot shader prewarming) so cameracaptured stays idle at boot and fits
+    // under iOS's daemon jetsam ceiling on Android without ANE/shader failures.
+    if !profile.contains_key("AVCaptureDeviceCommonSettings") {
+        profile.insert("AVCaptureDeviceCommonSettings".into(), dict([]));
+    }
     if let Some(common) = profile.get_mut("AVCaptureDeviceCommonSettings").and_then(PlistValue::as_dictionary_mut) {
-        if common.get("initialMemoryPoolSizeDistributionsMB").and_then(PlistValue::as_dictionary).is_some() {
-            common.insert(
-                "initialMemoryPoolSizeDistributionsMB".into(),
-                dict([("Default", int(8)), ("RealTime", int(24)), ("WriteCombine", int(4))]),
-            );
-        }
+        common.insert(
+            "initialMemoryPoolSizeDistributionsMB".into(),
+            dict([("Default", int(8)), ("RealTime", int(24)), ("WriteCombine", int(4))]),
+        );
         disable_ane_isp_keys(common);
+        for &k in FORCED_COMMON_DISABLED_BOOLS {
+            common.insert(k.into(), b(false));
+        }
+        for &k in FORCED_COMMON_ZEROED_VERSIONS {
+            common.insert(k.into(), int(0));
+        }
     }
     marshal_binary(&PlistValue::Dictionary(profile))
 }
@@ -623,6 +737,21 @@ mod tests {
     }
 
     #[test]
+    fn test_camera_profile_path_prefers_v68_for_iphone19_4() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let id = root.join(REGISTRY_DIR);
+        fs::create_dir_all(&id).unwrap();
+        fs::write(id.join(crate::identity::IDENTITY_FILE), b"machine=iPhone19,4\ntarget_type=v68\n").unwrap();
+        for target in ["D27", "V54", "V68"] {
+            let path = root.join(CMCAPTURE_REL).join(target);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("AVCaptureSession.plist"), b"test").unwrap();
+        }
+        assert_eq!(camera_profile_path(root), root.join(CMCAPTURE_REL).join("V68/AVCaptureSession.plist"));
+    }
+
+    #[test]
     fn test_camera_profile_path_prefers_v54_for_iphone18_2() {
         let root_dir = TempDir::new();
         let root = root_dir.path();
@@ -797,5 +926,100 @@ mod tests {
         assert_eq!(common.get("SemanticRenderingVersion").and_then(PlistValue::as_unsigned_integer), Some(0));
         assert_eq!(common.get("DeepFusionSupported").and_then(PlistValue::as_boolean), Some(false));
         assert_eq!(common.get("SoftISPSupported").and_then(PlistValue::as_boolean), Some(false));
+    }
+
+    #[test]
+    fn test_configure_camera_profile_forces_common_prewarm_off_and_recursive_disable() {
+        // Source plist omits AVCaptureDeviceCommonSettings and nests prewarm/StyleEngine/Demosaic keys inside dicts.
+        let src = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            PlistValue::Array(vec![dict([
+                ("uniqueName", s("Back Camera")),
+                ("ShaderPrecompilationEnabled", b(true)),
+                ("PhotographicStylesSupported", b(true)),
+                (
+                    "NestedCaptureSettings",
+                    dict([
+                        ("DemosaicSupported", b(true)),
+                        ("DeferredPhotoProcessingSupported", b(true)),
+                        ("PrewarmingEnabled", b(true)),
+                        ("SmartStyleRenderingVersion", int(2)),
+                    ]),
+                ),
+                ("MultiStream", dict([("AVCaptureSessionPresets", dict([("AVCaptureSessionPresetPhoto", dict([]))]))])),
+            ])]),
+        )]))
+        .unwrap();
+
+        let mut lenses = HashMap::new();
+        lenses.insert("Back Camera".into(), CameraLens { width: 1280, height: 720, ..Default::default() });
+
+        let out = configure_camera_profile(&src, &lenses).unwrap();
+        let parsed = unmarshal(&out).unwrap();
+        let root = parsed.as_dictionary().unwrap();
+        let devices = root.get("AVCaptureDevices").and_then(PlistValue::as_array).unwrap();
+        let back = devices[0].as_dictionary().unwrap();
+        assert_eq!(back.get("ShaderPrecompilationEnabled").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(back.get("PhotographicStylesSupported").and_then(PlistValue::as_boolean), Some(false));
+        let nested = back.get("NestedCaptureSettings").and_then(PlistValue::as_dictionary).unwrap();
+        assert_eq!(nested.get("DemosaicSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(nested.get("DeferredPhotoProcessingSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(nested.get("PrewarmingEnabled").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(nested.get("SmartStyleRenderingVersion").and_then(PlistValue::as_unsigned_integer), Some(0));
+
+        // AVCaptureDeviceCommonSettings must be created and populated with forced prewarm/pool clamps.
+        let common = root.get("AVCaptureDeviceCommonSettings").and_then(PlistValue::as_dictionary).unwrap();
+        let pools = common.get("initialMemoryPoolSizeDistributionsMB").and_then(PlistValue::as_dictionary).unwrap();
+        assert_eq!(pools.get("Default").and_then(PlistValue::as_unsigned_integer), Some(8));
+        assert_eq!(pools.get("RealTime").and_then(PlistValue::as_unsigned_integer), Some(24));
+        assert_eq!(pools.get("WriteCombine").and_then(PlistValue::as_unsigned_integer), Some(4));
+        for &k in FORCED_COMMON_DISABLED_BOOLS {
+            assert_eq!(common.get(k).and_then(PlistValue::as_boolean), Some(false), "expected {k}=false");
+        }
+        for &k in FORCED_COMMON_ZEROED_VERSIONS {
+            assert_eq!(common.get(k).and_then(PlistValue::as_unsigned_integer), Some(0), "expected {k}=0");
+        }
+    }
+
+    #[test]
+    fn test_configure_camera_profile_multi_lens_ultrawide_and_telephoto() {
+        let mk_dev = |name: &str| {
+            dict([
+                ("uniqueName", s(name)),
+                ("MultiStream", dict([("AVCaptureSessionPresets", dict([("AVCaptureSessionPresetPhoto", dict([]))]))])),
+            ])
+        };
+        let src = marshal_binary(&dict([(
+            "AVCaptureDevices",
+            PlistValue::Array(vec![
+                mk_dev("Back Camera"),
+                mk_dev("Front Camera"),
+                mk_dev("Back Ultra Wide Camera"),
+                mk_dev("Back Telephoto Camera"),
+            ]),
+        )]))
+        .unwrap();
+
+        let mut lenses = HashMap::new();
+        for name in ["Back Camera", "Front Camera", "Back Ultra Wide Camera", "Back Telephoto Camera"] {
+            lenses.insert(name.into(), CameraLens { width: 1280, height: 720, ..Default::default() });
+        }
+
+        let out = configure_camera_profile(&src, &lenses).unwrap();
+        let parsed = unmarshal(&out).unwrap();
+        let devices = parsed.as_dictionary().unwrap().get("AVCaptureDevices").and_then(PlistValue::as_array).unwrap();
+        assert_eq!(devices.len(), 4);
+        let expected = [
+            ("Back Camera", "PortTypeBack", 1u64),
+            ("Front Camera", "PortTypeFront", 2u64),
+            ("Back Ultra Wide Camera", "PortTypeBackSuperWide", 3u64),
+            ("Back Telephoto Camera", "PortTypeBackTelephoto", 4u64),
+        ];
+        for (idx, (name, port, role)) in expected.into_iter().enumerate() {
+            let d = devices[idx].as_dictionary().unwrap();
+            assert_eq!(d.get("uniqueName").and_then(PlistValue::as_string), Some(name));
+            assert_eq!(d.get("iDroidPortType").and_then(PlistValue::as_string), Some(port));
+            assert_eq!(d.get("iDroidCameraRole").and_then(PlistValue::as_unsigned_integer), Some(role));
+        }
     }
 }

@@ -177,6 +177,7 @@ pub fn init() {
 
 use crate::mig::{Kobj, ReplySpec, Request};
 
+const kIOReturnError: i32 = 0xe00002bc_u32 as i32;
 const kIOReturnBadArgument: i32 = 0xe00002c2_u32 as i32;
 const kIOReturnUnsupported: i32 = 0xe00002c7_u32 as i32;
 const kIOReturnNotFound: i32 = 0xe00002f0_u32 as i32;
@@ -945,7 +946,7 @@ fn add_network_stack() {
     if !have_iface && platform >= 0 {
         // Expose en0 as a built-in native Wi-Fi interface (IO80211Interface : IOEthernetInterface)
         // backed by Linux wlan0 + bsd_if.rs SIOCGA80211/SIOCSA80211 (no VM wired Ethernet card).
-        const kEn0Mac: [u8; 6] = [0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01];
+        let en0_mac = crate::bsd_if::en0_mac();
         let bus_idx = g_nodes().len() as c_int;
         let mut bus = Node::default();
         bus.name = b"wlan".to_vec();
@@ -955,7 +956,11 @@ fn add_network_stack() {
         bus.id = top;
         bus.planes = 1;
         bus.props.t = T::kDict;
-        bus.props.dict = kvs(vec![(b"name", vstr(b"wlan"))]);
+        bus.props.dict = kvs(vec![
+            (b"name", vstr(b"wlan")),
+            (b"built-in", vflag(true)),
+            (b"network-interface-unit-en", vbytes(&0u32.to_le_bytes())),
+        ]);
         bus.parent = platform;
         g_nodes()[platform as usize].children.push(bus_idx);
         g_nodes().push(bus);
@@ -979,7 +984,7 @@ fn add_network_stack() {
         ctl.props.dict = kvs(vec![
             (b"IOClass", vstr(b"IO80211Controller")),
             (b"IOProviderClass", vstr(b"IOService")),
-            (b"IOMACAddress", vbytes(&kEn0Mac)),
+            (b"IOMACAddress", vbytes(&en0_mac)),
             (b"IOBuiltin", vflag(true)),
         ]);
         ctl.parent = bus_idx;
@@ -1002,16 +1007,24 @@ fn add_network_stack() {
         iface.id = top;
         iface.planes = 1;
         iface.props.t = T::kDict;
+        // 24B156 IO80211.framework (__Apple80211FindService) locates en0 via
+        // IOPropertyMatch { IOInterfaceName: "en0" } and opens its UserClient for the
+        // bind sanity check; OneiOSWifi.cpp sets the same role and sandbox grant properties.
         iface.props.dict = kvs(vec![
             (b"IOClass", vstr(b"IO80211Interface")),
             (b"IOProviderClass", vstr(b"IO80211Controller")),
             (b"BSD Name", vstr(b"en0")),
+            (b"IOInterfaceName", vstr(b"en0")),
             (b"IOInterfaceNamePrefix", vstr(b"en")),
             (b"IOInterfaceUnit", make_num(0, 64)),
             (b"IOInterfaceType", make_num(6, 64)),
+            (b"IOInterfaceSubType", make_num(3, 64)),
+            (b"IO80211InterfaceRole", vstr(b"Infrastructure")),
+            (b"NativeSandboxGrantProcess", vstr(b"wifid,wifip2pd")),
+            (b"IOUserClientClass", vstr(b"IO80211InterfaceUserClient")),
             (b"IOBuiltin", vflag(true)),
             (b"IOPrimaryInterface", vflag(true)),
-            (b"IOMACAddress", vbytes(&kEn0Mac)),
+            (b"IOMACAddress", vbytes(&en0_mac)),
         ]);
         iface.parent = ctl_idx;
         g_nodes()[ctl_idx as usize].children.push(if_idx);
@@ -1114,6 +1127,15 @@ fn set_prop(dict: &mut Value, key: &[u8], val: Value) {
     dict.dict.push((key.to_vec(), val));
 }
 
+fn del_prop(dict: &mut Value, key: &[u8]) -> bool {
+    if dict.t != T::kDict {
+        return false;
+    }
+    let before = dict.dict.len();
+    dict.dict.retain(|kv| kv.0 != key);
+    dict.dict.len() != before
+}
+
 fn find_mut<'a>(dict: &'a mut Value, key: &[u8]) -> Option<&'a mut Value> {
     if dict.t != T::kDict {
         return None;
@@ -1169,17 +1191,22 @@ fn make_ios_refresh_dict(hz: u32) -> Value {
     // variable 60..120 Hz caused 100+ ms CoreAnimation frame holds).
     let interval_32_32 = (1u64 << 32) / u64::from(hz);
     let mach_ticks = commpage::kFrequency / u64::from(hz);
+    // 24B156 QuartzCore AppleDisplay::update_display_limits zeroes displayRefreshStepMachTime when
+    // CADeviceSupportsAPT == 0 (CA_DISABLE_APT=1, our default in proc.rs) and reads
+    // displayMinRefreshInterval * 2^-32 (= 1/hz). When APT is enabled (e.g. IKERNEL_VSYNC=0),
+    // QuartzCore multiplies heartbeat_rate() by hardware_minimum_frame_duration() == 2 and expects
+    // a 2*hz base quantum (matching AppleInternalDisplay::heartbeat_rate's 2^-33 fallback); publish
+    // 1/(2*hz) step words when hz > 60 so APT-enabled callers also pace at hz instead of hz/2.
+    let step_hz = if hz > 60 { hz * 2 } else { hz };
+    let step_32_32 = (1u64 << 32) / u64::from(step_hz);
+    let step_mach = commpage::kFrequency / u64::from(step_hz);
     let mut dict = Value { t: T::kDict, ..Default::default() };
     set_prop(&mut dict, b"displayMinRefreshInterval", make_num(interval_32_32, 64));
     set_prop(&mut dict, b"displayMinRefreshIntervalMachTime", make_num(mach_ticks, 64));
     set_prop(&mut dict, b"displayMaxRefreshInterval", make_num(interval_32_32, 64));
     set_prop(&mut dict, b"displayMaxRefreshIntervalMachTime", make_num(mach_ticks, 64));
-    // The step is one refresh, in the same two units: QuartzCore's AppleCLCDDisplay::heartbeat_rate takes
-    // its base quantum from displayRefreshStepMachTime ahead of displayMinRefreshInterval (iOSPlus10
-    // docs/notes.md section 15, patch 0253: 0 left CA on 1/60 s quanta there). The hosted kernel keeps the
-    // family's own step words; a fixed range has one rate, so its step is that rate's period.
-    set_prop(&mut dict, b"displayRefreshStep", make_num(interval_32_32, 64));
-    set_prop(&mut dict, b"displayRefreshStepMachTime", make_num(mach_ticks, 64));
+    set_prop(&mut dict, b"displayRefreshStep", make_num(step_32_32, 64));
+    set_prop(&mut dict, b"displayRefreshStepMachTime", make_num(step_mach, 64));
     dict
 }
 
@@ -1227,10 +1254,11 @@ fn sync_display_timing() {
                 let dict = make_ios_refresh_dict(hz);
                 set_prop(&mut n.props, b"IOMFBDisplayRefresh", dict);
                 logf!(
-                    "ikernel: display timing: IOMFBDisplayRefresh fixed %u Hz (interval %llu, mach %llu)",
+                    "ikernel: display timing: IOMFBDisplayRefresh fixed %u Hz (interval %llu, mach %llu, step_mach %llu)",
                     hz as c_uint,
                     ((1u64 << 32) / u64::from(hz)) as c_ulonglong,
-                    (commpage::kFrequency / u64::from(hz)) as c_ulonglong
+                    (commpage::kFrequency / u64::from(hz)) as c_ulonglong,
+                    (commpage::kFrequency / u64::from(hz * 2)) as c_ulonglong
                 );
             }
             continue;
@@ -1365,6 +1393,27 @@ fn prune_unbacked_display_subsystems() {
     ilog!(kLoad, "IOKit registry: pruned %zu unbacked display-subsystem node(s) under /arm-io", to_prune.len());
 }
 
+// IOMobileFramebuffer.framework (`_iomfb_match_callback` -> `_isServicingInternalSecondary`) reads
+// IORegistry property `"primary"` via CFNumberGetValue (which coerces kCFBooleanTrue to 1 via
+// `-[__NSCFBoolean _getValue:forType:]`). Any non-zero `"primary"` property marks the framebuffer as
+// an internal secondary display (`"primary-1"` instead of `"primary"`), causing
+// IOMobileFramebufferGetMainDisplay to return kIOReturnNoDevice and QuartzCore to create zero displays
+// (`SpringBoard: Invalid condition not satisfying: mainDisplay`). Strip any stale `"primary"` property
+// at load time so existing staged Boot #19 registry.bin images heal immediately on runtime update.
+fn sanitize_display_services() {
+    let mut stripped = 0usize;
+    for n in g_nodes().iter_mut() {
+        if conforms(n, b"IOMobileFramebuffer") || n.cls == b"IOMobileFramebufferShim" {
+            if del_prop(&mut n.props, b"primary") {
+                stripped += 1;
+            }
+        }
+    }
+    if stripped != 0 {
+        logf!("ikernel: display: stripped stale IOMobileFramebuffer 'primary' property from %zu node(s)", stripped);
+    }
+}
+
 fn load() {
     if reg().g_loaded {
         return;
@@ -1414,6 +1463,7 @@ fn load() {
             }
         }
     }
+    sanitize_display_services();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     size_disk();
@@ -2983,7 +3033,7 @@ fn swap_end(mut swap: Swap) {
 // while there is no client or the panel is off. IKERNEL_VSYNC=0: selector 72 answers
 // kIOReturnUnsupported for every type again.
 const kIOMFBNotifyVSync: u64 = 5;
-const kIOMFBNotifyTypes: usize = 8;
+const kIOMFBNotifyTypes: usize = 16;
 const kOSAsyncCompleteMessageID: u32 = 57;
 const kIOAsyncCompletionNotificationType: u32 = 150;
 const kIOUCAsync64Flag: u64 = 1;
@@ -4578,7 +4628,64 @@ fn accepting(cls: &[u8]) -> bool {
             | b"IOHIDSystem"
             | b"AppleARMBacklight"
             | b"AppleSPUHapticsAudioDriver"
+            | b"IONetworkStack"
     )
+}
+
+/// 24B156 `IO80211.framework` (`_Apple80211BindToInterfaceWithService`) opens `IO80211Interface` and
+/// calls three struct methods before issuing BSD `SIOCGA80211`/`SIOCSA80211` ioctls:
+/// - selector 0: 0x3c30-byte request (`ioctl_cmd` at `+0`, inline payload at `+8..+0x3c08`,
+///   `struct apple80211req` at `+0x3c08..+0x3c30`; bind runs a sanity check for `IOC_DRIVER_VERSION` = 43);
+/// - selector 1: 1-byte boolean `use_userclient` (`0` routes subsequent calls over BSD socket ioctls);
+/// - selector 7: 1-byte boolean capability flag (`0`).
+const kIO80211UcInputLen: usize = 0x3c30;
+const kIO80211UcReqOffset: usize = 0x3c08;
+static g_io80211_uc_logged: AtomicBool = AtomicBool::new(false);
+
+fn io80211_method(selector: u32, inband: &[u8], out_cap: usize) -> Result<Vec<u8>, i32> {
+    match selector {
+        0 => {
+            if inband.len() < kIO80211UcInputLen {
+                return Err(kIOReturnBadArgument);
+            }
+            let ioctl_cmd = u32::from_le_bytes(inband[0..4].try_into().unwrap());
+            let is_set = match ioctl_cmd {
+                0x8028_69c8 | 0x802c_69c8 => true,  // SIOCSA80211 (40 / 44 B)
+                0xc028_69c9 | 0xc02c_69c9 => false, // SIOCGA80211 (40 / 44 B)
+                _ => return Err(kIOReturnBadArgument),
+            };
+            let req_type =
+                i32::from_le_bytes(inband[kIO80211UcReqOffset + 16..kIO80211UcReqOffset + 20].try_into().unwrap());
+            let req_len =
+                u32::from_le_bytes(inband[kIO80211UcReqOffset + 24..kIO80211UcReqOffset + 28].try_into().unwrap());
+            let payload = &inband[8..kIO80211UcReqOffset];
+            let resp = crate::wifi::userclient_request(
+                is_set,
+                req_type,
+                req_len,
+                payload,
+                out_cap,
+                crate::bsd_if::fallback_wifi_state_now,
+            )
+            .map_err(|e| match e {
+                crate::darwin::EOPNOTSUPP_ => kIOReturnUnsupported,
+                crate::darwin::ENOENT_ => kIOReturnNotFound,
+                crate::darwin::EINVAL_ => kIOReturnBadArgument,
+                _ => kIOReturnError,
+            })?;
+            if !g_io80211_uc_logged.swap(true, Ordering::Relaxed) {
+                logf!(
+                    "ikernel: wifi: IO80211Interface userclient selector 0 (cmd=%#x req=%d) -> %zu B",
+                    ioctl_cmd as c_uint,
+                    req_type as c_int,
+                    resp.len()
+                );
+            }
+            Ok(resp)
+        }
+        1 | 7 => Ok(vec![0u8; out_cap.min(1)]),
+        _ => Err(kIOReturnUnsupported),
+    }
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -6081,6 +6188,34 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if selector == 1 && scalar_out >= 1 {
                     oscal[0] = 8;
                 }
+            } else if cls == b"IO80211Interface" {
+                let out_cap =
+                    if ool_addr != 0 && ool_out != 0 { ool_out.min(64 * 1024) as usize } else { inband_out as usize };
+                match io80211_method(selector, &inband, out_cap) {
+                    Ok(resp) => {
+                        if ool_addr != 0 && ool_out != 0 {
+                            let n = resp.len().min(ool_out as usize);
+                            if n > 0 && !vm::range_in_guest(ool_addr, n as u64) {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            if n > 0 {
+                                // SAFETY: range_in_guest validated [ool_addr, ool_addr + n).
+                                unsafe { core::ptr::copy_nonoverlapping(resp.as_ptr(), ool_addr as *mut u8, n) };
+                            }
+                            ool_written = n as u64;
+                            inband_out = 0;
+                        } else {
+                            let n = resp.len().min(obytes.len());
+                            obytes[..n].copy_from_slice(&resp[..n]);
+                            inband_out = n as u32;
+                        }
+                    }
+                    Err(err) => {
+                        out.ret = err;
+                        return true;
+                    }
+                }
             } else if !accepting(&cls) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -6459,8 +6594,11 @@ mod tests {
         assert_eq!(d.get(b"displayMinRefreshIntervalMachTime").map(|v| (v.num, v.bits)), Some((200_000, 64)));
         assert_eq!(d.get(b"displayMaxRefreshInterval").map(|v| (v.num, v.bits)), Some(((1u64 << 32) / 120, 64)));
         assert_eq!(d.get(b"displayMaxRefreshIntervalMachTime").map(|v| (v.num, v.bits)), Some((200_000, 64)));
-        assert_eq!(d.get(b"displayRefreshStep").map(|v| (v.num, v.bits)), Some(((1u64 << 32) / 120, 64)));
-        assert_eq!(d.get(b"displayRefreshStepMachTime").map(|v| (v.num, v.bits)), Some((200_000, 64)));
+        assert_eq!(d.get(b"displayRefreshStep").map(|v| (v.num, v.bits)), Some(((1u64 << 32) / 240, 64)));
+        assert_eq!(d.get(b"displayRefreshStepMachTime").map(|v| (v.num, v.bits)), Some((100_000, 64)));
+        // 60 Hz keeps 1:1 step quantum.
+        let d60 = make_ios_refresh_dict(60);
+        assert_eq!(d60.get(b"displayRefreshStepMachTime").map(|v| (v.num, v.bits)), Some((400_000, 64)));
     }
 
     #[test]
@@ -6781,6 +6919,149 @@ mod tests {
 
         reg().g_nodes = saved_nodes;
         reg().g_dt_root = saved_dt_root;
+        reg().g_loaded = saved_loaded;
+    }
+
+    #[test]
+    fn sanitize_display_services_strips_stale_primary_and_keeps_main_display_backed() {
+        let saved_nodes = reg().g_nodes.clone();
+        let saved_dt_root = reg().g_dt_root;
+        let saved_loaded = reg().g_loaded;
+
+        reg().g_nodes.clear();
+        reg().g_dt_root = 0;
+        reg().g_loaded = true;
+
+        let mut dt_root = Node::default();
+        dt_root.name = b"device-tree".to_vec();
+        dt_root.planes = 2;
+        dt_root.parent = -1;
+        dt_root.children = vec![1];
+
+        let mut arm_io = Node::default();
+        arm_io.name = b"arm-io".to_vec();
+        arm_io.planes = 2;
+        arm_io.parent = 0;
+        arm_io.children = vec![2, 4];
+
+        let mut disp0 = Node::default();
+        disp0.name = b"disp0".to_vec();
+        disp0.planes = 2;
+        disp0.parent = 1;
+        disp0.props.t = T::kDict;
+        set_prop(&mut disp0.props, b"device_type", vbytes(b"display-subsystem\0"));
+        disp0.children = vec![3];
+
+        // Exact Boot #19 regression state: staged registry.bin had `primary = true` on IOMobileFramebufferShim.
+        let mut shim = Node::default();
+        shim.name = b"disp0".to_vec();
+        shim.cls = b"IOMobileFramebufferShim".to_vec();
+        shim.chain = chain(&[b"IOMobileFramebufferShim", b"IOMobileFramebuffer", b"IOService"]);
+        shim.planes = 1;
+        shim.parent = 2;
+        shim.props.t = T::kDict;
+        set_prop(&mut shim.props, b"IOMFBDisplayExternal", vflag(false));
+        set_prop(&mut shim.props, b"primary", vflag(true));
+        set_prop(&mut shim.props, b"SupportsAOTPowerSaving", vflag(true));
+
+        let mut dispext0 = Node::default();
+        dispext0.name = b"dispext0".to_vec();
+        dispext0.planes = 2;
+        dispext0.parent = 1;
+        dispext0.props.t = T::kDict;
+        set_prop(&mut dispext0.props, b"device_type", vbytes(b"ext-display-subsystem\0"));
+
+        reg().g_nodes = vec![dt_root, arm_io, disp0, shim, dispext0];
+
+        sanitize_display_services();
+        prune_unbacked_display_subsystems();
+
+        assert!(
+            reg().g_nodes[3].props.get(b"primary").is_none(),
+            "stale `primary` must be stripped so IOMobileFramebuffer does not classify disp0 as primary-1"
+        );
+        assert_eq!(reg().g_nodes[3].props.get(b"IOMFBDisplayExternal").map(|v| v.b), Some(false));
+        assert_eq!(reg().g_nodes[3].props.get(b"SupportsAOTPowerSaving").map(|v| v.b), Some(true));
+        assert_eq!(children_in(1, 2), vec![2], "dispext0 pruned while disp0 remains backed");
+        let mut matching = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut matching, b"IOProviderClass", vstr(b"IOMobileFramebuffer"));
+        assert_eq!(match_all(&matching), vec![3]);
+
+        reg().g_nodes = saved_nodes;
+        reg().g_dt_root = saved_dt_root;
+        reg().g_loaded = saved_loaded;
+    }
+
+    #[test]
+    fn wifi_io80211_interface_matches_by_iointerfacename_and_serves_userclient_bind() {
+        let saved_nodes = reg().g_nodes.clone();
+        let saved_loaded = reg().g_loaded;
+
+        reg().g_nodes.clear();
+        reg().g_loaded = true;
+
+        let mut root = Node::default();
+        root.name = b"Root".to_vec();
+        root.cls = b"IORegistryEntry".to_vec();
+        root.id = 1;
+        root.planes = 1;
+        root.parent = -1;
+        root.children = vec![1, 2];
+
+        let mut resources = Node::default();
+        resources.name = b"IOResources".to_vec();
+        resources.cls = b"IOResources".to_vec();
+        resources.chain = chain(&[b"IOResources", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        resources.id = 2;
+        resources.planes = 1;
+        resources.parent = 0;
+
+        let mut platform = Node::default();
+        platform.name = b"AppleARMPE".to_vec();
+        platform.cls = b"AppleARMPE".to_vec();
+        platform.chain = chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        platform.id = 3;
+        platform.planes = 1;
+        platform.parent = 0;
+
+        reg().g_nodes = vec![root, resources, platform];
+        add_network_stack();
+
+        // Exact 24B156 IO80211 __Apple80211FindService matching dictionary:
+        // IOPropertyMatch { IOInterfaceName: "en0" }.
+        let mut prop_match = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut prop_match, b"IOInterfaceName", vstr(b"en0"));
+        let mut matching = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut matching, b"IOPropertyMatch", prop_match);
+        let hits = match_all(&matching);
+        assert_eq!(hits.len(), 1, "en0 must match IOPropertyMatch {{ IOInterfaceName: \"en0\" }}");
+
+        let iface = &reg().g_nodes[hits[0] as usize];
+        assert_eq!(iface.cls, b"IO80211Interface");
+        assert_eq!(iface.props.get(b"IOInterfaceName").map(|v| v.s.as_slice()), Some(&b"en0"[..]));
+        assert_eq!(iface.props.get(b"BSD Name").map(|v| v.s.as_slice()), Some(&b"en0"[..]));
+        assert_eq!(iface.props.get(b"IOInterfaceSubType").map(|v| v.num), Some(3));
+        assert_eq!(iface.props.get(b"IO80211InterfaceRole").map(|v| v.s.as_slice()), Some(&b"Infrastructure"[..]));
+        assert_eq!(iface.props.get(b"NativeSandboxGrantProcess").map(|v| v.s.as_slice()), Some(&b"wifid,wifip2pd"[..]));
+        assert!(accepting(b"IONetworkStack"));
+
+        // Exact 24B156 _Apple80211BindToInterfaceWithService UserClient sequence: selectors 0, 1, 7.
+        let mut req = vec![0u8; kIO80211UcInputLen];
+        req[0..4].copy_from_slice(&0xc028_69c9u32.to_le_bytes()); // SIOCGA80211
+        req[kIO80211UcReqOffset..kIO80211UcReqOffset + 3].copy_from_slice(b"en0");
+        req[kIO80211UcReqOffset + 16..kIO80211UcReqOffset + 20]
+            .copy_from_slice(&crate::wifi::IOC_DRIVER_VERSION.to_le_bytes());
+        let ver = io80211_method(0, &req, 0x180).expect("selector 0 sanity check");
+        assert!(ver.starts_with(b"oneios-ikernel-wifi 2\0"));
+        assert_eq!(io80211_method(1, &[], 1), Ok(vec![0u8]), "selector 1 = 0 routes calls via BSD ioctls");
+        assert_eq!(io80211_method(7, &[], 1), Ok(vec![0u8]));
+        assert_eq!(io80211_method(99, &[], 1), Err(kIOReturnUnsupported));
+        assert_eq!(io80211_method(0, &[0u8; 16], 0x180), Err(kIOReturnBadArgument));
+
+        // Notification port type 9 (_ReqDCPResetNotifyFunc) fits inside kIOMFBNotifyTypes.
+        assert!(kIOMFBNotifyTypes > 9);
+
+        reg().g_nodes = saved_nodes;
         reg().g_loaded = saved_loaded;
     }
 }

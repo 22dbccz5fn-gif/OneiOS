@@ -12,12 +12,15 @@
 //!    the signalfd and the graceful timer (supervisor::wait).
 //! 6. The end, always: every descendant killed and reaped, the panel given back, the exit code (supervisor.rs).
 
+use std::path::Path;
 use std::sync::Arc;
 
+use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
 use super::bridge::{Bridge, Paths};
 use super::childlog::{self, Event};
+use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::options::{self, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
@@ -272,6 +275,42 @@ pub fn main(config: &Config) -> i32 {
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let panel = Panel { width, height, hz };
+    let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
+    let model = host_read(&config.host_props, &config.host_root).ok().map(|facts| facts.model).unwrap_or_default();
+    let ultra = [("SM-S928", "Galaxy S24 Ultra"), ("SM-S938", "Galaxy S25 Ultra"), ("SM-S948", "Galaxy S26 Ultra")];
+    let device = ultra
+        .iter()
+        .find(|(prefix, _)| model.starts_with(*prefix))
+        .map(|(_, name)| format!("{name} ({model})"))
+        .unwrap_or_else(|| if model.is_empty() { config.host_device.clone() } else { model.clone() });
+    let session = Path::new(&config.session).to_owned();
+    let on_return = (!config.session.is_empty()).then(|| {
+        Box::new(move || control_link::request_session_return(&session)) as Box<dyn Fn() -> std::io::Result<()> + Send>
+    });
+    let mut control = match ControlLink::start(
+        Path::new(&s.root),
+        Path::new(host_root),
+        device,
+        ControlReports {
+            display: ControlDisplay {
+                width: panel.width,
+                height: panel.height,
+                scale: config.scale,
+                target_hz: panel.hz,
+                vrr: display::panel_vrr_active(),
+                aod: Some(false),
+                ..ControlDisplay::default()
+            },
+            ..ControlReports::default()
+        },
+        on_return,
+    ) {
+        Ok(link) => Some(link),
+        Err(err) => {
+            loge!("ikernel: control: cannot start: {}", err);
+            None
+        }
+    };
     // the adapters (bridge.rs): the device readers now, each link when its line comes
     let root_parent = std::path::Path::new(&s.root).parent().map(|p| p.display().to_string()).unwrap_or_default();
     let paths = Paths {
@@ -308,12 +347,15 @@ pub fn main(config: &Config) -> i32 {
         gpu_level: config.gpu_level,
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
     };
-    let bridge = Bridge::new(cpus.len(), paths);
+    let bridge = Bridge::new_with_control(cpus.len(), paths, control.as_ref().map(ControlLink::reporter));
     bridge.start_devices();
     let b = bridge.clone();
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
     let code = run_children(config, &policy, &signals, panel, on_event, &bridge);
     bridge.stop();
+    if let Some(link) = control.as_mut() {
+        link.stop();
+    }
     display::close();
     code
 }
@@ -363,7 +405,10 @@ fn run_children(
             std::path::Path::new(d).is_dir()
         });
         logi!("ikernel: gpu host: {}", argv.join(" "));
-        match supervisor::spawn(&argv, &gpu_env, policy) {
+        // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
+        // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
+        let gpu_policy = policy.cfs_only();
+        match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
             Ok(gpu) => {
                 gpu_pid = Some(gpu.pid);
                 let up =

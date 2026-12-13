@@ -186,8 +186,8 @@ pub enum Command {
     },
     /// Sync all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to the phone's staged ikernel-root:
     /// rebuilds V54AP registry.bin (exclaves stripped, sRGB gamut, 256-byte linear display pipe, IOMFBNumLayers dict),
-    /// writes identity, merges hosted prefs.toml plists & disabled.plist, updates launchd.plist (dev.idroid.dns +
-    /// dev.idroid.installd), patches V54/AVCaptureSession.plist and com.apple.camera.plist, optionally stages
+    /// writes identity, merges hosted preferences and launchd jobs (enables CommCenter with native-cellular=1),
+    /// patches V54/AVCaptureSession.plist and com.apple.camera.plist, optionally stages
     /// iDroidAudio.driver and ISP.mediacapture, and patches 24B156 preferredScale to @3x
     SyncV54 {
         /// Optional local DeviceTree.v54ap.im4p path (default: reads ikernel-root/System/Library/Caches/idroid/DeviceTree)
@@ -204,6 +204,13 @@ pub enum Command {
         /// Optional local ikernel-gpsd binary to stage into ikernel-root/usr/libexec/ikernel-gpsd
         #[arg(long)]
         gpsd: Option<PathBuf>,
+        /// Stage an arm64e Ultra Island dylib for SpringBoard on supported Galaxy Ultras (24B156 only).
+        #[arg(long)]
+        ultra_island: Option<PathBuf>,
+        /// Optional local OneiOS.app bundle directory (e.g. out/ikernel/guest/Applications/OneiOS.app)
+        /// to stage into ikernel-root/Applications/OneiOS.app and pin at the top of SpringBoard Page 1
+        #[arg(long)]
+        oneios_app: Option<PathBuf>,
     },
 }
 
@@ -894,7 +901,7 @@ fn valid_rel_path(rel: &str, what: &str) -> Result<()> {
     if rel.is_empty()
         || rel.starts_with('/')
         || rel.split('/').any(|p| p.is_empty() || p == "." || p == "..")
-        || !rel.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/".contains(&b))
+        || !rel.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/@".contains(&b))
     {
         bail!("{what} \"{rel}\" is not a safe relative path");
     }
@@ -1332,10 +1339,16 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap()).map(|_| 0),
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
-        Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd } => {
-            sync_v54(&adb, devicetree.as_deref(), audio_driver.as_deref(), camera_provider.as_deref(), gpsd.as_deref())
-                .map(|_| 0)
-        }
+        Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, ultra_island, oneios_app } => sync_v54(
+            &adb,
+            devicetree.as_deref(),
+            audio_driver.as_deref(),
+            camera_provider.as_deref(),
+            gpsd.as_deref(),
+            ultra_island.as_deref(),
+            oneios_app.as_deref(),
+        )
+        .map(|_| 0),
     }
 }
 
@@ -1424,6 +1437,240 @@ pub fn sync_v54_cleanup_script() -> &'static str {
      if [ -f \"$MP\" ]; then rm -f \"$MP\"; echo '@@CLEANED managed-springboard-dont-lock'; fi\n"
 }
 
+fn sync_native_cellular(conf: &str) -> Result<bool> {
+    let mut enabled = false;
+    for line in conf.lines() {
+        // Match xnuhost's boolean values and trim only the outside of the line.
+        let Some(value) = line.trim_ascii().strip_prefix("native-cellular=") else {
+            continue;
+        };
+        enabled = match value {
+            "1" | "yes" | "true" => true,
+            "0" | "no" | "false" => false,
+            _ => bail!("xnuhost.conf: invalid native-cellular value {value:?}"),
+        };
+    }
+    Ok(enabled)
+}
+
+const ISLAND_LIB: &str = "/usr/local/lib/liboneios-ultra-island.dylib";
+const ONEIOS_APP_BUNDLE_ID: &str = "org.oneios.ControlCenter";
+const ONEIOS_APP_ROOT_REL: &str = "Applications/OneiOS.app";
+const CACHE_UUID_READ: &str = r#"C=/data/local/tmp/oneios/ikernel-root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
+UUID=$(dd if="$C/dyld_shared_cache_arm64e" bs=1 skip=88 count=16 2>/dev/null | od -An -tx1 | tr -d ' \n')"#;
+const UUID_24B156: &str = "78b55cff20f43a3981afb6530b7e9789";
+
+fn validate_island_header(header: &[u8]) -> Result<()> {
+    // Little-endian mach_header_64, CPU_TYPE_ARM64, ARM64E, MH_DYLIB.
+    if header.len() < 32
+        || header[..4] != 0xfeedfacfu32.to_le_bytes()
+        || header[4..8] != 0x0100000cu32.to_le_bytes()
+        || header[8] != 2
+        || header[12..16] != 6u32.to_le_bytes()
+    {
+        bail!("--ultra-island requires an arm64e Mach-O dylib");
+    }
+    Ok(())
+}
+
+/// Validates a 32-byte Mach-O header for `OneiOS.app/OneiOS`: little-endian `mach_header_64`
+/// (`0xfeedfacf`), `CPU_TYPE_ARM64` (`0x0100000c`), `CPU_SUBTYPE_ARM64E` (`2`), `MH_EXECUTE` (`2`).
+pub fn validate_oneios_app_header(header: &[u8]) -> Result<()> {
+    if header.len() < 32
+        || header[..4] != 0xfeedfacfu32.to_le_bytes()
+        || header[4..8] != 0x0100000cu32.to_le_bytes()
+        || header[8] != 2
+        || header[12..16] != 2u32.to_le_bytes()
+    {
+        bail!("--oneios-app requires an arm64e Mach-O MH_EXECUTE binary at <DIR>/OneiOS");
+    }
+    Ok(())
+}
+
+/// Validates a local `OneiOS.app` bundle directory (`OneiOS` arm64e `MH_EXECUTE` + `Info.plist`)
+/// and collects all regular files in deterministic order as root-staged [`UpdateItem`] entries.
+pub fn collect_oneios_app_items(bundle_dir: &Path) -> Result<Vec<UpdateItem>> {
+    use std::io::Read;
+    if !bundle_dir.is_dir() {
+        bail!("--oneios-app {} is not a directory", bundle_dir.display());
+    }
+    let bin = bundle_dir.join("OneiOS");
+    if !bin.is_file() {
+        bail!("--oneios-app {} is missing OneiOS executable", bundle_dir.display());
+    }
+    let mut header = [0u8; 32];
+    fs::File::open(&bin)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .with_context(|| format!("reading --oneios-app Mach-O header from {}", bin.display()))?;
+    validate_oneios_app_header(&header)?;
+
+    let plist = bundle_dir.join("Info.plist");
+    if !plist.is_file() {
+        bail!("--oneios-app {} is missing Info.plist", bundle_dir.display());
+    }
+
+    fn walk(base: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+        let dir = if rel.is_empty() { base.to_path_buf() } else { base.join(rel) };
+        for entry in fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
+            let entry = entry?;
+            let name =
+                entry.file_name().into_string().map_err(|n| anyhow!("{}: non-UTF-8 entry {n:?}", dir.display()))?;
+            let child_rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.is_dir() {
+                walk(base, &child_rel, out)?;
+            } else if meta.is_file() {
+                out.push(child_rel);
+            } else {
+                bail!("--oneios-app {}: unsupported non-regular entry {}", bundle_dir_display(base), child_rel);
+            }
+        }
+        Ok(())
+    }
+    fn bundle_dir_display(p: &Path) -> std::path::Display<'_> {
+        p.display()
+    }
+
+    let mut rels = Vec::new();
+    walk(bundle_dir, "", &mut rels)?;
+    rels.sort();
+
+    let mut items = Vec::with_capacity(rels.len());
+    for rel in rels {
+        valid_rel_path(&rel, "OneiOS.app bundle file")?;
+        let local = bundle_dir.join(&rel);
+        let mode = if rel == "OneiOS" { "0755" } else { "0644" };
+        items.push(UpdateItem {
+            local,
+            rel: format!("{ONEIOS_APP_ROOT_REL}/{rel}"),
+            sha256: String::new(),
+            mode,
+            in_root: true,
+        });
+    }
+    Ok(items)
+}
+
+/// Root shell prep before staging `OneiOS.app`: wipes any stale copy so removed resources do not linger.
+pub fn sync_v54_oneios_app_pre_script() -> &'static str {
+    "set -e\n\
+     R=/data/local/tmp/oneios/ikernel-root\n\
+     rm -rf \"$R/Applications/OneiOS.app\"\n"
+}
+
+/// Root shell finalize after staging `OneiOS.app`: sets `0:0` ownership, `0755` executable / `0644` resources,
+/// and deletes stale LaunchServices `.csstore` caches so `lsd` rescans `/Applications/OneiOS.app` on boot.
+pub fn sync_v54_oneios_app_post_script() -> &'static str {
+    "set -e\n\
+     R=/data/local/tmp/oneios/ikernel-root\n\
+     APP=\"$R/Applications/OneiOS.app\"\n\
+     chown -R 0:0 \"$APP\"\n\
+     chmod 0755 \"$APP\" \"$APP/OneiOS\"\n\
+     find \"$R/private/var\" -name '*LaunchServices*.csstore' -delete 2>/dev/null || true\n\
+     echo '@@ONEIOS_APP_STAGED'\n"
+}
+
+/// Prepends `bundle_id` to `iconLists[0][0]` in a SpringBoard `IconState.plist` or `DesiredIconState.plist`
+/// if it is not already present anywhere in `iconLists` (including nested folders) or `buttonBar`.
+/// Idempotent and preserves binary vs XML plist encoding.
+pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>> {
+    use oneios_fwprep::plistx::{marshal_binary, marshal_xml_indent, s, strs, unmarshal};
+    let mut plist = unmarshal(bytes).map_err(|e| anyhow!("reading IconState.plist: {e}"))?;
+    {
+        let root = plist.as_dictionary().context("IconState.plist root must be a dictionary")?;
+        let mut stack = Vec::new();
+        if let Some(bb) = root.get("buttonBar") {
+            stack.push(bb);
+        }
+        if let Some(lists) = root.get("iconLists") {
+            stack.push(lists);
+        }
+        while let Some(node) = stack.pop() {
+            if node.as_string() == Some(bundle_id) {
+                return Ok(bytes.to_vec());
+            }
+            if let Some(arr) = node.as_array() {
+                stack.extend(arr.iter());
+            } else if let Some(dict) = node.as_dictionary() {
+                if let Some(nested) = dict.get("iconLists") {
+                    stack.push(nested);
+                }
+                if let Some(nested) = dict.get("buttonBar") {
+                    stack.push(nested);
+                }
+            }
+        }
+    }
+
+    let root_mut = plist.as_dictionary_mut().context("IconState.plist root must be a dictionary")?;
+    if !root_mut.contains_key("iconLists") {
+        root_mut.insert("iconLists".into(), strs(&[]));
+    }
+    let icon_lists = root_mut
+        .get_mut("iconLists")
+        .and_then(|v| v.as_array_mut())
+        .context("IconState.plist iconLists must be an array")?;
+    if icon_lists.is_empty() {
+        icon_lists.push(strs(&[bundle_id]));
+    } else {
+        let page0 = icon_lists[0].as_array_mut().context("IconState.plist iconLists[0] must be an array")?;
+        page0.insert(0, s(bundle_id));
+    }
+
+    if bytes.starts_with(b"bplist") {
+        marshal_binary(&plist).map_err(|e| anyhow!("encoding IconState.plist: {e}"))
+    } else {
+        marshal_xml_indent(&plist).map_err(|e| anyhow!("encoding IconState.plist: {e}"))
+    }
+}
+
+fn validate_island_target(model: &str, uuid: &str) -> Result<()> {
+    if !["SM-S928", "SM-S938", "SM-S948"].iter().any(|prefix| model.starts_with(prefix)) {
+        bail!("--ultra-island requires SM-S928, SM-S938 or SM-S948, got {model:?}");
+    }
+    if uuid != UUID_24B156 {
+        bail!("--ultra-island requires a readable 24B156 dyld cache, got UUID {uuid:?}");
+    }
+    Ok(())
+}
+
+fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
+    use oneios_fwprep::plistx::{dict, marshal_binary, s, unmarshal};
+    let mut plist = unmarshal(bytes).map_err(|e| anyhow!("reading launchd.plist: {e}"))?;
+    let jobs = plist
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("LaunchDaemons"))
+        .and_then(|v| v.as_dictionary_mut())
+        .context("launchd.plist requires a LaunchDaemons dictionary")?;
+    let job = jobs
+        .iter_mut()
+        .filter_map(|(_, v)| v.as_dictionary_mut())
+        .find(|d| d.get("Label").and_then(|v| v.as_string()) == Some("com.apple.SpringBoard"))
+        .context("launchd.plist requires a com.apple.SpringBoard job dictionary")?;
+    if !job.contains_key("EnvironmentVariables") {
+        job.insert("EnvironmentVariables".into(), dict([]));
+    }
+    let env = job
+        .get_mut("EnvironmentVariables")
+        .and_then(|v| v.as_dictionary_mut())
+        .context("SpringBoard EnvironmentVariables must be a dictionary")?;
+    let key = "DYLD_INSERT_LIBRARIES";
+    let existing = env
+        .get(key)
+        .map(|v| v.as_string().context("SpringBoard DYLD_INSERT_LIBRARIES must be a string"))
+        .transpose()?
+        .unwrap_or_default();
+    let mut libs = Vec::new();
+    for lib in existing.split(':').chain([ISLAND_LIB]) {
+        if !lib.is_empty() && !libs.contains(&lib) {
+            libs.push(lib);
+        }
+    }
+    env.insert(key.into(), s(&libs.join(":")));
+    env.insert("ONEIOS_ULTRA_MODEL".into(), s(model));
+    marshal_binary(&plist).map_err(|e| anyhow!("encoding launchd.plist: {e}"))
+}
+
 /// Syncs all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to `/data/local/tmp/oneios/ikernel-root`:
 /// 1. Pulls `/data/local/tmp/oneios/config/xnuhost.conf` (`identity-*`) and host `gsm.version.baseband`, then
 ///    rebuilds V54AP `registry.bin` (exclaves stripped, sRGB gamut, 256-byte linear display pipe, `AppleARMBacklight`,
@@ -1432,7 +1679,8 @@ pub fn sync_v54_cleanup_script() -> &'static str {
 /// 2. Pulls existing preferences, `disabled.plist`, and `System/Library/xpc/launchd.plist`, merges hosted
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
-///    atomically with SHA-256 verification.
+///    atomically with SHA-256 verification. CommCenter and its mobile helper are enabled when the session
+///    configuration sets `native-cellular=1`. Re-run this command after changing that setting.
 /// 3. Patches `CMCapture.framework/V54/AVCaptureSession.plist` (preserving `.idroid-original`) for 1280x720
 ///    Back/Front NV12 camera passthrough and seeds `com.apple.camera.plist` JPEG encoding defaults.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
@@ -1445,7 +1693,27 @@ pub fn sync_v54(
     audio_driver: Option<&Path>,
     camera_provider: Option<&Path>,
     gpsd: Option<&Path>,
+    ultra_island: Option<&Path>,
+    oneios_app: Option<&Path>,
 ) -> Result<()> {
+    let island = if let Some(path) = ultra_island {
+        use std::io::Read;
+        let mut header = [0; 32];
+        fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .with_context(|| format!("reading --ultra-island Mach-O header from {}", path.display()))?;
+        validate_island_header(&header)?;
+        let model = adb.root_ok("getprop ro.product.model", "reading Ultra model")?;
+        let uuid = adb.root_ok(&format!("set -e\n{CACHE_UUID_READ}\necho \"$UUID\""), "reading dyld cache UUID")?;
+        validate_island_target(model.trim(), uuid.trim())?;
+        Some((path, model.trim().to_owned()))
+    } else {
+        None
+    };
+    let oneios_app_items = match oneios_app {
+        Some(dir) => collect_oneios_app_items(dir)?,
+        None => Vec::new(),
+    };
     let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
     let work = std::env::temp_dir().join(format!("oneios-sync-v54-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
@@ -1486,7 +1754,8 @@ pub fn sync_v54(
          if pidof xnuhost >/dev/null 2>&1; then echo '@@REFUSED xnuhost session is open: return to One UI first'; exit 1; fi\n\
          [ -d \"$R/System/Library/Caches/idroid\" ] || {{ echo '@@REFUSED no ikernel-root on phone'; exit 1; }}\n\
          rm -rf \"$P\" && mkdir -p \"$P\"\n\
-         cp /data/local/tmp/oneios/config/xnuhost.conf \"$P/xnuhost.conf\" 2>/dev/null || true\n\
+         CONF=/data/local/tmp/oneios/config/xnuhost.conf\n\
+         if [ -e \"$CONF\" ]; then cp \"$CONF\" \"$P/xnuhost.conf\"; else touch \"$P/xnuhost.conf\"; fi\n\
          getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || true\n\
          cp \"$R/System/Library/CoreServices/SystemVersion.plist\" \"$P/SystemVersion.plist\" 2>/dev/null || true\n\
          cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\" 2>/dev/null || true\n\
@@ -1514,6 +1783,14 @@ pub fn sync_v54(
         pull_script +=
             &format!("cp \"$R/private/var/mobile/Library/Preferences/{name}\" \"$P/{name}\" 2>/dev/null || true\n");
     }
+    let sb_icon_files = ["IconState.plist", "DesiredIconState.plist"];
+    if oneios_app.is_some() {
+        for name in sb_icon_files {
+            pull_script += &format!(
+                "cp \"$R/private/var/mobile/Library/SpringBoard/{name}\" \"$P/sb_{name}\" 2>/dev/null || true\n"
+            );
+        }
+    }
     pull_script += "chmod -R 0644 \"$P\"/* 2>/dev/null || true\nchmod 0755 \"$P\"\n";
     let r = adb.root(&pull_script)?;
     if !r.ok() {
@@ -1529,16 +1806,15 @@ pub fn sync_v54(
         dst
     };
     let conf_local = work.join("xnuhost.conf");
-    let conf_text = adb
-        .pull(&format!("{pull_dir}/xnuhost.conf"), &conf_local.display().to_string())
-        .ok()
-        .and_then(|_| fs::read_to_string(&conf_local).ok());
+    adb.pull(&format!("{pull_dir}/xnuhost.conf"), &conf_local.display().to_string())?;
+    let conf_text = fs::read_to_string(&conf_local).with_context(|| conf_local.display().to_string())?;
+    let native_cellular = sync_native_cellular(&conf_text)?;
     let bb_local = work.join("baseband_version");
     let host_baseband = adb
         .pull(&format!("{pull_dir}/baseband_version"), &bb_local.display().to_string())
         .ok()
         .and_then(|_| fs::read_to_string(&bb_local).ok());
-    let profile = load_sync_identity_profile(conf_text.as_deref(), host_baseband.as_deref());
+    let profile = load_sync_identity_profile(Some(&conf_text), host_baseband.as_deref());
 
     let _ =
         adb.pull(&format!("{pull_dir}/SystemVersion.plist"), &cs_dir.join("SystemVersion.plist").display().to_string());
@@ -1559,6 +1835,22 @@ pub fn sync_v54(
     let has_launchd_plist =
         adb.pull(&format!("{pull_dir}/launchd.plist"), &launchd_local.display().to_string()).is_ok()
             && launchd_local.exists();
+    if island.is_some() && !has_launchd_plist {
+        bail!("--ultra-island requires a readable {launchd_rel} in ikernel-root");
+    }
+    if has_launchd_plist && native_cellular {
+        let original = format!("{pull_dir}/launchd.plist.orig");
+        let out = adb.root_ok(
+            &format!(
+                "set -e\nORIG=/data/local/tmp/oneios/ikernel-root/{launchd_rel}.orig\n\
+                 if [ -f \"$ORIG\" ]; then cp \"$ORIG\" {original}; chmod 0644 {original}; echo present; fi"
+            ),
+            "copying the original launchd cache",
+        )?;
+        if out.trim() == "present" {
+            adb.pull(&original, &xpc_dir.join("launchd.plist.orig").display().to_string())?;
+        }
+    }
     let dns_flag = work.join("has_idroid_dns");
     if adb.pull(&format!("{pull_dir}/has_idroid_dns"), &dns_flag.display().to_string()).is_ok() && dns_flag.exists() {
         // Mirror the presence of /usr/libexec/idroid-dns so ensure_own_jobs() registers dev.idroid.dns.
@@ -1570,6 +1862,17 @@ pub fn sync_v54(
             && cam_orig_local.exists();
     for name in pref_files {
         let _ = adb.pull(&format!("{pull_dir}/{name}"), &prefs_dir.join(name).display().to_string());
+    }
+    let sb_dir = var_dir.join("mobile/Library/SpringBoard");
+    let mut pulled_sb_icons = Vec::new();
+    if oneios_app.is_some() {
+        fs::create_dir_all(&sb_dir)?;
+        for name in sb_icon_files {
+            let local = sb_dir.join(name);
+            if adb.pull(&format!("{pull_dir}/sb_{name}"), &local.display().to_string()).is_ok() && local.is_file() {
+                pulled_sb_icons.push((name, local));
+            }
+        }
     }
     let _ = adb.shell(&format!("rm -rf {pull_dir}"));
 
@@ -1587,9 +1890,13 @@ pub fn sync_v54(
     // 2. Merge hosted prefs.toml + Wi-Fi defaults + launchd disables + own launchd jobs + camera defaults.
     oneios_fwprep::data::apply_hosted_ios_prefs(&var_dir).map_err(|e| anyhow!("apply_hosted_ios_prefs: {e}"))?;
     oneios_fwprep::data::seed_wifi_config(&var_dir).map_err(|e| anyhow!("seed_wifi_config: {e}"))?;
-    oneios_fwprep::data::disable_daemons(&launchd_dir, false).map_err(|e| anyhow!("disable_daemons: {e}"))?;
+    oneios_fwprep::launchd::sync_ikernel_daemons(&root_tmp, native_cellular)
+        .map_err(|e| anyhow!("sync_ikernel_daemons: {e}"))?;
     if has_launchd_plist {
         oneios_fwprep::launchd::ensure_own_jobs(&root_tmp).map_err(|e| anyhow!("ensure_own_jobs: {e}"))?;
+    }
+    if let Some((_, model)) = &island {
+        fs::write(&launchd_local, inject_island(&fs::read(&launchd_local)?, model)?)?;
     }
     oneios_fwprep::camera::default_camera_encoding(&root_tmp).map_err(|e| anyhow!("default_camera_encoding: {e}"))?;
 
@@ -1624,6 +1931,15 @@ pub fn sync_v54(
             in_root: true,
         },
     ];
+    if let Some((artifact, _)) = island {
+        items.push(UpdateItem {
+            local: artifact.to_owned(),
+            rel: ISLAND_LIB.trim_start_matches('/').into(),
+            sha256: String::new(),
+            mode: "0755",
+            in_root: true,
+        });
+    }
     if has_launchd_plist {
         items.push(UpdateItem {
             local: launchd_local,
@@ -1716,12 +2032,45 @@ pub fn sync_v54(
             in_root: true,
         });
     }
+    for (name, local) in pulled_sb_icons {
+        let raw = fs::read(&local).with_context(|| local.display().to_string())?;
+        let updated = pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID)?;
+        if updated != raw {
+            fs::write(&local, &updated).with_context(|| local.display().to_string())?;
+            items.push(UpdateItem {
+                local,
+                rel: format!("private/var/mobile/Library/SpringBoard/{name}"),
+                sha256: String::new(),
+                mode: "0644",
+                in_root: true,
+            });
+        }
+    }
+    items.extend(oneios_app_items);
     items.extend(extra_items);
     for item in &mut items {
         item.sha256 = sha256_file_local(&item.local)?;
     }
+    if oneios_app.is_some() {
+        let pre = adb.root(sync_v54_oneios_app_pre_script())?;
+        if !pre.ok() {
+            let _ = fs::remove_dir_all(&work);
+            bail!("sync-v54 OneiOS.app clean failed:\n{}{}", pre.out, pre.err);
+        }
+    }
     update_staged(adb, &items)?;
     let _ = fs::remove_dir_all(&work);
+    if oneios_app.is_some() {
+        let post = adb.root(sync_v54_oneios_app_post_script())?;
+        if !post.ok() {
+            bail!("sync-v54 OneiOS.app finalize failed:\n{}{}", post.out, post.err);
+        }
+        for line in post.out.lines() {
+            if line.starts_with("@@ONEIOS_APP_") {
+                println!("app: {line}");
+            }
+        }
+    }
 
     // 3b. Clear stale Managed Preferences/mobile/com.apple.springboard.plist (SBDontLockEver = true).
     let cr = adb.root(sync_v54_cleanup_script())?;
@@ -1736,11 +2085,8 @@ pub fn sync_v54(
 
     // 4. Apply 24B156 -[CADisplayMode preferredScale] @3x patch to dyld_shared_cache_arm64e.01 on device
     //    (strictly gated on cache UUID 78b55cff20f43a3981afb6530b7e9789 and original/patched words).
-    let patch_script = r#"set -e
-C=/data/local/tmp/oneios/ikernel-root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
-UUID=$(dd if="$C/dyld_shared_cache_arm64e" bs=1 skip=88 count=16 2>/dev/null | od -An -tx1 | tr -d ' \n')
-if [ "$UUID" != "78b55cff20f43a3981afb6530b7e9789" ]; then
-    echo "@@CACHE_SKIPPED uuid=$UUID"
+    let patch_script = format!("set -e\n{CACHE_UUID_READ}\nif [ \"$UUID\" != \"{UUID_24B156}\" ]; then\n")
+        + r#"    echo "@@CACHE_SKIPPED uuid=$UUID"
     exit 0
 fi
 SUB="$C/dyld_shared_cache_arm64e.01"
@@ -1763,7 +2109,7 @@ V2=$(dd if="$SUB" bs=1 skip=66705240 count=8 2>/dev/null | od -An -tx1 | tr -d '
 sync
 echo "@@CACHE_OK patched-3x"
 "#;
-    let pr = adb.root(patch_script)?;
+    let pr = adb.root(&patch_script)?;
     if !pr.ok() {
         bail!("24B156 preferredScale @3x cache patch failed:\n{}{}", pr.out, pr.err);
     }
@@ -1777,6 +2123,59 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn island_requires_ultra_and_matching_cache() {
+        for model in ["SM-S928B", "SM-S938U", "SM-S948N"] {
+            validate_island_target(model, UUID_24B156).unwrap();
+        }
+        assert!(validate_island_target("SM-S927B", UUID_24B156).is_err());
+        assert!(validate_island_target("SM-S928B", "other").is_err());
+    }
+
+    #[test]
+    fn island_requires_arm64e_dylib() {
+        let header = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        validate_island_header(&header).unwrap();
+        assert!(validate_island_header(&header[..31]).is_err());
+        for index in [0, 4, 8, 12] {
+            let mut bad = header.clone();
+            bad[index] ^= 1;
+            assert!(validate_island_header(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn island_preserves_springboard_environment_and_deduplicates() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, s, unmarshal};
+        let key = "DYLD_INSERT_LIBRARIES";
+        let env = dict([("KEEP", s("yes")), (key, s("/a:/b:/a"))]);
+        let job = dict([("Label", s("com.apple.SpringBoard")), ("EnvironmentVariables", env)]);
+        let other = dict([("Label", s("other"))]);
+        let bytes =
+            marshal_binary(&dict([("LaunchDaemons", dict([("/sb.plist", job), ("other", other.clone())]))])).unwrap();
+        let updated = inject_island(&bytes, "SM-S928B").unwrap();
+        assert_eq!(inject_island(&updated, "SM-S928B").unwrap(), updated);
+        let plist = unmarshal(&updated).unwrap();
+        let jobs = plist.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+        assert_eq!(jobs["other"], other);
+        let env = jobs["/sb.plist"].as_dictionary().unwrap()["EnvironmentVariables"].as_dictionary().unwrap();
+        assert_eq!(env["KEEP"], s("yes"));
+        assert_eq!(env["ONEIOS_ULTRA_MODEL"], s("SM-S928B"));
+        assert_eq!(env[key], s(&format!("/a:/b:{ISLAND_LIB}")));
+    }
+
+    #[test]
+    fn island_creates_missing_env_and_rejects_malformed_jobs() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, s};
+        let label = ("Label", s("com.apple.SpringBoard"));
+        let apply =
+            |job| inject_island(&marshal_binary(&dict([("LaunchDaemons", dict([("job", job)]))])).unwrap(), "SM-S928B");
+        apply(dict([label.clone()])).unwrap();
+        assert!(apply(s("bad")).is_err());
+        for env in [s("bad"), dict([("DYLD_INSERT_LIBRARIES", dict([]))])] {
+            assert!(apply(dict([label.clone(), ("EnvironmentVariables", env)])).is_err());
+        }
+    }
     use super::*;
 
     #[test]
@@ -1949,14 +2348,20 @@ mod tests {
             "/tmp/ISP.mediacapture",
             "--gpsd",
             "/tmp/ikernel-gpsd",
+            "--ultra-island",
+            "/tmp/island.dylib",
+            "--oneios-app",
+            "/tmp/OneiOS.app",
         ])
         .unwrap();
         match parsed.cmd {
-            Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd } => {
+            Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, ultra_island, oneios_app } => {
                 assert_eq!(devicetree.as_deref(), Some(Path::new("/tmp/dt.im4p")));
                 assert_eq!(audio_driver.as_deref(), Some(Path::new("/tmp/audio.driver")));
                 assert_eq!(camera_provider.as_deref(), Some(Path::new("/tmp/ISP.mediacapture")));
+                assert_eq!(ultra_island.as_deref(), Some(Path::new("/tmp/island.dylib")));
                 assert_eq!(gpsd.as_deref(), Some(Path::new("/tmp/ikernel-gpsd")));
+                assert_eq!(oneios_app.as_deref(), Some(Path::new("/tmp/OneiOS.app")));
             }
             _ => panic!("expected SyncV54"),
         }
@@ -1987,6 +2392,20 @@ mod tests {
         assert!(sync_v54_extra_items(None, Some(&dir.join("missing")), None).is_err());
         assert!(sync_v54_extra_items(None, None, Some(&dir.join("missing"))).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_v54_reads_native_cellular_from_session_config() {
+        assert!(!sync_native_cellular("").unwrap());
+        assert!(!sync_native_cellular("# native-cellular=1\nother-native-cellular=1\n").unwrap());
+        for value in ["1", "yes", "true"] {
+            assert!(sync_native_cellular(&format!("  native-cellular={value}\r\n")).unwrap());
+        }
+        for value in ["0", "no", "false"] {
+            assert!(!sync_native_cellular(&format!("native-cellular=1\nnative-cellular={value}\n")).unwrap());
+        }
+        assert!(sync_native_cellular("native-cellular= 1").is_err());
+        assert!(sync_native_cellular("native-cellular=auto\nnative-cellular=1").is_err());
     }
 
     #[test]
@@ -2026,5 +2445,95 @@ identity-udid-version=2
         let cleanup = sync_v54_cleanup_script();
         assert!(cleanup.contains("Managed Preferences/mobile/com.apple.springboard.plist"));
         assert!(!cleanup.contains("/sys/power"));
+    }
+
+    #[test]
+    fn oneios_app_validation_collects_bundle_and_rejects_bad_macho() {
+        let exe_hdr = [0xfeedfacfu32, 0x0100000c, 0x80000002, 2, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        validate_oneios_app_header(&exe_hdr).unwrap();
+        assert!(validate_oneios_app_header(&exe_hdr[..31]).is_err());
+        // MH_DYLIB (6) must be rejected; OneiOS must be MH_EXECUTE (2).
+        let dylib_hdr = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        assert!(validate_oneios_app_header(&dylib_hdr).is_err());
+
+        let dir = std::env::temp_dir().join(format!("oneios-app-stage-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join("OneiOS.app");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("OneiOS"), &exe_hdr).unwrap();
+        assert!(collect_oneios_app_items(&bundle).is_err(), "missing Info.plist must fail");
+
+        fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(bundle.join("AppIcon60x60@3x.png"), b"\x89PNG").unwrap();
+        fs::write(bundle.join("AppIcon60x60@2x.png"), b"\x89PNG").unwrap();
+
+        let items = collect_oneios_app_items(&bundle).unwrap();
+        let rels: Vec<(&str, &str)> = items.iter().map(|i| (i.rel.as_str(), i.mode)).collect();
+        assert_eq!(
+            rels,
+            [
+                ("Applications/OneiOS.app/AppIcon60x60@2x.png", "0644"),
+                ("Applications/OneiOS.app/AppIcon60x60@3x.png", "0644"),
+                ("Applications/OneiOS.app/Info.plist", "0644"),
+                ("Applications/OneiOS.app/OneiOS", "0755"),
+            ]
+        );
+        assert!(items.iter().all(|i| i.in_root));
+
+        let pre = sync_v54_oneios_app_pre_script();
+        assert!(pre.contains("rm -rf \"$R/Applications/OneiOS.app\""));
+        let post = sync_v54_oneios_app_post_script();
+        assert!(post.contains("chown -R 0:0 \"$APP\""));
+        assert!(post.contains("*LaunchServices*.csstore"));
+        assert!(!post.contains("/sys/power"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_bundle_in_icon_state_prepends_page1_is_idempotent_and_checks_folders() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, marshal_xml_indent, s, strs, unmarshal};
+
+        // 1. Standard IconState (binary): prepends org.oneios.ControlCenter to iconLists[0][0].
+        let mut pages = strs(&[]);
+        pages.as_array_mut().unwrap().push(strs(&["com.apple.MobileSMS", "com.apple.camera"]));
+        pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
+        let root = dict([("buttonBar", strs(&["com.apple.mobilephone"])), ("iconLists", pages)]);
+        let bin = marshal_binary(&root).unwrap();
+
+        let pinned = pin_bundle_in_icon_state(&bin, ONEIOS_APP_BUNDLE_ID).unwrap();
+        assert!(pinned.starts_with(b"bplist"), "binary format should be preserved");
+        let parsed = unmarshal(&pinned).unwrap();
+        let page0 = parsed.as_dictionary().unwrap()["iconLists"].as_array().unwrap()[0].as_array().unwrap();
+        assert_eq!(page0[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
+        assert_eq!(page0[1].as_string(), Some("com.apple.MobileSMS"));
+        assert_eq!(page0[2].as_string(), Some("com.apple.camera"));
+
+        // 2. Idempotent: calling again returns identical bytes without duplicating.
+        assert_eq!(pin_bundle_in_icon_state(&pinned, ONEIOS_APP_BUNDLE_ID).unwrap(), pinned);
+
+        // 3. Already present inside a nested folder -> unchanged.
+        let mut folder_pages = strs(&[]);
+        folder_pages.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID, "com.apple.calculator"]));
+        let folder = dict([("displayName", s("Tools")), ("iconLists", folder_pages)]);
+        let mut page0_with_folder = strs(&["com.apple.MobileSMS"]);
+        page0_with_folder.as_array_mut().unwrap().push(folder);
+        let mut lists_with_folder = strs(&[]);
+        lists_with_folder.as_array_mut().unwrap().push(page0_with_folder);
+        let xml_folder = marshal_xml_indent(&dict([("iconLists", lists_with_folder)])).unwrap();
+        assert_eq!(pin_bundle_in_icon_state(&xml_folder, ONEIOS_APP_BUNDLE_ID).unwrap(), xml_folder);
+
+        // 4. Already present in buttonBar -> unchanged.
+        let bb_only = marshal_binary(&dict([("buttonBar", strs(&[ONEIOS_APP_BUNDLE_ID]))])).unwrap();
+        assert_eq!(pin_bundle_in_icon_state(&bb_only, ONEIOS_APP_BUNDLE_ID).unwrap(), bb_only);
+
+        // 5. Missing iconLists key -> creates iconLists = [[org.oneios.ControlCenter]] (XML preserved).
+        let xml_empty = marshal_xml_indent(&dict([("buttonBar", strs(&["com.apple.mobilephone"]))])).unwrap();
+        let created = pin_bundle_in_icon_state(&xml_empty, ONEIOS_APP_BUNDLE_ID).unwrap();
+        assert!(!created.starts_with(b"bplist"), "XML format should be preserved");
+        let parsed_created = unmarshal(&created).unwrap();
+        let p0 = parsed_created.as_dictionary().unwrap()["iconLists"].as_array().unwrap()[0].as_array().unwrap();
+        assert_eq!(p0.len(), 1);
+        assert_eq!(p0[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
     }
 }

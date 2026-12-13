@@ -1559,6 +1559,12 @@ pub fn on_iomfb_brightness_method(
         }
         IOMFB_SEL_SET_BRIGHTNESS => {
             if let Some(&raw) = scalars.first() {
+                // On iOS 27 (24B156) IOMobileFramebuffer.framework, selector 89 is `_kern_SetClamshellState(bool)`
+                // passing a single boolean scalar (0 or 1). Ignore boolean clamshell values (`<= 1`, which would be
+                // < 0.00002 nits in 16.16) so clamshell notifications cannot floor the panel backlight to 0.
+                if scalars.len() == 1 && raw <= 1 {
+                    return Some(0);
+                }
                 ensure_synced();
                 let fade_ms = scalars.get(1).copied().map_or(0, fade_fixed16_to_ms);
                 let s = current_snapshot();
@@ -1918,6 +1924,10 @@ mod tests {
             on_iomfb_brightness_method(IOMFB_SEL_SET_BRIGHTNESS, &[250 << 16, 0x4000], &[], &mut oscal, &mut obytes),
             Some(0)
         );
+        assert_eq!(current_level_u16(), 32_767);
+        // Selector 89 is `_kern_SetClamshellState(bool)` in 24B156 IOMobileFramebuffer: single scalar 0/1 must not
+        // floor brightness to 0.
+        assert_eq!(on_iomfb_brightness_method(IOMFB_SEL_SET_BRIGHTNESS, &[1], &[], &mut oscal, &mut obytes), Some(0));
         assert_eq!(current_level_u16(), 32_767);
         assert_eq!(on_iomfb_brightness_method(IOMFB_SEL_GET_BRIGHTNESS, &[], &[], &mut oscal, &mut obytes), Some(0));
         assert_eq!(oscal[1], 32_767);

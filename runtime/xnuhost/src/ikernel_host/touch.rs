@@ -318,6 +318,7 @@ fn open_devices() -> Vec<Device> {
 pub struct Reader {
     stop: OwnedFd,
     thread: Option<std::thread::JoinHandle<()>>,
+    dt2w_enabled: bool,
 }
 
 impl Reader {
@@ -332,6 +333,7 @@ impl Reader {
             logi!("ikernel: input: no touchscreen or side key under /dev/input");
             return None;
         }
+        let dt2w_enabled = devices.iter().any(|device| device.wake.enabled);
         // SAFETY: a new eventfd.
         let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if efd < 0 {
@@ -346,7 +348,12 @@ impl Reader {
             .spawn(move || read_main(devices, stop_raw, panel, on_power_key, on_touch))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
-        Some(Reader { stop, thread: Some(thread) })
+        Some(Reader { stop, thread: Some(thread), dt2w_enabled })
+    }
+
+    /// True when at least one opened touch device supports hardware double-tap to wake (`KEY_WAKEUP`).
+    pub fn dt2w_enabled(&self) -> bool {
+        self.dt2w_enabled
     }
 
     pub fn stop(&mut self) {

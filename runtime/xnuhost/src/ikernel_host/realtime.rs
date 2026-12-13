@@ -151,6 +151,20 @@ impl Policy {
         }
     }
 
+    /// CFS-only limits for non-realtime helpers (`ikernel-gpuhost` / shader compilers): keeps `nice_limit` for
+    /// `nice -8` UI priority, grants zero `RLIMIT_RTPRIO` (so no helper/Vulkan thread can enter `SCHED_FIFO`), and
+    /// leaves `RLIMIT_RTTIME` unbounded so heavy Metal/Turnip shader compilation (e.g. Camera Cinematic mode) can
+    /// never trigger `SIGXCPU` (signal 24).
+    pub fn cfs_only(&self) -> Policy {
+        Policy {
+            rtprio: 0,
+            rttime_soft_us: libc::RLIM_INFINITY,
+            rttime_hard_us: libc::RLIM_INFINITY,
+            nice_limit: self.nice_limit,
+            guard: None,
+        }
+    }
+
     pub fn line(&self, throttle: Option<Throttle>) -> String {
         let rt = throttle.map_or_else(|| "unreadable".to_owned(), |t| format!("{}/{}", t.runtime_us, t.period_us));
         if self.rtprio == 0 {
@@ -288,6 +302,11 @@ mod tests {
         assert!(!Throttle { runtime_us: 1_000_000, period_us: 1_000_000 }.on());
         // RLIMIT_RTTIME applies even with the band off: a thread that got realtime otherwise is still bounded.
         assert_eq!(off.rttime_soft_us, RTTIME_SOFT_US);
+        let cfs = p.cfs_only();
+        assert_eq!(cfs.rtprio, 0);
+        assert_eq!(cfs.guard, None);
+        assert_eq!(cfs.nice_limit, p.nice_limit);
+        assert_eq!((cfs.rttime_soft_us, cfs.rttime_hard_us), (libc::RLIM_INFINITY, libc::RLIM_INFINITY));
     }
 
     #[test]

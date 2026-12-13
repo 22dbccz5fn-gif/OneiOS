@@ -71,9 +71,12 @@ const SIOCAUTOCONF_START: u32 = iowr(b'i', 132, 288);
 const SIOCAUTOCONF_STOP: u32 = iowr(b'i', 133, 288);
 const SIOCSETROUTERMODE_IN6: u32 = iowr(b'i', 136, 288);
 const SIOCGETROUTERMODE_IN6: u32 = iowr(b'i', 137, 288);
-// Apple80211 ioctls (`kernel/patches/oneios-hosted/net/OneiOSWifi.cpp`).
+// Apple80211 ioctls (`kernel/patches/oneios-hosted/net/OneiOSWifi.cpp`): both 40-byte
+// `struct apple80211req` and its 44-byte size variant seen on some callers.
 const SIOCSA80211: u32 = iow(b'i', 200, 40);
 const SIOCGA80211: u32 = iowr(b'i', 201, 40);
+const SIOCSA80211_44: u32 = iow(b'i', 200, 44);
+const SIOCGA80211_44: u32 = iowr(b'i', 201, 44);
 
 const _: () = {
     assert!(SIOCGIFINFO_IN6 == 0xc030694c);
@@ -87,6 +90,8 @@ const _: () = {
     assert!(SIOCAIFADDR == 0x8040691a);
     assert!(SIOCSA80211 == 0x802869c8);
     assert!(SIOCGA80211 == 0xc02869c9);
+    assert!(SIOCSA80211_44 == 0x802c69c8);
+    assert!(SIOCGA80211_44 == 0xc02c69c9);
 };
 
 const fn htonl(v: u32) -> u32 {
@@ -791,11 +796,12 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
         htonl(0xff000000),
         false,
     );
+    let en0_powered = wifi::state(|| fallback_wifi_state(&ifaces)).powered;
     append_if(
         IFINDEX_WIFI as u16,
         b"en0",
         IFT_ETHER,
-        info.flags(),
+        en0_flags(&ifaces, en0_powered),
         info.mtu,
         &info.mac,
         info.addr != 0,
@@ -898,6 +904,7 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
         let ifcount: i32 = if has_cell { IFINDEX_CELL as i32 } else { IFINDEX_WIFI as i32 };
         return read_blob(addr_of!(ifcount).cast(), size_of::<i32>() as u64, oldp, oldlenp);
     }
+    let en0_mib_flags = en0_flags(&ifaces, wifi::state(|| fallback_wifi_state(&ifaces)).powered) as u32;
     let append_mib = |dst: &mut Vec<u8>, idx: c_int| {
         // ifmibdata: 52B header + 128B pack(4) if_data64 = 180B.
         const kSize: usize = 180;
@@ -907,7 +914,7 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
         let (ifn, flags, iftype, addrlen, hdrlen, mtu): (&[u8], u32, u8, u8, u8, u32) = match idx {
             1 => (b"lo0", 0x8049, IFT_LOOP, 0, 0, 16384),
             5 => (b"pdp_ip0", ifaces.cell.cell_flags() as u32, IFT_CELLULAR, 0, 0, ifaces.cell.mtu),
-            _ => (b"en0", ifaces.wifi.flags() as u32, IFT_ETHER, 6, 14, ifaces.wifi.mtu),
+            _ => (b"en0", en0_mib_flags, IFT_ETHER, 6, 14, ifaces.wifi.mtu),
         };
         p[..ifn.len()].copy_from_slice(ifn);
         p[20..24].copy_from_slice(&flags.to_ne_bytes());
@@ -1227,6 +1234,45 @@ fn fallback_wifi_state(ifaces: &NetInterfaces) -> wifi::WifiState {
     }
 }
 
+/// Snapshot of the fallback Wi-Fi state for callers outside `bsd_if` (such as `IO80211Interface`'s
+/// UserClient handler in `iokit.rs`).
+pub(crate) fn fallback_wifi_state_now() -> wifi::WifiState {
+    let ifaces = net_interfaces();
+    fallback_wifi_state(&ifaces)
+}
+
+/// Hardware MAC address reported for `en0` (`wlan0`'s sysfs address when visible, else `DEFAULT_EN0_MAC`).
+pub(crate) fn en0_mac() -> [u8; 6] {
+    net_interfaces().wifi.mac
+}
+
+/// Decodes whether `cmd` is an Apple80211 ioctl (`Some(true)` for `SIOCSA80211`, `Some(false)` for `SIOCGA80211`).
+fn apple80211_ioctl_is_set(cmd: u32) -> Option<bool> {
+    match cmd {
+        SIOCSA80211 | SIOCSA80211_44 => Some(true),
+        SIOCGA80211 | SIOCGA80211_44 => Some(false),
+        _ => None,
+    }
+}
+
+/// `SIOCGIFTYPE` (`0xc020699f`): `[IFT_*, IFNET_FAMILY_*, IFNET_SUBFAMILY_*]`.
+fn if_type_words(lo: bool, cell: bool) -> [u32; 3] {
+    if lo {
+        [u32::from(IFT_LOOP), 1, 0]
+    } else if cell {
+        [u32::from(IFT_CELLULAR), 15, 0] // IFNET_FAMILY_CELLULAR = 15
+    } else {
+        [u32::from(IFT_ETHER), 2, 3] // IFNET_FAMILY_ETHERNET = 2, IFNET_SUBFAMILY_WIFI = 3
+    }
+}
+
+/// `SIOCGIFMEDIA` (`0xc02c6938`) / `SIOCGIFXMEDIA`: keep `ifm_current` and `ifm_active` at
+/// `IFM_IEEE80211_AUTO` (`0x80`) even while unassociated (`OneiOSWifi.cpp:1215`); `ifm_status` carries link state.
+fn wifi_media_words(up: bool) -> [i32; 5] {
+    let media: i32 = IFM_IEEE80211_AUTO;
+    [media, 0, if up { 3 } else { 1 }, media, 1]
+}
+
 /// en0's SIOCGIFFLAGS: up and running with an address; up (the radio on, no network) without; down with the radio
 /// off (IFF_UP 0x1, IFF_RUNNING 0x40 over BROADCAST | NOTRAILERS | SIMPLEX | MULTICAST).
 fn en0_flags(ifaces: &NetInterfaces, powered: bool) -> c_int {
@@ -1458,12 +1504,13 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             };
             true
         }
-        SIOCGA80211 | SIOCSA80211 => {
+        SIOCGA80211 | SIOCGA80211_44 | SIOCSA80211 | SIOCSA80211_44 => {
             if lo || cell {
                 *out = Sys::fail(d::ENXIO_);
                 return true;
             }
-            *out = wifi::ioctl(cmd == SIOCSA80211, arg, || fallback_wifi_state(&ifaces));
+            let is_set = apple80211_ioctl_is_set(cmd).unwrap_or(false);
+            *out = wifi::ioctl(is_set, arg, || fallback_wifi_state(&ifaces));
             true
         }
         0xc0206921 /* SIOCGIFADDR */ | 0xc0206923 /* SIOCGIFBRDADDR */ | 0xc0206925 /* SIOCGIFNETMASK */ => {
@@ -1512,13 +1559,7 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
         }
         0xc020699f => {
             // SIOCGIFTYPE: [IFT_*, IFNET_FAMILY_*, IFNET_SUBFAMILY_*]
-            let kind: [u32; 3] = if lo {
-                [u32::from(IFT_LOOP), 1, 0]
-            } else if cell {
-                [u32::from(IFT_CELLULAR), 15, 0] // IFNET_FAMILY_CELLULAR = 15
-            } else {
-                [u32::from(IFT_ETHER), 2, 3] // IFNET_FAMILY_ETHERNET = 2, IFNET_SUBFAMILY_WIFI = 3
-            };
+            let kind = if_type_words(lo, cell);
             answer(out, arg, &kind)
         }
         // The functional classification is the one Network.framework gets from NECP COPY_INTERFACE:
@@ -1551,7 +1592,7 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
                 return true;
             }
             let up = ifaces.wifi.addr != 0 && en0_live().powered;
-            let result: [i32; 5] = [media, 0, if up { 3 } else { 1 }, if up { media } else { 0 }, 1];
+            let result = wifi_media_words(up);
             answer(out, arg, &result)
         }
         _ => false,
@@ -1674,5 +1715,26 @@ mod tests {
         let rec = wifi::current_network_record(&st, None, 123_456_789);
         assert_eq!((rec.len(), rec[0x60], &rec[0x61..0x69], &rec[28..34]), (2280, 8, &b"MyHome6E"[..], &st.bssid[..]));
         assert_eq!(u64::from_ne_bytes(rec[0x8d0..0x8d8].try_into().unwrap()), 123_456_789);
+    }
+
+    #[test]
+    fn wifi_if_type_media_and_apple80211_ioctls_match_24b156_io80211() {
+        // 24B156 IO80211 __getIfListCopy inspects SIOCGIFTYPE (IFT_ETHER=6, family=2, subfamily=3=WIFI)
+        // and SIOCGIFMEDIA (IFM_TYPE(ifm_current/ifm_active) == IFM_IEEE80211 = 0x80 even while idle).
+        assert_eq!(if_type_words(false, false), [6, 2, 3]);
+        assert_eq!(if_type_words(true, false), [24, 1, 0]);
+        assert_eq!(if_type_words(false, true), [255, 15, 0]);
+
+        let idle_media = wifi_media_words(false);
+        assert_eq!(idle_media, [IFM_IEEE80211_AUTO, 0, 1, IFM_IEEE80211_AUTO, 1]);
+        assert_eq!(idle_media[0] & 0xe0, 0x80, "ifm_current must report IFM_IEEE80211 while idle");
+        assert_eq!(idle_media[3] & 0xe0, 0x80, "ifm_active must stay IFM_IEEE80211 while idle");
+        assert_eq!(wifi_media_words(true), [IFM_IEEE80211_AUTO, 0, 3, IFM_IEEE80211_AUTO, 1]);
+
+        assert_eq!(apple80211_ioctl_is_set(0xc02869c9), Some(false));
+        assert_eq!(apple80211_ioctl_is_set(0xc02c69c9), Some(false));
+        assert_eq!(apple80211_ioctl_is_set(0x802869c8), Some(true));
+        assert_eq!(apple80211_ioctl_is_set(0x802c69c8), Some(true));
+        assert_eq!(apple80211_ioctl_is_set(0xc0206933), None);
     }
 }

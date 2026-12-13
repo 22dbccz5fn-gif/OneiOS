@@ -21,6 +21,7 @@ use super::bt_link::BtServer;
 use super::camera_link::CameraServer;
 use super::cell_link::CellLink;
 use super::childlog::Event;
+use super::control_link::{BridgeState, Bridges, ControlReporter};
 use super::devices::{self, Battery, Volume};
 use super::gnss_link::GnssServer;
 use super::haptic::HapticServer;
@@ -126,6 +127,7 @@ impl Default for Paths {
 pub struct Bridge {
     pub panel: Arc<Panel>,
     paths: Paths,
+    control: Option<ControlReporter>,
     rates: Arc<Rates>,
     bright: Arc<Mutex<Option<Arc<Bright>>>>,
     kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>>,
@@ -162,6 +164,10 @@ fn environmental_sensor_mask(has: impl Fn(SensorKind) -> bool) -> u8 {
 
 impl Bridge {
     pub fn new(cpus: usize, paths: Paths) -> Arc<Bridge> {
+        Self::new_with_control(cpus, paths, None)
+    }
+
+    pub fn new_with_control(cpus: usize, paths: Paths, control: Option<ControlReporter>) -> Arc<Bridge> {
         let rates = Arc::new(Rates::default());
         let r = rates.clone();
         let bright: Arc<Mutex<Option<Arc<Bright>>>> = Arc::new(Mutex::new(None));
@@ -170,13 +176,25 @@ impl Bridge {
         let kg = kgsl.clone();
         let in_aod = Arc::new(AtomicBool::new(false));
         let in_aod_cb = in_aod.clone();
+        let control_power = control.clone();
         let panel = Panel::new(
             cpus,
             Box::new(move |s, us| Sensors::on_rate(&r, s, us)),
             Box::new(move |on, hz| {
                 const AOD_DIM_LEVEL: u32 = 4096;
                 const NORMAL_WAKE_LEVEL: u32 = 32768;
-                match super::panel::classify_power(on, hz) {
+                let mode = super::panel::classify_power(on, hz);
+                if let Some(c) = &control_power {
+                    let is_aod = matches!(mode, super::panel::PowerMode::Aod);
+                    let is_off = matches!(mode, super::panel::PowerMode::Off);
+                    c.report(|r| {
+                        r.display.aod = Some(is_aod);
+                        if is_off {
+                            r.display.fps = None;
+                        }
+                    });
+                }
+                match mode {
                     super::panel::PowerMode::Off => {
                         in_aod_cb.store(false, Ordering::Release);
                         ssc::display(false);
@@ -218,6 +236,7 @@ impl Bridge {
         Arc::new(Bridge {
             panel,
             paths,
+            control,
             rates,
             bright,
             kgsl,
@@ -264,9 +283,17 @@ impl Bridge {
             *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
         }
         let boost = KgslBoost::start(self.paths.gpu_level, self.paths.gpu_anim_hold_ms);
+        if let (Some(k), Some(control)) = (&boost, &self.control) {
+            k.set_control_reporter(control.clone());
+        }
         *self.kgsl.lock().unwrap_or_else(|e| e.into_inner()) = boost.clone();
         if !self.paths.scanout_socket.is_empty() {
-            match ScanoutReceiver::start_drm(&self.paths.scanout_socket, self.paths.panel_hz, boost.clone()) {
+            match ScanoutReceiver::start_drm_with_control(
+                &self.paths.scanout_socket,
+                self.paths.panel_hz,
+                boost.clone(),
+                self.control.clone(),
+            ) {
                 Ok(rx) => *self.scanout.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
                 Err(e) => loge!("ikernel: scanout: cannot listen on {}: {}", self.paths.scanout_socket, e),
             }
@@ -352,6 +379,7 @@ impl Bridge {
             emit_als_wire: true,
             auto_brightness: false,
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
+            control: self.control.clone(),
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
@@ -370,6 +398,57 @@ impl Bridge {
             let helper = format!("{}/oneios-camera", self.paths.bin);
             *self.camera.lock().unwrap_or_else(|e| e.into_inner()) =
                 CameraServer::start(self.paths.camera_socket.clone(), helper);
+        }
+        if let Some(control) = &self.control {
+            let state_of = |configured: bool, running: bool| {
+                if !configured {
+                    BridgeState::Disabled
+                } else if running {
+                    BridgeState::Ready
+                } else {
+                    BridgeState::Unavailable
+                }
+            };
+            let wifi = {
+                let net = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner());
+                match net.as_ref() {
+                    Some(u) if u.live().is_some() => BridgeState::Ready,
+                    Some(_) => BridgeState::Idle,
+                    None if self.paths.scratch.is_empty() => BridgeState::Disabled,
+                    None => BridgeState::Unavailable,
+                }
+            };
+            let bt = state_of(
+                !self.paths.bt_disabled && !self.paths.bt_socket.is_empty(),
+                self.bt.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            );
+            let camera = state_of(
+                !self.paths.camera_socket.is_empty(),
+                self.camera.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            );
+            let gnss = state_of(
+                !self.paths.gnss_socket.is_empty(),
+                self.gnss.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            );
+            let baseband = state_of(
+                self.paths.baseband_enabled && !self.paths.baseband_socket.is_empty(),
+                self.baseband.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            );
+            let brightness = state_of(
+                !self.paths.brightness_socket.is_empty(),
+                self.brightness_link.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            );
+            let haptics = state_of(
+                !self.paths.haptic_socket.is_empty(),
+                self.haptic.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            );
+            let dt2w = self.input.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.dt2w_enabled());
+            let vrr = crate::display::panel_vrr_active();
+            control.report(|r| {
+                r.display.dt2w = dt2w;
+                r.display.vrr = vrr;
+                r.bridges = Bridges { wifi, bt, camera, audio: BridgeState::Idle, gnss, baseband, brightness, haptics };
+            });
         }
         self.start_watch();
     }
@@ -430,11 +509,15 @@ impl Bridge {
                 self.environment.replay();
             }
             Event::Audio(addr) => {
-                let (helper, volume, audio) =
-                    (format!("{}/oneios-audio", self.paths.bin), self.volume.clone(), self.audio.clone());
+                let (helper, volume, audio, control) = (
+                    format!("{}/oneios-audio", self.paths.bin),
+                    self.volume.clone(),
+                    self.audio.clone(),
+                    self.control.clone(),
+                );
                 let t = std::thread::Builder::new()
                     .name("xh-ik-audio".into())
-                    .spawn(move || devices::audio_main(addr, helper, volume, audio));
+                    .spawn(move || devices::audio_main(addr, helper, volume, audio, control));
                 if let Err(e) = t {
                     loge!("ikernel: audio thread: {}", e);
                 }

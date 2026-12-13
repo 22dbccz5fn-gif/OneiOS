@@ -22,6 +22,7 @@ use onebridges::thermal::{
 };
 use xh_core::{loge, logi};
 
+use super::control_link::ControlReporter;
 use super::panel::Panel;
 use super::wire;
 
@@ -182,12 +183,29 @@ pub struct ThermalConfig {
     pub auto_brightness: bool,
     /// Optional thermal cap dwell override (ms); ignored while `cap_off` is true.
     pub cap_dwell_ms: u32,
+    /// Optional control-link telemetry reporter for `OneiOS.app` (`telemetry.json` + `recent.log`).
+    pub control: Option<ControlReporter>,
 }
 
 impl Default for ThermalConfig {
     fn default() -> Self {
-        Self { pressure_file: None, emit_als_wire: true, auto_brightness: false, cap_dwell_ms: 0 }
+        Self { pressure_file: None, emit_als_wire: true, auto_brightness: false, cap_dwell_ms: 0, control: None }
     }
+}
+
+fn publish_control(control: &ControlReporter, state: &ThermalState) {
+    use super::control_link::Thermal as ControlThermal;
+    let temp = |value| (value != UNKNOWN).then(|| f64::from(value) / 10.0);
+    control.record_line(&format_snapshot(state));
+    control.report(|report| {
+        report.thermal = ControlThermal {
+            state: Some(level_name(state.level)),
+            soc_c: temp(state.raw.soc),
+            case_c: temp(state.raw.skin),
+            battery_c: temp(state.raw.battery),
+            ..ControlThermal::default()
+        };
+    });
 }
 
 /// Active thermal monitor and ALS/backlight synchronizer for `ikernel` mode.
@@ -261,9 +279,13 @@ impl ThermalAlsLink {
                 write_pressure_file(p, init_lvl);
             }
             logi!("ikernel: {}", format_snapshot(&init));
+            if let Some(control) = &cfg.control {
+                publish_control(control, &init);
+            }
 
             let level_cb = level.clone();
             let file_cb = cfg.pressure_file.clone();
+            let control_cb = cfg.control.clone();
             t.on_report(Some(Arc::new(move |st: &ThermalState| {
                 let lvl = pressure_level(st);
                 let prev = level_cb.swap(lvl, Ordering::Relaxed);
@@ -271,6 +293,9 @@ impl ThermalAlsLink {
                     if lvl != prev {
                         write_pressure_file(p, lvl);
                     }
+                }
+                if let Some(control) = &control_cb {
+                    publish_control(control, st);
                 }
             })));
         } else {
@@ -459,6 +484,7 @@ mod tests {
                 emit_als_wire: true,
                 auto_brightness: false,
                 cap_dwell_ms: 0,
+                control: None,
             },
         );
 

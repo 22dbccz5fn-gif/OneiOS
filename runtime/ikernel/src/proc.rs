@@ -312,10 +312,28 @@ fn only_matches(gpath: &CStr) -> bool {
     false
 }
 
-/// The strings added to a program's environment, into `out` (room for 18): the --guest-env
+const kGuestEnvCap: usize = 24;
+
+fn is_program_base(path: &[u8], target: &[u8]) -> bool {
+    let base = path.iter().rposition(|&b| b == b'/').map_or(path, |i| &path[i + 1..]);
+    base == target
+}
+
+fn env_has_key(entries: &[*const c_char], key_eq: &[u8]) -> bool {
+    entries.iter().any(|&p| {
+        if p.is_null() {
+            return false;
+        }
+        // SAFETY: callers pass valid NUL-terminated C strings.
+        unsafe { CStr::from_ptr(p).to_bytes().starts_with(key_eq) }
+    })
+}
+
+/// The strings added to a program's environment, into `out` (room for `kGuestEnvCap`): the --guest-env
 /// ones, or none of them when --only names other programs (some daemons do not survive a
-/// changed environment), the panel's, which every program gets, and bluetoothd's HCI transport.
-fn guest_env(gpath: &CStr, out: &mut [*const c_char; 18]) -> usize {
+/// changed environment), the panel's, which every program gets, bluetoothd's HCI transport,
+/// and 24B156 QuartzCore's fixed-rate APT disable for compositor/UI processes.
+fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
     let mut n = 0usize;
     if only_matches(gpath) {
         let ng = g_nguest_env.load(Ordering::Relaxed).clamp(0, 16) as usize;
@@ -342,7 +360,7 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; 18]) -> usize {
         }
     }
     let panel = g_panel_env.load(Ordering::Relaxed);
-    if !panel.is_null() {
+    if !panel.is_null() && n < out.len() {
         out[n] = panel as *const c_char;
         n += 1;
     }
@@ -350,34 +368,115 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; 18]) -> usize {
         out[n] = crate::bt::kBtEnv.as_ptr();
         n += 1;
     }
-    if wants_ca_force_timer(gpath.to_bytes(), crate::iokit::vsync_on()) && n < out.len() {
-        out[n] = kCaForceTimerEnv.as_ptr();
+    if wants_ca_disable_apt(gpath.to_bytes(), crate::iokit::vsync_on())
+        && !env_has_key(&out[..n], b"CA_DISABLE_APT=")
+        && n < out.len()
+    {
+        out[n] = kCaDisableAptEnv.as_ptr();
         n += 1;
-        if !g_ca_force_timer_logged.swap(true, Ordering::Relaxed) {
-            logf!("ikernel: display vsync: backboardd starts with CA_FORCE_TIMER=1 (QuartzCore asks for IOMobileFramebuffer vsync, selector 72, only with it on this ChipID; IKERNEL_VSYNC=0: off)");
+        if is_program_base(gpath.to_bytes(), b"backboardd") && !g_ca_disable_apt_logged.swap(true, Ordering::Relaxed) {
+            let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
+            logf!(
+                "ikernel: display vsync: backboardd starts with CA_DISABLE_APT=1 (%d Hz fixed CADisplayTimer pacing; disables 24B156 APT 2x/4x quantum cap; IKERNEL_VSYNC=0: off)",
+                hz
+            );
         }
     }
     n
 }
 
-// QuartzCore enables the framebuffer's vsync notifications (IOMobileFramebufferEnableVSyncNotifications,
-// selector 72) in one place, behind a global set once: on when CA_FORCE_TIMER is in the environment or
-// the ChipID is an A7..A10 one, off otherwise (OneiOS-A56 docs/a56-guide.md "Vsync: found and fixed",
-// read from the 20F66 cache; Jesvi-iOS userland/src/inject.c ca_vbl=1). On iPhone18,2 it is off, so
-// backboardd never registered and paced itself on its own fallback timer: Boot #17 never logged
-// "display vsync: client", and ran at 10..60 fps. The hosted kernel's real family code offers the
-// newer mechanism; ikernel offers the type-5 tick (iokit.rs vsync_ticks), so backboardd gets the switch.
-const kCaForceTimerEnv: &CStr = c"CA_FORCE_TIMER=1";
-static g_ca_force_timer_logged: AtomicBool = AtomicBool::new(false);
+// 24B156 QuartzCore removed CA_FORCE_TIMER and always paces IOMFBServer via CADisplayTimer
+// (IOMFBServer::add_vsync_source -> refresh_timer_interval). On iPhone18,2, CADeviceSupportsAPT
+// defaults to 1 (also enabling CAFrameRateArbitrationEnabled and CADevicePrefers60HzAPT), which
+// sets AppleDisplay flags bits 4 and 8 so hardware_minimum_frame_duration() returns 2 and
+// preferred_frame_duration() returns 4 (expecting a 240 Hz sub-frame quantum). With
+// CA_HEARTBEAT_RATE=120 that halved backboardd to a 60 FPS cap (30 FPS idle). Setting
+// CA_DISABLE_APT=1 disables APT + arbitration so minimum/preferred_frame_duration == 1 and
+// CADisplayTimer ticks at the exact panel refresh rate (120 Hz = 8.333 ms). IKERNEL_VSYNC=0 turns
+// it off as a rollback switch.
+const kCaDisableAptEnv: &CStr = c"CA_DISABLE_APT=1";
+static g_ca_disable_apt_logged: AtomicBool = AtomicBool::new(false);
 
-fn wants_ca_force_timer(path: &[u8], vsync_on: bool) -> bool {
-    let base = path.iter().rposition(|&b| b == b'/').map_or(path, |i| &path[i + 1..]);
-    vsync_on && base == b"backboardd"
+fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
+    if !vsync_on {
+        return false;
+    }
+    is_program_base(path, b"backboardd")
+        || is_program_base(path, b"SpringBoard")
+        || (find(path, b".app/").is_some() && find(path, b".appex/").is_none())
+}
+
+// Release iOS launchd strips DYLD_INSERT_LIBRARIES from launchd.plist EnvironmentVariables
+// ("Disallowing environment variable: DYLD_INSERT_LIBRARIES"), preventing SpringBoard from loading
+// /usr/local/lib/liboneios-ultra-island.dylib. Inject it cleanly at spawn/exec time whenever the
+// dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
+const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
+const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
+static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
+
+fn ultra_island_dylib_exists() -> bool {
+    let mut hp = [0u8; path::kMax];
+    if path::resolve(kUltraIslandDylibPath, true, &mut hp, None, None) != 0 {
+        return false;
+    }
+    // SAFETY: hp is NUL-terminated by path::resolve.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    unsafe {
+        libc::stat(hp.as_ptr().cast(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && libc::access(hp.as_ptr().cast(), libc::R_OK) == 0
+    }
+}
+
+fn wants_ultra_island_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && is_program_base(path, b"SpringBoard")).then_some(kUltraIslandDylibPath.to_bytes())
+}
+
+/// Builds a NUL-terminated `DYLD_INSERT_LIBRARIES=<merged>` entry without duplicating `dylib`.
+fn merge_dyld_insert_entry(existing_val: &[u8], dylib: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(kDyldInsertPrefix.len() + existing_val.len() + 1 + dylib.len() + 1);
+    out.extend_from_slice(kDyldInsertPrefix);
+    if existing_val.is_empty() {
+        out.extend_from_slice(dylib);
+    } else if existing_val.split(|&b| b == b':').any(|part| part == dylib) {
+        out.extend_from_slice(existing_val);
+    } else {
+        out.extend_from_slice(existing_val);
+        out.push(b':');
+        out.extend_from_slice(dylib);
+    }
+    out.push(0);
+    out
+}
+
+unsafe fn find_env_value(envp: *mut *mut c_char, key_eq: &[u8]) -> Option<*const c_char> {
+    if envp.is_null() {
+        return None;
+    }
+    // SAFETY: envp is a NULL-terminated array of NUL-terminated C strings.
+    unsafe {
+        let mut s = envp;
+        while !(*s).is_null() {
+            let bytes = CStr::from_ptr(*s).to_bytes();
+            if bytes.starts_with(key_eq) {
+                return Some((*s).add(key_eq.len()));
+            }
+            s = s.add(1);
+        }
+    }
+    None
 }
 
 /// Copies a NULL-terminated guest string array into the host heap.
 /// `extra`: strings appended to the copy (--guest-env, for every program's environment).
 unsafe fn copy_strings(arr: u64, extra: &[*const c_char]) -> *mut *mut c_char {
+    // SAFETY: forwarded with no dylib insertion.
+    unsafe { copy_env_strings(arr, extra, None) }
+}
+
+/// Like `copy_strings`, additionally preserving explicit guest `CA_DISABLE_APT=` overrides and
+/// merging an optional `DYLD_INSERT_LIBRARIES` path without shadowing an existing entry.
+unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylib: Option<&[u8]>) -> *mut *mut c_char {
     let v = arr as *const u64;
     let mut n = 0usize;
     // SAFETY: v is null or a NUL-terminated array of guest string pointers.
@@ -387,12 +486,42 @@ unsafe fn copy_strings(arr: u64, extra: &[*const c_char]) -> *mut *mut c_char {
                 n += 1;
             }
         }
-        let r = libc::calloc(n + extra.len() + 1, core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
+        let extra_cap = extra.len() + usize::from(insert_dylib.is_some());
+        let r = libc::calloc(n + extra_cap + 1, core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
+        let mut out_len = 0usize;
+        let mut guest_has_ca_disable_apt = false;
         for i in 0..n {
-            *r.add(i) = libc::strdup((*v.add(i)) as *const c_char);
+            let src = (*v.add(i)) as *const c_char;
+            if CStr::from_ptr(src).to_bytes().starts_with(b"CA_DISABLE_APT=") {
+                guest_has_ca_disable_apt = true;
+            }
+            *r.add(out_len) = libc::strdup(src);
+            out_len += 1;
         }
-        for (i, &s) in extra.iter().enumerate() {
-            *r.add(n + i) = libc::strdup(s);
+        for &s in extra {
+            if guest_has_ca_disable_apt && CStr::from_ptr(s).to_bytes().starts_with(b"CA_DISABLE_APT=") {
+                continue;
+            }
+            *r.add(out_len) = libc::strdup(s);
+            out_len += 1;
+        }
+        if let Some(dylib) = insert_dylib {
+            let mut merged = false;
+            for i in 0..out_len {
+                let bytes = CStr::from_ptr(*r.add(i)).to_bytes();
+                if let Some(existing_val) = bytes.strip_prefix(kDyldInsertPrefix) {
+                    let entry = merge_dyld_insert_entry(existing_val, dylib);
+                    let dup = libc::strdup(entry.as_ptr().cast());
+                    libc::free((*r.add(i)).cast());
+                    *r.add(i) = dup;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                let entry = merge_dyld_insert_entry(b"", dylib);
+                *r.add(out_len) = libc::strdup(entry.as_ptr().cast());
+            }
         }
         r
     }
@@ -1320,23 +1449,31 @@ pub fn poll_children() -> bool {
     running
 }
 
-/// posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
-///             char** argv, char** envp)
-pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
+// Return the same executable path that was checked, for process metadata and the loader.
+fn checked_exec_path(requested: &CStr) -> Result<&CStr, c_int> {
     let mut hpath = [0u8; path::kMax];
-    let gpath = a[1] as *const c_char;
-    // SAFETY: guest passed a NUL-terminated path string in a[1].
-    let gpath_cstr = unsafe { CStr::from_ptr(gpath) };
-    let effective_gpath = crate::gnss::gpsd_exec_override(gpath_cstr).unwrap_or(gpath_cstr);
+    let effective_gpath = crate::gnss::gpsd_exec_override(requested).unwrap_or(requested);
     let e = path::resolve(effective_gpath, true, &mut hpath, None, None);
     if e != 0 {
-        return Sys::fail(e);
+        return Err(e);
     }
     // SAFETY: hpath is NUL-terminated by path::resolve.
     if unsafe { libc::access(hpath.as_ptr().cast(), libc::X_OK) } != 0 {
-        return Sys::fail(d::err(errno()));
+        return Err(d::err(errno()));
     }
+    Ok(effective_gpath)
+}
 
+/// posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
+///             char** argv, char** envp)
+pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
+    // SAFETY: guest passed a NUL-terminated path string in a[1].
+    let requested = unsafe { CStr::from_ptr(a[1] as *const c_char) };
+    let effective_gpath = match checked_exec_path(requested) {
+        Ok(path) => path,
+        Err(e) => return Sys::fail(e),
+    };
+    let gpath = effective_gpath.as_ptr();
     let mut flags: i16 = 0;
     let mut fa: u64 = 0;
     let mut pa: u64 = 0;
@@ -1470,10 +1607,20 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
 
     // SAFETY: a[3] and a[4] are guest argv/envp arrays.
     let argv = unsafe { copy_strings(a[3], &[]) };
-    let mut added: [*const c_char; 18] = [null(); 18];
-    let nadded = guest_env(gpath_cstr, &mut added);
+    let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
+    let nadded = guest_env(effective_gpath, &mut added);
+    let ultra_dylib = wants_ultra_island_dylib(effective_gpath.to_bytes(), ultra_island_dylib_exists());
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_strings(a[4], &added[..nadded]) };
+    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], ultra_dylib) };
+    if ultra_dylib.is_some() && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+        // SAFETY: envp is the live array returned by copy_env_strings.
+        let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
+        logf!(
+            "ikernel: ultra-island: injecting %s into SpringBoard (ONEIOS_ULTRA_MODEL=%s)",
+            kUltraIslandDylibPath.as_ptr(),
+            model.unwrap_or(c"<unset>".as_ptr())
+        );
+    }
     if spawn_container[0] == 0 && !envp.is_null() {
         // Fallback when launchd/runningboardd passes the app's Data container via
         // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -1585,8 +1732,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             shm::wake_all(&(*t).events);
             (*p).task = new_slot;
             (*p).suspend_count.store(if (flags & 0x80) != 0 { 1 } else { 0 }, Ordering::Relaxed); // POSIX_SPAWN_START_SUSPENDED
-            copy_cstr(&mut (*p).path, gpath_cstr.to_bytes());
-            set_comm(p, gpath_cstr);
+            copy_cstr(&mut (*p).path, effective_gpath.to_bytes());
+            set_comm(p, effective_gpath);
             (new_pid, new_slot, ps)
         };
         pid = alloc.0;
@@ -1824,7 +1971,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         note_exec();
     }
     trap::necp_reset(trap::NecpReset::Exec);
-    exec_image(gpath_cstr, argv.cast(), envp.cast());
+    exec_image(effective_gpath, argv.cast(), envp.cast());
 }
 
 /// fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1922,26 +2069,30 @@ pub fn fork() -> Sys {
 
 /// execve(path, argv, envp)
 pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
-    let mut hpath = [0u8; path::kMax];
-    let gpath = a[0] as *const c_char;
     // SAFETY: guest passed a NUL-terminated path string in a[0].
-    let gpath_cstr = unsafe { CStr::from_ptr(gpath) };
-    let e = path::resolve(gpath_cstr, true, &mut hpath, None, None);
-    if e != 0 {
-        return Sys::fail(e);
-    }
-    // SAFETY: hpath is NUL-terminated by path::resolve.
-    if unsafe { libc::access(hpath.as_ptr().cast(), libc::X_OK) } != 0 {
-        return Sys::fail(d::err(errno()));
-    }
+    let requested = unsafe { CStr::from_ptr(a[0] as *const c_char) };
+    let effective_gpath = match checked_exec_path(requested) {
+        Ok(path) => path,
+        Err(e) => return Sys::fail(e),
+    };
     let mut path_copy = [0u8; 1024];
-    copy_cstr(&mut path_copy, gpath_cstr.to_bytes());
+    copy_cstr(&mut path_copy, effective_gpath.to_bytes());
     // SAFETY: a[1] and a[2] are guest argv/envp arrays.
     let argv = unsafe { copy_strings(a[1], &[]) };
-    let mut added: [*const c_char; 18] = [null(); 18];
-    let nadded = guest_env(gpath_cstr, &mut added);
+    let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
+    let nadded = guest_env(effective_gpath, &mut added);
+    let ultra_dylib = wants_ultra_island_dylib(effective_gpath.to_bytes(), ultra_island_dylib_exists());
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_strings(a[2], &added[..nadded]) };
+    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], ultra_dylib) };
+    if ultra_dylib.is_some() && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+        // SAFETY: envp is the live array returned by copy_env_strings.
+        let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
+        logf!(
+            "ikernel: ultra-island: injecting %s into SpringBoard (ONEIOS_ULTRA_MODEL=%s)",
+            kUltraIslandDylibPath.as_ptr(),
+            model.unwrap_or(c"<unset>".as_ptr())
+        );
+    }
     // Other threads of the old image end with it (exec keeps only the calling thread).
     threads::kill_others();
     threads::reset_after_fork();
@@ -2797,13 +2948,144 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backboardd_alone_gets_ca_force_timer_while_vsync_is_on() {
-        assert!(wants_ca_force_timer(b"/usr/libexec/backboardd", true));
-        assert!(wants_ca_force_timer(b"backboardd", true));
-        assert!(!wants_ca_force_timer(b"/usr/libexec/backboardd", false), "IKERNEL_VSYNC=0: the rollback");
-        assert!(!wants_ca_force_timer(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true));
-        assert!(!wants_ca_force_timer(b"/usr/libexec/backboardd.old", true));
-        assert_eq!(kCaForceTimerEnv.to_bytes(), b"CA_FORCE_TIMER=1");
+    fn checked_exec_path_selects_the_installed_gnss_bridge() {
+        use std::ffi::CString;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        const CHILD: &str = "IKERNEL_TEST_GPSD_EXEC_PATH";
+        // The guest root is process-wide. Run this fixture in its own test process.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "proc::tests::checked_exec_path_selects_the_installed_gnss_bridge"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        use crate::gnss::{kGpsdPath, kIkernelGpsdPath};
+        let base = std::env::temp_dir().join(format!("ikernel-gpsd-{}", std::process::id()));
+        let root = base.join("root");
+        let libexec = root.join("usr/libexec");
+        fs::create_dir_all(&libexec).unwrap();
+        path::set_root(&CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
+        let sock = base.join("gnss.sock");
+        crate::gnss::set_socket(&CString::new(sock.as_os_str().as_encoded_bytes()).unwrap());
+
+        let stock = libexec.join("gpsd");
+        let bridge = libexec.join("ikernel-gpsd");
+        for executable in [&stock, &bridge] {
+            fs::write(executable, []).unwrap();
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath));
+        let _listener = UnixListener::bind(&sock).unwrap();
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath));
+        fs::remove_file(stock).unwrap();
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath));
+        fs::set_permissions(bridge, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(checked_exec_path(kGpsdPath), Err(d::ENOENT_));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn compositor_and_apps_get_ca_disable_apt_while_vsync_is_on() {
+        assert!(wants_ca_disable_apt(b"/usr/libexec/backboardd", true));
+        assert!(wants_ca_disable_apt(b"backboardd", true));
+        assert!(!wants_ca_disable_apt(b"/usr/libexec/backboardd", false), "IKERNEL_VSYNC=0: the rollback");
+        assert!(wants_ca_disable_apt(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true));
+        assert!(wants_ca_disable_apt(b"/Applications/Preferences.app/Preferences", true));
+        assert!(!wants_ca_disable_apt(
+            b"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension",
+            true
+        ));
+        assert!(!wants_ca_disable_apt(b"/sbin/launchd", true));
+        assert!(!wants_ca_disable_apt(b"/usr/libexec/backboardd.old", true));
+        assert_eq!(kCaDisableAptEnv.to_bytes(), b"CA_DISABLE_APT=1");
+    }
+
+    #[test]
+    fn springboard_gets_ultra_island_dylib_merged_cleanly_when_present() {
+        assert_eq!(
+            wants_ultra_island_dylib(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true),
+            Some(kUltraIslandDylibPath.to_bytes())
+        );
+        assert_eq!(wants_ultra_island_dylib(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", false), None);
+        assert_eq!(wants_ultra_island_dylib(b"/usr/libexec/backboardd", true), None);
+
+        // Fresh injection when launchd stripped DYLD_INSERT_LIBRARIES.
+        let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".as_ptr() as u64, 0];
+        let extra = [c"CA_HEARTBEAT_RATE=120".as_ptr(), kCaDisableAptEnv.as_ptr()];
+        unsafe {
+            let envp = copy_env_strings(guest_plain.as_ptr() as u64, &extra, Some(kUltraIslandDylibPath.to_bytes()));
+            let mut entries = Vec::new();
+            let mut p = envp;
+            while !(*p).is_null() {
+                entries.push(CStr::from_ptr(*p).to_bytes().to_vec());
+                p = p.add(1);
+            }
+            assert_eq!(
+                entries,
+                vec![
+                    b"ONEIOS_ULTRA_MODEL=SM-S928B".to_vec(),
+                    b"CA_HEARTBEAT_RATE=120".to_vec(),
+                    b"CA_DISABLE_APT=1".to_vec(),
+                    b"DYLD_INSERT_LIBRARIES=/usr/local/lib/liboneios-ultra-island.dylib".to_vec(),
+                ]
+            );
+            assert_eq!(
+                find_env_value(envp, b"ONEIOS_ULTRA_MODEL=").map(|v| CStr::from_ptr(v).to_bytes()),
+                Some(&b"SM-S928B"[..])
+            );
+            free_strings(envp);
+        }
+
+        // Merges into an existing DYLD_INSERT_LIBRARIES without duplicating or shadowing,
+        // and preserves an explicit guest CA_DISABLE_APT=0 override.
+        let guest_existing =
+            [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib".as_ptr() as u64, c"CA_DISABLE_APT=0".as_ptr() as u64, 0];
+        unsafe {
+            let envp = copy_env_strings(guest_existing.as_ptr() as u64, &extra, Some(kUltraIslandDylibPath.to_bytes()));
+            let mut entries = Vec::new();
+            let mut p = envp;
+            while !(*p).is_null() {
+                entries.push(CStr::from_ptr(*p).to_bytes().to_vec());
+                p = p.add(1);
+            }
+            assert_eq!(
+                entries,
+                vec![
+                    b"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib:/usr/local/lib/liboneios-ultra-island.dylib".to_vec(),
+                    b"CA_DISABLE_APT=0".to_vec(),
+                    b"CA_HEARTBEAT_RATE=120".to_vec(),
+                ]
+            );
+            free_strings(envp);
+        }
+
+        // Idempotent when already listed.
+        assert_eq!(
+            merge_dyld_insert_entry(
+                b"/a.dylib:/usr/local/lib/liboneios-ultra-island.dylib",
+                kUltraIslandDylibPath.to_bytes()
+            ),
+            b"DYLD_INSERT_LIBRARIES=/a.dylib:/usr/local/lib/liboneios-ultra-island.dylib\0"
+        );
+
+        // Guest-root existence probe resolves /usr/local/lib/liboneios-ultra-island.dylib under the root.
+        let base = std::env::temp_dir().join(format!("oneios-ultra-island-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("usr/local/lib")).unwrap();
+        let root_c = std::ffi::CString::new(base.to_string_lossy().as_bytes()).unwrap();
+        path::set_root(&root_c);
+        assert!(!ultra_island_dylib_exists(), "absent dylib must not be injected");
+        std::fs::write(base.join("usr/local/lib/liboneios-ultra-island.dylib"), b"dylib").unwrap();
+        assert!(ultra_island_dylib_exists(), "readable regular dylib in guest root triggers injection");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -2992,7 +3274,7 @@ mod tests {
         assert!(!info.exited);
 
         // guest_env deduplication
-        let mut out_env: [*const c_char; 18] = [null(); 18];
+        let mut out_env: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
         unsafe {
             (*g_guest_env.get())[0] = c"FOO=1".as_ptr();
             (*g_guest_env.get())[1] = c"BAR=2".as_ptr();

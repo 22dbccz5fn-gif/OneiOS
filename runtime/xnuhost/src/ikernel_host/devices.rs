@@ -23,6 +23,7 @@ use onebridges::battery::{self as bat, Sample};
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
+use super::control_link::{BridgeState, ControlReporter};
 use super::wire::{self, AudioFormat, BatteryReport, TorchRequest, TorchStatus};
 
 // ---- battery ---------------------------------------------------------------------------------------------------------
@@ -271,7 +272,13 @@ fn pump_pcm(mut reader: impl Read, f: AudioFormat, playable: bool, volume: &Volu
 }
 
 /// The audio link's reader: the format, then the PCM to the helper. Starts the helper at the first format.
-pub fn audio_main(addr: SocketAddr, helper_path: String, volume: Arc<Volume>, helper: Arc<Mutex<Option<AudioHelper>>>) {
+pub fn audio_main(
+    addr: SocketAddr,
+    helper_path: String,
+    volume: Arc<Volume>,
+    helper: Arc<Mutex<Option<AudioHelper>>>,
+    control: Option<ControlReporter>,
+) {
     let mut s = match TcpStream::connect(addr) {
         Ok(s) => s,
         Err(e) => {
@@ -291,6 +298,9 @@ pub fn audio_main(addr: SocketAddr, helper_path: String, volume: Arc<Volume>, he
         }
     };
     logi!("ikernel: audio link: {} Hz, {} channels, {} bits", f.rate, f.channels, f.bits);
+    if let Some(c) = &control {
+        c.report(|r| r.bridges.audio = BridgeState::Ready);
+    }
     let playable = f.bits == 16 && (1..=2).contains(&f.channels);
     if playable {
         let mut hp = helper.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,6 +326,9 @@ pub fn audio_main(addr: SocketAddr, helper_path: String, volume: Arc<Volume>, he
     });
     if let Some(a) = helper.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         let _ = a.stop(true);
+    }
+    if let Some(c) = &control {
+        c.report(|r| r.bridges.audio = BridgeState::Idle);
     }
     logi!("ikernel: audio link ended");
 }

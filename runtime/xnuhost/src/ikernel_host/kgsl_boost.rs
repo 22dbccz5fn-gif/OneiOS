@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use xh_core::logi;
 
+use super::control_link::ControlReporter;
 use crate::config::GpuLevel;
 use crate::gpu3d_kgsl::policy::parse_frequencies;
 
@@ -334,6 +335,8 @@ struct Inner {
     /// Optional display-power listener (wired by `ScanoutReceiver::start_drm` so `IDPW` lock/unlock blanks and resumes
     /// KMS scanout cleanly without stale pre-lock frame flashes).
     display_power_hook: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+    /// Optional control-link telemetry reporter for thermal-tier and write-error events.
+    control: Mutex<Option<ControlReporter>>,
     last_touch_wake_ns: AtomicU64,
     last_busy_probe_ns: AtomicU64,
     stopped: AtomicBool,
@@ -359,7 +362,7 @@ impl Inner {
                 (st.applied_idx, st.thermal_tier, new_tier, target_idx)
             };
             if new_tier != prev_tier {
-                logi!(
+                let line = format!(
                     "ikernel: gpu boost: thermal step {:?} -> {:?} (min_pwrlevel idx {}, case {:?}, batt {:?}, kgsl_thermal {:?})",
                     prev_tier,
                     new_tier,
@@ -368,6 +371,11 @@ impl Inner {
                     sample.batt_deci_c,
                     sample.kgsl_thermal_pwrlevel
                 );
+                logi!("{}", line);
+                if let Some(control) = self.control.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    control.record_line(&line);
+                    control.report(|_| {});
+                }
             }
             let need_write = match prev_applied {
                 Some(cur) => cur != target_idx,
@@ -377,10 +385,15 @@ impl Inner {
                 && !self.sysfs.write_min_pwrlevel(target_idx)
                 && !self.write_failed.swap(true, Ordering::Relaxed)
             {
-                logi!(
+                let line = format!(
                     "ikernel: gpu boost: min_pwrlevel {} not written (said once); the state follows anyway",
                     target_idx
                 );
+                logi!("{}", line);
+                if let Some(control) = self.control.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    control.record_line(&line);
+                    control.report(|_| {});
+                }
             }
             // The state follows even when the write fails: otherwise the watchdog saw "want != active" forever and
             // spun through write after write without sleeping. stop() still restores orig_idx.
@@ -409,10 +422,15 @@ impl Inner {
             if need_write {
                 restored_ok = self.sysfs.write_min_pwrlevel(self.floors.orig_idx);
                 if !restored_ok && !self.write_failed.swap(true, Ordering::Relaxed) {
-                    logi!(
+                    let line = format!(
                         "ikernel: gpu boost: min_pwrlevel {} not written (said once); the state follows anyway",
                         self.floors.orig_idx
                     );
+                    logi!("{}", line);
+                    if let Some(control) = self.control.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        control.record_line(&line);
+                        control.report(|_| {});
+                    }
                 }
             }
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,6 +731,7 @@ impl KgslBoost {
             ui,
             sysfs_lock: Mutex::new(()),
             display_power_hook: Mutex::new(None),
+            control: Mutex::new(None),
             last_touch_wake_ns: AtomicU64::new(0),
             last_busy_probe_ns: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
@@ -796,6 +815,11 @@ impl KgslBoost {
     /// Clears the display power listener (called when `ScanoutReceiver` stops).
     pub fn clear_display_power_hook(&self) {
         *self.inner.display_power_hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Attaches a control-link telemetry reporter for KGSL thermal-tier and write-error events.
+    pub fn set_control_reporter(&self, control: ControlReporter) {
+        *self.inner.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(control);
     }
 
     /// Restores One UI's original `min_pwrlevel` and stops the watchdog thread. Idempotent.

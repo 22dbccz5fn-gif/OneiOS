@@ -266,10 +266,12 @@ const kRecordMagic: u32 = 0x56444749;
 /// The C++'s plain globals: `g!(X)` is `&mut X`, used as the C++ uses X (set before the first fork, or under the
 /// lock the C++ holds for it).
 macro_rules! g {
-    ($x:ident) => {
+    ($x:ident) => {{
+        #[allow(unused_unsafe)]
         // SAFETY: as the C++ global: written before the first fork or under its lock.
-        unsafe { &mut *$x.get() }
-    };
+        let r = unsafe { &mut *$x.get() };
+        r
+    }};
 }
 
 /// A C++ `std::mutex` global that a fork's child constructs again (`new (&m) std::mutex()`).

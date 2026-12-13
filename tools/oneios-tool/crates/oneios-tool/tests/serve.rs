@@ -2525,8 +2525,10 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
         "{last}"
     );
     assert!(
-        text.contains("holds 3 iOS profiles") && text.contains("ios-16.5-a56.toml"),
-        "the A56's 20F66 profile is one: {last}"
+        text.contains("holds 4 iOS profiles")
+            && text.contains("ios-16.5-a56.toml")
+            && text.contains("ios-27.2.1-iPhone19-4.toml"),
+        "the A56 20F66 and iPhone Duo 24B91034 profiles are included: {last}"
     );
     assert!(!text.contains("host-") && !text.contains("ios-27.0.1-a56"), "only IPSW profiles are named: {last}");
     // the A56's request names its profile (the fork's A56 path): past the profile, to the kernel's inputs, as above
@@ -2539,7 +2541,9 @@ fn make_image_takes_the_apps_request_with_the_released_runtimes_profiles() {
     assert!(last["text"].as_str().unwrap().contains("the kernel's inputs are missing"), "as for iPhone18,2's: {last}");
     nothing_left(&b, "the A56's request");
     // host profiles and reference-only ones alone are no iOS profile
-    for name in ["ios-27.0.1-iPhone99-1.toml", "ios-27.0.1-iPhone99-2.toml", "ios-16.5-a56.toml"] {
+    for name in
+        ["ios-27.0.1-iPhone99-1.toml", "ios-27.0.1-iPhone99-2.toml", "ios-16.5-a56.toml", "ios-27.2.1-iPhone19-4.toml"]
+    {
         std::fs::remove_file(b.stage(&format!("runtime/lib/profiles/{name}"))).unwrap();
     }
     assert!(names.iter().any(|n| n.contains("a56")), "the A56 profiles stay: {names:?}");

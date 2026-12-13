@@ -6,10 +6,18 @@ How OneiOS runs iOS 27 next to One UI, and which part does what. Detail lives in
 
 OneOS switches a rooted Galaxy into another Android by stopping One UI's framework (zygote, system_server) and
 starting the guest's framework on the same Linux kernel, with Samsung's vendor half (kernel modules, HALs,
-audioserver, cameraserver, the display composer) left running (Project Treble). iOS cannot run on Linux's system
-calls, so OneiOS runs Apple's kernel, **XNU, as an ordinary Linux process** (`xnuhost`) on One UI's kernel. iOS's
-own processes are Linux processes whose system calls and faults go to that XNU. The image, the switch and the way
-back stay exactly OneOS-shaped.
+audioserver, cameraserver, the display composer) left running (Project Treble). `xnuhost` offers two runtime engines
+on One UI's kernel:
+
+1. **Hosted XNU (`engine=xnu`, default / stable):** Runs Apple's **XNU 12377** kernel as an ordinary Linux process
+   (`xnuhost`). iOS's own processes are Linux processes whose system calls and faults go to that XNU. Slower due to
+   full kernel emulation, with mature hardware support across supported devices.
+2. **Native iKernel (`engine=ikernel`, Alpha — based on the iDroid runtime):** Runs iOS processes natively as Linux
+   processes under `runtime/ikernel` (Darwin syscall/Mach/IOKit translation + `runtime/ikernel-gpuhost` Turnip/Vulkan
+   Metal acceleration), supervised and bridged to `onebridges` / Project Treble HALs by `xnuhost`. Significantly
+   faster and cooler, currently in Alpha.
+
+The image, the switch and the way back stay OneOS-shaped across both engines.
 
 ```
  One UI's Linux kernel (unchanged, KernelSU root)          Samsung vendor half keeps running
@@ -45,7 +53,7 @@ back stay exactly OneOS-shaped.
 | Cellular (not in iOS yet) | `runtime/bridges/cell/` (`onecell`), `runtime/bridges/wifi/cell.rs` | Mobile data for iOS through `wifi=cell` (a made-up Wi-Fi network NATed to the phone's uplink, rmnet included); the SIM, registration and data state read from Android's telephony; SIM status, SMS, calls and eSIM: feasibility and the staged plan. No baseband in iOS. | [cellular.md](cellular.md) |
 | Runtime package | `oneios-tool build package`, `.github/workflows/` | `oneios-runtime-<ver>-arm64.tar.zst` with `runtime.json`: xnuhost, the helpers and the phone check tools (plus optional `bin/oneios-gunyah` when built with `--with-gunyah`). Published on GitHub releases. No kernel, nothing of Apple's, no `.ko` kernel modules. | [releases.md](releases.md) |
 | Opt-in Native VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah` workaround) | `kernel/build-native-vm.sh`, `oneios-tool build image`, `runtime/switches/`, `runtime/gunyah/`, `oneios-tool build runtime`, `oneios-tool build package` | Experimental opt-in native-EL1 virtio XNU + Project Treble (`hw-backend=auto\|treble`) VM acceleration (`vm-backend=auto\|kvm\|gunyah`, `bin/oneios-gunyah`): `/dev/kvm` primary for most unlocked Android phones (no Gunyah needed), `/dev/gunyah` workaround for unlocked/permissive Snapdragon devices. Off by default (`vm-backend=xnuhost` untouched for locked Galaxy S24 Ultra); **host-tested only — not yet booted on a phone**. | [gunyah.md](gunyah.md) |
-| ikernel mode (`xnuhost --mode ikernel`) | `runtime/xnuhost/src/ikernel_host/`, `runtime/xnuhost/src/display.rs`, `runtime/ikernel/`, `runtime/ikernel-gpuhost/` | Opt-in engine (`engine=ikernel`, default stays `engine=xnu`): MIT `xnuhost` acts as session supervisor and hardware driver bridge for separate GPL `ikernel` and `ikernel-gpuhost` executables. Gives iOS all online CPUs and on-demand Linux RAM (no locked RAM block, no CPU/GPU caps), bounded realtime (`SCHED_FIFO` 1..40, `RLIMIT_RTTIME`, FIFO 50 return guard, `ikernel-realtime=0` off switch), OneiOS hardware bridges (panel, brightness, touch/keys, sensors, battery, torch, audio/volume), and zero-copy DMA-BUF KMS scanout (`@oneios-scanout`, `PRIME_FD_TO_HANDLE` + `ADDFB2` + atomic `IN_FENCE_FD`/out-fence). **Host-tested and Android ARM64 compile-checked only — not yet booted on a phone**. | [native-runtime.md](native-runtime.md), [booter.md](booter.md) 2.10, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md) |
+| ikernel mode (`xnuhost --mode ikernel`, Alpha) | `runtime/xnuhost/src/ikernel_host/`, `runtime/xnuhost/src/display.rs`, `runtime/ikernel/`, `runtime/ikernel-gpuhost/` | Opt-in fast native engine (`engine=ikernel`, default stays `engine=xnu`) based on the iDroid runtime: MIT `xnuhost` acts as session supervisor and `onebridges` / Project Treble hardware bridge for separate GPL `ikernel` and `ikernel-gpuhost` executables. Gives iOS all online CPUs, zero-swap Linux RAM (`memory.swap.max=0` / `swappiness=0`), no CPU/GPU caps, bounded realtime (`SCHED_FIFO` 1..40, `RLIMIT_RTTIME`, FIFO 50 return guard), hardware bridges (panel/120 Hz VRR, brightness/ALS, touch/keys/DT2W/AOD, S Pen, sensors, battery, torch, audio/volume, Wi-Fi, Bluetooth, Camera, GNSS, Baseband), and zero-copy DMA-BUF KMS scanout (`@oneios-scanout`). **Alpha; S24 Ultra phone-booted (in active parity validation)**. | [native-runtime.md](native-runtime.md), [booter.md](booter.md) 2.10, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md) |
 | OneOS fork | `akshaynexus/OneOS`, branch `oneios` | The "iOS 27 (OneiOS)" card (S24 Ultra only): downloads the runtime, imports and verifies the image set, Hardware checks, and the session scripts: arm the way back, stop zygote, start xnuhost and the display helper, return in place or by reboot. | [oneos/interface.md](../oneos/interface.md), the fork's `docs/oneios.md` |
 
 ## The runtime's code

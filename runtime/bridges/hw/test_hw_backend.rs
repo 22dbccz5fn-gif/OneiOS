@@ -99,6 +99,7 @@ fn host_device() {
                     | "cpu-pin"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
+                    | "ipsw-profile"
             );
             assert!(device_key || key.starts_with("hw-backend"), "{c}");
         }
@@ -169,8 +170,20 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7"
     );
+    for (model, dev, soc, want) in [
+        ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
+        ("SM-S918B", "dm3q", "SM8550", "galaxy-s23-ultra"),
+        ("SM-F731B", "b5q", "SM8550", "galaxy-flip5"),
+        ("SM-F766B", "b7r", "SM8750", "galaxy-flip7"),
+        ("SM-F946B", "q5q", "SM8550", "galaxy-fold5"),
+        ("SM-F956B", "q6q", "SM8650", "galaxy-fold6"),
+        ("SM-F966B", "q7q", "SM8750", "galaxy-fold7"),
+    ] {
+        let p = phone(&tmp, want, model, dev, "", soc, "QTI");
+        assert_eq!(detect(&p, &empty), (want, format!("matched by ro.product.model={model}")));
+    }
 
     // Each known phone by its model (the phone gates' properties).
     let p = phone(&tmp, "s24u", "SM-S928B", "e3q", "pineapple", "SM8650", "QTI");

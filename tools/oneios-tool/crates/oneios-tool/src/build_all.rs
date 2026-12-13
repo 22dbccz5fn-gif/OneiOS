@@ -24,6 +24,8 @@ const DEFAULT_VERSION: &str = "0.0.0-dev";
 enum Profile {
     #[value(name = "24B156")]
     B156,
+    #[value(name = "24B91034", alias = "duo")]
+    B91034,
     #[value(name = "24A446")]
     A446,
 }
@@ -32,6 +34,7 @@ impl Profile {
     fn build(self) -> &'static str {
         match self {
             Self::B156 => "24B156",
+            Self::B91034 => "24B91034",
             Self::A446 => "24A446",
         }
     }
@@ -39,6 +42,7 @@ impl Profile {
     fn file(self) -> &'static str {
         match self {
             Self::B156 => "ios-27.2.1-iPhone18,2.toml",
+            Self::B91034 => "ios-27.2.1-iPhone19,4.toml",
             Self::A446 => "ios-27.0.1-iPhone18,2.toml",
         }
     }
@@ -780,8 +784,13 @@ mod tests {
     }
 
     #[test]
-    fn parser_accepts_both_profiles_and_every_opt_out() {
-        for (word, profile) in [("24B156", Profile::B156), ("24A446", Profile::A446)] {
+    fn parser_accepts_all_profiles_and_every_opt_out() {
+        for (word, profile) in [
+            ("24B156", Profile::B156),
+            ("24A446", Profile::A446),
+            ("24B91034", Profile::B91034),
+            ("duo", Profile::B91034),
+        ] {
             let options = parse(&[
                 "--profile",
                 word,

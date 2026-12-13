@@ -643,6 +643,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display",
     "display-format",
     "panel-fallback",
+    "ipsw-profile",
     "scale",
     "scale-fixup",
     "corner-radius",
@@ -869,6 +870,8 @@ pub struct Config {
     /// bench run) instead of PANEL_*, for a phone whose panel is not the S24 Ultra's (the Galaxy S25 and A56:
     /// 1080x2340@120). None: unset; hz 0: not given.
     pub panel_fallback: Option<PanelMode>,
+    /// Advisory IPSW build identifier only. Never changes the staged image.
+    pub ipsw_profile: Option<String>,
     /// UI scale, pixels per point: 3 (480x1040 points, the default) or 2 (720x1560)
     pub scale: u32,
     /// the QuartzCore text fixups a scale of 3 needs (scale_fixups): on by default
@@ -1411,6 +1414,7 @@ impl Config {
             height: 0,
             hz: 0,
             panel_fallback: None,
+            ipsw_profile: None,
             scale: 3,
             scale_fixup: true,
             corner_radius: 0,
@@ -1662,6 +1666,7 @@ impl Config {
             }
             // WxH or WxH@HZ: the mode a session assumes when the panel cannot be read (panel_fallback)
             "panel-fallback" => self.panel_fallback = Some(panel_fallback(value).ok_or(BadSetting)?),
+            "ipsw-profile" => self.ipsw_profile = Some(text(value, 32)?),
             "scale" => {
                 let scale = parse::atoi(value) as u32;
                 fmt_ok(scale == 2 || scale == 3)?;
@@ -2349,6 +2354,7 @@ impl Config {
         }
         // panel-fallback: the command line's, else the image set's, else the host phone's
         self.panel_fallback = self.panel_fallback.or(image.panel_fallback).or(device.panel_fallback);
+        self.ipsw_profile = self.ipsw_profile.take().or(image.ipsw_profile.clone()).or(device.ipsw_profile.clone());
         take!(self, image, "display-direct", display_direct);
         take!(self, image, "display-format", display_format);
         // The KMS back end scans out 32-bit pixels: half floats only go to a display helper (shm) or nowhere.
@@ -2935,6 +2941,15 @@ impl Config {
                 // Older switch scripts ignore this token and keep their old
                 // backend. Only the matching new wrapper can opt into DRM here:
                 // it must arrange SurfaceFlinger/composer handoff before launch.
+                let profile = self
+                    .ipsw_profile
+                    .as_deref()
+                    .or_else(|| e.config.iter().find_map(|pair| pair.strip_prefix("ipsw-profile=")))
+                    .filter(|id| {
+                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b','))
+                    })
+                    .map(|id| format!(" ipsw-profile={id}"))
+                    .unwrap_or_default();
                 let takeover_display = if s24_ultra_performance_host(e, &facts)
                     && !self.given("display")
                     && self.display_format != DisplayFormat::Rgba16f
@@ -2944,7 +2959,7 @@ impl Config {
                     ""
                 };
                 format!(
-                    "host-info: device={} takeover={}{}{takeover_display} ({why})",
+                    "host-info: device={} takeover={}{}{takeover_display}{profile} ({why})",
                     e.name,
                     if e.takeover { "yes" } else { "no" },
                     if oneui { " clocks-top=oneui" } else { "" }
@@ -3024,6 +3039,7 @@ impl Config {
         match key {
             "gpu" => self.given("gpu") || image.given("gpu"),
             "panel-fallback" => self.panel_fallback.is_some() || image.panel_fallback.is_some(),
+            "ipsw-profile" => self.ipsw_profile.is_some() || image.ipsw_profile.is_some(),
             "hz" => {
                 self.hz != 0
                     || image.hz != 0
@@ -3199,6 +3215,7 @@ fn device_key(key: &str) -> bool {
         key,
         "gpu"
             | "panel-fallback"
+            | "ipsw-profile"
             | "corner-radius"
             | "artwork-subtype"
             | "boot-args-add"
@@ -4263,6 +4280,23 @@ pub fn fit_old_kernel(args: &mut String, size: usize) -> Result<Vec<String>, NoR
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn tests_fold_ipsw_profile() {
+    for row in bhw::host_table() {
+        let mut config = Config::new();
+        config.set("host-device", row.name).unwrap();
+        let fold = matches!(row.name, "galaxy-fold5" | "galaxy-fold6" | "galaxy-fold7");
+        assert_eq!(config.host_info_line().unwrap().contains(" ipsw-profile=24B91034"), fold);
+        if fold {
+            assert!(!row.takeover);
+            config.set("ipsw-profile", "24B156").unwrap();
+            assert!(config.host_info_line().unwrap().contains(" ipsw-profile=24B156"));
+            config.set("ipsw-profile", "bad value").unwrap();
+            assert!(!config.host_info_line().unwrap().contains(" ipsw-profile="));
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests_xiaomi_mi_a3 {

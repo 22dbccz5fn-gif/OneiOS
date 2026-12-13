@@ -1250,6 +1250,39 @@ mod tests {
         }
     }
 
+    /// The Turnip overlays carry the hosted runtime's Adreno 750 render-correctness fixes
+    /// (`userland/metal/turnip-*.patch`, ported to Mesa fe24cba): feedback-loop and blit-cache
+    /// coherency and the BGRA8 GMEM swap that showed as Control Center open/close glitches.
+    #[test]
+    fn turnip_overlays_carry_the_hosted_a750_glitch_fixes() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let directory = repo.join("runtime/ikernel-gpuhost/patches/mesa");
+        let patches = sorted_patch_files(&directory).unwrap();
+        let names: Vec<_> = patches.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            names,
+            [
+                "0001-turnip-a750-sysmem-prim-mode.patch",
+                "0002-turnip-dynamic-feedback-gmem.patch",
+                "0003-turnip-a750-sysmem-clear-coherency.patch",
+                "0004-turnip-gmem-mutable-swap.patch",
+            ]
+        );
+        for (patch, marker) in patches.iter().zip([
+            "prim_order_override",
+            "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE",
+            "sysmem_blit_dirty",
+            "tu_gmem_transfer_swap_fixup",
+        ]) {
+            let body = fs::read_to_string(patch).unwrap();
+            assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
+            assert!(body.contains(marker), "{}: {marker}", patch.display());
+            let checked =
+                Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(patch).output().unwrap();
+            assert!(checked.status.success() && !checked.stdout.is_empty(), "{}", patch.display());
+        }
+    }
+
     #[test]
     fn sources_lock_parses_pins_and_rejects_malformed_lines() {
         let sample = "\

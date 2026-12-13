@@ -6,12 +6,21 @@
 //!   lines parsed by `oneios-tool log summary` and `oneios-tool log thermal` (`thermal: on: ...`, level transitions,
 //!   `30 s: host CPU ...`, `30 s clocks: ...`). Never caps GPU or CPU clocks (`cap_off = true` in `ikernel` mode)
 //!   and never writes `/sys/power` or kernel thermal trips, preserving all kernel hardware thermal safeguards.
+//! - **Guest thermal pressure mirror & selective background-only backoff**: atomically publishes Apple's
+//!   `OSThermalNotification` pressure level (`0..50`) both to `<scratch>/thermal.level` and (when configured) to the
+//!   guest-visible `<ikernel-root>/private/var/oneios/run/thermal.level`, and under sustained pressure
+//!   (`MODERATE`/`HEAVY`/`TRAPPING+`, `case >= 42 C` or `SoC >= 95 C`) applies a `uclamp.max` ceiling strictly to
+//!   unboosted background `SCHED_OTHER` daemon threads (`nice >= 0`, `util_min == 0`, outside protected UI/GPU/audio
+//!   processes) so foreground `SpringBoard`/`backboardd`/GPU remain uncapped (`ONEIOS_THERMAL_BG_CAP=0` disables).
 //! - **Backlight & ALS sync**: binds a listener onto [`onebridges::brightness::Bright`] (fed either by the front SSC
 //!   ambient light sensor via `Bright::als_feed` or by `als_rear` evdev) and forwards ambient light updates into
 //!   `ikernel`'s panel link as `IDTM` + `IDSN` (`sensor = SENSOR_ALS = 6`, `[lux, clear, ir]`), plus optional
 //!   auto-brightness synchronization while iOS's display is on. Cleanly restores backlight and touch/pen IC state on
 //!   [`ThermalAlsLink::stop`].
 
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +33,7 @@ use xh_core::{loge, logi};
 
 use super::control_link::ControlReporter;
 use super::panel::Panel;
+use super::realtime::{is_thermal_bg_backoff_eligible, thermal_bg_uclamp_max, UCLAMP_MAX_UNBOUNDED};
 use super::wire;
 
 /// Environmental `IDSN` IDs following the motion IDs 1 through 5.
@@ -165,9 +175,321 @@ pub fn encode_als_sensor(millilux: u32, clear: u32, ir: u32) -> [u8; 20] {
     EnvironmentalSample::Light { millilux, clear, ir }.encode()
 }
 
+fn write_atomic(path: &str, text: &str, world_readable: bool) -> std::io::Result<()> {
+    let tmp = format!("{path}.tmp.{}", std::process::id());
+    std::fs::write(&tmp, text)?;
+    if world_readable {
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn write_pressure_file(path: &str, level: u32) {
-    if let Err(e) = std::fs::write(path, format!("{level}\n")) {
+    if let Err(e) = write_atomic(path, &format!("{level}\n"), false) {
         loge!("ikernel: thermal: cannot write {}: {}", path, e);
+    }
+}
+
+/// Atomically mirrors Apple's thermal pressure level (`0..50`) into a guest-visible path inside `<ikernel-root>`
+/// (e.g. `private/var/oneios/run/thermal.level`). Refuses to follow symlinks on the parent directory or target file.
+fn write_guest_pressure_file(path: &str, level: u32) {
+    let p = Path::new(path);
+    let Some(parent) = p.parent() else { return };
+    let parent_ok = std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir());
+    if !parent_ok {
+        return;
+    }
+    let target_ok = match std::fs::symlink_metadata(p) {
+        Ok(m) => m.is_file(),
+        Err(e) if e.kind() == ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    if !target_ok {
+        return;
+    }
+    if let Err(e) = write_atomic(path, &format!("{level}\n"), true) {
+        loge!("ikernel: thermal: cannot mirror {}: {}", path, e);
+    }
+}
+
+fn remove_non_symlink(path: &str) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+// ---- selective background-only thermal backoff (zero polling, foreground/UI/GPU always uncapped) --------------------
+
+/// `SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MAX (0x40)`.
+/// Touches only `util_max`, leaving `policy`, `nice`, and `util_min` untouched.
+const UCLAMP_MAX_ONLY: u64 = 0x08 | 0x10 | 0x40;
+/// Minimum spacing between descendant refreshes while sustained thermal pressure stays at the same level.
+const BG_BACKOFF_REFRESH_NS: u64 = 30_000_000_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BgThreadSched {
+    tid: i32,
+    policy: u32,
+    nice: i32,
+    util_min: u32,
+    util_max: u32,
+    proc_comm: String,
+}
+
+trait BgSchedOps: Send + Sync {
+    fn threads(&self) -> Vec<BgThreadSched>;
+    fn read(&self, tid: i32) -> Option<BgThreadSched>;
+    fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32>;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+fn parse_stat_comm_ppid(stat: &str) -> Option<(String, i32)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].to_owned();
+    let rest = &stat[close + 1..];
+    let ppid = rest.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    Some((comm, ppid))
+}
+
+fn descendants(root: i32, procs: &[(i32, i32)]) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for &(pid, ppid) in procs {
+            if ppid == parent && pid != root && !out.contains(&pid) {
+                out.push(pid);
+                frontier.push(pid);
+            }
+        }
+    }
+    out
+}
+
+struct KernelBgSched {
+    root: i32,
+}
+
+impl KernelBgSched {
+    fn read_sched_attr(&self, tid: i32) -> Option<(u32, i32, u32, u32)> {
+        let mut a = SchedAttr::default();
+        let size = std::mem::size_of::<SchedAttr>() as u32;
+        // SAFETY: sched_getattr fills at most `size` bytes of `a`.
+        let r = unsafe { libc::syscall(libc::SYS_sched_getattr, tid, &mut a as *mut SchedAttr, size, 0u32) };
+        (r == 0).then_some((a.policy, a.nice, a.util_min, a.util_max))
+    }
+
+    fn descendant_procs(&self) -> Vec<(i32, String)> {
+        let mut procs = Vec::new();
+        let mut comms = Vec::new();
+        if let Ok(dir) = std::fs::read_dir("/proc") {
+            for e in dir.flatten() {
+                let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+                if let Ok(stat) = xh_core::fs::read_bytes(format!("/proc/{pid}/stat"), 512) {
+                    if let Some((comm, ppid)) = parse_stat_comm_ppid(&String::from_utf8_lossy(&stat)) {
+                        procs.push((pid, ppid));
+                        comms.push((pid, comm));
+                    }
+                }
+            }
+        }
+        descendants(self.root, &procs)
+            .into_iter()
+            .map(|pid| {
+                let comm = comms.iter().find(|(p, _)| *p == pid).map(|(_, s)| s.clone()).unwrap_or_default();
+                (pid, comm)
+            })
+            .collect()
+    }
+}
+
+impl BgSchedOps for KernelBgSched {
+    fn threads(&self) -> Vec<BgThreadSched> {
+        let mut out = Vec::new();
+        for (pid, proc_comm) in self.descendant_procs() {
+            let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { continue };
+            for t in tasks.flatten() {
+                let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+                let Some((policy, nice, util_min, util_max)) = self.read_sched_attr(tid) else { continue };
+                out.push(BgThreadSched { tid, policy, nice, util_min, util_max, proc_comm: proc_comm.clone() });
+            }
+        }
+        out
+    }
+
+    fn read(&self, tid: i32) -> Option<BgThreadSched> {
+        let (policy, nice, util_min, util_max) = self.read_sched_attr(tid)?;
+        Some(BgThreadSched { tid, policy, nice, util_min, util_max, proc_comm: String::new() })
+    }
+
+    fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32> {
+        loop {
+            if crate::task::sched_setattr_uclamp(tid, UCLAMP_MAX_ONLY, 0, util_max) == 0 {
+                return Ok(());
+            }
+            let e = xh_core::sys::errno();
+            if e != libc::EINTR {
+                return Err(e);
+            }
+        }
+    }
+}
+
+struct BgBackoffState {
+    applied: Vec<(i32, u32)>,
+    active_ceiling: u32,
+    last_scan_ns: u64,
+    disabled: bool,
+}
+
+impl Default for BgBackoffState {
+    fn default() -> Self {
+        Self { applied: Vec::new(), active_ceiling: UCLAMP_MAX_UNBOUNDED, last_scan_ns: 0, disabled: false }
+    }
+}
+
+/// Applies a selective `uclamp.max` ceiling to background iOS daemon threads (`nice >= 0`, `util_min == 0`,
+/// non-protected `proc_comm`) under `MODERATE`/`HEAVY`/`TRAPPING+` thermal pressure, with zero polling at
+/// `NOMINAL`/`LIGHT` and complete restoration on cooldown or session exit.
+struct BgThermalBackoff {
+    ops: Box<dyn BgSchedOps>,
+    st: Mutex<BgBackoffState>,
+}
+
+impl BgThermalBackoff {
+    fn new_live() -> Option<Self> {
+        if std::env::var_os("ONEIOS_THERMAL_BG_CAP").is_some_and(|v| v == "0") {
+            logi!("ikernel: thermal: bg backoff: off (ONEIOS_THERMAL_BG_CAP=0)");
+            return None;
+        }
+        // SAFETY: getpid has no preconditions.
+        let root = unsafe { libc::getpid() };
+        Some(Self::with_ops(Box::new(KernelBgSched { root })))
+    }
+
+    fn with_ops(ops: Box<dyn BgSchedOps>) -> Self {
+        Self { ops, st: Mutex::new(BgBackoffState::default()) }
+    }
+
+    fn restore_locked(&self, st: &mut BgBackoffState) -> usize {
+        let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
+        let mut restored = 0usize;
+        for (tid, applied_max) in std::mem::take(&mut st.applied) {
+            // Only restore threads whose uclamp.max is still the ceiling we applied.
+            if self.ops.read(tid).is_some_and(|t| t.util_max == applied_max)
+                && self.ops.set_uclamp_max(tid, UCLAMP_MAX_UNBOUNDED).is_ok()
+            {
+                restored += 1;
+            }
+        }
+        st.active_ceiling = UCLAMP_MAX_UNBOUNDED;
+        st.last_scan_ns = 0;
+        if was_active {
+            logi!("ikernel: thermal: bg backoff off (restored {} thread(s) to uclamp.max 1024)", restored);
+        }
+        restored
+    }
+
+    fn update(&self, level: u32, now_ns: u64) {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        if st.disabled {
+            return;
+        }
+        let ceiling = thermal_bg_uclamp_max(level);
+        if ceiling >= UCLAMP_MAX_UNBOUNDED {
+            if st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty() {
+                self.restore_locked(&mut st);
+            }
+            return;
+        }
+        let level_changed = st.active_ceiling != ceiling;
+        if !level_changed && st.last_scan_ns != 0 && now_ns.saturating_sub(st.last_scan_ns) < BG_BACKOFF_REFRESH_NS {
+            return;
+        }
+        let prev_count = st.applied.len();
+        let prev_applied = std::mem::take(&mut st.applied);
+        let threads = self.ops.threads();
+        let mut next_applied = Vec::with_capacity(prev_applied.len().max(16));
+
+        for t in threads {
+            let prev_mine = prev_applied.iter().find(|(tid, _)| *tid == t.tid).map(|(_, v)| *v);
+            if !is_thermal_bg_backoff_eligible(t.policy, t.nice, t.util_min, &t.proc_comm) {
+                // If a thread we capped earlier became foreground/boosted, immediately remove our cap.
+                if let Some(applied_max) = prev_mine {
+                    if t.util_max == applied_max {
+                        let _ = self.ops.set_uclamp_max(t.tid, UCLAMP_MAX_UNBOUNDED);
+                    }
+                }
+                continue;
+            }
+            if prev_mine == Some(ceiling) && t.util_max == ceiling {
+                next_applied.push((t.tid, ceiling));
+                continue;
+            }
+            // Never loosen a tighter cap set by something else.
+            if prev_mine.is_none() && t.util_max <= ceiling {
+                continue;
+            }
+            if let Some(applied_max) = prev_mine {
+                if t.util_max != applied_max && t.util_max <= ceiling {
+                    continue;
+                }
+            }
+            match self.ops.set_uclamp_max(t.tid, ceiling) {
+                Ok(()) => next_applied.push((t.tid, ceiling)),
+                Err(libc::EPERM) => {
+                    loge!("ikernel: thermal: bg backoff disabled (sched_setattr uclamp.max EPERM)");
+                    st.applied = next_applied;
+                    for (tid, applied_max) in prev_applied {
+                        if !st.applied.iter().any(|(t, _)| *t == tid) {
+                            st.applied.push((tid, applied_max));
+                        }
+                    }
+                    self.restore_locked(&mut st);
+                    st.disabled = true;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+
+        st.applied = next_applied;
+        st.active_ceiling = ceiling;
+        st.last_scan_ns = now_ns.max(1);
+        if level_changed || (prev_count == 0 && !st.applied.is_empty()) {
+            logi!(
+                "ikernel: thermal: bg backoff {} (uclamp.max {} on {} background thread(s); foreground/UI/GPU uncapped)",
+                level_name(level),
+                ceiling,
+                st.applied.len()
+            );
+        }
+    }
+
+    fn restore(&self) -> usize {
+        let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+        self.restore_locked(&mut st)
     }
 }
 
@@ -176,6 +498,8 @@ fn write_pressure_file(path: &str, level: u32) {
 pub struct ThermalConfig {
     /// Optional status file (e.g. `<scratch>/thermal.level`) updated with Apple's thermal pressure level (`0..50`).
     pub pressure_file: Option<String>,
+    /// Optional guest-visible mirror inside `<ikernel-root>` (e.g. `private/var/oneios/run/thermal.level`).
+    pub guest_pressure_file: Option<String>,
     /// Forward ambient light sensor updates to `ikernel` via `IDTM` + `IDSN(SENSOR_ALS)`.
     pub emit_als_wire: bool,
     /// When true, also drive panel backlight smoothly from ambient light while iOS's display is on.
@@ -183,13 +507,24 @@ pub struct ThermalConfig {
     pub auto_brightness: bool,
     /// Optional thermal cap dwell override (ms); ignored while `cap_off` is true.
     pub cap_dwell_ms: u32,
+    /// Enable selective background-only `uclamp.max` backoff at `MODERATE`/`HEAVY`/`TRAPPING+`
+    /// (`ONEIOS_THERMAL_BG_CAP=0` overrides to off).
+    pub bg_backoff: bool,
     /// Optional control-link telemetry reporter for `OneiOS.app` (`telemetry.json` + `recent.log`).
     pub control: Option<ControlReporter>,
 }
 
 impl Default for ThermalConfig {
     fn default() -> Self {
-        Self { pressure_file: None, emit_als_wire: true, auto_brightness: false, cap_dwell_ms: 0, control: None }
+        Self {
+            pressure_file: None,
+            guest_pressure_file: None,
+            emit_als_wire: true,
+            auto_brightness: false,
+            cap_dwell_ms: 0,
+            bg_backoff: true,
+            control: None,
+        }
     }
 }
 
@@ -214,6 +549,8 @@ pub struct ThermalAlsLink {
     bright: Mutex<Option<Arc<Bright>>>,
     owns_bright: bool,
     pressure_file: Option<String>,
+    guest_pressure_file: Option<String>,
+    bg_backoff: Option<Arc<BgThermalBackoff>>,
     level: Arc<AtomicU32>,
     last_millilux: Arc<AtomicU32>,
 }
@@ -270,6 +607,8 @@ impl ThermalAlsLink {
     ) -> Self {
         let level = Arc::new(AtomicU32::new(NOMINAL));
         let last_millilux = Arc::new(AtomicU32::new(0));
+        let bg_backoff =
+            if cfg.bg_backoff && thermal.is_some() { BgThermalBackoff::new_live().map(Arc::new) } else { None };
 
         if let Some(t) = &thermal {
             let init = t.get();
@@ -278,6 +617,12 @@ impl ThermalAlsLink {
             if let Some(p) = &cfg.pressure_file {
                 write_pressure_file(p, init_lvl);
             }
+            if let Some(gp) = &cfg.guest_pressure_file {
+                write_guest_pressure_file(gp, init_lvl);
+            }
+            if let Some(bg) = &bg_backoff {
+                bg.update(init_lvl, xh_core::time::monotonic_ns());
+            }
             logi!("ikernel: {}", format_snapshot(&init));
             if let Some(control) = &cfg.control {
                 publish_control(control, &init);
@@ -285,14 +630,29 @@ impl ThermalAlsLink {
 
             let level_cb = level.clone();
             let file_cb = cfg.pressure_file.clone();
+            let guest_file_cb = cfg.guest_pressure_file.clone();
+            let bg_cb = bg_backoff.clone();
             let control_cb = cfg.control.clone();
             t.on_report(Some(Arc::new(move |st: &ThermalState| {
                 let lvl = pressure_level(st);
                 let prev = level_cb.swap(lvl, Ordering::Relaxed);
-                if let Some(p) = &file_cb {
-                    if lvl != prev {
+                if lvl != prev {
+                    if let Some(p) = &file_cb {
                         write_pressure_file(p, lvl);
                     }
+                    if let Some(gp) = &guest_file_cb {
+                        write_guest_pressure_file(gp, lvl);
+                    }
+                    logi!(
+                        "ikernel: thermal: pressure {} -> {} (case {}, SoC {})",
+                        level_name(prev),
+                        level_name(lvl),
+                        format_deci(st.raw.skin),
+                        format_deci(st.raw.soc)
+                    );
+                }
+                if let Some(bg) = &bg_cb {
+                    bg.update(lvl, xh_core::time::monotonic_ns());
                 }
                 if let Some(control) = &control_cb {
                     publish_control(control, st);
@@ -339,6 +699,8 @@ impl ThermalAlsLink {
             bright: Mutex::new(bright),
             owns_bright,
             pressure_file: cfg.pressure_file,
+            guest_pressure_file: cfg.guest_pressure_file,
+            bg_backoff,
             level,
             last_millilux,
         }
@@ -373,6 +735,9 @@ impl ThermalAlsLink {
             t.on_report(None);
             t.close();
         }
+        if let Some(bg) = &self.bg_backoff {
+            bg.restore();
+        }
         if let Some(br) = self.bright.lock().unwrap_or_else(|e| e.into_inner()).take() {
             br.listen(None);
             if self.owns_bright {
@@ -380,7 +745,10 @@ impl ThermalAlsLink {
             }
         }
         if let Some(path) = &self.pressure_file {
-            let _ = std::fs::remove_file(path);
+            remove_non_symlink(path);
+        }
+        if let Some(path) = &self.guest_pressure_file {
+            remove_non_symlink(path);
         }
     }
 }
@@ -481,9 +849,11 @@ mod tests {
             true,
             ThermalConfig {
                 pressure_file: Some(pressure_file.clone()),
+                guest_pressure_file: None,
                 emit_als_wire: true,
                 auto_brightness: false,
                 cap_dwell_ms: 0,
+                bg_backoff: false,
                 control: None,
             },
         );
@@ -531,5 +901,197 @@ mod tests {
             );
         }
         panel.close();
+    }
+
+    #[test]
+    fn guest_pressure_mirror_writes_atomically_and_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!("oneios-ik-thermal-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run_dir = dir.join("private/var/oneios/run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let mirror = run_dir.join("thermal.level");
+
+        write_guest_pressure_file(mirror.to_str().unwrap(), 30);
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), "30\n");
+
+        remove_non_symlink(mirror.to_str().unwrap());
+        assert!(!mirror.exists());
+
+        // A symlink target must never be overwritten or removed.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &mirror).unwrap();
+        write_guest_pressure_file(mirror.to_str().unwrap(), 40);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        remove_non_symlink(mirror.to_str().unwrap());
+        assert!(victim.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FakeBgOps {
+        threads: Mutex<Vec<BgThreadSched>>,
+        set_calls: Mutex<Vec<(i32, u32)>>,
+        fail_eperm: bool,
+    }
+
+    impl FakeBgOps {
+        fn new(threads: Vec<BgThreadSched>, fail_eperm: bool) -> Arc<Self> {
+            Arc::new(Self { threads: Mutex::new(threads), set_calls: Mutex::new(Vec::new()), fail_eperm })
+        }
+
+        fn util_max_of(&self, tid: i32) -> u32 {
+            self.threads.lock().unwrap().iter().find(|t| t.tid == tid).unwrap().util_max
+        }
+    }
+
+    struct SharedBgOps(Arc<FakeBgOps>);
+
+    impl BgSchedOps for SharedBgOps {
+        fn threads(&self) -> Vec<BgThreadSched> {
+            self.0.threads.lock().unwrap().clone()
+        }
+
+        fn read(&self, tid: i32) -> Option<BgThreadSched> {
+            self.0.threads.lock().unwrap().iter().find(|t| t.tid == tid).cloned()
+        }
+
+        fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32> {
+            if self.0.fail_eperm {
+                return Err(libc::EPERM);
+            }
+            self.0.set_calls.lock().unwrap().push((tid, util_max));
+            let mut guard = self.0.threads.lock().unwrap();
+            let t = guard.iter_mut().find(|t| t.tid == tid).ok_or(libc::ESRCH)?;
+            t.util_max = util_max;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bg_thermal_backoff_caps_only_background_daemons_and_restores_cleanly() {
+        let ops = FakeBgOps::new(
+            vec![
+                BgThreadSched {
+                    tid: 101,
+                    policy: 0,
+                    nice: -8,
+                    util_min: 768,
+                    util_max: 1024,
+                    proc_comm: "backboardd".into(),
+                },
+                BgThreadSched {
+                    tid: 102,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "SpringBoard".into(),
+                },
+                BgThreadSched {
+                    tid: 103,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "ikernel-gpuhost".into(),
+                },
+                BgThreadSched {
+                    tid: 104,
+                    policy: 1,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "searchd".into(),
+                },
+                BgThreadSched {
+                    tid: 105,
+                    policy: 0,
+                    nice: -4,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "MobileSafari".into(),
+                },
+                BgThreadSched {
+                    tid: 106,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 512,
+                    util_max: 1024,
+                    proc_comm: "searchd".into(),
+                },
+                BgThreadSched {
+                    tid: 107,
+                    policy: 0,
+                    nice: 0,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "searchd".into(),
+                },
+                BgThreadSched {
+                    tid: 108,
+                    policy: 0,
+                    nice: 4,
+                    util_min: 0,
+                    util_max: 1024,
+                    proc_comm: "cameracaptured".into(),
+                },
+            ],
+            false,
+        );
+        let backoff = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+
+        // Nominal and light perform zero uclamp changes.
+        backoff.update(0, 1_000_000_000);
+        backoff.update(10, 2_000_000_000);
+        assert!(ops.set_calls.lock().unwrap().is_empty());
+
+        // Moderate (20) caps ONLY tids 107 & 108 to 512.
+        backoff.update(20, 3_000_000_000);
+        for protected in [101, 102, 103, 104, 105, 106] {
+            assert_eq!(ops.util_max_of(protected), 1024, "tid {protected} must stay uncapped");
+        }
+        assert_eq!(ops.util_max_of(107), 512);
+        assert_eq!(ops.util_max_of(108), 512);
+
+        // Heavy (30) tightens to 320, trapping (40) tightens to 192.
+        backoff.update(30, 4_000_000_000);
+        assert_eq!(ops.util_max_of(107), 320);
+        assert_eq!(ops.util_max_of(108), 320);
+
+        backoff.update(40, 5_000_000_000);
+        assert_eq!(ops.util_max_of(107), 192);
+        assert_eq!(ops.util_max_of(108), 192);
+
+        // Cooldown back to light (10) restores both background threads to 1024.
+        backoff.update(10, 6_000_000_000);
+        assert_eq!(ops.util_max_of(107), 1024);
+        assert_eq!(ops.util_max_of(108), 1024);
+
+        // Re-cap at heavy and verify explicit stop restore() puts them back to 1024.
+        backoff.update(30, 40_000_000_000);
+        assert_eq!(ops.util_max_of(107), 320);
+        assert_eq!(backoff.restore(), 2);
+        assert_eq!(ops.util_max_of(107), 1024);
+        assert_eq!(ops.util_max_of(108), 1024);
+    }
+
+    #[test]
+    fn bg_thermal_backoff_disables_gracefully_on_eperm() {
+        let ops = FakeBgOps::new(
+            vec![BgThreadSched {
+                tid: 201,
+                policy: 0,
+                nice: 0,
+                util_min: 0,
+                util_max: 1024,
+                proc_comm: "searchd".into(),
+            }],
+            true,
+        );
+        let backoff = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        backoff.update(30, 1_000_000_000);
+        assert!(backoff.st.lock().unwrap().disabled);
+        assert_eq!(ops.util_max_of(201), 1024);
     }
 }

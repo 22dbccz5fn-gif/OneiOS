@@ -221,28 +221,37 @@ fn accept_request(id: u64, request: &Request) -> bool {
 }
 
 fn drain_requests(sock: c_int, id: u64) -> bool {
-    loop {
+    let mut pending: Option<Request> = None;
+    let keep_open = loop {
         let mut buf = [0u8; 64];
         let read = unsafe { libc::read(sock, buf.as_mut_ptr().cast(), buf.len()) };
         if read == 0 {
-            return false;
+            break false;
         }
         if read < 0 {
             let err = errno();
             if err == EINTR {
                 continue;
             }
-            return err == EAGAIN || err == EWOULDBLOCK;
+            break err == EAGAIN || err == EWOULDBLOCK;
         }
         if read != size_of::<Request>() as isize {
             logf!("ikernel: torch: unexpected request size %zd", read);
-            return false;
+            break false;
         }
         let request = unsafe { buf.as_ptr().cast::<Request>().read_unaligned() };
+        if !valid_request(&request) {
+            logf!("ikernel: torch: invalid request");
+            break false;
+        }
+        pending = Some(request);
+    };
+    if let Some(request) = pending {
         if !accept_request(id, &request) {
             return false;
         }
     }
+    keep_open
 }
 
 const CONTROL_SIZE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::ucred>() as _) } as usize;
@@ -254,49 +263,65 @@ union CredentialsControl {
 }
 
 fn recv_request(sock: c_int, id: u64) -> bool {
-    let mut buf = [0u8; 64];
-    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-    let mut control = CredentialsControl { bytes: [0; CONTROL_SIZE] };
-    let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = ptr::from_mut(&mut control).cast();
-    msg.msg_controllen = CONTROL_SIZE as _;
-    let read = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_DONTWAIT) };
-    if read == 0 {
-        return false;
-    }
-    if read < 0 {
-        let err = errno();
-        return err == EAGAIN || err == EWOULDBLOCK || err == EINTR;
-    }
-
-    let mut cred = None;
-    unsafe {
-        let mut header = libc::CMSG_FIRSTHDR(&msg);
-        while !header.is_null() {
-            if (*header).cmsg_level == libc::SOL_SOCKET
-                && (*header).cmsg_type == libc::SCM_CREDENTIALS
-                && (*header).cmsg_len >= libc::CMSG_LEN(size_of::<libc::ucred>() as _) as _
-            {
-                cred = Some(libc::CMSG_DATA(header).cast::<libc::ucred>().read_unaligned());
-                break;
+    let self_pid = unsafe { libc::getpid() };
+    let mut pending: Option<Request> = None;
+    let keep_open = loop {
+        let mut buf = [0u8; 64];
+        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+        let mut control = CredentialsControl { bytes: [0; CONTROL_SIZE] };
+        let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ptr::from_mut(&mut control).cast();
+        msg.msg_controllen = CONTROL_SIZE as _;
+        let read = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_DONTWAIT) };
+        if read == 0 {
+            break false;
+        }
+        if read < 0 {
+            let err = errno();
+            if err == EINTR {
+                continue;
             }
-            header = libc::CMSG_NXTHDR(&msg, header);
+            break err == EAGAIN || err == EWOULDBLOCK;
+        }
+
+        let mut cred = None;
+        unsafe {
+            let mut header = libc::CMSG_FIRSTHDR(&msg);
+            while !header.is_null() {
+                if (*header).cmsg_level == libc::SOL_SOCKET
+                    && (*header).cmsg_type == libc::SCM_CREDENTIALS
+                    && (*header).cmsg_len >= libc::CMSG_LEN(size_of::<libc::ucred>() as _) as _
+                {
+                    cred = Some(libc::CMSG_DATA(header).cast::<libc::ucred>().read_unaligned());
+                    break;
+                }
+                header = libc::CMSG_NXTHDR(&msg, header);
+            }
+        }
+        let pid = cred.map_or(-1, |cred| cred.pid);
+        if pid != self_pid {
+            logf!("ikernel: torch: rejecting inherited write from pid %d (owner %d)", pid, self_pid);
+            continue;
+        }
+        if read != size_of::<Request>() as isize {
+            logf!("ikernel: torch: unexpected request size %zd", read);
+            break false;
+        }
+        let request = unsafe { buf.as_ptr().cast::<Request>().read_unaligned() };
+        if !valid_request(&request) {
+            logf!("ikernel: torch: invalid request");
+            break false;
+        }
+        pending = Some(request);
+    };
+    if let Some(request) = pending {
+        if !accept_request(id, &request) {
+            return false;
         }
     }
-    let self_pid = unsafe { libc::getpid() };
-    let pid = cred.map_or(-1, |cred| cred.pid);
-    if pid != self_pid {
-        logf!("ikernel: torch: rejecting inherited write from pid %d (owner %d)", pid, self_pid);
-        return true;
-    }
-    if read != size_of::<Request>() as isize {
-        logf!("ikernel: torch: unexpected request size %zd", read);
-        return false;
-    }
-    let request = unsafe { buf.as_ptr().cast::<Request>().read_unaligned() };
-    accept_request(id, &request)
+    keep_open
 }
 
 unsafe fn run_device(device: *mut Device) {
@@ -435,6 +460,12 @@ pub fn set_bridge_enabled() {
     }
 }
 
+fn status_eq(a: Status, b: Status) -> bool {
+    let (a_magic, a_flags, a_max, a_level) = (a.magic, a.flags, a.max_strength, a.level);
+    let (b_magic, b_flags, b_max, b_level) = (b.magic, b.flags, b.max_strength, b.level);
+    a_magic == b_magic && a_flags == b_flags && a_max == b_max && a_level.to_bits() == b_level.to_bits()
+}
+
 pub fn report_status(s: &Status) {
     let shared = SHARED.load(Ordering::Acquire);
     if shared.is_null() || !valid_status(s) {
@@ -443,6 +474,7 @@ pub fn report_status(s: &Status) {
     let mut normalized = *s;
     normalized.flags = (normalized.flags & !kFlagBridgeEnabled) | kFlagKnown;
     let first;
+    let mut changed = false;
     unsafe {
         let generation = &(*shared).status_generation;
         {
@@ -450,11 +482,17 @@ pub fn report_status(s: &Status) {
             if (*shared).bridge_enabled {
                 normalized.flags |= kFlagBridgeEnabled;
             }
-            first = (*shared).status.flags & kFlagKnown == 0;
-            (*shared).status = normalized;
-            generation.fetch_add(1, Ordering::Release);
+            let prev = (*shared).status;
+            first = prev.flags & kFlagKnown == 0;
+            if first || !status_eq(prev, normalized) {
+                (*shared).status = normalized;
+                generation.fetch_add(1, Ordering::Release);
+                changed = true;
+            }
         }
-        shm::futex_wake_all(generation);
+        if changed {
+            shm::futex_wake_all(generation);
+        }
     }
     if first {
         let flash = if normalized.flags & kFlagHasFlash != 0 { c"flash present" } else { c"no flash" };
@@ -815,4 +853,138 @@ pub fn after_fork(child: bool) {
         }
     }
     DEVS_LOCK.unlock();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_test_torch() {
+        shm::init();
+        init();
+        let _hold = Hold::new(&DEVS_LOCK);
+        unsafe { *EXITING.get() = false };
+    }
+
+    #[test]
+    fn report_status_deduplicates_identical_updates_after_known() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init_test_torch();
+
+        let st = Status {
+            magic: kStatusMagic,
+            flags: kFlagKnown | kFlagHasFlash | kFlagAvailable | kFlagOn,
+            max_strength: 500,
+            level: 0.75,
+        };
+        report_status(&st);
+        let mut g1 = 0u32;
+        let _ = current_status(Some(&mut g1));
+        assert_eq!(g1, 1);
+
+        // Identical status must not bump status_generation or wake watchers redundantly.
+        report_status(&st);
+        let mut g2 = 0u32;
+        let _ = current_status(Some(&mut g2));
+        assert_eq!(g2, 1);
+
+        // A real level change bumps generation cleanly.
+        let st2 = Status { level: 0.50, ..st };
+        report_status(&st2);
+        let mut g3 = 0u32;
+        let cur = current_status(Some(&mut g3));
+        assert_eq!(g3, 2);
+        let cur_level = cur.level;
+        assert!((cur_level - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recv_request_coalesces_burst_and_applies_off_before_eof() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init_test_torch();
+
+        let mut pair = [0 as c_int; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) },
+            0
+        );
+        let one: c_int = 1;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    pair[0],
+                    libc::SOL_SOCKET,
+                    libc::SO_PASSCRED,
+                    ptr::from_ref(&one).cast(),
+                    size_of::<c_int>() as _,
+                )
+            },
+            0
+        );
+
+        let send_req = |fd: c_int, on: u32, level: f32| {
+            let req = Request { magic: kRequestMagic, on, level };
+            assert_eq!(
+                unsafe { libc::send(fd, ptr::from_ref(&req).cast(), size_of::<Request>(), 0) },
+                size_of::<Request>() as isize
+            );
+        };
+
+        // Queue three rapid requests and verify a single coalesced generation bump for the final value.
+        send_req(pair[1], kRequestOn, 0.25);
+        send_req(pair[1], kRequestOn, 0.50);
+        send_req(pair[1], kRequestOn, 0.90);
+        assert!(recv_request(pair[0], 7));
+
+        let (mut op, mut level, mut gen) = (0u32, 0.0f32, 0u32);
+        assert!(desired(Some(&mut op), Some(&mut level), Some(&mut gen), None));
+        assert_eq!(op, kRequestOn);
+        assert!((level - 0.90).abs() < 1e-6);
+        assert_eq!(gen, 1);
+
+        // Send OFF followed immediately by close(fd) (as provider.m does): OFF must be applied before EOF.
+        send_req(pair[1], kRequestOff, 0.0);
+        unsafe { libc::close(pair[1]) };
+        assert!(!recv_request(pair[0], 7));
+        assert!(desired(Some(&mut op), Some(&mut level), Some(&mut gen), None));
+        assert_eq!(op, kRequestOff);
+        assert_eq!(level, 0.0);
+        assert_eq!(gen, 2);
+
+        unsafe { libc::close(pair[0]) };
+    }
+
+    #[test]
+    fn drain_requests_coalesces_pipe_burst_and_preserves_off_before_eof() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init_test_torch();
+
+        let mut pair = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe2(pair.as_mut_ptr(), libc::O_CLOEXEC | libc::O_DIRECT | libc::O_NONBLOCK) }, 0);
+        let write_req = |fd: c_int, on: u32, level: f32| {
+            let req = Request { magic: kRequestMagic, on, level };
+            assert_eq!(
+                unsafe { libc::write(fd, ptr::from_ref(&req).cast(), size_of::<Request>()) },
+                size_of::<Request>() as isize
+            );
+        };
+
+        write_req(pair[1], kRequestOn, 0.30);
+        write_req(pair[1], kRequestOn, 0.70);
+        assert!(drain_requests(pair[0], 9));
+        let (mut op, mut level, mut gen) = (0u32, 0.0f32, 0u32);
+        assert!(desired(Some(&mut op), Some(&mut level), Some(&mut gen), None));
+        assert_eq!(op, kRequestOn);
+        assert!((level - 0.70).abs() < 1e-6);
+        assert_eq!(gen, 1);
+
+        write_req(pair[1], kRequestOff, 0.0);
+        unsafe { libc::close(pair[1]) };
+        assert!(!drain_requests(pair[0], 9));
+        assert!(desired(Some(&mut op), Some(&mut level), Some(&mut gen), None));
+        assert_eq!(op, kRequestOff);
+        assert_eq!(gen, 2);
+
+        unsafe { libc::close(pair[0]) };
+    }
 }

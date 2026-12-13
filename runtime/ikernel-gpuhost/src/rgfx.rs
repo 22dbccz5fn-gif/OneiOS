@@ -438,6 +438,18 @@ pub fn rgfx_queue_publish(r: &mut impl PublishRing, ring: u32, producer: u64, fl
 
 // ---- RgfxFeatures.hpp ------------------------------------------------------------------------------------------
 
+/// `FEATURES_LO` bit 11: guest command buffers emit `RGFX_OP_SURFACE_ORDER` (RAW/WAR/WAW GPU timeline waits across
+/// queues and processes sharing an IOSurface). Requires nothing of the kext/host beyond zeroed surface blocks.
+pub const RGFX_FEATURE_SURFACE_ORDER: u64 = 1 << 11;
+/// `FEATURES_LO` bit 13: compositor/display queues carry `RGFX_QUEUE_UNSHARED` in `RGFX_CMD_QUEUE_CREATE` so the
+/// host routes them to a high-priority/unshared platform queue.
+pub const RGFX_FEATURE_UNSHARED_QUEUES: u64 = 1 << 13;
+/// `FEATURES_LO` bit 18: guest command buffers emit `RGFX_OP_COMMIT_ORDER` so multi-queue processes preserve Metal's
+/// cross-queue commit order across host queue service threads. Requires nothing of the kext/host.
+pub const RGFX_FEATURE_COMMIT_ORDER: u64 = 1 << 18;
+/// `RgfxQueueCreateFlags` bit 3 (`RGFX_QUEUE_UNSHARED`), set only by the host for compositor/display queues.
+pub const RGFX_QUEUE_UNSHARED: u32 = 1 << 3;
+
 /// The flags of a queue's create its process `wanted` that the feature word `word` allows.
 pub fn rgfx_queue_flags_granted(wanted: u32, word: u64) -> u32 {
     let mut allowed = 0;
@@ -448,6 +460,16 @@ pub fn rgfx_queue_flags_granted(wanted: u32, word: u64) -> u32 {
         allowed |= RGFX_QUEUE_CONSUMED_DOORBELL;
     }
     wanted & allowed
+}
+
+/// The flags `RGFX_CMD_QUEUE_CREATE` carries (`RgfxFeatures.hpp::rgfxQueueFlagsSent`): `granted` plus
+/// `RGFX_QUEUE_UNSHARED` for compositor/display queues when the negotiated feature word holds `UNSHARED_QUEUES`.
+pub fn rgfx_queue_flags_sent(granted: u32, unshared_client: bool, word: u64) -> u32 {
+    if unshared_client && (word & RGFX_FEATURE_UNSHARED_QUEUES) != 0 {
+        granted | RGFX_QUEUE_UNSHARED
+    } else {
+        granted
+    }
 }
 
 // ---- RgfxSharedEventPorts.hpp ----------------------------------------------------------------------------------
@@ -587,5 +609,17 @@ mod tests {
         assert!(rgfx_port_ids_in_context(3, c | 1, c | 2));
         assert!(!rgfx_port_ids_in_context(3, c, c | 2));
         assert!(!rgfx_port_ids_in_context(0, 1, 2));
+    }
+
+    #[test]
+    fn queue_flags_sent_sets_unshared_only_for_compositor_when_negotiated() {
+        assert_eq!(rgfx_queue_flags_granted(RGFX_QUEUE_UNSHARED, RGFX_FEATURE_UNSHARED_QUEUES), 0);
+        assert_eq!(rgfx_queue_flags_sent(0, true, 0), 0);
+        assert_eq!(rgfx_queue_flags_sent(0, false, RGFX_FEATURE_UNSHARED_QUEUES), 0);
+        assert_eq!(rgfx_queue_flags_sent(0, true, RGFX_FEATURE_UNSHARED_QUEUES), RGFX_QUEUE_UNSHARED);
+        assert_eq!(
+            rgfx_queue_flags_sent(RGFX_QUEUE_QUIET_SCHEDULED, true, RGFX_FEATURE_UNSHARED_QUEUES),
+            RGFX_QUEUE_QUIET_SCHEDULED | RGFX_QUEUE_UNSHARED
+        );
     }
 }

@@ -16,7 +16,7 @@
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
 
 use crate::global::{cbuf, copy_cstr, Global};
@@ -349,7 +349,12 @@ struct Table {
 static g_table: Global<*mut Table> = Global::new(core::ptr::null_mut());
 
 // This process's context: slot + 1 is its number.
-static g_lock: Mutex = Mutex::new();
+// Lock ordering (strict DAG): g_mem_lock -> g_conn_lock.
+// g_mem_lock guards guest VA window / block mappings (mmap/vm::allocate/vm::release) and open/close
+// lifecycle. g_conn_lock guards only the host socket connection pool so fast submit / doorbell /
+// completion-wait calls never stall behind mmap TLB shootdowns or vm::allocate.
+static g_mem_lock: Mutex = Mutex::new();
+static g_conn_lock: Mutex = Mutex::new();
 static g_slot: Global<i32> = Global::new(-1);
 static g_window: Global<u64> = Global::new(0);
 // Bumped at the context's close, which lets its waiters go.
@@ -452,20 +457,28 @@ static g_plain_lock: Mutex = Mutex::new();
 static g_plain: Global<Vec<c_int>> = Global::new(Vec::new());
 static g_plain_pid: Global<i32> = Global::new(0);
 
-// The surface RAM's file here: -1 before the first ask, -2 where the host has none.
+// The surface RAM's file here: -1 before the first ask, -2 where the host explicitly answered
+// kIOReturnUnsupported, >= 0 once opened. Atomic fast path avoids locking g_ram_lock per surface.
 static g_ram_lock: Mutex = Mutex::new();
-static g_ram_fd: Global<c_int> = Global::new(-1);
-static g_ram_size: Global<u64> = Global::new(0);
+static g_ram_fd: AtomicI32 = AtomicI32::new(-1);
+static g_ram_size: AtomicU64 = AtomicU64::new(0);
 
-// This process's client at the host (g_lock).
+// This process's client at the host (g_conn_lock).
 static g_client: Global<u64> = Global::new(0);
 static g_key: Global<u64> = Global::new(0);
 static g_region_fd: Global<c_int> = Global::new(-1);
 static g_idle: Global<Vec<c_int>> = Global::new(Vec::new()); // its connections
 static g_busy: Global<Vec<c_int>> = Global::new(Vec::new());
+// Dedicated warm connection for kRgfxSelWaitCompletions (0x107): keeps completion delivery off
+// g_idle/g_busy churn and avoids dialing a fresh socket under submit bursts.
+static g_wait_fd: Global<c_int> = Global::new(-1);
+static g_wait_in_use: Global<bool> = Global::new(false);
 static g_generation: Global<u32> = Global::new(0); // bumped at the client's end: a connection of before is stale
-static g_blocks: Global<BTreeMap<u64, u64>> = Global::new(BTreeMap::new()); // region offset -> bytes, mapped in the window
-static g_opens: Global<i32> = Global::new(0); // the 'RGFX' connections this process holds
+                                                   // Window mappings (g_mem_lock): region offset -> bytes, mapped in the window.
+static g_blocks: Global<BTreeMap<u64, u64>> = Global::new(BTreeMap::new());
+// Number of open 'RGFX' user-client connections in this process; mutated under g_mem_lock,
+// checked lock-free on the hot method/event entry paths.
+static g_opens: AtomicI32 = AtomicI32::new(0);
 
 fn dial() -> c_int {
     // SAFETY: plain socket calls on a local sockaddr_un.
@@ -593,17 +606,74 @@ fn exchange(
     }
 }
 
+/// Whether `[offset, offset + size)` is already mapped identically in the guest GPU window.
+fn block_is_mapped(blocks: &BTreeMap<u64, u64>, offset: u64, size: u64) -> bool {
+    size != 0 && blocks.get(&offset) == Some(&size)
+}
+
+/// Removes any tracked entries whose half-open range `[k, k + v)` overlaps `[offset, offset + size)`.
+/// Used before inserting a new mapping or after `PROT_NONE` unmap so stale surface-block entries
+/// (released via selector 8 without unmapping) can never mask an unmapped or resized range.
+fn blocks_prune_overlapping(blocks: &mut BTreeMap<u64, u64>, offset: u64, size: u64) {
+    let end = offset.saturating_add(size);
+    let mut drop_keys = [0u64; 16];
+    loop {
+        let mut n = 0usize;
+        for (&k, &v) in blocks.range(..end).rev() {
+            if k.saturating_add(v) <= offset {
+                break;
+            }
+            if n < drop_keys.len() {
+                drop_keys[n] = k;
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        for &k in &drop_keys[..n] {
+            blocks.remove(&k);
+        }
+    }
+}
+
+/// Records `[offset, offset + size)` as mapped in `blocks`, pruning any stale overlapping entries.
+fn blocks_record_mapped(blocks: &mut BTreeMap<u64, u64>, offset: u64, size: u64) {
+    blocks_prune_overlapping(blocks, offset, size);
+    blocks.insert(offset, size);
+}
+
+/// Removes the block at `offset` before unmapping it to `PROT_NONE`, also pruning any stale entries
+/// that fall inside `[offset, offset + size)`.
+fn blocks_take_unmap(blocks: &mut BTreeMap<u64, u64>, offset: u64) -> Option<u64> {
+    let size = blocks.remove(&offset)?;
+    blocks_prune_overlapping(blocks, offset, size);
+    Some(size)
+}
+
 /// A connection of this process's client for one call, the client opened at the first.
-fn take_connection(generation: &mut u32) -> c_int {
+/// `prefer_wait` requests the dedicated completion-wait connection when idle.
+fn take_connection(prefer_wait: bool, generation: &mut u32) -> c_int {
     let (client, key, gen) = {
-        let _hold = g_lock.hold();
+        let _hold = g_conn_lock.hold();
         *generation = *g!(g_generation);
+        if prefer_wait && *g!(g_wait_fd) >= 0 && !*g!(g_wait_in_use) {
+            *g!(g_wait_in_use) = true;
+            return *g!(g_wait_fd);
+        }
         if let Some(fd) = g!(g_idle).pop() {
+            if prefer_wait && *g!(g_wait_fd) < 0 {
+                *g!(g_wait_fd) = fd;
+                *g!(g_wait_in_use) = true;
+                return fd;
+            }
             g!(g_busy).push(fd);
             return fd;
         }
         if *g!(g_client) == 0 {
-            // Initial client open: keep g_lock held so only one thread performs kOpen and
+            // Initial client open: keep g_conn_lock held so only one thread performs kOpen and
             // records g_client/g_key/g_region_fd.
             let fd = dial();
             if fd < 0 {
@@ -627,14 +697,19 @@ fn take_connection(generation: &mut u32) -> c_int {
             *g!(g_client) = rp.client;
             *g!(g_key) = rp.key;
             *g!(g_region_fd) = region;
-            g!(g_busy).push(fd);
+            if prefer_wait && *g!(g_wait_fd) < 0 {
+                *g!(g_wait_fd) = fd;
+                *g!(g_wait_in_use) = true;
+            } else {
+                g!(g_busy).push(fd);
+            }
             return fd;
         }
         (*g!(g_client), *g!(g_key), *generation)
     };
 
     // Additional concurrent connection for an already-open client: perform dial() + kAttach
-    // outside g_lock so parallel Metal submit/completion threads never stall behind socket I/O.
+    // outside g_conn_lock so parallel Metal submit/completion threads never stall behind socket I/O.
     let fd = dial();
     if fd < 0 {
         logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), errno());
@@ -654,51 +729,83 @@ fn take_connection(generation: &mut u32) -> c_int {
     if region >= 0 {
         close_fd(region);
     }
-    let _hold = g_lock.hold();
+    let _hold = g_conn_lock.hold();
     if *g!(g_generation) != gen || *g!(g_client) != client {
         close_fd(fd);
         return -1;
     }
     *generation = gen;
-    g!(g_busy).push(fd);
+    if prefer_wait && *g!(g_wait_fd) < 0 {
+        *g!(g_wait_fd) = fd;
+        *g!(g_wait_in_use) = true;
+    } else {
+        g!(g_busy).push(fd);
+    }
     fd
 }
 
-fn give_connection(fd: c_int, generation: u32, good: bool) {
-    let _hold = g_lock.hold();
+fn give_connection(fd: c_int, prefer_wait: bool, generation: u32, good: bool) {
+    let _hold = g_conn_lock.hold();
+    if fd == *g!(g_wait_fd) {
+        *g!(g_wait_in_use) = false;
+        if !good || generation != *g!(g_generation) {
+            *g!(g_wait_fd) = -1;
+            close_fd(fd);
+        }
+        return;
+    }
     let busy = g!(g_busy);
     if let Some(i) = busy.iter().position(|&b| b == fd) {
-        busy.remove(i);
+        busy.swap_remove(i);
     }
     // One of a client that has ended since, or that failed, is not used again. A failed one
     // ends the client at the host, as any of its connections' ends does.
     if good && generation == *g!(g_generation) {
-        g!(g_idle).push(fd);
+        if prefer_wait && *g!(g_wait_fd) < 0 {
+            *g!(g_wait_fd) = fd;
+            *g!(g_wait_in_use) = false;
+        } else {
+            g!(g_idle).push(fd);
+        }
     } else {
         close_fd(fd);
     }
 }
 
-/// The client's end here (g_lock held): its connections closed, which is its close at the
-/// host, the calls in flight on them let go. The window's range is the caller's to drop.
+/// The client's end here (g_mem_lock held by caller): its connections closed, which is its close
+/// at the host, the calls in flight on them let go. The window's range is the caller's to drop.
 fn end_client() {
-    for &fd in g!(g_idle).iter() {
-        close_fd(fd);
+    {
+        let _conn = g_conn_lock.hold();
+        for &fd in g!(g_idle).iter() {
+            close_fd(fd);
+        }
+        g!(g_idle).clear();
+        // A call in flight holds its connection, and closes it as it returns.
+        for &fd in g!(g_busy).iter() {
+            // SAFETY: shutdown of a descriptor this module owns.
+            unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
+        }
+        if *g!(g_wait_fd) >= 0 {
+            let wfd = *g!(g_wait_fd);
+            if *g!(g_wait_in_use) {
+                // SAFETY: shutdown of the in-flight completion-wait descriptor; the waiter closes it on return.
+                unsafe { libc::shutdown(wfd, libc::SHUT_RDWR) };
+            } else {
+                close_fd(wfd);
+            }
+            *g!(g_wait_fd) = -1;
+            *g!(g_wait_in_use) = false;
+        }
+        if *g!(g_region_fd) >= 0 {
+            close_fd(*g!(g_region_fd));
+        }
+        *g!(g_region_fd) = -1;
+        *g!(g_client) = 0;
+        *g!(g_key) = 0;
+        *g!(g_generation) = g!(g_generation).wrapping_add(1);
     }
-    g!(g_idle).clear();
-    // A call in flight holds its connection, and closes it as it returns.
-    for &fd in g!(g_busy).iter() {
-        // SAFETY: shutdown of a descriptor this module owns.
-        unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
-    }
-    if *g!(g_region_fd) >= 0 {
-        close_fd(*g!(g_region_fd));
-    }
-    *g!(g_region_fd) = -1;
-    *g!(g_client) = 0;
-    *g!(g_key) = 0;
     g!(g_blocks).clear();
-    *g!(g_generation) = g!(g_generation).wrapping_add(1);
 }
 
 // The shared events' ports no process holds any more, which the host has yet to hear of
@@ -730,36 +837,78 @@ fn plain_call(fd: c_int, op: gpulink::Op, in_: &[u64], out0: Option<&mut u64>) -
     rp.result
 }
 
-/// Tells the host of the ports that went since the last call.
+const kGoneDrainNormal: usize = 8;
+const kGoneDrainBurst: usize = 32;
+
+/// Bounds how many dead shared-event ports one caller drains per call so a hot compositor frame
+/// never stalls behind up to 512 sequential `kEventUnname` RPCs after an app exits.
+fn gone_drain_budget(queued: usize, cap: usize) -> usize {
+    if queued == 0 || cap == 0 {
+        return 0;
+    }
+    let limit = if queued * 4 >= cap * 3 { kGoneDrainBurst } else { kGoneDrainNormal };
+    queued.min(limit)
+}
+
+/// Tells the host of a bounded batch of ports that went since the last call.
 fn tell_gone_ports() {
-    let gone = *g!(g_gone);
+    let gone_ptr = *g!(g_gone);
     // SAFETY: g_gone is an arena object set before the first fork; count is read racily as the C++ does.
-    if gone.is_null() || unsafe { core::ptr::read_volatile(&(*gone).count) } == 0 {
+    if gone_ptr.is_null() || unsafe { core::ptr::read_volatile(&(*gone_ptr).count) } == 0 {
         return;
     }
-    let names: Vec<u64>;
+    let mut batch = [0u64; kGoneDrainBurst];
+    let mut n_batch = 0usize;
     {
         // SAFETY: as above; the arrays are touched under the shared lock.
-        let gone = unsafe { &mut *gone };
+        let gone = unsafe { &mut *gone_ptr };
         let _hold = shm::Hold::new(&gone.lock);
-        names = gone.names[..gone.count as usize].to_vec();
-        gone.count = 0;
+        let cur = (gone.count as usize).min(gone.names.len());
+        let take = gone_drain_budget(cur, gone.names.len());
+        if take > 0 {
+            let start = cur - take;
+            batch[..take].copy_from_slice(&gone.names[start..cur]);
+            gone.count = start as u32;
+            n_batch = take;
+        }
     }
-    if names.is_empty() {
+    if n_batch == 0 {
         return;
     }
     let fd = take_plain_fd();
     if fd < 0 {
+        // Re-queue unsent names so they are not leaked when the socket transiently fails.
+        let gone = unsafe { &mut *gone_ptr };
+        let _hold = shm::Hold::new(&gone.lock);
+        for &name in &batch[..n_batch] {
+            if (gone.count as usize) < gone.names.len() {
+                gone.names[gone.count as usize] = name;
+                gone.count += 1;
+            }
+        }
         return;
     }
     let mut good = true;
-    for name in names {
-        if plain_call(fd, gpulink::kEventUnname, &[name], None) == kIOReturnNotReady {
+    let mut sent = 0usize;
+    while sent < n_batch {
+        if plain_call(fd, gpulink::kEventUnname, &[batch[sent]], None) == kIOReturnNotReady {
             good = false;
             break;
         }
+        sent += 1;
     }
     give_plain_fd(fd, good);
+    if sent < n_batch {
+        // SAFETY: g_gone is a live arena object; re-queue unsent entries under its shared lock.
+        let gone = unsafe { &mut *gone_ptr };
+        let _hold = shm::Hold::new(&gone.lock);
+        for &name in &batch[sent..n_batch] {
+            if (gone.count as usize) < gone.names.len() {
+                gone.names[gone.count as usize] = name;
+                gone.count += 1;
+            }
+        }
+    }
 }
 
 fn host_method(
@@ -785,15 +934,14 @@ fn host_method(
         if !iosurface::pages_for_gpu(in_[4] as u32, in_[0], in_[1], &mut at, &mut length) {
             return kIOReturnUnsupported;
         }
-        let mut more = in_.to_vec();
-        more.push(at);
-        more.push(length);
+        let more = [in_[0], in_[1], in_[2], in_[3], in_[4], in_[5], at, length];
         return host_method(selector, &more, struct_in, struct_out_max, out, struct_out, op);
     }
     if selector == kRgfxSelFree && in_.len() == 1 {
-        // The block leaves the process before the host learns of its release.
-        let _hold = g_lock.hold();
-        if let Some(size) = g!(g_blocks).remove(&in_[0]) {
+        // The block leaves the process before the host learns of its release. Held under g_mem_lock
+        // only so fast submit/completion calls on g_conn_lock never stall behind mmap TLB shootdowns.
+        let _hold = g_mem_lock.hold();
+        if let Some(size) = blocks_take_unmap(g!(g_blocks), in_[0]) {
             if *g!(g_window) != 0 {
                 // SAFETY: the block lies in this process's window, which it reserves.
                 unsafe {
@@ -809,8 +957,9 @@ fn host_method(
             }
         }
     }
+    let prefer_wait = op == gpulink::kMethod && selector == kRgfxSelWaitCompletions;
     let mut generation = 0u32;
-    let fd = take_connection(&mut generation);
+    let fd = take_connection(prefer_wait, &mut generation);
     if fd < 0 {
         return kIOReturnNotReady;
     }
@@ -823,7 +972,7 @@ fn host_method(
     rq.in_[..in_.len()].copy_from_slice(in_);
     let mut rp = gpulink::Reply::default();
     let answered = exchange(fd, &rq, struct_in.as_ptr().cast(), &mut rp, struct_out, None);
-    give_connection(fd, generation, answered);
+    give_connection(fd, prefer_wait, generation, answered);
     if !answered {
         // The client ended under the call (its close here, or the host's end).
         struct_out.clear();
@@ -840,8 +989,12 @@ fn host_method(
     if selector != kRgfxSelOpenContext && rp.map_size == 0 {
         return 0;
     }
-    let _hold = g_lock.hold();
-    if generation != *g!(g_generation) {
+    let _mem = g_mem_lock.hold();
+    let (cur_gen, region_fd) = {
+        let _conn = g_conn_lock.hold();
+        (*g!(g_generation), *g!(g_region_fd))
+    };
+    if generation != cur_gen {
         return kIOReturnNotOpen;
     }
     let region_size = g!(g_record).region_size;
@@ -860,21 +1013,7 @@ fn host_method(
     }
     if rp.map_size != 0 {
         let window = *g!(g_window);
-        // SAFETY: maps the region's block over this process's own window (checked to lie in it first).
-        let mapped = window != 0
-            && rp.map_offset <= region_size
-            && rp.map_size <= region_size - rp.map_offset
-            && unsafe {
-                libc::mmap(
-                    (window + rp.map_offset) as *mut c_void,
-                    rp.map_size as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED | libc::MAP_FIXED,
-                    *g!(g_region_fd),
-                    rp.map_offset as libc::off_t,
-                )
-            } != libc::MAP_FAILED;
-        if !mapped {
+        if window == 0 || rp.map_offset > region_size || rp.map_size > region_size - rp.map_offset || region_fd < 0 {
             logf!(
                 "ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
                 rp.map_offset as libc::c_ulonglong,
@@ -883,7 +1022,31 @@ fn host_method(
             );
             return kIOReturnNoMemory;
         }
-        g!(g_blocks).insert(rp.map_offset, rp.map_size);
+        // Skip redundant MAP_FIXED mmap (and its Linux mmap_lock + TLB shootdown) when the exact
+        // same region block is already mapped in this client's window (common for reused IOSurface blocks).
+        if !block_is_mapped(g!(g_blocks), rp.map_offset, rp.map_size) {
+            // SAFETY: maps the region's block over this process's own window (checked to lie in it first).
+            let mapped = unsafe {
+                libc::mmap(
+                    (window + rp.map_offset) as *mut c_void,
+                    rp.map_size as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    region_fd,
+                    rp.map_offset as libc::off_t,
+                )
+            } != libc::MAP_FAILED;
+            if !mapped {
+                logf!(
+                    "ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
+                    rp.map_offset as libc::c_ulonglong,
+                    rp.map_size as libc::c_ulonglong,
+                    errno()
+                );
+                return kIOReturnNoMemory;
+            }
+            blocks_record_mapped(g!(g_blocks), rp.map_offset, rp.map_size);
+        }
     }
     0
 }
@@ -995,8 +1158,8 @@ pub fn open(type_: u32) -> i32 {
         return kIOReturnUnsupported;
     }
     if type_ == kRgfxClient {
-        let _hold = g_lock.hold();
-        *g!(g_opens) += 1;
+        let _hold = g_mem_lock.hold();
+        g_opens.fetch_add(1, Ordering::AcqRel);
         return 0;
     }
     if (type_ & 0xffff) == kIOGPUDeviceClient || (type_ & 0xffff) == 5 {
@@ -1010,14 +1173,19 @@ pub fn close(type_: u32) {
     if type_ != kRgfxClient {
         return;
     }
-    let _hold = g_lock.hold();
-    if *g!(g_opens) > 0 {
-        *g!(g_opens) -= 1;
-    }
+    let _hold = g_mem_lock.hold();
+    let cur = g_opens.load(Ordering::Acquire);
+    let left = if cur > 0 {
+        let next = cur - 1;
+        g_opens.store(next, Ordering::Release);
+        next
+    } else {
+        0
+    };
     let region_size = g!(g_record).region_size;
     if !host_empty() {
         // The process's connections share its one client at the host, which the last ends.
-        if *g!(g_opens) > 0 {
+        if left > 0 {
             return;
         }
         end_client();
@@ -1041,8 +1209,8 @@ pub fn close(type_: u32) {
 
 /// Forgets this process's context (exec: the address space is gone).
 pub fn reset() {
-    let _hold = g_lock.hold();
-    *g!(g_opens) = 0;
+    let _hold = g_mem_lock.hold();
+    g_opens.store(0, Ordering::Release);
     *g!(g_window) = 0; // vm::reset dropped it
     if !host_empty() {
         end_client();
@@ -1055,9 +1223,11 @@ pub fn reset() {
 pub fn reset_after_fork() {
     // The parent's client is the parent's: its connections are only closed here, which ends
     // nothing while the parent holds them, and its window's range is free again.
-    g_lock.renew();
+    g_mem_lock.renew();
+    g_conn_lock.renew();
     g_plain_lock.renew();
     g_ram_lock.renew();
+    note_lock.renew();
     if host_empty() {
         *g!(g_slot) = -1; // the parent's, by its pid in the table
     } else {
@@ -1069,6 +1239,11 @@ pub fn reset_after_fork() {
         }
         g!(g_idle).clear();
         g!(g_busy).clear();
+        if *g!(g_wait_fd) >= 0 {
+            close_fd(*g!(g_wait_fd));
+        }
+        *g!(g_wait_fd) = -1;
+        *g!(g_wait_in_use) = false;
         if *g!(g_region_fd) >= 0 {
             close_fd(*g!(g_region_fd));
         }
@@ -1076,12 +1251,22 @@ pub fn reset_after_fork() {
         *g!(g_client) = 0;
         *g!(g_key) = 0;
         g!(g_blocks).clear();
+        for &fd in g!(g_plain).iter() {
+            close_fd(fd);
+        }
+        g!(g_plain).clear();
+        *g!(g_plain_pid) = 0;
+        if *g!(g_display_fd) >= 0 {
+            close_fd(*g!(g_display_fd));
+        }
+        *g!(g_display_fd) = -1;
+        *g!(g_display_pid) = 0;
     }
     if *g!(g_window) != 0 {
         vm::release(*g!(g_window), g!(g_record).region_size);
     }
     *g!(g_window) = 0;
-    *g!(g_opens) = 0;
+    g_opens.store(0, Ordering::Release);
 }
 
 // --log frames: the per-second note of the bundle's calls to the host.
@@ -1093,7 +1278,7 @@ struct CallNote {
     submits_us: u64,
     longest_us: u64,
 }
-static note_lock: Lock = Lock::new();
+static note_lock: Mutex = Mutex::new();
 static note: Global<CallNote> =
     Global::new(CallNote { since_us: 0, calls: 0, calls_us: 0, submits: 0, submits_us: 0, longest_us: 0 });
 
@@ -1142,11 +1327,8 @@ pub fn method(
     }
 
     if !host_empty() {
-        {
-            let _hold = g_lock.hold();
-            if *g!(g_opens) == 0 {
-                return kIOReturnNotOpen;
-            }
+        if g_opens.load(Ordering::Acquire) == 0 {
+            return kIOReturnNotOpen;
         }
         if !log_on(Log::kFrames) {
             return host_method(selector, in_, struct_in, struct_out_max, out, struct_out, gpulink::kMethod);
@@ -1158,7 +1340,7 @@ pub fn method(
         let r = host_method(selector, in_, struct_in, struct_out_max, out, struct_out, gpulink::kMethod);
         let t1 = monotonic();
         let us = ((t1.tv_sec - t0.tv_sec) as i64 * 1000000 + (t1.tv_nsec - t0.tv_nsec) as i64 / 1000) as u64;
-        let _hold = Hold::new(&note_lock);
+        let _hold = note_lock.hold();
         let n = g!(note);
         let now_us = t1.tv_sec as u64 * 1000000 + t1.tv_nsec as u64 / 1000;
         if selector != 0x107 {
@@ -1228,7 +1410,7 @@ pub fn method(
             if !in_.is_empty() || out.len() != 5 {
                 return kIOReturnBadArgument;
             }
-            let _hold = g_lock.hold();
+            let _hold = g_mem_lock.hold();
             if *g!(g_slot) >= 0 {
                 return kIOReturnExclusiveAccess;
             }
@@ -1276,7 +1458,7 @@ pub fn method(
             }
             let closes;
             {
-                let _hold = g_lock.hold();
+                let _hold = g_mem_lock.hold();
                 if *g!(g_slot) < 0 {
                     return kIOReturnNotOpen;
                 }
@@ -1298,7 +1480,6 @@ pub fn event_port_open() -> u64 {
     if host_empty() {
         return 0;
     }
-    tell_gone_ports();
     let fd = take_plain_fd();
     if fd < 0 {
         return 0;
@@ -1309,6 +1490,7 @@ pub fn event_port_open() -> u64 {
         name = 0;
     }
     give_plain_fd(fd, r != kIOReturnNotReady);
+    tell_gone_ports();
     name
 }
 
@@ -1326,16 +1508,11 @@ pub fn event_method(name: u64, selector: u32, in_: &[u64], out: &mut [u64]) -> i
     if (!exporting && selector != kImport) || in_.len() != 3 || out.len() != (if exporting { 1 } else { 2 }) {
         return kIOReturnUnsupported;
     }
-    {
-        // The caller's context is its client's, which it has open.
-        let _hold = g_lock.hold();
-        if *g!(g_opens) == 0 {
-            return kIOReturnBadArgument;
-        }
+    if g_opens.load(Ordering::Acquire) == 0 {
+        return kIOReturnBadArgument;
     }
-    tell_gone_ports();
     let mut none = Vec::new();
-    host_method(
+    let r = host_method(
         0,
         &[name, in_[0], in_[1], in_[2]],
         &[],
@@ -1343,7 +1520,11 @@ pub fn event_method(name: u64, selector: u32, in_: &[u64], out: &mut [u64]) -> i
         out,
         &mut none,
         if exporting { gpulink::kEventExport } else { gpulink::kEventImport },
-    )
+    );
+    // Drain a small bounded batch after the caller's export/import completes so dead ports from
+    // exiting apps never add latency before the compositor's own fence setup.
+    tell_gone_ports();
+    r
 }
 
 /// The port's last send right is gone. Called with the IPC tables locked: the host hears of
@@ -1480,34 +1661,51 @@ pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
     if host_empty() {
         return false;
     }
-    let _hold = g_ram_lock.hold();
-    if *g!(g_ram_fd) == -1 {
-        *g!(g_ram_fd) = -2;
-        let link = dial();
-        if link >= 0 {
-            let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kSurfaceRam, ..Default::default() };
-            let mut rp = gpulink::Reply::default();
-            let mut bytes = Vec::new();
-            let mut file: c_int = -1;
-            if exchange(link, &rq, core::ptr::null(), &mut rp, &mut bytes, Some(&mut file))
-                && rp.result == 0
-                && file >= 0
-                && rp.out[0] != 0
-            {
-                *g!(g_ram_fd) = file;
-                *g!(g_ram_size) = rp.out[0];
-            } else if file >= 0 {
-                close_fd(file);
-            }
-            close_fd(link);
-        }
+    // Lock-free fast path after the one-time kSurfaceRam handshake.
+    let cached = g_ram_fd.load(Ordering::Acquire);
+    if cached >= 0 {
+        *fd = cached;
+        *size = g_ram_size.load(Ordering::Relaxed);
+        return true;
     }
-    if *g!(g_ram_fd) < 0 {
+    if cached == -2 {
         return false;
     }
-    *fd = *g!(g_ram_fd);
-    *size = *g!(g_ram_size);
-    true
+    let _hold = g_ram_lock.hold();
+    let cur = g_ram_fd.load(Ordering::Acquire);
+    if cur >= 0 {
+        *fd = cur;
+        *size = g_ram_size.load(Ordering::Relaxed);
+        return true;
+    }
+    if cur == -2 {
+        return false;
+    }
+    let link = dial();
+    if link >= 0 {
+        let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kSurfaceRam, ..Default::default() };
+        let mut rp = gpulink::Reply::default();
+        let mut bytes = Vec::new();
+        let mut file: c_int = -1;
+        let answered = exchange(link, &rq, core::ptr::null(), &mut rp, &mut bytes, Some(&mut file));
+        close_fd(link);
+        if answered && rp.result == 0 && file >= 0 && rp.out[0] != 0 {
+            g_ram_size.store(rp.out[0], Ordering::Relaxed);
+            g_ram_fd.store(file, Ordering::Release);
+            *fd = file;
+            *size = rp.out[0];
+            return true;
+        }
+        if file >= 0 {
+            close_fd(file);
+        }
+        // Only cache -2 when the host explicitly answered unsupported; transient dial/socket
+        // failures leave -1 so a subsequent IOSurface can retry instead of falling back to files forever.
+        if answered && rp.result == kIOReturnUnsupported {
+            g_ram_fd.store(-2, Ordering::Release);
+        }
+    }
+    false
 }
 
 /// A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
@@ -1570,5 +1768,112 @@ mod tests {
         assert_eq!(reply_recv_cap(gpulink::kMethod, 5000), rp_size + 5000);
         assert_eq!(reply_recv_cap(gpulink::kMethod, u64::MAX), rp_size + gpulink::kStructMax as usize);
         assert_eq!(reply_recv_cap(gpulink::kHello, 0), rp_size + gpulink::kStructMax as usize);
+    }
+
+    #[test]
+    fn block_map_skips_identical_and_prunes_overlaps() {
+        let mut blocks = BTreeMap::new();
+        assert!(!block_is_mapped(&blocks, 0x40000, 0x4000));
+        blocks_record_mapped(&mut blocks, 0x40000, 0x4000);
+        blocks_record_mapped(&mut blocks, 0x44000, 0x4000);
+        assert!(block_is_mapped(&blocks, 0x40000, 0x4000));
+        assert!(block_is_mapped(&blocks, 0x44000, 0x4000));
+        assert!(!block_is_mapped(&blocks, 0x40000, 0x8000));
+
+        // Larger allocation overlapping released surface blocks prunes stale sub-ranges without touching neighbors.
+        blocks_record_mapped(&mut blocks, 0x3c000, 0x8000);
+        assert!(block_is_mapped(&blocks, 0x3c000, 0x8000));
+        assert!(!block_is_mapped(&blocks, 0x40000, 0x4000));
+        assert!(block_is_mapped(&blocks, 0x44000, 0x4000));
+
+        // Free removes the target range and any stale entries inside it, keeping adjacent blocks intact.
+        blocks.insert(0x40000, 0x4000); // simulate stale entry inside [0x3c000, 0x44000)
+        assert_eq!(blocks_take_unmap(&mut blocks, 0x3c000), Some(0x8000));
+        assert!(!block_is_mapped(&blocks, 0x3c000, 0x8000));
+        assert!(!block_is_mapped(&blocks, 0x40000, 0x4000));
+        assert!(block_is_mapped(&blocks, 0x44000, 0x4000));
+    }
+
+    #[test]
+    fn gone_port_drain_budget_bounds_hot_call_stall() {
+        assert_eq!(gone_drain_budget(0, 512), 0);
+        assert_eq!(gone_drain_budget(3, 512), 3);
+        assert_eq!(gone_drain_budget(8, 512), 8);
+        assert_eq!(gone_drain_budget(100, 512), kGoneDrainNormal);
+        assert_eq!(gone_drain_budget(383, 512), kGoneDrainNormal);
+        assert_eq!(gone_drain_budget(384, 512), kGoneDrainBurst);
+        assert_eq!(gone_drain_budget(512, 512), kGoneDrainBurst);
+    }
+
+    #[test]
+    fn wait_connection_does_not_contend_with_mem_lock() {
+        // Holding g_mem_lock (as during mmap / vm::allocate / kRgfxSelFree) must not block g_conn_lock.
+        let _mem = g_mem_lock.hold();
+        let _conn = g_conn_lock.hold();
+        assert_eq!(g_opens.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dedicated_wait_connection_stays_isolated_from_idle_pool() {
+        // Exercise dedicated g_wait_fd take/give and end_client cleanup with real pipe fds.
+        let mut p1 = [-1 as c_int; 2];
+        let mut p2 = [-1 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p1.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(p2.as_mut_ptr()) }, 0);
+        let wait_fd = p1[0];
+        let pool_fd = p2[0];
+        // Close write ends cleanly at test end.
+        let gen = {
+            let _conn = g_conn_lock.hold();
+            let gen = *g!(g_generation);
+            *g!(g_client) = 1;
+            *g!(g_key) = 1;
+            g!(g_idle).push(pool_fd);
+            g!(g_idle).push(wait_fd);
+            gen
+        };
+
+        // First WaitCompletions pops top idle fd and promotes it into g_wait_fd.
+        let mut got_gen = 0;
+        let taken_wait = take_connection(true, &mut got_gen);
+        assert_eq!(taken_wait, wait_fd);
+        assert_eq!(got_gen, gen);
+
+        // Concurrent non-wait call gets pool_fd without touching g_wait_fd.
+        let mut got_gen2 = 0;
+        let taken_pool = take_connection(false, &mut got_gen2);
+        assert_eq!(taken_pool, pool_fd);
+        assert_eq!(got_gen2, gen);
+
+        // Returning both keeps wait_fd dedicated (not in g_idle) and pool_fd in g_idle.
+        give_connection(taken_wait, true, got_gen, true);
+        give_connection(taken_pool, false, got_gen2, true);
+        {
+            let _conn = g_conn_lock.hold();
+            assert_eq!(*g!(g_wait_fd), wait_fd);
+            assert!(!*g!(g_wait_in_use));
+            assert_eq!(g!(g_idle).as_slice(), &[pool_fd]);
+            assert!(g!(g_busy).is_empty());
+        }
+
+        // Next WaitCompletions reuses wait_fd directly without touching g_idle.
+        let taken_wait2 = take_connection(true, &mut got_gen);
+        assert_eq!(taken_wait2, wait_fd);
+        give_connection(taken_wait2, true, got_gen, true);
+
+        // end_client closes both wait_fd and pool_fd and bumps generation.
+        {
+            let _mem = g_mem_lock.hold();
+            end_client();
+        }
+        {
+            let _conn = g_conn_lock.hold();
+            assert_eq!(*g!(g_wait_fd), -1);
+            assert!(!*g!(g_wait_in_use));
+            assert!(g!(g_idle).is_empty());
+            assert_eq!(*g!(g_generation), gen.wrapping_add(1));
+        }
+        close_fd(p1[1]);
+        close_fd(p2[1]);
     }
 }

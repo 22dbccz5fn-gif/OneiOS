@@ -191,7 +191,9 @@ pub struct UplinkInfo {
 pub struct RestorePlan {
     pub scratch: String,
     pub installed_rule_v4: bool,
+    pub installed_rule_v6: bool,
     pub assigned_wlan_ip: Option<(String, Ipv4Addr, u8)>,
+    pub saved_allmulti: Option<(String, bool)>,
     pub saved_ps: Option<(String, u32)>,
     pub saved_sysctls: Vec<(String, String)>,
     /// The Wi-Fi PCIe device's runtime power management (`power/control`) before the session pinned it `on`.
@@ -737,6 +739,24 @@ pub fn plan_ip_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
                 table.clone(),
             ]);
         }
+        // Route IPv4 multicast (mDNS 224.0.0.251:5353, SSDP, AirPlay/RAOP discovery) on-link out wlan0 so
+        // multicast packets never hit a gatewayed default route or fail policy lookup in table 208.
+        cmds.push(vec![
+            "-4".into(),
+            "route".into(),
+            "replace".into(),
+            "224.0.0.0/4".into(),
+            "dev".into(),
+            w.ifname.clone(),
+            "scope".into(),
+            "link".into(),
+            "src".into(),
+            w.ip.to_string(),
+            "metric".into(),
+            WIFI_ROUTE_METRIC.to_string(),
+            "table".into(),
+            table.clone(),
+        ]);
         let mut def = vec!["-4".into(), "route".into(), "replace".into(), "default".into()];
         if let Some(gw) = w.gateway {
             def.push("via".into());
@@ -804,7 +824,70 @@ pub fn plan_ip_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
     cmds
 }
 
-/// Produces the exact `ip` cleanup commands to undo [`plan_ip_commands`] and any DHCP address we added.
+/// Produces the exact `ip -6` invocations to route IPv6 link-local (`fe80::/64`) and multicast (`ff00::/8`,
+/// including Bonjour/mDNS `ff02::fb:5353`) out the active Wi-Fi interface in [`TABLE_IKERNEL`] above Android `netd`'s
+/// rules. Returns an empty list while Wi-Fi is idle/unassociated.
+pub fn plan_ip6_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
+    let Some(w) = &plan.wifi else {
+        return Vec::new();
+    };
+    let table = TABLE_IKERNEL.to_string();
+    let pref = RULE_PRIORITY.to_string();
+    vec![
+        vec!["-6".into(), "route".into(), "flush".into(), "table".into(), table.clone()],
+        vec![
+            "-6".into(),
+            "route".into(),
+            "replace".into(),
+            "fe80::/64".into(),
+            "dev".into(),
+            w.ifname.clone(),
+            "proto".into(),
+            "kernel".into(),
+            "metric".into(),
+            "256".into(),
+            "table".into(),
+            table.clone(),
+        ],
+        vec![
+            "-6".into(),
+            "route".into(),
+            "replace".into(),
+            "ff00::/8".into(),
+            "dev".into(),
+            w.ifname.clone(),
+            "metric".into(),
+            "256".into(),
+            "table".into(),
+            table.clone(),
+        ],
+        vec![
+            "-6".into(),
+            "rule".into(),
+            "del".into(),
+            "from".into(),
+            "all".into(),
+            "lookup".into(),
+            table.clone(),
+            "pref".into(),
+            pref.clone(),
+        ],
+        vec![
+            "-6".into(),
+            "rule".into(),
+            "add".into(),
+            "from".into(),
+            "all".into(),
+            "lookup".into(),
+            table,
+            "pref".into(),
+            pref,
+        ],
+    ]
+}
+
+/// Produces the exact `ip` cleanup commands to undo [`plan_ip_commands`], [`plan_ip6_commands`], and any DHCP address
+/// we added.
 pub fn plan_cleanup_commands(restore: &RestorePlan) -> Vec<Vec<String>> {
     let table = TABLE_IKERNEL.to_string();
     let pref = RULE_PRIORITY.to_string();
@@ -819,9 +902,23 @@ pub fn plan_cleanup_commands(restore: &RestorePlan) -> Vec<Vec<String>> {
             "lookup".into(),
             table.clone(),
             "pref".into(),
+            pref.clone(),
+        ]);
+        cmds.push(vec!["-4".into(), "route".into(), "flush".into(), "table".into(), table.clone()]);
+    }
+    if restore.installed_rule_v6 {
+        cmds.push(vec![
+            "-6".into(),
+            "rule".into(),
+            "del".into(),
+            "from".into(),
+            "all".into(),
+            "lookup".into(),
+            table.clone(),
+            "pref".into(),
             pref,
         ]);
-        cmds.push(vec!["-4".into(), "route".into(), "flush".into(), "table".into(), table]);
+        cmds.push(vec!["-6".into(), "route".into(), "flush".into(), "table".into(), table]);
     }
     if let Some((ref dev, ip, prefix)) = restore.assigned_wlan_ip {
         cmds.push(vec!["-4".into(), "addr".into(), "del".into(), format!("{ip}/{prefix}"), "dev".into(), dev.clone()]);
@@ -1134,13 +1231,42 @@ fn set_iface_up(ifname: &str) -> Result<(), i32> {
             return Err(-std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
         }
         let mut flags = i16::from_ne_bytes([req[16], req[17]]);
-        flags |= libc::IFF_UP as i16;
+        flags |= (libc::IFF_UP | libc::IFF_MULTICAST) as i16;
         req[16..18].copy_from_slice(&flags.to_ne_bytes());
         if libc::ioctl(fd.as_raw_fd(), SIOCSIFFLAGS as _, req.as_mut_ptr()) != 0 {
             return Err(-std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
         }
     }
     Ok(())
+}
+
+/// Sets or clears `IFF_ALLMULTI` on `ifname` (keeping `IFF_MULTICAST` set), returning the prior `IFF_ALLMULTI` state.
+/// On Qualcomm WCN785x (`kiwi_v2`) while Android's `WifiManager.MulticastLock` is absent, enabling `IFF_ALLMULTI`
+/// while Wi-Fi is associated ensures firmware RX multicast filters pass mDNS (`224.0.0.251`, `ff02::fb`) and AirPlay
+/// advertisements to userland sockets; `RestorePlan` restores the prior state on leave/teardown.
+fn set_iface_allmulti(ifname: &str, enable: bool) -> Result<bool, i32> {
+    let fd = open_sock(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+    let mut req = [0u8; 40];
+    let n = ifname.len().min(15);
+    req[..n].copy_from_slice(&ifname.as_bytes()[..n]);
+    // SAFETY: valid AF_INET socket and 40-byte ifreq buffer for SIOCGIFFLAGS / SIOCSIFFLAGS.
+    unsafe {
+        if libc::ioctl(fd.as_raw_fd(), SIOCGIFFLAGS as _, req.as_mut_ptr()) != 0 {
+            return Err(-std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        let mut flags = i16::from_ne_bytes([req[16], req[17]]);
+        let was = (i32::from(flags) & libc::IFF_ALLMULTI) != 0;
+        if enable {
+            flags |= (libc::IFF_ALLMULTI | libc::IFF_MULTICAST) as i16;
+        } else {
+            flags &= !(libc::IFF_ALLMULTI as i16);
+        }
+        req[16..18].copy_from_slice(&flags.to_ne_bytes());
+        if libc::ioctl(fd.as_raw_fd(), SIOCSIFFLAGS as _, req.as_mut_ptr()) != 0 {
+            return Err(-std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        Ok(was)
+    }
 }
 
 fn open_sock(domain: i32, ty: i32, proto: i32) -> Result<OwnedFd, i32> {
@@ -1290,6 +1416,21 @@ fn discover_cellular_link() -> Option<InterfaceLink> {
 fn apply_route_plan(plan: &RoutePlan) -> bool {
     let mut ok = true;
     for cmd in plan_ip_commands(plan) {
+        let is_del = cmd.get(1).map(String::as_str) == Some("rule") && cmd.get(2).map(String::as_str) == Some("del");
+        if !run_ip(&cmd) && !is_del {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn apply_ip6_route_plan(plan: &RoutePlan) -> bool {
+    let cmds = plan_ip6_commands(plan);
+    if cmds.is_empty() {
+        return false;
+    }
+    let mut ok = true;
+    for cmd in cmds {
         let is_del = cmd.get(1).map(String::as_str) == Some("rule") && cmd.get(2).map(String::as_str) == Some("del");
         if !run_ip(&cmd) && !is_del {
             ok = false;
@@ -3283,13 +3424,37 @@ impl RealRadio {
             run_ip(&["-4".into(), "route".into(), "flush".into(), "table".into(), table]);
             self.restore.installed_rule_v4 = false;
         }
+        if plan.wifi.is_some() {
+            if apply_ip6_route_plan(&plan) {
+                self.restore.installed_rule_v6 = true;
+            }
+        } else if self.restore.installed_rule_v6 {
+            let table = TABLE_IKERNEL.to_string();
+            let pref = RULE_PRIORITY.to_string();
+            run_ip(&[
+                "-6".into(),
+                "rule".into(),
+                "del".into(),
+                "from".into(),
+                "all".into(),
+                "lookup".into(),
+                table.clone(),
+                "pref".into(),
+                pref,
+            ]);
+            run_ip(&["-6".into(), "route".into(), "flush".into(), "table".into(), table]);
+            self.restore.installed_rule_v6 = false;
+        }
         let parent = self.root_parent.clone();
         write_plan_files(&plan, &mut self.restore, parent.as_deref());
         self.plan = plan;
     }
 
-    /// Drops the Wi-Fi address (ours, or the one the interface still carries) and the Wi-Fi route.
+    /// Drops the Wi-Fi address (ours, or the one the interface still carries), allmulti state, and Wi-Fi routes.
     fn drop_wifi_link(&mut self) {
+        if let Some((dev, prev)) = self.restore.saved_allmulti.take() {
+            let _ = set_iface_allmulti(&dev, prev);
+        }
         let addr = self
             .restore
             .assigned_wlan_ip
@@ -3342,8 +3507,27 @@ impl Radio for RealRadio {
         self.restore = restore;
         self.supplicant = sup;
         let ps = disable_power_save(&self.ifname.clone(), &mut self.restore, true);
-        logi!("ikernel: wifi control: {} configured: ps_off={}", self.ifname, ps.describe());
+        let allmulti = if link.is_some() {
+            match set_iface_allmulti(&self.ifname, true) {
+                Ok(prev) => {
+                    if self.restore.saved_allmulti.is_none() {
+                        self.restore.saved_allmulti = Some((self.ifname.clone(), prev));
+                    }
+                    "on"
+                }
+                Err(_) => "failed",
+            }
+        } else {
+            "off"
+        };
         self.replan(link.clone());
+        logi!(
+            "ikernel: wifi control: {} configured: ps_off={} mcast_route={} allmulti={}",
+            self.ifname,
+            ps.describe(),
+            if link.is_some() { "224.0.0.0/4+ff00::/8" } else { "none" },
+            allmulti
+        );
         link
     }
 
@@ -3378,6 +3562,9 @@ impl Radio for RealRadio {
         }
         for (path, val) in self.restore.saved_runtime_pm.drain(..) {
             let _ = std::fs::write(&path, val);
+        }
+        if let Some((ref dev, prev)) = self.restore.saved_allmulti.take() {
+            let _ = set_iface_allmulti(dev, prev);
         }
         for argv in plan_cleanup_commands(&self.restore) {
             run_ip(&argv);
@@ -3456,8 +3643,18 @@ mod tests {
         assert!(joined
             .iter()
             .any(|l| l.contains("default via 192.168.1.1 dev wlan0 src 192.168.1.103 metric 100 table 208")));
+        assert!(joined
+            .iter()
+            .any(|l| l == "-4 route replace 224.0.0.0/4 dev wlan0 scope link src 192.168.1.103 metric 100 table 208"));
         assert!(joined.iter().any(|l| l.contains("default dev rmnet_data0 src 10.42.0.5 metric 200 table 208")));
         assert!(joined.iter().any(|l| l == "-4 rule add from all lookup 208 pref 16015"));
+
+        let v6_joined: Vec<String> = plan_ip6_commands(&plan).iter().map(|c| c.join(" ")).collect();
+        assert!(v6_joined
+            .iter()
+            .any(|l| l == "-6 route replace fe80::/64 dev wlan0 proto kernel metric 256 table 208"));
+        assert!(v6_joined.iter().any(|l| l == "-6 route replace ff00::/8 dev wlan0 metric 256 table 208"));
+        assert!(v6_joined.iter().any(|l| l == "-6 rule add from all lookup 208 pref 16015"));
 
         // network-v4 encodes both records (2 * 16 = 32 bytes).
         let nv4 = encode_network_v4(&plan);
@@ -3466,11 +3663,13 @@ mod tests {
         assert_eq!(&nv4[8..12], &[192, 168, 1, 1]);
         assert_eq!(&nv4[16..20], &[10, 42, 0, 5]);
 
-        // Wi-Fi unavailable: Cellular automatically becomes primary (metric 100).
+        // Wi-Fi unavailable: Cellular automatically becomes primary (metric 100); no Wi-Fi multicast or IPv6 rules.
         let cell_only = build_route_plan(None, Some(cell), &[]);
         assert_eq!(cell_only.primary_ifname.as_deref(), Some("rmnet_data0"));
         let cell_cmds: Vec<String> = plan_ip_commands(&cell_only).iter().map(|c| c.join(" ")).collect();
         assert!(cell_cmds.iter().any(|l| l.contains("default dev rmnet_data0 src 10.42.0.5 metric 100 table 208")));
+        assert!(!cell_cmds.iter().any(|l| l.contains("224.0.0.0/4")));
+        assert!(plan_ip6_commands(&cell_only).is_empty());
     }
 
     #[test]
@@ -3508,7 +3707,9 @@ mod tests {
         let restore = RestorePlan {
             scratch: "/tmp".into(),
             installed_rule_v4: true,
+            installed_rule_v6: true,
             assigned_wlan_ip: Some(("wlan0".into(), Ipv4Addr::new(192, 168, 1, 103), 24)),
+            saved_allmulti: Some(("wlan0".into(), false)),
             saved_ps: Some(("wlan0".into(), 1)),
             saved_sysctls: vec![
                 ("/proc/sys/net/core/rmem_max".into(), "212992\n".into()),
@@ -3526,6 +3727,8 @@ mod tests {
             vec![
                 "-4 rule del from all lookup 208 pref 16015",
                 "-4 route flush table 208",
+                "-6 rule del from all lookup 208 pref 16015",
+                "-6 route flush table 208",
                 "-4 addr del 192.168.1.103/24 dev wlan0",
             ]
         );

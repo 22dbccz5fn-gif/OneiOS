@@ -60,6 +60,11 @@ const DEFAULT_FPS: u32 = 30;
 const HEADER_LEN: usize = 9; // tag (1) + timestamp_ns (8)
 const START_ACK_TIMEOUT_MS: i32 = 8_000;
 const STOP_ACK_TIMEOUT_MS: i32 = 2_000;
+/// Maximum time a peer may make zero forward progress reading a frame before closing `camera.sock`.
+/// Software H.264 video recording (`H264SW.videocodec`) and QuickTime writer setup can stall the synchronous guest
+/// `pump()` thread for several seconds; a short 2 s blocking `SO_SNDTIMEO` prematurely killed active recordings.
+const WRITE_STALL_TIMEOUT_MS: i32 = 15_000;
+const PEER_SNDBUF_BYTES: libc::c_int = 4 * 1024 * 1024;
 
 /// Decoded command sent by `ISP.mediacapture` over `camera.sock`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -259,18 +264,37 @@ fn drain_eventfd(fd: RawFd) {
     unsafe { libc::read(fd, (&raw mut val).cast(), 8) };
 }
 
-fn set_send_timeout(fd: RawFd, secs: libc::time_t) {
-    let tv = libc::timeval { tv_sec: secs, tv_usec: 0 };
-    // SAFETY: sets SO_SNDTIMEO on an open stream socket so a hung peer never blocks teardown.
+fn set_send_buffer_size(fd: RawFd, bytes: libc::c_int) {
+    // SAFETY: best-effort SO_SNDBUF increase so a 1280x720 NV12 frame (1.38 MiB) fits without stalling on the
+    // default 212 KiB Linux AF_UNIX buffer.
     unsafe {
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            (&raw const tv).cast(),
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            libc::SO_SNDBUF,
+            (&raw const bytes).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+}
+
+fn monotonic_now_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime(CLOCK_MONOTONIC) fills ts.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64).max(1)
+    } else {
+        1
+    }
+}
+
+/// Ensures frame timestamps delivered to `ISP.mediacapture` / `BWQuickTimeMovieFileSinkNode` are non-zero and strictly
+/// monotonic even across dynamic lens switches (`SelectRole`) or backend timestamp glitches.
+pub fn monotonic_frame_ts(raw_ts_ns: u64, last_ts_ns: &mut u64) -> u64 {
+    let ts = if raw_ts_ns > 0 { raw_ts_ns } else { monotonic_now_ns() };
+    let clamped = if *last_ts_ns > 0 && ts <= *last_ts_ns { last_ts_ns.saturating_add(1) } else { ts };
+    *last_ts_ns = clamped;
+    clamped
 }
 
 fn same_uid(fd: RawFd) -> bool {
@@ -283,62 +307,127 @@ fn same_uid(fd: RawFd) -> bool {
     }
 }
 
-fn write_all_fd(fd: RawFd, mut data: &[u8]) -> bool {
-    while !data.is_empty() {
-        // SAFETY: send(MSG_NOSIGNAL) on an open stream socket.
-        let n = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), libc::MSG_NOSIGNAL) };
-        if n < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if n == 0 {
-            return false;
-        }
-        data = &data[n as usize..];
-    }
-    true
+/// Non-blocking, framing-preserving stream transmitter for `camera.sock`.
+///
+/// Uses zero-copy `sendmsg(MSG_DONTWAIT | MSG_NOSIGNAL)` on the common fast path and buffers only the unsent tail when
+/// the guest is temporarily backpressured (e.g. during software H.264 video encoding). Keeping writes non-blocking
+/// allows `stream_peer` to keep handling `GuestCommand`s, camera-switch preemption, and shutdown immediately while
+/// letting the shared frame ring drop redundant intermediate preview frames naturally (latest-frame-wins).
+struct StreamTx {
+    pending: Vec<u8>,
+    off: usize,
+    last_progress: Instant,
 }
 
-/// Zero-copy vectored write of two contiguous slices (`header` + `payload`) over `SOCK_STREAM`.
-fn write_two_fd(fd: RawFd, mut first: &[u8], mut second: &[u8]) -> bool {
-    while !first.is_empty() || !second.is_empty() {
-        let mut iovs = [
-            libc::iovec { iov_base: first.as_ptr().cast_mut().cast(), iov_len: first.len() },
-            libc::iovec { iov_base: second.as_ptr().cast_mut().cast(), iov_len: second.len() },
-        ];
-        let (ptr, len) = if first.is_empty() {
-            (iovs[1..].as_mut_ptr(), 1)
-        } else if second.is_empty() {
-            (iovs[..1].as_mut_ptr(), 1)
-        } else {
-            (iovs.as_mut_ptr(), 2)
-        };
-        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-        hdr.msg_iov = ptr;
-        hdr.msg_iovlen = len;
-        // SAFETY: sendmsg(MSG_NOSIGNAL) with live slices on an open stream socket.
-        let n = unsafe { libc::sendmsg(fd, &hdr, libc::MSG_NOSIGNAL) };
-        if n < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return false;
-        }
-        if n == 0 {
-            return false;
-        }
-        let sent = n as usize;
-        if sent >= first.len() {
-            let rem = sent - first.len();
-            first = &[];
-            second = &second[rem..];
-        } else {
-            first = &first[sent..];
+impl StreamTx {
+    fn new() -> Self {
+        Self { pending: Vec::new(), off: 0, last_progress: Instant::now() }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.off < self.pending.len()
+    }
+
+    fn clear_if_done(&mut self) {
+        if self.off >= self.pending.len() {
+            self.pending.clear();
+            self.off = 0;
         }
     }
-    true
+
+    fn remaining_ms(&self, stall_timeout_ms: i32) -> i32 {
+        let limit = Duration::from_millis(stall_timeout_ms.max(1) as u64);
+        limit.saturating_sub(self.last_progress.elapsed()).as_millis().clamp(0, i32::MAX as u128) as i32
+    }
+
+    fn timed_out(&self, stall_timeout_ms: i32) -> bool {
+        self.is_busy() && self.last_progress.elapsed() >= Duration::from_millis(stall_timeout_ms.max(1) as u64)
+    }
+
+    fn send_parts(&mut self, fd: RawFd, mut first: &[u8], mut second: &[u8]) -> Result<(), ()> {
+        if self.is_busy() {
+            self.pending.reserve(first.len() + second.len());
+            self.pending.extend_from_slice(first);
+            self.pending.extend_from_slice(second);
+            return self.flush(fd);
+        }
+        while !first.is_empty() || !second.is_empty() {
+            let mut iovs = [
+                libc::iovec { iov_base: first.as_ptr().cast_mut().cast(), iov_len: first.len() },
+                libc::iovec { iov_base: second.as_ptr().cast_mut().cast(), iov_len: second.len() },
+            ];
+            let (ptr, len) = if first.is_empty() {
+                (iovs[1..].as_mut_ptr(), 1)
+            } else if second.is_empty() {
+                (iovs[..1].as_mut_ptr(), 1)
+            } else {
+                (iovs.as_mut_ptr(), 2)
+            };
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_iov = ptr;
+            hdr.msg_iovlen = len;
+            // SAFETY: non-blocking sendmsg(MSG_NOSIGNAL | MSG_DONTWAIT) with live slices on an open stream socket.
+            let n = unsafe { libc::sendmsg(fd, &hdr, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+            if n < 0 {
+                let kind = io::Error::last_os_error().kind();
+                if kind == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if kind == io::ErrorKind::WouldBlock {
+                    self.pending.clear();
+                    self.pending.reserve(first.len() + second.len());
+                    self.pending.extend_from_slice(first);
+                    self.pending.extend_from_slice(second);
+                    self.off = 0;
+                    self.last_progress = Instant::now();
+                    return Ok(());
+                }
+                return Err(());
+            }
+            if n == 0 {
+                return Err(());
+            }
+            let sent = n as usize;
+            self.last_progress = Instant::now();
+            if sent >= first.len() {
+                let rem = sent - first.len();
+                first = &[];
+                second = &second[rem..];
+            } else {
+                first = &first[sent..];
+            }
+        }
+        Ok(())
+    }
+
+    fn send_slice(&mut self, fd: RawFd, data: &[u8]) -> Result<(), ()> {
+        self.send_parts(fd, data, &[])
+    }
+
+    fn flush(&mut self, fd: RawFd) -> Result<(), ()> {
+        while self.off < self.pending.len() {
+            let rem = &self.pending[self.off..];
+            // SAFETY: non-blocking send(MSG_NOSIGNAL | MSG_DONTWAIT) on an open stream socket.
+            let n = unsafe { libc::send(fd, rem.as_ptr().cast(), rem.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+            if n < 0 {
+                let kind = io::Error::last_os_error().kind();
+                if kind == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if kind == io::ErrorKind::WouldBlock {
+                    return Ok(());
+                }
+                return Err(());
+            }
+            if n == 0 {
+                return Err(());
+            }
+            self.off += n as usize;
+            self.last_progress = Instant::now();
+        }
+        self.clear_if_done();
+        Ok(())
+    }
 }
 
 /// Maps Android `SENSOR_ORIENTATION` (`0`, `90`, `180`, `270`) to the clockwise rotation needed to match iOS's
@@ -635,11 +724,16 @@ type HelperFactory = Box<dyn Fn() -> Option<Camera> + Send + 'static>;
 struct ServerTimeouts {
     start_ack_ms: i32,
     stop_ack_ms: i32,
+    write_stall_ms: i32,
 }
 
 impl Default for ServerTimeouts {
     fn default() -> Self {
-        Self { start_ack_ms: START_ACK_TIMEOUT_MS, stop_ack_ms: STOP_ACK_TIMEOUT_MS }
+        Self {
+            start_ack_ms: START_ACK_TIMEOUT_MS,
+            stop_ack_ms: STOP_ACK_TIMEOUT_MS,
+            write_stall_ms: WRITE_STALL_TIMEOUT_MS,
+        }
     }
 }
 
@@ -868,7 +962,7 @@ fn stream_peer(
     timeouts: ServerTimeouts,
     helper: &mut Option<HelperSession>,
 ) {
-    set_send_timeout(peer.as_raw_fd(), 2);
+    set_send_buffer_size(peer.as_raw_fd(), PEER_SNDBUF_BYTES);
     // Read the 1-byte stream selector (5 = back, 7 = front).
     let Some(mode) = read_mode_byte(peer.as_raw_fd(), stop.as_raw_fd(), stopped) else {
         return;
@@ -980,6 +1074,9 @@ fn stream_peer(
     let mut still_frame = OcFrame::default();
     let mut raw = vec![0u8; OC_FRAME_BYTES_MAX as usize];
     let mut packet = Vec::new();
+    let mut tx = StreamTx::new();
+    let mut last_preview_ts_ns = 0u64;
+    let mut last_still_ts_ns = 0u64;
     let mut header_sent = false;
     let mut header_prev_dims = (0u32, 0u32);
     let mut header_still_dims = (0u32, 0u32);
@@ -1023,7 +1120,7 @@ fn stream_peer(
     };
 
     while !stopped.load(Ordering::Acquire) {
-        let poll_timeout_ms = if stream_started {
+        let mut poll_timeout_ms = if stream_started {
             -1
         } else {
             let rem = start_deadline.saturating_duration_since(Instant::now());
@@ -1039,13 +1136,27 @@ fn stream_peer(
             }
             rem.as_millis().clamp(1, i32::MAX as u128) as i32
         };
+        if tx.is_busy() {
+            if tx.timed_out(timeouts.write_stall_ms) {
+                loge!(
+                    "ikernel: camera: role {} peer write stalled for {} ms; closing stream",
+                    role,
+                    timeouts.write_stall_ms
+                );
+                break;
+            }
+            let tx_rem = tx.remaining_ms(timeouts.write_stall_ms).max(1);
+            poll_timeout_ms = if poll_timeout_ms < 0 { tx_rem } else { poll_timeout_ms.min(tx_rem) };
+        }
+        let peer_events = libc::POLLIN | libc::POLLHUP | if tx.is_busy() { libc::POLLOUT } else { 0 };
         let mut fds = [
-            libc::pollfd { fd: peer.as_raw_fd(), events: libc::POLLIN | libc::POLLHUP, revents: 0 },
+            libc::pollfd { fd: peer.as_raw_fd(), events: peer_events, revents: 0 },
             libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: notify.wake_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
-        // SAFETY: blocks event-driven until frame arrival, still request, camera switch, disconnect, stop, or start timeout.
+        // SAFETY: blocks event-driven until frame arrival, socket drain, control command, camera switch, disconnect,
+        // stop, or timeout.
         let r = unsafe { libc::poll(fds.as_mut_ptr(), 4, poll_timeout_ms) };
         if r < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -1053,15 +1164,26 @@ fn stream_peer(
             }
             break;
         }
-        if r == 0 && !stream_started {
-            loge!(
-                "ikernel: camera: role {} start timed out after {} ms (helper pid {} wedged); recycling helper",
-                role,
-                timeouts.start_ack_ms,
-                session.camera.pid()
-            );
-            recycle_helper = true;
-            break;
+        if r == 0 {
+            if !stream_started && Instant::now() >= start_deadline {
+                loge!(
+                    "ikernel: camera: role {} start timed out after {} ms (helper pid {} wedged); recycling helper",
+                    role,
+                    timeouts.start_ack_ms,
+                    session.camera.pid()
+                );
+                recycle_helper = true;
+                break;
+            }
+            if tx.timed_out(timeouts.write_stall_ms) {
+                loge!(
+                    "ikernel: camera: role {} peer write stalled for {} ms; closing stream",
+                    role,
+                    timeouts.write_stall_ms
+                );
+                break;
+            }
+            continue;
         }
         if fds[2].revents != 0 || stopped.load(Ordering::Acquire) {
             break;
@@ -1152,6 +1274,9 @@ fn stream_peer(
             if peer_closed {
                 break;
             }
+            if (fds[0].revents & libc::POLLOUT) != 0 && tx.is_busy() && tx.flush(peer.as_raw_fd()).is_err() {
+                break;
+            }
         }
         if fds[3].revents != 0 {
             drain_eventfd(notify.wake_fd.as_raw_fd());
@@ -1194,6 +1319,11 @@ fn stream_peer(
                 );
             }
         }
+        // While a frame is still draining into `peer`, leave `notify.frame_ready` / `notify.still_ready` armed so
+        // redundant preview frames coalesce in the ring (latest-frame-wins) and framing stays intact.
+        if tx.is_busy() {
+            continue;
+        }
         // Deliver any completed dedicated still frame matched by request tag before preview frames.
         if stream_started && header_sent && notify.still_ready.swap(false, Ordering::AcqRel) {
             if session.camera.still_frame_for_role(role, &mut still_frame, &mut raw).is_ok()
@@ -1214,6 +1344,7 @@ fn stream_peer(
                         let used = (still_frame.bytes as usize).min(raw.len());
                         let expected_tight =
                             (still_frame.width as usize).saturating_mul(still_frame.height as usize) * 3 / 2;
+                        let ts_ns = monotonic_frame_ts(still_frame.timestamp_ns, &mut last_still_ts_ns);
                         if srot == 0
                             && still_frame.stride == still_frame.width
                             && used >= expected_tight
@@ -1221,20 +1352,20 @@ fn stream_peer(
                         {
                             let mut hdr = [0u8; HEADER_LEN];
                             hdr[0] = 1u8;
-                            hdr[1..HEADER_LEN].copy_from_slice(&still_frame.timestamp_ns.to_le_bytes());
-                            if !write_two_fd(peer.as_raw_fd(), &hdr, &raw[..expected_tight]) {
+                            hdr[1..HEADER_LEN].copy_from_slice(&ts_ns.to_le_bytes());
+                            if tx.send_parts(peer.as_raw_fd(), &hdr, &raw[..expected_tight]).is_err() {
                                 break;
                             }
                         } else if pack_nv12_rotated(
                             1u8,
-                            still_frame.timestamp_ns,
+                            ts_ns,
                             still_frame.width,
                             still_frame.height,
                             still_frame.stride,
                             srot,
                             &raw[..used],
                             &mut packet,
-                        ) && !write_all_fd(peer.as_raw_fd(), &packet)
+                        ) && tx.send_slice(peer.as_raw_fd(), &packet).is_err()
                         {
                             break;
                         }
@@ -1247,6 +1378,9 @@ fn stream_peer(
                         );
                     }
                 }
+            }
+            if tx.is_busy() {
+                continue;
             }
         }
         if !notify.frame_ready.swap(false, Ordering::AcqRel) {
@@ -1275,7 +1409,7 @@ fn stream_peer(
             dims[4..8].copy_from_slice(&out_h.to_le_bytes());
             dims[8..12].copy_from_slice(&still_out_w.to_le_bytes());
             dims[12..16].copy_from_slice(&still_out_h.to_le_bytes());
-            if !write_all_fd(peer.as_raw_fd(), &dims) {
+            if tx.send_slice(peer.as_raw_fd(), &dims).is_err() {
                 break;
             }
             header_sent = true;
@@ -1300,24 +1434,28 @@ fn stream_peer(
         };
         let used = (frame.bytes as usize).min(raw.len());
         let expected_tight = (frame.width as usize).saturating_mul(frame.height as usize) * 3 / 2;
+        let ts_ns = monotonic_frame_ts(
+            frame.timestamp_ns,
+            if tag == 1 { &mut last_still_ts_ns } else { &mut last_preview_ts_ns },
+        );
         if active_rotation == 0 && frame.stride == frame.width && used >= expected_tight && expected_tight > 0 {
             // Zero-copy hot path for standard rear cameras (90° mount -> 0° rotation, stride == width).
             let mut hdr = [0u8; HEADER_LEN];
             hdr[0] = tag;
-            hdr[1..HEADER_LEN].copy_from_slice(&frame.timestamp_ns.to_le_bytes());
-            if !write_two_fd(peer.as_raw_fd(), &hdr, &raw[..expected_tight]) {
+            hdr[1..HEADER_LEN].copy_from_slice(&ts_ns.to_le_bytes());
+            if tx.send_parts(peer.as_raw_fd(), &hdr, &raw[..expected_tight]).is_err() {
                 break;
             }
         } else if pack_nv12_rotated(
             tag,
-            frame.timestamp_ns,
+            ts_ns,
             frame.width,
             frame.height,
             frame.stride,
             active_rotation,
             &raw[..used],
             &mut packet,
-        ) && !write_all_fd(peer.as_raw_fd(), &packet)
+        ) && tx.send_slice(peer.as_raw_fd(), &packet).is_err()
         {
             break;
         }
@@ -1456,33 +1594,73 @@ mod tests {
     }
 
     #[test]
-    fn write_two_fd_streams_zero_copy_packet() {
+    fn stream_tx_streams_zero_copy_and_drains_partial_writes() {
         let mut fds = [-1i32; 2];
-        // SAFETY: creates a local Unix stream socketpair for testing write_two_fd.
+        // SAFETY: creates a local Unix stream socketpair for testing StreamTx.
         assert_eq!(
             unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) },
             0
         );
-        let tx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let rx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let tx_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let rx_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
+        let mut tx = StreamTx::new();
         let mut hdr = [0u8; HEADER_LEN];
         hdr[0] = 1;
         hdr[1..HEADER_LEN].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
         let payload = [10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
-        assert!(write_two_fd(tx.as_raw_fd(), &hdr, &payload));
-        drop(tx);
+        tx.send_parts(tx_fd.as_raw_fd(), &hdr, &payload).unwrap();
+        assert!(!tx.is_busy(), "small frame must finish zero-copy without buffering");
 
-        let mut got = vec![0u8; HEADER_LEN + payload.len()];
-        let mut off = 0;
-        while off < got.len() {
-            let n = unsafe { libc::read(rx.as_raw_fd(), got[off..].as_mut_ptr().cast(), got.len() - off) };
-            assert!(n > 0);
-            off += n as usize;
+        // Also exercise partial non-blocking write + flush with a large payload (> kernel default buffer).
+        let big = vec![0x5au8; 2 * 1024 * 1024];
+        tx.send_parts(tx_fd.as_raw_fd(), &hdr, &big).unwrap();
+        assert!(tx.is_busy(), "2 MiB write without reader must buffer unsent tail instead of blocking");
+
+        let reader = std::thread::spawn(move || {
+            let mut first = vec![0u8; HEADER_LEN + payload.len()];
+            let mut off = 0;
+            while off < first.len() {
+                let n = unsafe { libc::read(rx_fd.as_raw_fd(), first[off..].as_mut_ptr().cast(), first.len() - off) };
+                assert!(n > 0);
+                off += n as usize;
+            }
+            let mut second = vec![0u8; HEADER_LEN + big.len()];
+            let mut off2 = 0;
+            while off2 < second.len() {
+                let n =
+                    unsafe { libc::read(rx_fd.as_raw_fd(), second[off2..].as_mut_ptr().cast(), second.len() - off2) };
+                assert!(n > 0);
+                off2 += n as usize;
+            }
+            (first, second)
+        });
+
+        while tx.is_busy() {
+            let mut pfd = libc::pollfd { fd: tx_fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 2_000) } > 0);
+            tx.flush(tx_fd.as_raw_fd()).unwrap();
         }
-        assert_eq!(got[0], 1);
-        assert_eq!(u64::from_le_bytes(got[1..9].try_into().unwrap()), 0x0102_0304_0506_0708);
-        assert_eq!(&got[9..], &payload);
+        drop(tx_fd);
+        let (first, second) = reader.join().unwrap();
+        assert_eq!(first[0], 1);
+        assert_eq!(u64::from_le_bytes(first[1..9].try_into().unwrap()), 0x0102_0304_0506_0708);
+        assert_eq!(&first[9..], &payload);
+        assert_eq!(&second[..9], &hdr);
+        assert!(second[9..].iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn monotonic_frame_ts_never_regresses_or_returns_zero() {
+        let mut last = 0u64;
+        let t0 = monotonic_frame_ts(0, &mut last);
+        assert!(t0 > 0);
+        let t1 = monotonic_frame_ts(100, &mut last);
+        assert!(t1 > t0, "regression below last timestamp must clamp forward");
+        let t2 = monotonic_frame_ts(t1, &mut last);
+        assert_eq!(t2, t1 + 1, "duplicate timestamp must increment by 1 ns");
+        let t3 = monotonic_frame_ts(t2 + 33_333_333, &mut last);
+        assert_eq!(t3, t2 + 33_333_333);
     }
 
     fn spawn_inproc_helper(
@@ -1748,7 +1926,7 @@ mod tests {
                 let is_first = spawns_f.load(Ordering::Acquire) == 0;
                 spawn_inproc_helper(is_first, spawns_f.clone(), live_f.clone(), joins_f.clone())
             }),
-            ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150 },
+            ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150, write_stall_ms: WRITE_STALL_TIMEOUT_MS },
         )
         .expect("start CameraServer");
 
@@ -2145,6 +2323,145 @@ mod tests {
         assert!(saw_fallback_still, "preview fallback must still deliver tag-1 frame when HAL refuses still stream");
 
         drop(client);
+        server.stop();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn camera_server_survives_video_encoder_backpressure_and_keeps_controls_responsive() {
+        use std::io::{Read, Write};
+
+        let sock_path = format!("/tmp/oneios-cam-link-test-{}-backpressure.sock", std::process::id());
+        let spawns = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(AtomicU64::new(0));
+        let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let controls_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (spawns_f, live_f, joins_f, ctrl_f) = (spawns.clone(), live.clone(), joins.clone(), controls_log.clone());
+
+        let mut server = CameraServer::start_with_factory(
+            sock_path.clone(),
+            Box::new(move || {
+                spawn_inproc_helper_with_log(
+                    false,
+                    spawns_f.clone(),
+                    live_f.clone(),
+                    joins_f.clone(),
+                    Some(ctrl_f.clone()),
+                    None,
+                )
+            }),
+            ServerTimeouts { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 3_000 },
+        )
+        .expect("start CameraServer");
+
+        let mut client = connect_unix_client(&sock_path);
+        // Clamp client receive buffer so 1.38 MiB frames hit socket backpressure immediately when reads pause.
+        let small_rcv: libc::c_int = 64 * 1024;
+        // SAFETY: best-effort SO_RCVBUF on our open test socket.
+        unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const small_rcv).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        client.write_all(&[MODE_BACK]).unwrap();
+        let mut hdr = [0u8; 16];
+        client.read_exact(&mut hdr).unwrap();
+        let pw = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let ph = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        assert_eq!((pw, ph), (1280, 720));
+        let frame_bytes = HEADER_LEN + (pw as usize) * (ph as usize) * 3 / 2;
+        let mut pkt = vec![0u8; frame_bytes];
+        client.read_exact(&mut pkt).unwrap();
+        let first_ts = u64::from_le_bytes(pkt[1..HEADER_LEN].try_into().unwrap());
+        assert_eq!(pkt[0], 0);
+
+        // Pause guest reads while 30 fps frames fill the socket send buffer, simulating software H.264 encoder stalls.
+        // Wait until the next frame has begun queueing on the socket, then verify controls still process immediately.
+        let mut pfd = libc::pollfd { fd: client.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        assert!(unsafe { libc::poll(&mut pfd, 1, 2_000) } > 0);
+        let mut ctrl = Vec::new();
+        push_ext(&mut ctrl, OP_ZOOM, &2500u32.to_le_bytes());
+        client.write_all(&ctrl).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !controls_log.lock().unwrap().contains(&CameraControl::ZoomRatio(2.5)) {
+            assert!(Instant::now() < deadline, "controls must stay responsive while frame writes are backpressured");
+            std::thread::yield_now();
+        }
+
+        // Resume reading: stream must stay alive, wire framing intact, and timestamps strictly monotonic.
+        let mut prev_ts = first_ts;
+        for _ in 0..4 {
+            client.read_exact(&mut pkt).unwrap();
+            assert_eq!(pkt[0], 0);
+            let ts = u64::from_le_bytes(pkt[1..HEADER_LEN].try_into().unwrap());
+            assert!(ts > prev_ts, "timestamps must stay strictly monotonic across backpressure ({ts} <= {prev_ts})");
+            prev_ts = ts;
+        }
+
+        drop(client);
+        server.stop();
+        for h in joins.lock().unwrap().drain(..) {
+            h.join().unwrap();
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn camera_server_closes_permanently_wedged_peer_after_write_stall_timeout() {
+        use std::io::{Read, Write};
+
+        let sock_path = format!("/tmp/oneios-cam-link-test-{}-stall-timeout.sock", std::process::id());
+        let spawns = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(AtomicU64::new(0));
+        let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (spawns_f, live_f, joins_f) = (spawns.clone(), live.clone(), joins.clone());
+
+        let mut server = CameraServer::start_with_factory(
+            sock_path.clone(),
+            Box::new(move || spawn_inproc_helper(false, spawns_f.clone(), live_f.clone(), joins_f.clone())),
+            ServerTimeouts { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 150 },
+        )
+        .expect("start CameraServer");
+
+        let mut wedged = connect_unix_client(&sock_path);
+        let small_rcv: libc::c_int = 64 * 1024;
+        // SAFETY: small receive buffer ensures server hits WouldBlock and starts write_stall_ms timer.
+        unsafe {
+            libc::setsockopt(
+                wedged.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const small_rcv).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        wedged.write_all(&[MODE_BACK]).unwrap();
+        let mut hdr = [0u8; 16];
+        wedged.read_exact(&mut hdr).unwrap();
+
+        // Wait on POLLHUP without reading or preempting: the server must close `wedged` on write_stall_ms alone.
+        let mut pfd = libc::pollfd { fd: wedged.as_raw_fd(), events: libc::POLLHUP, revents: 0 };
+        let pr = unsafe { libc::poll(&mut pfd, 1, 3_000) };
+        assert!(
+            pr > 0 && (pfd.revents & libc::POLLHUP) != 0,
+            "server must close permanently wedged peer on write stall"
+        );
+
+        // Next client connects cleanly and reuses the healthy persistent helper.
+        let mut second = connect_unix_client(&sock_path);
+        second.write_all(&[MODE_BACK]).unwrap();
+        second.read_exact(&mut hdr).unwrap();
+        assert_eq!(spawns.load(Ordering::Acquire), 1, "stalled peer teardown must reuse healthy helper");
+
+        drop(wedged);
+        drop(second);
         server.stop();
         for h in joins.lock().unwrap().drain(..) {
             h.join().unwrap();

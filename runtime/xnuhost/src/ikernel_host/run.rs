@@ -313,6 +313,11 @@ pub fn main(config: &Config) -> i32 {
     };
     // the adapters (bridge.rs): the device readers now, each link when its line comes
     let root_parent = std::path::Path::new(&s.root).parent().map(|p| p.display().to_string()).unwrap_or_default();
+    let guest_thermal_level_file = if control.is_some() {
+        format!("{}/private/var/oneios/run/thermal.level", s.root.trim_end_matches('/'))
+    } else {
+        String::new()
+    };
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
@@ -337,6 +342,7 @@ pub fn main(config: &Config) -> i32 {
         panel_width: panel.width,
         panel_height: panel.height,
         thermal_level_file: s.thermal_level_file(),
+        guest_thermal_level_file,
         thermal_cap_dwell_ms: config.thermal_cap_dwell_ms,
         sensor_hub: sensor_hub_options(config),
         require_ssc_light: config.sensors == crate::config::Sensors::Ssc,

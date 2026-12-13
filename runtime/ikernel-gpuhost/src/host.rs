@@ -18,11 +18,12 @@ use crate::gpulink;
 use crate::rgfx::{
     block_grant, block_release, bytes, bytes_mut, get, get32, message, object_destroy, rgfx_context_base,
     rgfx_context_slots_give, rgfx_context_slots_take, rgfx_context_units_for, rgfx_id_chunk_grant, rgfx_id_chunks_hand,
-    rgfx_port_ids_in_context, rgfx_queue_flags_granted, rgfx_queue_publish, rgfx_region_spans,
+    rgfx_port_ids_in_context, rgfx_queue_flags_granted, rgfx_queue_flags_sent, rgfx_queue_publish, rgfx_region_spans,
     rgfx_shared_event_import_message, rgfx_shared_event_name_message, rgfx_shared_event_unname_message,
     rgfx_submit_admitted, rgfx_submit_batch_size, rgfx_submit_destroys_behind, rgfx_submit_is_pipeline_create,
     rgfx_submit_routes_queue_destroy, set, IdOwners, PublishRing, RgfxContextSlots, RgfxRegionSpan,
-    K_RGFX_CONTEXT_SLOTS_EMPTY, K_RGFX_MAX_REGION_SPANS,
+    K_RGFX_CONTEXT_SLOTS_EMPTY, K_RGFX_MAX_REGION_SPANS, RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_SURFACE_ORDER,
+    RGFX_FEATURE_UNSHARED_QUEUES,
 };
 use crate::rvg::{
     self, Rvg, RvgGraphicsCallbacks, RvgGraphicsDevice, RvgGraphicsDeviceConfig, RvgMemoryMap, RvgMemoryRange,
@@ -76,13 +77,39 @@ const K_PRODUCER_WAITING: usize = 0x10;
 const K_FUTEX_ROOM_WAITING: u32 = 2;
 const K_QUEUE_COMPOSITOR: u32 = 0x4f49_0001;
 const K_QUEUE_POSTER: u32 = 0x4f49_0002;
+const K_QUEUE_BACKGROUND: u32 = 0x4f49_0003;
+
+/// Features from bit 3 that `ikernel-gpuhost` and the guest Metal bundle carry out (`RgfxFeatures.hpp`):
+/// - `SURFACE_ORDER` (bit 11): cross-queue/cross-process GPU timeline ordering over shared IOSurfaces (RAW/WAR/WAW).
+/// - `UNSHARED_QUEUES` (bit 13): compositor/display queues carry `RGFX_QUEUE_UNSHARED` -> high-priority host queue.
+/// - `COMMIT_ORDER` (bit 18): per-process cross-queue commit ordering across host queue service threads.
+/// - `SHARED_EVENT_NAMES` (bit 26): cross-process `MTLSharedEvent` export/import ports.
+const K_HOST_DRIVER_FEATURES: u64 = RGFX_FEATURE_SURFACE_ORDER
+    | RGFX_FEATURE_UNSHARED_QUEUES
+    | RGFX_FEATURE_COMMIT_ORDER
+    | RGFX_FEATURE_SHARED_EVENT_NAMES;
+
+fn comm_of(name: &str) -> &str {
+    name.split_once(' ').map_or(name, |(_, comm)| comm)
+}
+
+fn is_poster_comm(comm: &str) -> bool {
+    comm == "MercuryPosterEx" || comm == "PosterBoard" || comm.contains("PosterEx")
+}
+
+fn is_background_gpu_comm(comm: &str) -> bool {
+    matches!(comm, "iconservicesage" | "WidgetRenderer_" | "cameracaptured" | "chronod")
+}
 
 fn native_queue_priority(enabled: bool, compositor: bool, draws_poster: bool, name: &str, guest: u32) -> u32 {
-    if enabled && (compositor || name.split_once(' ').is_some_and(|(_, comm)| comm == "SpringBoard")) {
+    let comm = comm_of(name);
+    if enabled && (compositor || comm == "SpringBoard") {
         K_QUEUE_COMPOSITOR
-    } else if enabled && draws_poster {
+    } else if enabled && (draws_poster || is_poster_comm(comm)) {
         K_QUEUE_POSTER
-    } else if matches!(guest, K_QUEUE_COMPOSITOR | K_QUEUE_POSTER) {
+    } else if enabled && is_background_gpu_comm(comm) {
+        K_QUEUE_BACKGROUND
+    } else if matches!(guest, K_QUEUE_COMPOSITOR | K_QUEUE_POSTER | K_QUEUE_BACKGROUND) {
         0
     } else {
         guest
@@ -312,8 +339,10 @@ fn sched_setattr_uclamp(tid: i32, util_min: u32) {
 }
 
 /// Whether a `/proc/self/task/<tid>/comm` name belongs to a hot per-frame GPU/display thread that should run with
-/// `nice -8` + `uclamp.min = 768` on Big/Prime cores. Never matches `"reims-vgpu.grap"` (the background shader compile
-/// pool `"reims-vgpu.graphics-compile-0..3"`, truncated to 15 bytes by Linux).
+/// `nice -8` + `uclamp.min = 768` on Big/Prime cores. Matches the `<= 15`-byte Android `PR_SET_NAME` comms given to
+/// Reims's control, vblank refresh, ring-0, and compositor queue/lane threads (`rgfx-ctrl`, `rgfx-vbl`, `rgfx-ring0`,
+/// `rgfx-q-ui`, `rgfx-lane-ui`), while never matching `"reims-vgpu.grap"` (the shader compile pool) or background
+/// queue/lane workers (`rgfx-q-bg`, `rgfx-lane-bg`).
 fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
     comm.starts_with(b"reims-vgpu.wind")
         || comm.starts_with(b"m2v-submit")
@@ -321,16 +350,24 @@ fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
         || comm.starts_with(b"gpu-service")
         || comm.starts_with(b"scanout-link")
         || comm.starts_with(b"display-link")
+        || comm.starts_with(b"rgfx-ctrl")
+        || comm.starts_with(b"rgfx-vbl")
+        || comm.starts_with(b"rgfx-ring0")
+        || comm.starts_with(b"rgfx-q-ui")
+        || comm.starts_with(b"rgfx-lane-ui")
 }
 
 /// Normal-CFS `(nice, uclamp_min, pin_p_cores)` profile for a `gpulink` connection thread based on the guest client.
 fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i32, u32, bool) {
+    let comm = comm_of(name);
     if compositor {
         (-8, 768, true)
-    } else if name.contains("SpringBoard") {
+    } else if comm == "SpringBoard" {
         (-6, 640, true)
-    } else if draws_poster {
+    } else if draws_poster || is_poster_comm(comm) {
         (4, 0, false)
+    } else if is_background_gpu_comm(comm) {
+        (2, 0, false)
     } else {
         (0, 0, false)
     }
@@ -878,6 +915,15 @@ pub struct Host {
     pipelines_refused: AtomicU32,
 }
 
+/// Whether `RGFX_CMD_TEXTURE_FROM_IOSURFACE` needs a host-side CPU wait for pending cross-context GPU writers.
+/// When `RGFX_FEATURE_SURFACE_ORDER` is negotiated, every command buffer emits `RGFX_OP_SURFACE_ORDER` GPU timeline
+/// waits for all cross-queue RAW/WAR/WAW IOSurface hazards, so the CPU wait is skipped. Otherwise, wait for any
+/// usage that may sample the IOSurface (`MTLTextureUsageUnknown == 0` or `MTLTextureUsageShaderRead` set).
+fn surface_texture_needs_cpu_writer_wait(taken_features: u64, usage: u32) -> bool {
+    const K_SHADER_READ: u32 = 1;
+    (taken_features & RGFX_FEATURE_SURFACE_ORDER) == 0 && (usage == 0 || (usage & K_SHADER_READ) != 0)
+}
+
 impl Host {
     pub fn new(config: HostConfig, say_fn: fn(&str)) -> Arc<Self> {
         let batch_features = if config.batch { kRgfxKextFeatureSubmitBatch | kRgfxKextFeatureQueuePublish } else { 0 };
@@ -1038,9 +1084,10 @@ impl Host {
             ((device.mmio_read(RGFX_REG_FEATURES_HI) as u64) << 32) | device.mmio_read(RGFX_REG_FEATURES_LO) as u64;
         let features_ext = device.mmio_read(RGFX_REG_FEATURES_EXT);
         device.mmio_write_taking(RGFX_REG_STATUS, RGFX_STATUS_RESET);
-        // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
-        device.mmio_write_taking(RGFX_REG_DRIVER_FEATURES_LO, (features & RGFX_FEATURE_SHARED_EVENT_NAMES) as u32);
-        device.mmio_write_taking(RGFX_REG_DRIVER_FEATURES_HI, 0);
+        // Features from bit 3 this driver and guest bundle carry out (RgfxFeatures.hpp).
+        let wanted = features & K_HOST_DRIVER_FEATURES;
+        device.mmio_write_taking(RGFX_REG_DRIVER_FEATURES_LO, wanted as u32);
+        device.mmio_write_taking(RGFX_REG_DRIVER_FEATURES_HI, (wanted >> 32) as u32);
 
         let produced = unsafe { load64(region.add(RGFX_CONTROL_SUBMIT_OFFSET as usize + K_PRODUCER)) };
         let consumed = unsafe { load64(region.add(RGFX_CONTROL_COMPLETE_OFFSET as usize + K_CONSUMER)) };
@@ -1806,8 +1853,8 @@ impl Host {
             .and_then(|s| s.lines().next().map(|l| l.to_string()))
             .unwrap_or_else(|| "?".to_string());
         let name = format!("{} {comm}", cred.pid);
-        // Linux comm keeps only the first 15 bytes of MercuryPosterExtension.
-        let draws_poster = comm == "MercuryPosterEx";
+        // Linux comm keeps only the first 15 bytes of MercuryPosterExtension (and other *PosterEx* extensions).
+        let draws_poster = is_poster_comm(&comm);
         // backboardd can import the poster before its first present or while the panel is blank.
         let compositor = comm == "backboardd";
         (name, draws_poster, compositor)
@@ -2298,7 +2345,8 @@ impl Host {
                 let complete_data_size = inp[4] as u32;
                 let priority =
                     native_queue_priority(self.deadline_submit, c.compositor, c.draws_poster, &c.name, inp[5] as u32);
-                let msg_len = if granted != 0 {
+                let sent_flags = rgfx_queue_flags_sent(granted, priority == K_QUEUE_COMPOSITOR, word);
+                let msg_len = if sent_flags != 0 {
                     SIZEOF_RgfxQueueCreate + SIZEOF_RgfxQueueCreateFlags
                 } else {
                     SIZEOF_RgfxQueueCreate
@@ -2311,8 +2359,8 @@ impl Host {
                 set(&mut msg, RgfxQueueCreate_complete_data_size, complete_data_size as u64);
                 set(&mut msg, RgfxQueueCreate_priority, priority as u64);
                 set(&mut msg, RgfxQueueCreate_vector, RGFX_CONTROL_VECTOR as u64);
-                if granted != 0 {
-                    set(&mut msg[SIZEOF_RgfxQueueCreate..], RgfxQueueCreateFlags_flags, granted as u64);
+                if sent_flags != 0 {
+                    set(&mut msg[SIZEOF_RgfxQueueCreate..], RgfxQueueCreateFlags_flags, sent_flags as u64);
                 }
                 {
                     let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2934,7 +2982,11 @@ impl Host {
 
         const K_SHADER_READ: u32 = 1;
         const K_RENDER_TARGET: u32 = 4;
-        if usage == K_SHADER_READ {
+        // When `RGFX_FEATURE_SURFACE_ORDER` is negotiated, every command buffer carries GPU timeline waits
+        // (`RGFX_OP_SURFACE_ORDER`) for all cross-queue RAW/WAR/WAW IOSurface hazards without stalling the reader's
+        // CPU thread here. Fall back to a CPU writer wait (matching unknown and composite read usages too) only on
+        // devices that do not offer `SURFACE_ORDER`.
+        if surface_texture_needs_cpu_writer_wait(self.started().taken, usage) {
             self.wait_for_surface_writers(context, iosurface_id);
         }
         let Some(ref display_out) = self.started().display_out else { return };
@@ -3427,7 +3479,12 @@ impl Host {
         self.post_fire(block_grant(RGFX_CMD_BLOCK_GRANT, context, offset, K_DISPLAY_BLOCK));
         let obj_id = ((context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
         let complete_offset = offset + K_DISPLAY_BLOCK / 2;
-        let mut open = message(RGFX_CMD_QUEUE_CREATE, SIZEOF_RgfxQueueCreate);
+        let s = self.started();
+        let word = (s.features & 7) | (s.taken & !7u64);
+        let sent_flags = rgfx_queue_flags_sent(0, self.deadline_submit, word);
+        let msg_len =
+            if sent_flags != 0 { SIZEOF_RgfxQueueCreate + SIZEOF_RgfxQueueCreateFlags } else { SIZEOF_RgfxQueueCreate };
+        let mut open = message(RGFX_CMD_QUEUE_CREATE, msg_len);
         set(&mut open, RgfxQueueCreate_obj_id, obj_id);
         if self.deadline_submit {
             set(&mut open, RgfxQueueCreate_priority, K_QUEUE_COMPOSITOR as u64);
@@ -3437,8 +3494,10 @@ impl Host {
         set(&mut open, RgfxQueueCreate_submit_data_size, K_DISPLAY_RING as u64);
         set(&mut open, RgfxQueueCreate_complete_data_size, K_DISPLAY_RING as u64);
         set(&mut open, RgfxQueueCreate_vector, RGFX_CONTROL_VECTOR as u64);
+        if sent_flags != 0 {
+            set(&mut open[SIZEOF_RgfxQueueCreate..], RgfxQueueCreateFlags_flags, sent_flags as u64);
+        }
 
-        let s = self.started();
         unsafe {
             let consumed = load64(s.region().add(complete_offset as usize + K_CONSUMER));
             self.display_consumed.store(consumed, Ordering::Relaxed);
@@ -5788,7 +5847,12 @@ mod tests {
         assert_eq!(native_queue_priority(true, true, false, "92 backboardd", 1), K_QUEUE_COMPOSITOR);
         assert_eq!(native_queue_priority(true, false, false, "93 SpringBoard", 1), K_QUEUE_COMPOSITOR);
         assert_eq!(native_queue_priority(true, false, true, "94 MercuryPosterEx", 1), K_QUEUE_POSTER);
-        assert_eq!(native_queue_priority(true, false, false, "95 SpringBoardHelper", 1), 1);
+        assert_eq!(native_queue_priority(true, false, false, "94 PosterBoard", 1), K_QUEUE_POSTER);
+        assert_eq!(native_queue_priority(true, false, false, "95 iconservicesage", 1), K_QUEUE_BACKGROUND);
+        assert_eq!(native_queue_priority(true, false, false, "96 WidgetRenderer_", 1), K_QUEUE_BACKGROUND);
+        assert_eq!(native_queue_priority(true, false, false, "97 cameracaptured", 1), K_QUEUE_BACKGROUND);
+        assert_eq!(native_queue_priority(true, false, false, "98 SpringBoardHelper", 1), 1);
+        assert_eq!(native_queue_priority(true, false, false, "99 Preferences", K_QUEUE_BACKGROUND), 0);
         assert_eq!(native_queue_priority(false, true, false, "92 backboardd", 1), 1);
     }
 
@@ -5847,13 +5911,82 @@ mod tests {
         assert!(is_hot_gpu_thread_comm(b"gpu-service\n"));
         assert!(is_hot_gpu_thread_comm(b"scanout-link\n"));
         assert!(is_hot_gpu_thread_comm(b"display-link\n"));
-        // Shader compiler pool shares "reims-vgpu.grap" prefix and must stay unboosted.
+        assert!(is_hot_gpu_thread_comm(b"rgfx-ctrl\n"));
+        assert!(is_hot_gpu_thread_comm(b"rgfx-vbl\n"));
+        assert!(is_hot_gpu_thread_comm(b"rgfx-ring0\n"));
+        assert!(is_hot_gpu_thread_comm(b"rgfx-q-ui\n"));
+        assert!(is_hot_gpu_thread_comm(b"rgfx-lane-ui\n"));
+        // Shader compiler pool and poster/background queue workers must stay unboosted.
         assert!(!is_hot_gpu_thread_comm(b"reims-vgpu.grap\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rgfx-q-bg\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rgfx-lane-bg\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rgfx-q-app\n"));
         assert!(!is_hot_gpu_thread_comm(b"worker-0\n"));
 
         assert_eq!(client_thread_profile(true, false, "9825 backboardd"), (-8, 768, true));
         assert_eq!(client_thread_profile(false, false, "9802 SpringBoard"), (-6, 640, true));
         assert_eq!(client_thread_profile(false, true, "19093 MercuryPosterEx"), (4, 0, false));
-        assert_eq!(client_thread_profile(false, false, "15231 iconservicesage"), (0, 0, false));
+        assert_eq!(client_thread_profile(false, false, "15231 iconservicesage"), (2, 0, false));
+        assert_eq!(client_thread_profile(false, false, "16913 WidgetRenderer_"), (2, 0, false));
+        assert_eq!(client_thread_profile(false, false, "25821 Preferences"), (0, 0, false));
+    }
+
+    #[test]
+    fn host_negotiates_surface_order_commit_order_and_unshared_queues() {
+        let offered = RGFX_FEATURE_SURFACE_PAGES
+            | RGFX_FEATURE_SURFACE_CACHE
+            | RGFX_FEATURE_SURFACE_ORDER
+            | RGFX_FEATURE_UNSHARED_QUEUES
+            | RGFX_FEATURE_COMMIT_ORDER
+            | RGFX_FEATURE_SHARED_EVENT_NAMES
+            | RGFX_FEATURE_SMALL_ID_CHUNKS;
+        let h = TestHarness::new(offered, false);
+        let expected_taken = RGFX_FEATURE_SURFACE_ORDER
+            | RGFX_FEATURE_UNSHARED_QUEUES
+            | RGFX_FEATURE_COMMIT_ORDER
+            | RGFX_FEATURE_SHARED_EVENT_NAMES;
+        assert_eq!(h.host.started().taken, expected_taken);
+        assert_eq!(h.dev.driver_lo.load(Ordering::SeqCst), expected_taken as u32);
+        assert_eq!(h.dev.driver_hi.load(Ordering::SeqCst), 0);
+
+        // Verify the display queue create attaches RGFX_QUEUE_UNSHARED + K_QUEUE_COMPOSITOR when negotiated.
+        let seen_queue_create = Arc::new(Mutex::new(None::<(u32, u32)>));
+        let seen_cb = Arc::clone(&seen_queue_create);
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, raw| {
+                if ty == RGFX_CMD_QUEUE_CREATE {
+                    let prio = get32(raw, RgfxQueueCreate_priority);
+                    let flags = if raw.len() >= SIZEOF_RgfxQueueCreate + SIZEOF_RgfxQueueCreateFlags {
+                        get32(&raw[SIZEOF_RgfxQueueCreate..], RgfxQueueCreateFlags_flags)
+                    } else {
+                        0
+                    };
+                    *seen_cb.lock().unwrap() = Some((prio, flags));
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+        {
+            let mut disp = h.host.display_lock.lock().unwrap();
+            assert!(h.host.display_start_locked(&mut disp));
+        }
+        assert_eq!(*seen_queue_create.lock().unwrap(), Some((K_QUEUE_COMPOSITOR, crate::rgfx::RGFX_QUEUE_UNSHARED)));
+
+        // Fallback CPU wait covers unknown and composite shader-read usages when SURFACE_ORDER is absent,
+        // and is skipped when SURFACE_ORDER provides GPU timeline synchronization.
+        assert!(surface_texture_needs_cpu_writer_wait(0, 0));
+        assert!(surface_texture_needs_cpu_writer_wait(0, 1));
+        assert!(surface_texture_needs_cpu_writer_wait(0, 1 | 4));
+        assert!(surface_texture_needs_cpu_writer_wait(0, 1 | 16));
+        assert!(!surface_texture_needs_cpu_writer_wait(0, 4));
+        assert!(!surface_texture_needs_cpu_writer_wait(RGFX_FEATURE_SURFACE_ORDER, 0));
+        assert!(!surface_texture_needs_cpu_writer_wait(RGFX_FEATURE_SURFACE_ORDER, 1));
+        assert!(!surface_texture_needs_cpu_writer_wait(RGFX_FEATURE_SURFACE_ORDER, 1 | 4));
     }
 }

@@ -422,6 +422,88 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
     }
 }
 
+/// thread_info flavors (mach/thread_info.h, mach/policy.h), as integer_t arrays (max THREAD_INFO_MAX = 32).
+/// Returns the count of 32-bit words written, or 0 on invalid flavor / undersized output buffer.
+fn thread_info(port: u32, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    let cap = cap.min(32);
+    out[..cap as usize].fill(0);
+    match flavor {
+        3 => {
+            // THREAD_BASIC_INFO (10 words): user_time(2), system_time(2), cpu_usage, policy, run_state, flags,
+            // suspend_count, sleep_time. H264SW.videocodec checks policy (word 5) against POLICY_TIMESHARE (1),
+            // POLICY_RR (2), or POLICY_FIFO (4).
+            if cap < 10 {
+                return 0;
+            }
+            out[5] = 1; // POLICY_TIMESHARE
+            out[6] = 1; // TH_STATE_RUNNING
+            10
+        }
+        4 => {
+            // THREAD_IDENTIFIER_INFO (6 words): thread_id(u64), thread_handle(u64), dispatch_qaddr(u64).
+            if cap < 6 {
+                return 0;
+            }
+            // SAFETY: getpid has no precondition.
+            let pid = unsafe { libc::getpid() }.max(1) as u64;
+            let tid = (pid << 32) | u64::from(port.max(1));
+            out[0] = tid as u32 as i32;
+            out[1] = (tid >> 32) as u32 as i32;
+            out[2] = port as i32;
+            6
+        }
+        5 => {
+            // THREAD_EXTENDED_INFO (28 words): pth_user_time(2), pth_system_time(2), cpu_usage, policy, run_state,
+            // flags, sleep_time, curpri, priority, maxpriority, pth_name[64](16 words).
+            if cap < 28 {
+                return 0;
+            }
+            out[5] = 1; // POLICY_TIMESHARE
+            out[6] = 1; // TH_STATE_RUNNING
+            out[9] = 31; // BASEPRI_DEFAULT
+            out[10] = 31; // BASEPRI_DEFAULT
+            out[11] = 63; // MAXPRI_USER
+            28
+        }
+        10 => {
+            // THREAD_SCHED_TIMESHARE_INFO / policy_timeshare_info (5 words):
+            // max_priority, base_priority, cur_priority, depressed, depress_priority.
+            if cap < 5 {
+                return 0;
+            }
+            out[0] = 63; // MAXPRI_USER
+            out[1] = 31; // BASEPRI_DEFAULT (read by H264SW.videocodec)
+            out[2] = 31; // cur_priority
+            5
+        }
+        11 => {
+            // THREAD_SCHED_RR_INFO / policy_rr_info (5 words):
+            // max_priority, base_priority, quantum, depressed, depress_priority.
+            if cap < 5 {
+                return 0;
+            }
+            out[0] = 63;
+            out[1] = 31;
+            out[2] = 10; // 10 ms quantum
+            5
+        }
+        12 => {
+            // THREAD_SCHED_FIFO_INFO / policy_fifo_info (4 words):
+            // max_priority, base_priority, depressed, depress_priority.
+            if cap < 4 {
+                return 0;
+            }
+            out[0] = 63;
+            out[1] = 31;
+            4
+        }
+        _ => {
+            ilog!(kMissing, "thread_info flavor %d", flavor);
+            0
+        }
+    }
+}
+
 fn iokit_serve(kind: Kobj, rq: &Request, sp: &mut ReplySpec) -> bool {
     crate::iokit::serve(kind, rq, sp)
 }
@@ -967,6 +1049,27 @@ pub fn serve(
             };
             return 0;
         }
+        MIG_thread_info => {
+            if kind != Kobj::kThread || rq.data_size < 8 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let flavor: i32 = arg(rq, 0);
+            let cnt: u32 = arg(rq, 4);
+            let mut buf = [0i32; 32];
+            let got = thread_info(rq.remote, flavor, &mut buf, cnt);
+            if got == 0 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let mut payload = [0u8; 4 + 32 * 4];
+            payload[..4].copy_from_slice(&got.to_ne_bytes());
+            for i in 0..got as usize {
+                payload[4 + 4 * i..8 + 4 * i].copy_from_slice(&buf[i].to_ne_bytes());
+            }
+            *n = r.simple(KERN_SUCCESS, &payload[..(4 + got * 4) as usize]);
+            return 0;
+        }
         MIG_thread_policy_get => {
             // (flavor, count, get_default) -> policy_info[count], get_default. Policies set
             // are not kept (thread_policy_set is a hint here), so every thread is a timeshare
@@ -1060,6 +1163,7 @@ pub fn serve(
         | MIG_task_policy_set
         | MIG_thread_policy_set
         | MIG_thread_policy
+        | MIG_thread_set_policy
         | MIG_mach_port_set_attributes => {
             *n = r.simple(KERN_SUCCESS, &[]);
             return 0;
@@ -1310,5 +1414,67 @@ mod tests {
         memobj::set_entry_ledger_for_test(1, false, memobj::Ledger::kNone);
         memobj::set_entry_ledger_for_test(2, false, memobj::Ledger::kNone);
         memobj::set_entry_ledger_for_test(3, false, memobj::Ledger::kNone);
+    }
+
+    #[test]
+    fn thread_info_serves_h264sw_and_standard_flavors() {
+        let call_ti = |kind: Kobj, remote: u32, flavor: i32, cap: u32| -> (i32, u32, u32, Vec<i32>) {
+            let mut data = [0u8; 8];
+            data[0..4].copy_from_slice(&flavor.to_ne_bytes());
+            data[4..8].copy_from_slice(&cap.to_ne_bytes());
+            let rq = Request {
+                id: MIG_thread_info,
+                remote,
+                data: data.as_ptr(),
+                data_size: data.len() as u32,
+                ..Default::default()
+            };
+            let mut out = [0u8; 256];
+            let mut n = 0u32;
+            let mut notifier = 0u64;
+            let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr(), out.len() as u32, &mut n, &mut notifier), 0);
+            let reply_id = u32::from_ne_bytes(out[20..24].try_into().unwrap());
+            assert_eq!(reply_id, MIG_thread_info + 100);
+            let ret = i32::from_ne_bytes(out[32..36].try_into().unwrap());
+            if ret != KERN_SUCCESS {
+                assert_eq!(n, 36);
+                return (ret, n, 0, Vec::new());
+            }
+            let cnt = u32::from_ne_bytes(out[36..40].try_into().unwrap());
+            assert_eq!(n, 40 + cnt * 4);
+            let words = (0..cnt as usize)
+                .map(|i| i32::from_ne_bytes(out[40 + 4 * i..44 + 4 * i].try_into().unwrap()))
+                .collect();
+            (ret, n, cnt, words)
+        };
+
+        // THREAD_BASIC_INFO (3): 10 words, policy = POLICY_TIMESHARE (1) at word 5, run_state = TH_STATE_RUNNING (1).
+        let (ret, n, cnt, w) = call_ti(Kobj::kThread, 0x1203, 3, 10);
+        assert_eq!((ret, n, cnt), (KERN_SUCCESS, 80, 10));
+        assert_eq!((w[5], w[6]), (1, 1));
+
+        // THREAD_SCHED_TIMESHARE_INFO (10): 5 words, max_priority = 63, base_priority = 31 (read by H264SW.videocodec).
+        let (ret, n, cnt, w) = call_ti(Kobj::kThread, 0x1203, 10, 5);
+        assert_eq!((ret, n, cnt), (KERN_SUCCESS, 60, 5));
+        assert_eq!((w[0], w[1], w[2]), (63, 31, 31));
+
+        // THREAD_SCHED_RR_INFO (11) and THREAD_SCHED_FIFO_INFO (12).
+        let (ret, _, cnt, w) = call_ti(Kobj::kThread, 0x1203, 11, 5);
+        assert_eq!((ret, cnt, w[1], w[2]), (KERN_SUCCESS, 5, 31, 10));
+        let (ret, _, cnt, w) = call_ti(Kobj::kThread, 0x1203, 12, 4);
+        assert_eq!((ret, cnt, w[0], w[1]), (KERN_SUCCESS, 4, 63, 31));
+
+        // THREAD_IDENTIFIER_INFO (4) and THREAD_EXTENDED_INFO (5).
+        let (ret, _, cnt, w) = call_ti(Kobj::kThread, 0x1203, 4, 6);
+        assert_eq!((ret, cnt), (KERN_SUCCESS, 6));
+        assert_ne!((w[0], w[1]), (0, 0));
+        let (ret, _, cnt, w) = call_ti(Kobj::kThread, 0x1203, 5, 28);
+        assert_eq!((ret, cnt, w[5], w[6], w[9], w[11]), (KERN_SUCCESS, 28, 1, 1, 31, 63));
+
+        // Undersized buffer, unknown flavor, or non-thread kobject -> KERN_INVALID_ARGUMENT (4), 36-byte reply.
+        assert_eq!(call_ti(Kobj::kThread, 0x1203, 3, 9).0, KERN_INVALID_ARGUMENT);
+        assert_eq!(call_ti(Kobj::kThread, 0x1203, 99, 32).0, KERN_INVALID_ARGUMENT);
+        assert_eq!(call_ti(Kobj::kTask, 0x1203, 3, 10).0, KERN_INVALID_ARGUMENT);
     }
 }

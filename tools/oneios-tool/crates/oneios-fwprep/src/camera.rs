@@ -72,6 +72,7 @@ const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "UltraHighResolutionZeroShutterLagSupported",
     "SpatialOverCaptureSupported",
     "StereoPhotoCaptureSupported",
+    "StereoVideoCaptureSupported",
     "GeometricDistortionCorrectionSupported",
     "CinematicFramingSupported",
     "CinematicVideoSupported",
@@ -142,6 +143,13 @@ const FORCED_COMMON_DISABLED_BOOLS: &[&str] = &[
     "BackgroundReplacementSupported",
     "StudioLightingSupported",
     "ReactionEffectsSupported",
+    "HDR10BitVideoSupported",
+    "DolbyVisionSupported",
+    "AppleLogSupported",
+    "CinematicVideoSupported",
+    "ActionModeSupported",
+    "SpatialOverCaptureSupported",
+    "StereoVideoCaptureSupported",
 ];
 
 const FORCED_COMMON_ZEROED_VERSIONS: &[&str] = &[
@@ -967,8 +975,12 @@ mod tests {
         assert_eq!(nested.get("PrewarmingEnabled").and_then(PlistValue::as_boolean), Some(false));
         assert_eq!(nested.get("SmartStyleRenderingVersion").and_then(PlistValue::as_unsigned_integer), Some(0));
 
-        // AVCaptureDeviceCommonSettings must be created and populated with forced prewarm/pool clamps.
+        // AVCaptureDeviceCommonSettings must be created and populated with forced prewarm/video/pool clamps.
         let common = root.get("AVCaptureDeviceCommonSettings").and_then(PlistValue::as_dictionary).unwrap();
+        assert_eq!(common.get("HDR10BitVideoSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(common.get("DolbyVisionSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(common.get("AppleLogSupported").and_then(PlistValue::as_boolean), Some(false));
+        assert_eq!(common.get("StereoVideoCaptureSupported").and_then(PlistValue::as_boolean), Some(false));
         let pools = common.get("initialMemoryPoolSizeDistributionsMB").and_then(PlistValue::as_dictionary).unwrap();
         assert_eq!(pools.get("Default").and_then(PlistValue::as_unsigned_integer), Some(8));
         assert_eq!(pools.get("RealTime").and_then(PlistValue::as_unsigned_integer), Some(24));

@@ -303,4 +303,170 @@ mod tests {
         backend.close();
         assert!(!backend.current(epoch));
     }
+
+    fn qmux_ctl_get_cid(txn: u8, service: u8) -> Vec<u8> {
+        let mut f = ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes();
+        // QMUX header (6 bytes: 0x01, len=15, flags=0, svc=0, cid=0) + CTL SDU (6) + TLV 0x01 (4)
+        f.extend_from_slice(&[1, 15, 0, 0, 0, 0, 0, txn, 0x22, 0, 4, 0, 0x01, 1, 0, service]);
+        f
+    }
+
+    fn qmux_svc_req(service: u8, cid: u8, txn: u16, msg: u16, tlvs: &[u8]) -> Vec<u8> {
+        let mut f = ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes();
+        let sdu_len = 7 + tlvs.len();
+        let qmux_len = (5 + sdu_len) as u16;
+        f.push(0x01);
+        f.extend_from_slice(&qmux_len.to_le_bytes());
+        f.extend_from_slice(&[0x00, service, cid, 0x00]);
+        f.extend_from_slice(&txn.to_le_bytes());
+        f.extend_from_slice(&msg.to_le_bytes());
+        f.extend_from_slice(&(tlvs.len() as u16).to_le_bytes());
+        f.extend_from_slice(tlvs);
+        f
+    }
+
+    fn recv_qmux_data(rx: &mpsc::Receiver<(u64, u16, Vec<u8>)>) -> Vec<u8> {
+        let (_, kind, body) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(kind, OB_BB_DATA);
+        body[4..].to_vec()
+    }
+
+    fn qmi_result_code(qmux_frame: &[u8]) -> (u16, u16) {
+        // QMUX header = 6 bytes, service SDU header = 7 bytes; TLV 0x02 is first in responses.
+        let tlvs = &qmux_frame[13..];
+        assert_eq!(tlvs[0], 0x02);
+        let res = u16::from_le_bytes([tlvs[3], tlvs[4]]);
+        let err = u16::from_le_bytes([tlvs[5], tlvs[6]]);
+        (res, err)
+    }
+
+    fn tlv(id: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn simulated_dms_uim_nas_wds_and_es10_readonly_policy_with_channel_cleanup() {
+        unsafe extern "C" {
+            fn br_bb_sim_uim_open_count() -> u32;
+            fn br_bb_sim_uim_close_count() -> u32;
+        }
+        let open_before = unsafe { br_bb_sim_uim_open_count() };
+        let close_before = unsafe { br_bb_sim_uim_close_count() };
+
+        let (tx, rx) = mpsc::channel();
+        let backend = Backend::start(
+            true,
+            Box::new(move |epoch, kind, body| {
+                let _ = tx.send((epoch, kind, body.to_vec()));
+            }),
+        )
+        .unwrap();
+
+        backend.push(OB_BB_OPEN, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes());
+        let (_, kind, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(kind, OB_BB_STATE);
+        assert_eq!(ObBbState::parse(&bytes).unwrap().stage, OB_BB_STAGE_AMSS);
+
+        // Allocate CIDs for DMS (2), UIM (11), NAS (3), WDS (1).
+        let alloc = |txn: u8, svc: u8| -> u8 {
+            backend.push(OB_BB_DATA, &qmux_ctl_get_cid(txn, svc));
+            let f = recv_qmux_data(&rx);
+            assert_eq!(f[4], 0); // CTL
+                                 // CTL response: header(6) + TLV 0x02(7) + TLV 0x01(5: id, len2, svc, cid)
+            assert_eq!(f[22], svc);
+            f[23]
+        };
+        let dms_cid = alloc(1, 2);
+        let uim_cid = alloc(2, 11);
+        let nas_cid = alloc(3, 3);
+        let wds_cid = alloc(4, 1);
+
+        // 1. DMS GetDeviceSerialNumbers (0x25) -> 3GPP test TAC IMEI.
+        backend.push(OB_BB_DATA, &qmux_svc_req(2, dms_cid, 1, 0x25, &[]));
+        let dms_sn = recv_qmux_data(&rx);
+        assert_eq!(qmi_result_code(&dms_sn), (0, 0));
+        assert!(dms_sn.windows(15).any(|w| w == b"004999010640000"));
+
+        // 2. NAS GetServingSystem (0x24) + GetSignalInfo (0x4f).
+        backend.push(OB_BB_DATA, &qmux_svc_req(3, nas_cid, 2, 0x24, &[]));
+        let nas_ss = recv_qmux_data(&rx);
+        assert_eq!(qmi_result_code(&nas_ss), (0, 0));
+        assert!(nas_ss.windows(10).any(|w| w == b"OneiOS-sim"));
+
+        backend.push(OB_BB_DATA, &qmux_svc_req(3, nas_cid, 3, 0x4f, &[]));
+        assert_eq!(qmi_result_code(&recv_qmux_data(&rx)), (0, 0));
+
+        // 3. WDS StartNetworkInterface (0x20) -> packet handle 1.
+        backend.push(OB_BB_DATA, &qmux_svc_req(1, wds_cid, 4, 0x20, &[]));
+        let wds_start = recv_qmux_data(&rx);
+        assert_eq!(qmi_result_code(&wds_start), (0, 0));
+
+        // 4. UIM GetSlotsStatus (0x47).
+        backend.push(OB_BB_DATA, &qmux_svc_req(11, uim_cid, 5, 0x47, &[]));
+        assert_eq!(qmi_result_code(&recv_qmux_data(&rx)), (0, 0));
+
+        // 5. Raw SEND_APDU before opening an ISD-R channel MUST be denied.
+        let mut apdu_get_eid = Vec::new();
+        apdu_get_eid.extend_from_slice(&tlv(0x01, &[1]));
+        let raw_eid = [8u8, 0, 0x81, 0xe2, 0x91, 0x00, 0x03, 0xbf, 0x3e, 0x00];
+        apdu_get_eid.extend_from_slice(&tlv(0x02, &raw_eid));
+        apdu_get_eid.extend_from_slice(&tlv(0x10, &[1]));
+        backend.push(OB_BB_DATA, &qmux_svc_req(11, uim_cid, 6, 0x3b, &apdu_get_eid));
+        let denied_before_open = recv_qmux_data(&rx);
+        assert_eq!(qmi_result_code(&denied_before_open).0, 1);
+
+        // 6. Open ISD-R logical channel via UIM 0x42.
+        let isdr =
+            [16u8, 0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xff, 0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x01, 0x00];
+        let mut open_tlvs = Vec::new();
+        open_tlvs.extend_from_slice(&tlv(0x01, &[1]));
+        open_tlvs.extend_from_slice(&tlv(0x10, &isdr));
+        backend.push(OB_BB_DATA, &qmux_svc_req(11, uim_cid, 7, 0x42, &open_tlvs));
+        let open_resp = recv_qmux_data(&rx);
+        assert_eq!(qmi_result_code(&open_resp), (0, 0));
+
+        // 7. Read-only ES10c GetEID (BF 3E) and GetProfilesInfo (BF 2D) are now allowed.
+        backend.push(OB_BB_DATA, &qmux_svc_req(11, uim_cid, 8, 0x3b, &apdu_get_eid));
+        let eid_resp = recv_qmux_data(&rx);
+        assert_eq!(qmi_result_code(&eid_resp), (0, 0));
+        assert!(eid_resp.windows(2).any(|w| w == [0xbf, 0x3e]));
+
+        let mut apdu_get_prof = Vec::new();
+        apdu_get_prof.extend_from_slice(&tlv(0x01, &[1]));
+        let raw_prof = [8u8, 0, 0x81, 0xe2, 0x91, 0x00, 0x03, 0xbf, 0x2d, 0x00];
+        apdu_get_prof.extend_from_slice(&tlv(0x02, &raw_prof));
+        apdu_get_prof.extend_from_slice(&tlv(0x10, &[1]));
+        backend.push(OB_BB_DATA, &qmux_svc_req(11, uim_cid, 9, 0x3b, &apdu_get_prof));
+        let prof_resp = recv_qmux_data(&rx);
+        assert_eq!(qmi_result_code(&prof_resp), (0, 0));
+        assert!(prof_resp.windows(2).any(|w| w == [0xbf, 0x2d]));
+
+        // 8. Destructive/write ES10c commands (BF 31 EnableProfile, BF 34 MemoryReset) and
+        // concatenated payloads MUST remain strictly denied even on the open ISD-R channel.
+        for bad_apdu in [
+            &[8u8, 0, 0x81, 0xe2, 0x91, 0x00, 0x03, 0xbf, 0x31, 0x00][..],
+            &[8u8, 0, 0x81, 0xe2, 0x91, 0x00, 0x03, 0xbf, 0x34, 0x00][..],
+            &[11u8, 0, 0x81, 0xe2, 0x91, 0x00, 0x06, 0xbf, 0x3e, 0x00, 0xbf, 0x34, 0x00][..],
+            &[5u8, 0, 0x01, 0x20, 0x00, 0x01, 0x00][..], // VERIFY PIN
+        ] {
+            let mut tlvs = Vec::new();
+            tlvs.extend_from_slice(&tlv(0x01, &[1]));
+            tlvs.extend_from_slice(&tlv(0x02, bad_apdu));
+            tlvs.extend_from_slice(&tlv(0x10, &[1]));
+            backend.push(OB_BB_DATA, &qmux_svc_req(11, uim_cid, 10, 0x3b, &tlvs));
+            let resp = recv_qmux_data(&rx);
+            assert_eq!(qmi_result_code(&resp).0, 1, "write/PIN APDU must be denied");
+        }
+
+        // 9. Closing backend without guest explicitly closing the ISD-R channel MUST auto-close it
+        // on the modem so One UI never inherits a leaked eUICC logical channel.
+        backend.close();
+        let open_after = unsafe { br_bb_sim_uim_open_count() };
+        let close_after = unsafe { br_bb_sim_uim_close_count() };
+        assert!(open_after > open_before, "expected simulated UIM open channel");
+        assert!(close_after > close_before, "expected qmux_proxy_destroy to auto-close leaked UIM channel");
+    }
 }

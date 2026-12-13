@@ -14,9 +14,9 @@
 //!
 //! Nothing here touches pixels: the frame path (hold, cpu_reads) only maps and hands out pages.
 
-use core::cell::RefCell;
 use core::ffi::{c_char, c_int, c_uint, c_ulonglong};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::collections::BTreeMap;
 
 use crate::global::{cbuf, Global};
 use crate::lock::{Hold, Lock};
@@ -61,6 +61,8 @@ const kIOReturnNotFound: i32 = 0xe00002f0_u32 as i32;
 const kIOReturnUnsupported: i32 = 0xe00002c7_u32 as i32;
 
 const kMaxSurfaces: usize = 4096;
+const kIdHashCap: usize = kMaxSurfaces * 2; // power of two; load factor <= 50%
+const kIdHashMask: usize = kIdHashCap - 1;
 const kStatePage: u64 = vm::kPage; // the shared state before the pixels
 const kState2: u64 = 0x2000; // the second shared block (timestamps, ...)
 
@@ -92,10 +94,32 @@ struct Surface {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct RamHole {
+    start: u64,
+    len: u64,
+}
+
+#[repr(C)]
+struct TableData {
+    next_id: u32,
+    free_inited: bool,
+    free_head: i32,
+    ram_holes_len: u32,
+    ram_total: u64,
+    // O(1) open-addressed id -> (slot + 1) hash table with backward-shift deletion (0 = empty).
+    // Covers both live and dying slots so find() and drop_global() never linearly scan ~1.1 MiB.
+    id_hash: [u16; kIdHashCap],
+    next_free: [i32; kMaxSurfaces],
+    // Sorted, coalesced free extents in the shared surface RAM (lowest-address first-fit).
+    ram_holes: [RamHole; kMaxSurfaces + 1],
+    s: [Surface; kMaxSurfaces],
+}
+
+#[repr(C)]
 struct Table {
     lock: shm::Lock,
-    next_id: u32,
-    s: [Surface; kMaxSurfaces],
+    data: TableData,
 }
 
 static g: Global<*mut Table> = Global::new(core::ptr::null_mut());
@@ -106,7 +130,8 @@ fn table() -> &'static mut Table {
 }
 
 // This process's mappings (g_local_lock: its threads make and drop them at the same time,
-// the one that shows the display's swaps among them).
+// the one that shows the display's swaps among them). Kept in a BTreeMap for O(log n) lookup
+// when backboardd/SpringBoard hold hundreds of surfaces, and never locked across mmap/vm::release.
 #[derive(Clone, Copy, Default)]
 struct Local {
     id: u32,
@@ -119,7 +144,7 @@ struct Local {
 
 /// `std::mutex g_local_lock`, which a fork's child constructs again.
 static g_local_lock: Global<Lock> = Global::new(Lock::new());
-static g_local: Global<Vec<Local>> = Global::new(Vec::new());
+static g_local: Global<BTreeMap<u32, Local>> = Global::new(BTreeMap::new());
 
 fn local_hold() -> Hold<'static> {
     // SAFETY: the lock is only replaced in reset/reset_after_fork, with one thread.
@@ -127,7 +152,7 @@ fn local_hold() -> Hold<'static> {
 }
 
 /// The mappings; only under g_local_lock.
-fn locals() -> &'static mut Vec<Local> {
+fn locals() -> &'static mut BTreeMap<u32, Local> {
     // SAFETY: the caller holds g_local_lock (or is the only thread).
     unsafe { &mut *g_local.get() }
 }
@@ -139,52 +164,217 @@ fn file_of(id: u32, out: &mut [u8]) {
     }
 }
 
-fn find(id: u32) -> Option<&'static mut Surface> {
-    table().s.iter_mut().find(|s| s.used && !s.dying && s.id == id)
+#[inline]
+fn id_hash_bucket(id: u32) -> usize {
+    (id.wrapping_mul(0x9e37_79b1) >> 19) as usize & kIdHashMask
 }
 
-thread_local! {
-    // The parts taken, in order: few enough (kMaxSurfaces) to sort at each create.
-    static taken: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+fn table_ensure_free_list(t: &mut TableData) {
+    if t.free_inited {
+        return;
+    }
+    t.free_head = -1;
+    for i in (0..kMaxSurfaces).rev() {
+        if !t.s[i].used {
+            t.next_free[i] = t.free_head;
+            t.free_head = i as i32;
+        } else {
+            t.next_free[i] = -1;
+        }
+    }
+    t.free_inited = true;
 }
 
-// Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
-// held): the lowest that fits, whole pages. False where none does.
-fn ram_room(len: u64, size: u64, at: &mut u64) -> bool {
-    taken.with(|t| {
-        let mut taken_ = t.borrow_mut();
-        taken_.clear();
-        for s in table().s.iter() {
-            if s.used && s.in_ram {
-                taken_.push((s.ram_at, s.ram_len));
+fn hash_insert(t: &mut TableData, id: u32, slot: usize) {
+    let mut idx = id_hash_bucket(id);
+    loop {
+        if t.id_hash[idx] == 0 {
+            t.id_hash[idx] = (slot + 1) as u16;
+            return;
+        }
+        idx = (idx + 1) & kIdHashMask;
+    }
+}
+
+fn hash_find_slot(t: &TableData, id: u32) -> Option<usize> {
+    let mut idx = id_hash_bucket(id);
+    loop {
+        let e = t.id_hash[idx];
+        if e == 0 {
+            return None;
+        }
+        let slot = (e - 1) as usize;
+        if t.s[slot].used && t.s[slot].id == id {
+            return Some(slot);
+        }
+        idx = (idx + 1) & kIdHashMask;
+    }
+}
+
+fn hash_remove(t: &mut TableData, id: u32, slot: usize) {
+    let mut idx = id_hash_bucket(id);
+    loop {
+        let e = t.id_hash[idx];
+        if e == 0 {
+            return;
+        }
+        if (e - 1) as usize == slot {
+            break;
+        }
+        idx = (idx + 1) & kIdHashMask;
+    }
+    let mut hole = idx;
+    let mut cur = (hole + 1) & kIdHashMask;
+    loop {
+        let e = t.id_hash[cur];
+        if e == 0 {
+            t.id_hash[hole] = 0;
+            return;
+        }
+        let cur_slot = (e - 1) as usize;
+        let nat = id_hash_bucket(t.s[cur_slot].id);
+        if (hole.wrapping_sub(nat) & kIdHashMask) < (cur.wrapping_sub(nat) & kIdHashMask) {
+            t.id_hash[hole] = e;
+            hole = cur;
+        }
+        cur = (cur + 1) & kIdHashMask;
+    }
+}
+
+fn table_alloc_slot(t: &mut TableData) -> Option<usize> {
+    table_ensure_free_list(t);
+    if t.free_head < 0 {
+        return None;
+    }
+    let slot = t.free_head as usize;
+    t.free_head = t.next_free[slot];
+    t.next_free[slot] = -1;
+    Some(slot)
+}
+
+fn table_free_slot(t: &mut TableData, slot: usize) {
+    table_ensure_free_list(t);
+    let id = t.s[slot].id;
+    hash_remove(t, id, slot);
+    t.s[slot].used = false;
+    t.s[slot].dying = false;
+    t.next_free[slot] = t.free_head;
+    t.free_head = slot as i32;
+}
+
+fn find_slot(t: &TableData, id: u32) -> Option<usize> {
+    let slot = hash_find_slot(t, id)?;
+    if t.s[slot].used && !t.s[slot].dying && t.s[slot].id == id {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+fn find(t: &mut TableData, id: u32) -> Option<&mut Surface> {
+    let slot = find_slot(t, id)?;
+    Some(&mut t.s[slot])
+}
+
+/// Rebuilds the sorted free-extent list from active `in_ram` surfaces when `ram_total` is first
+/// observed (or changes in tests). Runs once per session under normal operation.
+fn ram_rebuild(t: &mut TableData, size: u64) {
+    t.ram_total = size;
+    t.ram_holes_len = 0;
+    if size == 0 {
+        return;
+    }
+    let mut taken: Vec<(u64, u64)> = Vec::new();
+    for s in t.s.iter() {
+        if s.used && s.in_ram && s.ram_len != 0 {
+            taken.push((s.ram_at, s.ram_len));
+        }
+    }
+    taken.sort_unstable();
+    let mut from: u64 = 0;
+    for &(start, bytes) in &taken {
+        if start > from {
+            let hole_end = start.min(size);
+            if hole_end > from && (t.ram_holes_len as usize) < t.ram_holes.len() {
+                t.ram_holes[t.ram_holes_len as usize] = RamHole { start: from, len: hole_end - from };
+                t.ram_holes_len += 1;
             }
         }
-        taken_.sort();
-        let mut from: u64 = 0;
-        for &(start, bytes) in taken_.iter() {
-            if start >= from && start - from >= len {
-                break;
+        let end = start.saturating_add(bytes);
+        if end > from {
+            from = end;
+        }
+    }
+    if from < size && (t.ram_holes_len as usize) < t.ram_holes.len() {
+        t.ram_holes[t.ram_holes_len as usize] = RamHole { start: from, len: size - from };
+        t.ram_holes_len += 1;
+    }
+}
+
+/// Room for `len` bytes in the surface RAM of `size` bytes (t.lock held): lowest-address first-fit
+/// from the compact sorted free-extent list (no full-table scan or per-create sort).
+fn ram_take(t: &mut TableData, len: u64, size: u64, at: &mut u64) -> bool {
+    if len == 0 || size == 0 {
+        return false;
+    }
+    if t.ram_total != size {
+        ram_rebuild(t, size);
+    }
+    let n = t.ram_holes_len as usize;
+    for i in 0..n {
+        if t.ram_holes[i].len >= len {
+            *at = t.ram_holes[i].start;
+            if t.ram_holes[i].len == len {
+                t.ram_holes.copy_within(i + 1..n, i);
+                t.ram_holes_len -= 1;
+            } else {
+                t.ram_holes[i].start += len;
+                t.ram_holes[i].len -= len;
             }
-            if start + bytes > from {
-                from = start + bytes;
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `[start, start + len)` to the sorted free-extent list and coalesces adjacent holes.
+fn ram_give(t: &mut TableData, start: u64, len: u64) {
+    if len == 0 || t.ram_total == 0 || start > t.ram_total || len > t.ram_total - start {
+        return;
+    }
+    let n = t.ram_holes_len as usize;
+    let pos = t.ram_holes[..n].partition_point(|h| h.start < start);
+    let merge_left = pos > 0 && t.ram_holes[pos - 1].start + t.ram_holes[pos - 1].len == start;
+    let merge_right = pos < n && start + len == t.ram_holes[pos].start;
+    match (merge_left, merge_right) {
+        (true, true) => {
+            t.ram_holes[pos - 1].len += len + t.ram_holes[pos].len;
+            t.ram_holes.copy_within(pos + 1..n, pos);
+            t.ram_holes_len -= 1;
+        }
+        (true, false) => {
+            t.ram_holes[pos - 1].len += len;
+        }
+        (false, true) => {
+            t.ram_holes[pos].start = start;
+            t.ram_holes[pos].len += len;
+        }
+        (false, false) => {
+            if n < t.ram_holes.len() {
+                t.ram_holes.copy_within(pos..n, pos + 1);
+                t.ram_holes[pos] = RamHole { start, len };
+                t.ram_holes_len += 1;
             }
         }
-        if from > size || len > size - from {
-            return false;
-        }
-        *at = from;
-        true
-    })
+    }
 }
 
 // This process's mapping of surface id, as it is now.
 fn local(id: u32, out: &mut Local) -> bool {
     let _hold = local_hold();
-    for l in locals().iter() {
-        if l.id == id {
-            *out = *l;
-            return true;
-        }
+    if let Some(&l) = locals().get(&id) {
+        *out = l;
+        return true;
     }
     false
 }
@@ -423,11 +613,12 @@ fn strerror_now() -> *const c_char {
 }
 
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
-// its part of the surface RAM from `ram_at`.
+// its part of the surface RAM from `ram_at`. Heavy syscalls (open/ftruncate/vm::allocate/mmap)
+// execute outside g_local_lock so display hold/unhold and IOSurface traps never stall behind them.
 fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool, ram_at: u64) -> bool {
-    let _hold = local_hold();
-    for l in locals().iter_mut() {
-        if l.id == id {
+    {
+        let _hold = local_hold();
+        if let Some(l) = locals().get_mut(&id) {
             l.refs += 1;
             *out = *l;
             return true;
@@ -500,25 +691,76 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
         }
         return false;
     }
-    locals().push(Local { id, addr, len, refs: 1, in_ram, ram_at });
-    *out = *locals().last().unwrap();
+    let new_local = Local { id, addr, len, refs: 1, in_ram, ram_at };
+    let duplicate = {
+        let _hold = local_hold();
+        if let Some(existing) = locals().get_mut(&id) {
+            existing.refs += 1;
+            *out = *existing;
+            true
+        } else {
+            locals().insert(id, new_local);
+            *out = new_local;
+            false
+        }
+    };
+    if duplicate {
+        // Another thread in this process mapped the same id concurrently: release our spare VA outside g_local_lock.
+        vm::release(addr, len);
+    }
     true
 }
 
 fn detach(id: u32) {
-    let _hold = local_hold();
-    let v = locals();
-    for i in 0..v.len() {
-        if v[i].id != id {
-            continue;
-        }
-        v[i].refs -= 1;
-        if v[i].refs > 0 {
+    let release = {
+        let _hold = local_hold();
+        let map = locals();
+        let Some(entry) = map.get_mut(&id) else {
+            return;
+        };
+        entry.refs -= 1;
+        if entry.refs > 0 {
             return;
         }
-        vm::release(v[i].addr, v[i].len);
-        v.remove(i);
-        return;
+        let l = map.remove(&id).unwrap();
+        (l.addr, l.len)
+    };
+    // Release VA / PROT_NONE outside g_local_lock so concurrent swaps and traps never block on TLB shootdown.
+    vm::release(release.0, release.1);
+}
+
+fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
+    // Retry on EINTR so signal delivery never leaves stale state-page words or pixels behind.
+    let rc = loop {
+        // SAFETY: punching a hole inside this dead surface's own range in the surface RAM file.
+        let r = unsafe {
+            libc::fallocate(
+                fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                ram_at as libc::off_t,
+                ram_len as libc::off_t,
+            )
+        };
+        if r == 0 || errno() != libc::EINTR {
+            break r;
+        }
+    };
+    if rc != 0 {
+        // Fallback when PUNCH_HOLE is unsupported: zero the state page so kStOnGpu/kStUseCount/kStSeed never leak.
+        let zeros = [0u8; 4096];
+        let mut off = 0usize;
+        while off < kStatePage as usize {
+            let chunk = (kStatePage as usize - off).min(zeros.len());
+            // SAFETY: pwrite from valid local zero buffer into the dead surface's state page.
+            let w = unsafe { libc::pwrite(fd, zeros.as_ptr().cast(), chunk, (ram_at + off as u64) as libc::off_t) };
+            if w <= 0 {
+                if w < 0 && errno() == libc::EINTR {
+                    continue;
+                }
+                break;
+            }
+            off += w as usize;
+        }
     }
 }
 
@@ -529,8 +771,10 @@ fn drop_global(id: u32) {
     let mut ram_at: u64 = 0;
     let mut ram_len: u64 = 0;
     {
-        let _h = shm::Hold::new(&table().lock);
-        if let Some(s) = find(id) {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        if let Some(slot) = find_slot(&t.data, id) {
+            let s = &mut t.data.s[slot];
             s.refs -= 1;
             if s.refs <= 0 {
                 gone = true;
@@ -541,7 +785,7 @@ fn drop_global(id: u32) {
                 if in_ram {
                     s.dying = true; // its part of the surface RAM stays its own for now
                 } else {
-                    s.used = false;
+                    table_free_slot(&mut t.data, slot);
                 }
             }
         }
@@ -570,20 +814,14 @@ fn drop_global(id: u32) {
     let mut fd: c_int = -1;
     let mut ram_size: u64 = 0;
     if gpu::surface_ram(&mut fd, &mut ram_size) {
-        // SAFETY: a hole in the surface RAM's file, in this surface's own part.
-        unsafe {
-            libc::fallocate(
-                fd,
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                ram_at as libc::off_t,
-                ram_len as libc::off_t,
-            );
-        }
+        punch_surface_hole(fd, ram_at, ram_len);
     }
-    let _h = shm::Hold::new(&table().lock);
-    for s in table().s.iter_mut() {
-        if s.used && s.dying && s.id == id {
-            s.used = false;
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    if let Some(slot) = hash_find_slot(&t.data, id) {
+        if t.data.s[slot].used && t.data.s[slot].dying && t.data.s[slot].id == id {
+            ram_give(&mut t.data, ram_at, ram_len);
+            table_free_slot(&mut t.data, slot);
         }
     }
 }
@@ -644,8 +882,9 @@ fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
     let in_ram;
     let ram_at;
     {
-        let _h = shm::Hold::new(&table().lock);
-        let Some(s) = find(id) else { return kIOReturnNotFound };
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        let Some(s) = find(&mut t.data, id) else { return kIOReturnNotFound };
         s.refs += 1;
         p = s.p;
         in_ram = s.in_ram;
@@ -672,7 +911,9 @@ pub fn init() {
             *g.get() = shm::make::<Table>(1);
         }
     }
-    table().next_id = 1;
+    let t = table();
+    t.data.next_id = 1;
+    table_ensure_free_list(&mut t.data);
 }
 
 // How many refused creates this process has logged: allocation failures, and the compressed
@@ -786,26 +1027,18 @@ pub fn method(
             let ram_len = kStatePage + p.alloc_size;
             let mut in_ram = gpu::surface_ram(&mut ram_fd, &mut ram_size);
             {
-                let _h = shm::Hold::new(&table().lock);
-                in_ram = in_ram && ram_room(ram_len, ram_size, &mut ram_at);
                 let t = table();
-                for s in t.s.iter_mut() {
-                    if !s.used {
-                        id = t.next_id;
-                        t.next_id += 1;
-                        *s = Surface {
-                            used: true,
-                            id,
-                            refs: 1,
-                            p,
-                            in_ram,
-                            dying: false,
-                            on_gpu: false,
-                            ram_at,
-                            ram_len,
-                        };
-                        break;
+                let _h = shm::Hold::new(&t.lock);
+                if let Some(slot) = table_alloc_slot(&mut t.data) {
+                    in_ram = in_ram && ram_take(&mut t.data, ram_len, ram_size, &mut ram_at);
+                    id = t.data.next_id;
+                    t.data.next_id = t.data.next_id.wrapping_add(1);
+                    if t.data.next_id == 0 {
+                        t.data.next_id = 1;
                     }
+                    t.data.s[slot] =
+                        Surface { used: true, id, refs: 1, p, in_ram, dying: false, on_gpu: false, ram_at, ram_len };
+                    hash_insert(&mut t.data, id, slot);
                 }
             }
             if id == 0 {
@@ -819,10 +1052,13 @@ pub fn method(
                 return kIOReturnNoMemory;
             }
             let rid: u64 = 0x100001000u64 + id as u64;
-            // SAFETY: the state page of the mapping just made.
+            // SAFETY: the state page of the mapping just made. Explicitly reset use-count and on-gpu
+            // before publishing seed=1 so reused RAM ranges can never carry stale state across launches.
             unsafe {
                 core::ptr::write_unaligned((l.addr + kStRegistryId) as *mut u64, rid);
-                (*((l.addr + kStDisplayable) as *const AtomicU8)).store(1, Ordering::Relaxed);
+                (*((l.addr + kStUseCount) as *const AtomicU64)).store(0, Ordering::Release);
+                word(&l, kStOnGpu).store(0, Ordering::Release);
+                (*((l.addr + kStDisplayable) as *const AtomicU8)).store(1, Ordering::Release);
             }
             word(&l, kStSeed).store(1, Ordering::SeqCst);
             reply(&p, id, &l, struct_out);
@@ -880,8 +1116,9 @@ pub fn method(
                 return kIOReturnBadArgument;
             }
             {
-                let _h = shm::Hold::new(&table().lock);
-                let Some(s) = find(in_[0] as u32) else { return kIOReturnNotFound };
+                let t = table();
+                let _h = shm::Hold::new(&t.lock);
+                let Some(s) = find(&mut t.data, in_[0] as u32) else { return kIOReturnNotFound };
                 s.refs += 1; // held until the last send right goes away
             }
             if out.is_empty() {
@@ -912,8 +1149,16 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             let n = unsafe { &*((l.addr + kStUseCount) as *const AtomicU64) };
             if index == 0 {
                 n.fetch_add(1, Ordering::SeqCst);
-            } else if n.load(Ordering::SeqCst) != 0 {
-                n.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                // Saturating atomic decrement: concurrent decrements across SpringBoard/backboardd
+                // must never underflow kStUseCount to u64::MAX (which makes IOSurfaceIsInUse stuck true).
+                let mut cur = n.load(Ordering::SeqCst);
+                while cur != 0 {
+                    match n.compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                        Ok(_) => break,
+                        Err(next) => cur = next,
+                    }
+                }
             }
             0
         }
@@ -924,10 +1169,22 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
                 return not_found;
             }
             let read_only = p[1] & 1 != 0;
-            // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
-            // is given, and what a CPU writes under it the GPU reads at its next use.
-            if index == 2 && word(&l, kStOnGpu).load(Ordering::Relaxed) != 0 {
-                gpu::surface_lock(id, read_only);
+            // A surface the GPU works on in place:
+            // - on Lock (index == 2): wait for pending GPU writes and download into surface RAM so
+            //   the CPU sees what the GPU drew;
+            // - on writable Unlock (index == 3 && !read_only): fence CPU pixel writes and notify
+            //   the GPU host BEFORE bumping kStSeed so both mid-lock GPU samples and surfaces
+            //   imported onto the GPU during a CPU write (e.g. Widget -> App handoff) re-upload
+            //   the completed CPU pixels cleanly instead of showing blank/torn frames.
+            if index == 2 {
+                if word(&l, kStOnGpu).load(Ordering::Acquire) != 0 {
+                    gpu::surface_lock(id, read_only);
+                }
+            } else if !read_only {
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if word(&l, kStOnGpu).load(Ordering::SeqCst) != 0 {
+                    gpu::surface_lock(id, false);
+                }
             }
             let seed = if index == 3 && !read_only {
                 word(&l, kStSeed).fetch_add(1, Ordering::SeqCst) + 1
@@ -979,8 +1236,9 @@ pub fn hold(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void) -> bo
     let in_ram;
     let ram_at;
     {
-        let _h = shm::Hold::new(&table().lock);
-        let Some(s) = find(id) else { return false };
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        let Some(s) = find(&mut t.data, id) else { return false };
         p = s.p;
         s.refs += 1;
         in_ram = s.in_ram;
@@ -1011,8 +1269,9 @@ pub fn pages_for_gpu(id: u32, base: u64, length: u64, at: &mut u64, pages_length
         return false;
     }
     {
-        let _h = shm::Hold::new(&table().lock);
-        match find(id) {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        match find(&mut t.data, id) {
             Some(s) if s.in_ram => s.on_gpu = true,
             _ => return false,
         }
@@ -1027,7 +1286,7 @@ pub fn pages_for_gpu(id: u32, base: u64, length: u64, at: &mut u64, pages_length
 /// panel link's scan of the front buffer): they hold what the GPU drew.
 pub fn cpu_reads(id: u32) {
     let mut l = Local::default();
-    if local(id, &mut l) && word(&l, kStOnGpu).load(Ordering::Relaxed) != 0 {
+    if local(id, &mut l) && word(&l, kStOnGpu).load(Ordering::Acquire) != 0 {
         gpu::surface_lock(id, true);
     }
 }
@@ -1316,5 +1575,143 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out[0..8].try_into().unwrap()), 0x500004000);
         assert_eq!(u32::from_le_bytes(out[0x18..0x1c].try_into().unwrap()), 7);
         assert_eq!(u64::from_le_bytes(out[0x78..0x80].try_into().unwrap()), 0x100001007);
+    }
+
+    fn zeroed_test_table() -> Box<TableData> {
+        // SAFETY: TableData is #[repr(C)] plain data (all-zero is a valid empty state).
+        let layout = std::alloc::Layout::new::<TableData>();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<TableData>();
+        assert!(!ptr.is_null());
+        unsafe { Box::from_raw(ptr) }
+    }
+
+    #[test]
+    fn table_hash_and_free_list_round_trip() {
+        let mut t = zeroed_test_table();
+        t.next_id = 1;
+        table_ensure_free_list(&mut t);
+
+        // Insert 1000 surfaces, verify O(1) lookup, delete half (including hash collisions), verify remaining.
+        let mut live = Vec::new();
+        for i in 0..1000u32 {
+            let slot = table_alloc_slot(&mut t).expect("slot");
+            let id = i * 7 + 1;
+            t.s[slot].used = true;
+            t.s[slot].dying = false;
+            t.s[slot].id = id;
+            hash_insert(&mut t, id, slot);
+            live.push((id, slot));
+        }
+        for &(id, slot) in &live {
+            assert_eq!(find_slot(&t, id), Some(slot));
+        }
+        // Mark some dying: find_slot skips dying, hash_find_slot still finds them.
+        t.s[live[0].1].dying = true;
+        assert_eq!(find_slot(&t, live[0].0), None);
+        assert_eq!(hash_find_slot(&t, live[0].0), Some(live[0].1));
+        t.s[live[0].1].dying = false;
+
+        // Remove every even index and verify backward-shift deletion keeps every odd index reachable.
+        for &(id, slot) in live.iter().step_by(2) {
+            table_free_slot(&mut t, slot);
+            assert_eq!(hash_find_slot(&t, id), None);
+        }
+        for &(id, slot) in live.iter().skip(1).step_by(2) {
+            assert_eq!(find_slot(&t, id), Some(slot));
+        }
+        // Reallocate the 500 freed slots and verify all 1000 slots work cleanly.
+        for i in 0..500u32 {
+            let slot = table_alloc_slot(&mut t).expect("reused slot");
+            let id = 100_000 + i;
+            t.s[slot].used = true;
+            t.s[slot].dying = false;
+            t.s[slot].id = id;
+            hash_insert(&mut t, id, slot);
+            assert_eq!(find_slot(&t, id), Some(slot));
+        }
+    }
+
+    #[test]
+    fn ram_free_list_allocates_lowest_fit_and_coalesces() {
+        let mut t = zeroed_test_table();
+        let ram_size = 16 * vm::kPage;
+        let mut a = 0u64;
+        let mut b = 0u64;
+        let mut c = 0u64;
+        assert!(ram_take(&mut t, 4 * vm::kPage, ram_size, &mut a));
+        assert_eq!(a, 0);
+        assert!(ram_take(&mut t, 4 * vm::kPage, ram_size, &mut b));
+        assert_eq!(b, 4 * vm::kPage);
+        assert!(ram_take(&mut t, 8 * vm::kPage, ram_size, &mut c));
+        assert_eq!(c, 8 * vm::kPage);
+        // Full now.
+        let mut d = 0u64;
+        assert!(!ram_take(&mut t, vm::kPage, ram_size, &mut d));
+
+        // Free first and third -> two disjoint holes [0, 4p) and [8p, 16p).
+        ram_give(&mut t, a, 4 * vm::kPage);
+        ram_give(&mut t, c, 8 * vm::kPage);
+        assert_eq!(t.ram_holes_len, 2);
+        // Request 6p skips [0, 4p) and takes from [8p, 16p).
+        assert!(ram_take(&mut t, 6 * vm::kPage, ram_size, &mut d));
+        assert_eq!(d, 8 * vm::kPage);
+        // Free middle [4p, 8p) and [8p, 14p) -> coalesces back into one [0, 16p) hole.
+        ram_give(&mut t, b, 4 * vm::kPage);
+        ram_give(&mut t, d, 6 * vm::kPage);
+        assert_eq!(t.ram_holes_len, 1);
+        assert_eq!(t.ram_holes[0], RamHole { start: 0, len: ram_size });
+    }
+
+    #[test]
+    fn use_count_decrement_saturates_at_zero() {
+        // Allocate a synthetic state page to exercise trap(0)/trap(1)/trap(2)/trap(3) directly.
+        let mut page = vec![0u8; kStatePage as usize];
+        let base = page.as_mut_ptr() as u64;
+        let id = 0x7fff_ff01;
+        {
+            let _hold = local_hold();
+            locals().insert(id, Local { id, addr: base, len: kStatePage, refs: 1, in_ram: false, ram_at: 0 });
+        }
+        // Decrement at 0 must saturate at 0 and never underflow to u64::MAX.
+        assert_eq!(trap(1, &[id as u64, 0, 0]), 0);
+        let uc = unsafe { &*((base + kStUseCount) as *const AtomicU64) };
+        assert_eq!(uc.load(Ordering::SeqCst), 0);
+
+        assert_eq!(trap(0, &[id as u64, 0, 0]), 0);
+        assert_eq!(uc.load(Ordering::SeqCst), 1);
+        assert_eq!(trap(1, &[id as u64, 0, 0]), 0);
+        assert_eq!(uc.load(Ordering::SeqCst), 0);
+        assert_eq!(trap(1, &[id as u64, 0, 0]), 0);
+        assert_eq!(uc.load(Ordering::SeqCst), 0);
+
+        // Writable unlock bumps seed; read-only unlock does not.
+        let mut seed_out = 0u32;
+        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, &mut seed_out as *mut u32 as u64]), 0);
+        assert_eq!(seed_out, 0);
+        assert_eq!(trap(3, &[id as u64, 0 /* write */, &mut seed_out as *mut u32 as u64]), 0);
+        assert_eq!(seed_out, 1);
+
+        {
+            let _hold = local_hold();
+            locals().remove(&id);
+        }
+    }
+
+    #[test]
+    fn punch_surface_hole_zeroes_reused_memfd_range() {
+        // SAFETY: memfd_create + ftruncate + pwrite/pread + close on a private test memfd.
+        unsafe {
+            let fd = libc::syscall(libc::SYS_memfd_create, c"ios-hole-test".as_ptr(), 1u32) as c_int;
+            assert!(fd >= 0);
+            let len = (kStatePage * 2) as usize;
+            assert_eq!(libc::ftruncate(fd, len as libc::off_t), 0);
+            let dirty = vec![0xA5u8; len];
+            assert_eq!(libc::pwrite(fd, dirty.as_ptr().cast(), len, 0), len as isize);
+            punch_surface_hole(fd, 0, len as u64);
+            let mut after = vec![0xFFu8; len];
+            assert_eq!(libc::pread(fd, after.as_mut_ptr().cast(), len, 0), len as isize);
+            libc::close(fd);
+            assert!(after.iter().all(|&b| b == 0), "punched surface range must read back all zeros");
+        }
     }
 }

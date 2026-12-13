@@ -58,14 +58,11 @@ const BUSY_KEEP_PCT: u32 = 5;
 const BUSY_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
 /// Thread list refresh while active (new app threads): at most this often, on an event, never on a timer.
 const UI_REFRESH_NS: u64 = 1_000_000_000;
-/// Target interactive floor for Adreno 750 Liquid Glass / Control Center animations (`>= 850 MHz`, preferring ~90% of
-/// top frequency, e.g. 903 MHz / idx 1-2 on S24 Ultra).
-const INTERACTIVE_FLOOR_MIN_HZ: u64 = 850_000_000;
-const INTERACTIVE_TARGET_PCT: u64 = 90;
-const INTERACTIVE_MIN_PCT: u64 = 85;
+/// Target interactive floor for Adreno 750 Liquid Glass / Control Center animations: pin to peak `idx 0`
+/// (~1000 MHz on S24 Ultra) while cool/nominal (`ThermalTier::Full`, always bounded by KGSL `thermal_pwrlevel`).
 /// Smooth thermal step-down targets (% of top GPU frequency) under real case/battery thermal pressure.
-const WARM_TARGET_PCT: u64 = 68;
-const HOT_TARGET_PCT: u64 = 50;
+const WARM_TARGET_PCT: u64 = 78;
+const HOT_TARGET_PCT: u64 = 58;
 /// Thermal step-down thresholds (tenths of a degree C) with 2.0 C cool-down hysteresis.
 const CASE_WARM_DECI_C: i32 = 430;
 const CASE_HOT_DECI_C: i32 = 460;
@@ -190,9 +187,9 @@ impl FloorProfile {
 /// Picks the interactive `min_pwrlevel` for 120 Hz Liquid Glass / Control Center animations from KGSL's descending
 /// `gpu_available_frequencies` (`freqs_hz[0]` = fastest).
 ///
-/// Prefers the level closest to ~90% of `top_hz` that is at least `850 MHz` (or `>= 85%` of `top_hz` on GPUs with a
-/// lower peak clock), preferring `idx >= 1` (e.g. `903 MHz` / `idx 1` on S24 Ultra's 1000 MHz Adreno 750) over `idx 0`
-/// for better thermal headroom, and falling back to `idx 1` -> `idx 0` when no level reaches the threshold.
+/// Uses peak `idx 0` (e.g. ~1000 MHz on S24 Ultra's Adreno 750) while cool/nominal (`ThermalTier::Full`), always
+/// respecting KGSL's kernel `thermal_pwrlevel` ceiling and stepping down smoothly at `Warm`/`Hot`/`Critical`
+/// temperatures and restoring One UI's original floor on idle, display-off, and exit.
 fn pick_interactive_level(freqs_hz: &[u64]) -> Option<InteractiveLevel> {
     let &top_hz = freqs_hz.first()?;
     if top_hz == 0 {
@@ -205,29 +202,7 @@ fn pick_interactive_level(freqs_hz: &[u64]) -> Option<InteractiveLevel> {
     if top_hz <= bottom_hz {
         return None;
     }
-    let min_hz =
-        if top_hz >= INTERACTIVE_FLOOR_MIN_HZ { INTERACTIVE_FLOOR_MIN_HZ } else { top_hz * INTERACTIVE_MIN_PCT / 100 };
-    let target_hz = (top_hz * INTERACTIVE_TARGET_PCT / 100).max(min_hz).min(top_hz);
-
-    // Prefer non-top levels (`idx >= 1`) that meet `min_hz` (e.g. 903 MHz / idx 1 on S24 Ultra) closest to `target_hz`.
-    let mut best: Option<(usize, u64, u64)> = None;
-    for (idx, &hz) in freqs_hz.iter().enumerate().skip(1) {
-        if hz >= min_hz {
-            let diff = hz.abs_diff(target_hz);
-            if best.is_none_or(|(_, _, best_diff)| diff < best_diff) {
-                best = Some((idx, hz, diff));
-            }
-        }
-    }
-    if let Some((pwrlevel_idx, freq_hz, _)) = best {
-        return Some(InteractiveLevel { pwrlevel_idx, freq_hz });
-    }
-    // Fallback: `idx 1` if non-zero, otherwise `idx 0`.
-    if freqs_hz[1] != 0 {
-        Some(InteractiveLevel { pwrlevel_idx: 1, freq_hz: freqs_hz[1] })
-    } else {
-        Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: top_hz })
-    }
+    Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: top_hz })
 }
 
 /// Favors `xh-ik-kgsl` under normal CFS (`SCHED_OTHER`, `uclamp.min = 512`, 1 ns timer slack, never realtime) so
@@ -912,6 +887,8 @@ fn ui_uclamp_for(policy: u32, nice: i32) -> Option<u32> {
 /// steals prime/big cores from per-frame `backboardd` / `m2v-submit` / `scanout-link` work.
 fn is_background_gpuhost_thread(thread_comm: &str) -> bool {
     thread_comm.starts_with("reims-vgpu.grap")
+        || thread_comm.starts_with("rgfx-q-bg")
+        || thread_comm.starts_with("rgfx-lane-bg")
         || thread_comm.starts_with("disk_cache")
         || thread_comm == "sigterm-wait"
         || thread_comm == "signal-dump"
@@ -921,12 +898,14 @@ fn is_background_gpuhost_thread(thread_comm: &str) -> bool {
 /// Strictly `SCHED_OTHER` only (never touches `SCHED_FIFO`/`SCHED_RR`/`SCHED_IDLE`):
 /// - [`UI_UCLAMP`] (768): `backboardd`, `SpringBoard`, `WindowServer`, hot `ikernel-gpuhost` per-frame threads
 ///   (`reims-vgpu.wind*`, `m2v-submit*`, `m2v-complete*`, `gpu-service*`, `scanout-link*`, `display-link*`,
-///   `CARenderServer`, `RenderServer`), or any `SCHED_OTHER` thread with `nice <= -8`.
+///   `rgfx-ctrl*`, `rgfx-vbl*`, `rgfx-ring0*`, `rgfx-q-ui*`, `rgfx-lane-ui*`, `CARenderServer`, `RenderServer`), or
+///   any `SCHED_OTHER` thread with `nice <= -8`.
 /// - [`APP_UCLAMP`] (512): foreground apps (`nice <= -4`), `MercuryPosterEx` / `*PosterEx*` / `PosterBoard` (Lock
 ///   Screen Liquid Glass poster renderers — kept at lower CFS weight `nice +4` so `backboardd` wins tie-breaks,
 ///   while placed on big/prime cores during bursts), `ikernel-gpuhost` main/Vulkan/Turnip/Metal threads (excluding
-///   background shader-compile pool `reims-vgpu.grap`), `CommCenter`, `mediaserverd`, `runningboardd`, `UIKitSystem`,
-///   and `Metal` / `CAMetal` / `CA::` / `gpulink` / `vulkan` / `turnip` threads.
+///   background shader-compile pool `reims-vgpu.grap` and poster/background queue workers `rgfx-q-bg` / `rgfx-lane-bg`),
+///   `CommCenter`, `mediaserverd`, `runningboardd`, `UIKitSystem`, and `Metal` / `CAMetal` / `CA::` / `gpulink` /
+///   `vulkan` / `turnip` threads.
 fn ui_uclamp_for_thread(policy: u32, nice: i32, proc_comm: &str, thread_comm: &str) -> Option<u32> {
     if policy != SCHED_OTHER {
         return None;
@@ -939,6 +918,11 @@ fn ui_uclamp_for_thread(policy: u32, nice: i32, proc_comm: &str, thread_comm: &s
         || thread_comm.starts_with("gpu-service")
         || thread_comm.starts_with("scanout-link")
         || thread_comm.starts_with("display-link")
+        || thread_comm.starts_with("rgfx-ctrl")
+        || thread_comm.starts_with("rgfx-vbl")
+        || thread_comm.starts_with("rgfx-ring0")
+        || thread_comm.starts_with("rgfx-q-ui")
+        || thread_comm.starts_with("rgfx-lane-ui")
         || thread_comm.starts_with("CARenderServer")
         || thread_comm.starts_with("RenderServer")
     {
@@ -1368,10 +1352,11 @@ mod tests {
     }
 
     #[test]
-    fn interactive_level_picks_903mhz_idx1_on_s24_ultra_and_scales_cleanly() {
-        // S24 Ultra Adreno 750 descending KGSL table (idx 0 = 1000 MHz, idx 1 = 903 MHz, ..., idx 13 = 231 MHz).
+    fn interactive_level_picks_peak_idx0_on_s24_ultra_and_validates_table() {
+        // S24 Ultra Adreno 750 descending KGSL table (idx 0 = 1000 MHz, ..., idx 13 = 231 MHz).
         let s24_freqs = [
             1_000_000_000,
+            950_000_000,
             903_000_000,
             850_000_000,
             770_000_000,
@@ -1383,28 +1368,23 @@ mod tests {
             490_000_000,
             420_000_000,
             342_000_000,
-            290_000_000,
             231_000_000,
         ];
         assert_eq!(
             pick_interactive_level(&s24_freqs),
-            Some(InteractiveLevel { pwrlevel_idx: 1, freq_hz: 903_000_000 })
+            Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: 1_000_000_000 })
         );
 
-        // When no idx >= 1 reaches 850 MHz on a 1000 MHz GPU, fall back to idx 1 cleanly.
-        let sparse = [1_000_000_000, 800_000_000, 600_000_000, 231_000_000];
-        assert_eq!(pick_interactive_level(&sparse), Some(InteractiveLevel { pwrlevel_idx: 1, freq_hz: 800_000_000 }));
-
-        // Lower-clocked Adreno GPU scales by 85%-90% of top frequency.
         let mid_gpu = [700_000_000, 630_000_000, 520_000_000, 200_000_000];
-        assert_eq!(pick_interactive_level(&mid_gpu), Some(InteractiveLevel { pwrlevel_idx: 1, freq_hz: 630_000_000 }));
+        assert_eq!(pick_interactive_level(&mid_gpu), Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: 700_000_000 }));
 
-        // Single-entry table falls back to idx 0; empty or non-descending returns None.
+        // Single-entry table picks idx 0; empty, zero, or non-descending returns None.
         assert_eq!(
             pick_interactive_level(&[900_000_000]),
             Some(InteractiveLevel { pwrlevel_idx: 0, freq_hz: 900_000_000 })
         );
         assert_eq!(pick_interactive_level(&[]), None);
+        assert_eq!(pick_interactive_level(&[0, 0]), None);
         assert_eq!(pick_interactive_level(&[231_000_000, 903_000_000]), None);
     }
 
@@ -1661,11 +1641,17 @@ mod tests {
                 tn(208, SCHED_OTHER, 0, 0, "SomeDaemon", "Metal-CommandQ"),
                 tn(209, SCHED_OTHER, 0, 0, "launchd", "launchd"),
                 tn(210, libc::SCHED_FIFO as u32, -8, 0, "backboardd", "CARenderServer"),
+                tn(211, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rgfx-q-ui"),
+                tn(212, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rgfx-lane-ui"),
+                tn(213, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rgfx-ctrl"),
+                tn(214, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rgfx-vbl"),
+                tn(215, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rgfx-q-bg"),
+                tn(216, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rgfx-lane-bg"),
             ],
             None,
         );
         let scan = ui.set(true, 10_000_000_000).unwrap();
-        assert_eq!(scan, UiScan { ui: 4, app: 4, readback_ok: 8, failed: 0 });
+        assert_eq!(scan, UiScan { ui: 8, app: 4, readback_ok: 12, failed: 0 });
         assert_eq!(
             *sets.lock().unwrap(),
             vec![
@@ -1677,14 +1663,18 @@ mod tests {
                 (205, UI_UCLAMP),
                 (207, APP_UCLAMP),
                 (208, APP_UCLAMP),
+                (211, UI_UCLAMP),
+                (212, UI_UCLAMP),
+                (213, UI_UCLAMP),
+                (214, UI_UCLAMP),
             ]
         );
-        // Background shader compiler (206), launchd (209), and SCHED_FIFO (210) stay untouched.
+        // Background shader compiler (206), launchd (209), SCHED_FIFO (210), and background queue workers (215, 216) stay untouched.
         let u = |tid: i32| threads.lock().unwrap().iter().find(|t| t.tid == tid).unwrap().util_min;
-        assert_eq!((u(206), u(209), u(210)), (0, 0, 0));
+        assert_eq!((u(206), u(209), u(210), u(215), u(216)), (0, 0, 0, 0, 0));
         // Release restores all boosted threads cleanly to 0.
         ui.set(false, 12_000_000_000);
-        for tid in [200, 201, 202, 203, 204, 205, 207, 208] {
+        for tid in [200, 201, 202, 203, 204, 205, 207, 208, 211, 212, 213, 214] {
             assert_eq!(u(tid), 0, "tid {tid} restored to 0");
         }
     }
@@ -1771,8 +1761,8 @@ mod tests {
             290_000_000,
             231_000_000,
         ];
-        let profile = FloorProfile::from_freqs(&s24_freqs, 13, 1);
-        assert_eq!((profile.boost_idx, profile.warm_idx, profile.hot_idx, profile.orig_idx), (1, 5, 9, 13));
+        let profile = FloorProfile::from_freqs(&s24_freqs, 13, 0);
+        assert_eq!((profile.boost_idx, profile.warm_idx, profile.hot_idx, profile.orig_idx), (0, 3, 8, 13));
 
         let writes = Arc::new(Mutex::new(Vec::new()));
         let busy = Arc::new(AtomicU64::new(40));
@@ -1789,37 +1779,37 @@ mod tests {
             None,
         );
 
-        // Cool: full floor idx 1 (903 MHz).
+        // Cool: full peak floor idx 0 (1000 MHz).
         boost.inner.arm_at(1_000_000_000, false);
-        assert_eq!(*writes.lock().unwrap(), vec![1]);
+        assert_eq!(*writes.lock().unwrap(), vec![0]);
 
-        // Case warms to 43.5 C: hold extends (busy 40%) and steps smoothly to warm idx 5 (680 MHz).
+        // Case warms to 43.5 C: hold extends (busy 40%) and steps smoothly to warm idx 3 (770 MHz).
         thermal.lock().unwrap().case_deci_c = Some(435);
         assert!(boost.inner.watchdog_step(2_100_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![1, 5]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 3]);
 
-        // Hysteresis: case dips to 42.0 C (only 1 C below 43.0 C): holds warm idx 5 without bouncing.
+        // Hysteresis: case dips to 42.0 C (only 1 C below 43.0 C): holds warm idx 3 without bouncing.
         thermal.lock().unwrap().case_deci_c = Some(420);
         assert!(boost.inner.watchdog_step(3_200_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![1, 5]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 3]);
 
         // Kernel thermal_pwrlevel caps at idx 7: floor clamps down to idx 7 immediately.
         thermal.lock().unwrap().kgsl_thermal_pwrlevel = Some(7);
         assert!(boost.inner.watchdog_step(4_300_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![1, 5, 7]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7]);
 
         // Critical case 49.5 C: releases floor completely back to orig idx 13.
         thermal.lock().unwrap().kgsl_thermal_pwrlevel = Some(0);
         thermal.lock().unwrap().case_deci_c = Some(495);
         assert!(boost.inner.watchdog_step(5_400_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![1, 5, 7, 13]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13]);
 
-        // Cools below 41.0 C: recovers smoothly to full idx 1, then stop() restores idx 13.
+        // Cools below 41.0 C: recovers smoothly to full idx 0, then stop() restores idx 13.
         thermal.lock().unwrap().case_deci_c = Some(390);
         assert!(boost.inner.watchdog_step(6_500_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![1, 5, 7, 13, 1]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13, 0]);
         boost.stop();
-        assert_eq!(*writes.lock().unwrap(), vec![1, 5, 7, 13, 1, 13]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13, 0, 13]);
     }
 
     #[test]

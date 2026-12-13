@@ -511,8 +511,12 @@ fn send_mach_to_port(port: u32, build: impl Fn(u32) -> Vec<u8>) -> bool {
     {
         for disposition in [kMachMsgTypeMakeSend, kMachMsgTypeCopySend] {
             let msg = build(disposition);
-            if ipc::kernel_send(port, disposition, &msg, 0) != u64::from(ipc::MACH_SEND_INVALID_DEST) {
+            let rc = ipc::kernel_send(port, disposition, &msg, 0);
+            if rc == u64::from(ipc::MACH_MSG_SUCCESS) {
                 return true;
+            }
+            if rc != u64::from(ipc::MACH_SEND_INVALID_DEST) {
+                return false;
             }
         }
         false
@@ -542,7 +546,12 @@ fn send_queue_wakeup(port: u32) -> bool {
 struct SharedState {
     lock: shm::Lock,
     link: AtomicU32,
+    /// `AppleBasebandPCIControl` `bootstage` property (`3` = AMSS mission mode, `0` = down).
+    /// Starts at `kStageAMSS (3)` so `CommCenter` enters mission mode and opens `qmux1`/`qmux2`;
+    /// only drops to `0` when a previously-up host modem (`host_stage != 0`) transitions down.
     stage: AtomicU32,
+    /// Last stage reported by xnuhost (`0` until the first `qmux` open brings the modem up).
+    host_stage: AtomicU32,
     manager_state: AtomicU64,
     baseband_state: AtomicU64,
     radio_power: AtomicU32,
@@ -557,6 +566,7 @@ impl SharedState {
             lock: shm::Lock::new(),
             link: AtomicU32::new(OB_BB_LINK_DOWN),
             stage: AtomicU32::new(kStageAMSS),
+            host_stage: AtomicU32::new(OB_BB_STAGE_DOWN),
             manager_state: AtomicU64::new(0),
             baseband_state: AtomicU64::new(0),
             radio_power: AtomicU32::new(1),
@@ -570,6 +580,210 @@ impl SharedState {
                 AtomicU64::new(0),
             ],
         }
+    }
+}
+
+/// DeviceTree defaults for `IODeviceTree:/baseband` and `IODeviceTree:/product` matching stock
+/// `DeviceTree.v54ap.im4p` (`iPhone18,2` / `V54AP`) with overrides from
+/// `System/Library/Caches/idroid/identity` when present.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DtBasebandProps {
+    pub chipset: String,
+    pub compatible: String,
+    pub chip_id: u32,
+    pub class: u32,
+    pub imeisv: u32,
+    pub smc_thermal_report_version: u32,
+    pub backpowering_pin_count: u32,
+    pub default_options: u32,
+    pub firmware_version: Option<String>,
+}
+
+impl DtBasebandProps {
+    pub fn default_v54ap() -> Self {
+        Self {
+            chipset: String::from("mav25"),
+            compatible: String::from("baseband,n41"),
+            chip_id: 0x0026_20e1,
+            class: 3,
+            imeisv: 14,
+            smc_thermal_report_version: 2,
+            backpowering_pin_count: 0,
+            default_options: 4,
+            firmware_version: None,
+        }
+    }
+}
+
+static DT_PROPS: Mutex<Option<DtBasebandProps>> = Mutex::new(None);
+
+/// Returns `V54AP`-accurate `IODeviceTree:/baseband` & `/product` property defaults merged with
+/// any keys present in `<root>/System/Library/Caches/idroid/identity`.
+pub fn dt_baseband_defaults() -> DtBasebandProps {
+    DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(DtBasebandProps::default_v54ap)
+}
+
+fn parse_u32_auto(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
+pub fn load_identity_baseband_props(root: &std::path::Path) -> DtBasebandProps {
+    let mut props = DtBasebandProps::default_v54ap();
+    let Ok(text) = std::fs::read_to_string(root.join("System/Library/Caches/idroid/identity")) else {
+        return props;
+    };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "baseband_chipset" => props.chipset = v.to_owned(),
+            "baseband_compatible" => props.compatible = v.to_owned(),
+            "baseband_chip_id" => {
+                if let Some(id) = parse_u32_auto(v) {
+                    props.chip_id = id;
+                }
+            }
+            "baseband_class" => {
+                if let Some(c) = parse_u32_auto(v) {
+                    props.class = c;
+                }
+            }
+            "baseband_imeisv" => {
+                if let Some(sv) = parse_u32_auto(v) {
+                    props.imeisv = sv;
+                }
+            }
+            "baseband_version" => props.firmware_version = Some(v.to_owned()),
+            _ => {}
+        }
+    }
+    props
+}
+
+pub const MOBILEGESTALT_CACHE_REL: &str =
+    "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
+pub const MOBILEGESTALT_MARKER_REL: &str = "private/var/oneios/mobilegestalt-baseband-identity";
+const LAUNCHD_DISABLED_PLIST_REL: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+const COMMCENTER_LABELS: [&str; 2] = ["com.apple.CommCenter", "com.apple.CommCenterMobileHelper"];
+
+fn file_stamp(path: &std::path::Path) -> (u64, u64) {
+    let Ok(md) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime =
+        md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    (md.len(), mtime)
+}
+
+fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// Invalidates stale `com.apple.MobileGestalt.plist` caches whenever baseband availability,
+/// baseband DeviceTree identity, `registry.bin`, or `identity` changes (mirroring hosted XNU
+/// patch `0084-mobilegestalt-cache-identity.patch`). Returns `true` if any stale cache file was
+/// removed so `libMobileGestalt` re-queries `IODeviceTree:/baseband` cleanly on this boot.
+pub fn sync_mobilegestalt_cache_in_root(
+    root: &std::path::Path,
+    baseband_available: bool,
+    props: &DtBasebandProps,
+) -> bool {
+    let (reg_len, reg_mt) = file_stamp(&root.join("System/Library/Caches/idroid/registry.bin"));
+    let (id_len, id_mt) = file_stamp(&root.join("System/Library/Caches/idroid/identity"));
+    let fp = format!(
+        "v1;bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}\n",
+        u8::from(baseband_available),
+        props.chipset,
+        props.chip_id,
+        props.compatible,
+        props.class,
+        reg_len,
+        reg_mt,
+        id_len,
+        id_mt,
+    );
+    let marker = root.join(MOBILEGESTALT_MARKER_REL);
+    if std::fs::read_to_string(&marker).is_ok_and(|cur| cur == fp) {
+        return false;
+    }
+
+    let mut removed = false;
+    let fixed = root.join(MOBILEGESTALT_CACHE_REL);
+    if fixed.exists() && std::fs::remove_file(&fixed).is_ok() {
+        removed = true;
+    }
+    // Also remove any UUID-named Shared/SystemGroup MobileGestalt cache file if present.
+    let sg_root = root.join("private/var/containers/Shared/SystemGroup");
+    if let Ok(entries) = std::fs::read_dir(&sg_root) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("Library/Caches/com.apple.MobileGestalt.plist");
+            if candidate.exists() && std::fs::remove_file(&candidate).is_ok() {
+                removed = true;
+            }
+        }
+    }
+    let _ = write_atomic_bytes(&marker, fp.as_bytes());
+    removed
+}
+
+/// Ensures `com.apple.CommCenter` and `com.apple.CommCenterMobileHelper` are not disabled in an
+/// XML `private/var/db/com.apple.xpc.launchd/disabled.plist` when `baseband.sock` is available.
+/// Leaves binary plists (`bplist00`) untouched. Returns `true` if the plist was updated.
+pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
+    let path = root.join(LAUNCHD_DISABLED_PLIST_REL);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let trimmed = bytes.iter().skip_while(|b| b.is_ascii_whitespace()).copied().collect::<Vec<u8>>();
+    if !(trimmed.starts_with(b"<?xml") || trimmed.starts_with(b"<plist")) {
+        return false;
+    }
+    let Ok(mut text) = String::from_utf8(bytes) else {
+        return false;
+    };
+    let mut changed = false;
+    for label in COMMCENTER_LABELS {
+        let needle = format!("<key>{label}</key>");
+        let mut search_from = 0;
+        while let Some(rel) = text[search_from..].find(&needle) {
+            let key_end = search_from + rel + needle.len();
+            let ws_len = text[key_end..].bytes().take_while(|b| b.is_ascii_whitespace()).count();
+            let val_pos = key_end + ws_len;
+            if text[val_pos..].starts_with("<true/>") {
+                text.replace_range(val_pos..val_pos + "<true/>".len(), "<false/>");
+                changed = true;
+                search_from = val_pos + "<false/>".len();
+            } else {
+                search_from = key_end;
+            }
+        }
+    }
+    if changed {
+        write_atomic_bytes(&path, text.as_bytes())
+    } else {
+        false
     }
 }
 
@@ -587,15 +801,40 @@ fn shared() -> &'static SharedState {
     }
 }
 
-/// Allocates cross-process shared baseband state in `shm`. Call once in `main()` before the first fork.
+/// Allocates cross-process shared baseband state in `shm`, loads `V54AP` baseband identity defaults,
+/// invalidates stale `com.apple.MobileGestalt.plist` caches when baseband availability or identity
+/// changes, and un-disables `CommCenter` in XML `disabled.plist` when `baseband.sock` is available.
+/// Call once in `main()` after `path::set_root()` and before the first fork.
 pub fn init() {
     let p = shm::alloc(size_of::<SharedState>()).cast::<SharedState>();
-    if p.is_null() {
-        return;
+    if !p.is_null() {
+        // SAFETY: freshly allocated `shm` block of `size_of::<SharedState>()` bytes.
+        unsafe { p.write(SharedState::new()) };
+        SHARED.store(p, Ordering::Release);
     }
-    // SAFETY: freshly allocated `shm` block of `size_of::<SharedState>()` bytes.
-    unsafe { p.write(SharedState::new()) };
-    SHARED.store(p, Ordering::Release);
+
+    let root_bytes = path::root().to_bytes();
+    if !root_bytes.is_empty() {
+        if let Ok(root_str) = core::str::from_utf8(root_bytes) {
+            let root = std::path::Path::new(root_str);
+            let props = load_identity_baseband_props(root);
+            let avail = is_available();
+            let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props);
+            let enabled_cc = if avail { ensure_commcenter_enabled_in_root(root) } else { false };
+            *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
+            #[cfg(not(test))]
+            {
+                if invalidated {
+                    logf!("ikernel: baseband: invalidated stale MobileGestalt cache (bb=%u)", u32::from(avail));
+                }
+                if enabled_cc {
+                    logf!("ikernel: baseband: enabled CommCenter in launchd disabled.plist");
+                }
+            }
+            #[cfg(test)]
+            let _ = (invalidated, enabled_cc);
+        }
+    }
 }
 
 /// Current `AppleBasebandPCIControl` `bootstage` property (`3` = AMSS mission mode, `0` = down).
@@ -1019,8 +1258,14 @@ fn flush_host_tx(host_fd: c_int, tx_buf: &mut Vec<u8>, tx_off: &mut usize) -> bo
 
 fn deliver_host_frame(iface: u32, frame: Vec<u8>) {
     let s = shared();
-    s.counts[3].fetch_add(1, Ordering::Relaxed);
+    let rx_n = s.counts[3].fetch_add(1, Ordering::Relaxed) + 1;
     s.counts[4].fetch_add(frame.len() as u64, Ordering::Relaxed);
+    #[cfg(not(test))]
+    if rx_n.is_power_of_two() && rx_n <= 4096 {
+        logf!("ikernel: baseband: rx iface=%u frames=%llu bytes=%zu", iface, rx_n, frame.len());
+    }
+    #[cfg(test)]
+    let _ = rx_n;
 
     enum Action {
         CompleteRead(PendingRead, Vec<u8>),
@@ -1073,12 +1318,16 @@ fn deliver_host_frame(iface: u32, frame: Vec<u8>) {
     match action {
         Action::CompleteRead(p, data) => {
             let n = (data.len() as u64).min(p.buf_size) as usize;
-            if valid_guest_range(p.buf_addr, n as u64) && n > 0 {
-                // SAFETY: `valid_guest_range` verified `[p.buf_addr, p.buf_addr + n)`.
-                unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p.buf_addr as usize as *mut u8, n) };
+            if n > 0 && !valid_guest_range(p.buf_addr, n as u64) {
+                let _ = send_async_result64(p.async_port, &p.async_ref, kIOReturnVMError, &[0]);
+            } else {
+                if n > 0 {
+                    // SAFETY: `valid_guest_range` verified `[p.buf_addr, p.buf_addr + n)`.
+                    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p.buf_addr as usize as *mut u8, n) };
+                }
+                let status = if (data.len() as u64) > p.buf_size { kIOReturnOverrun } else { kIOReturnSuccess };
+                let _ = send_async_result64(p.async_port, &p.async_ref, status, &[n as u64]);
             }
-            let status = if (data.len() as u64) > p.buf_size { kIOReturnOverrun } else { kIOReturnSuccess };
-            let _ = send_async_result64(p.async_port, &p.async_ref, status, &[n as u64]);
         }
         Action::WakeQueue(port) => {
             let _ = send_queue_wakeup(port);
@@ -1120,9 +1369,29 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 let link = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                 let stage = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                 let s = shared();
-                let prev_stage = s.stage.swap(stage, Ordering::AcqRel);
-                s.link.store(link, Ordering::Release);
-                if stage != prev_stage && prev_stage != 0 {
+                let prev_host_stage = s.host_stage.swap(stage, Ordering::AcqRel);
+                let prev_link = s.link.swap(link, Ordering::AcqRel);
+                // Keep `bootstage` at `kStageAMSS (3)` during initial connect (`host_stage 0 -> 0`)
+                // so CommCenter enters mission mode and opens `qmux1`/`qmux2`; only drop `bootstage`
+                // to `0` if a previously-up host modem (`prev_host_stage != 0`) transitions down.
+                if stage != 0 {
+                    s.stage.store(stage, Ordering::Release);
+                } else if prev_host_stage != 0 {
+                    s.stage.store(OB_BB_STAGE_DOWN, Ordering::Release);
+                }
+                #[cfg(not(test))]
+                if stage != prev_host_stage || link != prev_link {
+                    logf!(
+                        "ikernel: baseband: host state link=%u stage=%u (prev_host=%u bootstage=%u)",
+                        link,
+                        stage,
+                        prev_host_stage,
+                        s.stage.load(Ordering::Acquire),
+                    );
+                }
+                #[cfg(test)]
+                let _ = prev_link;
+                if stage != prev_host_stage && prev_host_stage != 0 {
                     // `OneiOSBaseband.cpp`: control event `{ u32 kind=0, u32 pad=0, u64 stage, u64 link }`.
                     let mut ev = [0u8; 24];
                     ev[8..16].copy_from_slice(&u64::from(stage).to_le_bytes());
@@ -1395,6 +1664,15 @@ pub fn open_user_client(service: ServiceKind, connect_type: u32, node_id: u64) -
             notify_port: 0,
         },
     );
+    #[cfg(not(test))]
+    {
+        let (kind_tag, iface_id) = match service {
+            ServiceKind::Platform => (0u32, 0u32),
+            ServiceKind::Control => (1u32, 0u32),
+            ServiceKind::Interface(i) => (2u32, i),
+        };
+        logf!("ikernel: baseband: open_user_client kind=%u iface=%u handle=%llu", kind_tag, iface_id, handle);
+    }
     Ok(handle)
 }
 
@@ -1569,12 +1847,16 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
         // 0x00 ForceResetModem / ResetModem: emit reset detected (0) then baseband alive (1) so ABM's
         // ResetDetection never loops on stale crash recovery entries (OneiOSBaseband.cpp:359-367).
         0x00 => {
+            #[cfg(not(test))]
+            logf!("ikernel: baseband: platform ResetModem (bootstage=%u)", bootstage());
             dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase, &[0u8; 8]);
             dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 1, &[0u8; 8]);
             kIOReturnSuccess
         }
         // 0x01 PowerOnModem: request radio online + emit powered on (3), baseband up (5), baseband alive (1).
         0x01 => {
+            #[cfg(not(test))]
+            logf!("ikernel: baseband: platform PowerOnModem (bootstage=%u)", bootstage());
             s.radio_power.store(1, Ordering::Release);
             let _ = host_rpc(
                 WIRE_BB_SET_POWER_REQ,
@@ -1788,6 +2070,10 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
                 }
                 st.channels.entry(iface).or_default().owner_handle = Some(handle);
             }
+            #[cfg(not(test))]
+            if iface == OB_BB_IF_QMUX1 || iface == OB_BB_IF_QMUX2 {
+                logf!("ikernel: baseband: interface open iface=%u", iface);
+            }
             let _ = send_host_frame(WIRE_BB_OPEN, &iface.to_le_bytes());
             kIOReturnSuccess
         }
@@ -1798,6 +2084,10 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
                 if let Some(rec) = st.clients.get_mut(&handle) {
                     rec.open = false;
                 }
+            }
+            #[cfg(not(test))]
+            if iface == OB_BB_IF_QMUX1 || iface == OB_BB_IF_QMUX2 {
+                logf!("ikernel: baseband: interface close iface=%u", iface);
             }
             let _ = send_host_frame(WIRE_BB_CLOSE, &iface.to_le_bytes());
             kIOReturnSuccess
@@ -1832,7 +2122,13 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
 
             let s = shared();
             s.counts[1].fetch_add(size as u64, Ordering::Relaxed);
-            s.counts[2].fetch_add(1, Ordering::Relaxed);
+            let tx_n = s.counts[2].fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(not(test))]
+            if tx_n.is_power_of_two() && tx_n <= 4096 {
+                logf!("ikernel: baseband: tx iface=%u frames=%llu bytes=%zu", iface, tx_n, size);
+            }
+            #[cfg(test)]
+            let _ = tx_n;
             if send_host_frame(WIRE_BB_DATA, &msg).is_err() {
                 return kIOReturnNoResources;
             }
@@ -2381,8 +2677,12 @@ mod tests {
         assert_eq!(&imsg[116..140], &ctrl_arg);
     }
 
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
     #[test]
     fn user_client_lifecycle_qmux1_qmux2_roundtrip_and_async_reads() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         reset_after_fork();
         let sock_str = unique_sock("uc");
         let _ = std::fs::remove_file(&sock_str);
@@ -2738,5 +3038,160 @@ mod tests {
         unsafe { libc::close(fd) };
         srv.join().unwrap();
         let _ = std::fs::remove_file(&sock_str);
+    }
+
+    #[test]
+    fn bootstage_survives_initial_connect_down_and_tracks_real_modem_drop() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_after_fork();
+        let s = shared();
+        s.stage.store(kStageAMSS, Ordering::Release);
+        s.host_stage.store(OB_BB_STAGE_DOWN, Ordering::Release);
+        s.link.store(OB_BB_LINK_DOWN, Ordering::Release);
+
+        let (mach_tx, mach_rx) = mpsc::channel::<(u32, Vec<u8>)>();
+        *TEST_MACH_SINK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move |port, msg| {
+            let _ = mach_tx.send((port, msg.to_vec()));
+        }));
+        let refs = [0u64, 1, 2, 0, 0, 0, 0, 0];
+        assert_ne!(add_interest(ServiceKind::Control, 42, 0x8801, &refs), 0);
+
+        let wire_state = |link: u32, stage: u32| -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&link.to_le_bytes());
+            b[4..8].copy_from_slice(&stage.to_le_bytes());
+            b
+        };
+
+        // 1. Real xnuhost initial connect sends `{ link: 0, stage: 0 }` before `qmux1` opens.
+        // `bootstage()` MUST remain `kStageAMSS (3)` and emit NO spurious control event.
+        handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
+        assert_eq!(bootstage(), kStageAMSS);
+        assert!(!link_up());
+        assert!(mach_rx.try_recv().is_err());
+
+        // 2. Host opens `qmux1` and reports `{ link: 1, stage: 3 }` (AMSS mission mode).
+        handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
+        assert_eq!(bootstage(), kStageAMSS);
+        assert!(link_up());
+        assert!(mach_rx.try_recv().is_err());
+
+        // 3. Real post-up modem drop `{ link: 0, stage: 0 }` DOES drop `bootstage` and notify control.
+        handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
+        assert_eq!(bootstage(), OB_BB_STAGE_DOWN);
+        assert!(!link_up());
+        let (port, msg) = mach_rx.try_recv().expect("expected kMessageControlEvent on post-up drop");
+        assert_eq!(port, 0x8801);
+        assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
+        assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), 0);
+
+        // 4. Modem comes back `{ link: 1, stage: 3 }` -> restores `bootstage`.
+        handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
+        assert_eq!(bootstage(), kStageAMSS);
+        assert!(link_up());
+
+        *TEST_MACH_SINK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    #[test]
+    fn mobilegestalt_cache_sync_invalidates_once_and_reinvalidates_on_change() {
+        let root = std::env::temp_dir().join(format!(
+            "oneios-bb-mg-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fixed_cache = root.join(MOBILEGESTALT_CACHE_REL);
+        let uuid_cache = root.join(
+            "private/var/containers/Shared/SystemGroup/11111111-2222-3333-4444-555555555555/Library/Caches/com.apple.MobileGestalt.plist",
+        );
+        std::fs::create_dir_all(fixed_cache.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(uuid_cache.parent().unwrap()).unwrap();
+        std::fs::write(&fixed_cache, b"stale-fixed").unwrap();
+        std::fs::write(&uuid_cache, b"stale-uuid").unwrap();
+
+        let props = DtBasebandProps::default_v54ap();
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props));
+        assert!(!fixed_cache.exists());
+        assert!(!uuid_cache.exists());
+        assert!(root.join(MOBILEGESTALT_MARKER_REL).exists());
+
+        // Subsequent boot with unchanged baseband state/identity keeps the newly built cache.
+        std::fs::write(&fixed_cache, b"fresh-cellular").unwrap();
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props));
+        assert!(fixed_cache.exists());
+
+        // Toggling baseband availability invalidates again.
+        assert!(sync_mobilegestalt_cache_in_root(&root, false, &props));
+        assert!(!fixed_cache.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_commcenter_enabled_updates_xml_and_skips_binary_plist() {
+        let root = std::env::temp_dir().join(format!(
+            "oneios-bb-cc-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let plist = root.join(LAUNCHD_DISABLED_PLIST_REL);
+        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<plist version=\"1.0\">\n<dict>\n",
+            "\t<key>com.apple.CommCenter</key>\n\t<true/>\n",
+            "\t<key>com.apple.CommCenterMobileHelper</key>\n\t<true/>\n",
+            "\t<key>com.apple.nfcd</key>\n\t<true/>\n",
+            "</dict>\n</plist>\n",
+        );
+        std::fs::write(&plist, xml).unwrap();
+        assert!(ensure_commcenter_enabled_in_root(&root));
+        let updated = std::fs::read_to_string(&plist).unwrap();
+        assert!(updated.contains("<key>com.apple.CommCenter</key>\n\t<false/>"));
+        assert!(updated.contains("<key>com.apple.CommCenterMobileHelper</key>\n\t<false/>"));
+        assert!(updated.contains("<key>com.apple.nfcd</key>\n\t<true/>"));
+        // Idempotent second call.
+        assert!(!ensure_commcenter_enabled_in_root(&root));
+
+        // Binary plist must never be corrupted.
+        let bplist = b"bplist00\x01\x02com.apple.CommCenter";
+        std::fs::write(&plist, bplist).unwrap();
+        assert!(!ensure_commcenter_enabled_in_root(&root));
+        assert_eq!(std::fs::read(&plist).unwrap(), bplist);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn identity_baseband_props_v54ap_defaults_and_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "oneios-bb-id-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let defs = load_identity_baseband_props(&root);
+        assert_eq!(defs.chipset, "mav25");
+        assert_eq!(defs.compatible, "baseband,n41");
+        assert_eq!(defs.chip_id, 0x0026_20e1);
+        assert_eq!(defs.class, 3);
+        assert_eq!(defs.imeisv, 14);
+        assert_eq!(defs.smc_thermal_report_version, 2);
+        assert_eq!(defs.backpowering_pin_count, 0);
+        assert_eq!(defs.default_options, 4);
+        assert_eq!(defs.firmware_version, None);
+
+        let id_path = root.join("System/Library/Caches/idroid/identity");
+        std::fs::create_dir_all(id_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &id_path,
+            "product=iPhone18,2\nbaseband_chipset=mav25\nbaseband_chip_id=0x002620e1\nbaseband_version=S928BXXU4AYB1\n",
+        )
+        .unwrap();
+        let loaded = load_identity_baseband_props(&root);
+        assert_eq!(loaded.chipset, "mav25");
+        assert_eq!(loaded.chip_id, 0x0026_20e1);
+        assert_eq!(loaded.firmware_version.as_deref(), Some("S928BXXU4AYB1"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

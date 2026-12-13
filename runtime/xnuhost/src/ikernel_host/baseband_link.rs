@@ -742,6 +742,7 @@ struct NativeSession {
     radio_power_on: bool,
     data_enabled: bool,
     active_data_slot: u8,
+    euicc_counts: [Option<EuiccCounts>; 2],
 }
 
 impl Default for NativeSession {
@@ -753,8 +754,13 @@ impl Default for NativeSession {
             radio_power_on: true,
             data_enabled: true,
             active_data_slot: 1,
+            euicc_counts: [None, None],
         }
     }
+}
+
+fn normalize_baseband_version(raw: &str) -> String {
+    raw.split(',').map(str::trim).find(|part| !part.is_empty()).unwrap_or("").to_owned()
 }
 
 /// Real host baseband backend backed by [`onebridges::baseband::backend::Backend`] (Qualcomm QRTR/QMUX + `celldata`
@@ -827,6 +833,7 @@ impl BasebandBackend for NativeBasebandBackend {
             let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
             st.link = OB_BB_LINK_DOWN;
             st.stage = OB_BB_STAGE_DOWN;
+            st.euicc_counts = [None, None];
             st.backend.take()
         };
         if let Some(b) = backend {
@@ -894,9 +901,9 @@ impl BasebandBackend for NativeBasebandBackend {
     }
 
     fn query_info(&self) -> Result<ModemInfo, i32> {
-        let (radio_power_on, data_enabled, active_slot_pref) = {
+        let (radio_power_on, data_enabled, active_slot_pref, euicc_cached) = {
             let st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-            (st.radio_power_on, st.data_enabled, st.active_data_slot)
+            (st.radio_power_on, st.data_enabled, st.active_data_slot, st.euicc_counts)
         };
         if self.cfg.simulated {
             let mut flags = INFO_HAS_QRTR | INFO_EUICC_PRESENT | INFO_DUAL_SIM;
@@ -906,6 +913,15 @@ impl BasebandBackend for NativeBasebandBackend {
             if data_enabled {
                 flags |= INFO_DATA_ENABLED | INFO_DATA_ACTIVE;
             }
+            let s1 = euicc_cached[0].unwrap_or(EuiccCounts { enabled: 1, disabled: 0, unknown: 0 });
+            let s2 = euicc_cached[1].unwrap_or_default();
+            let baseband_version = self
+                .cfg
+                .baseband_version
+                .as_deref()
+                .map(normalize_baseband_version)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "OneiOS-sim".to_owned());
             return Ok(ModemInfo {
                 flags,
                 sim1_state: SimSlotCode::Ready,
@@ -915,11 +931,11 @@ impl BasebandBackend for NativeBasebandBackend {
                 rat: if radio_power_on { RatCode::Lte } else { RatCode::Unknown },
                 signal_bars: if radio_power_on { 4 } else { 0 },
                 signal_dbm: if radio_power_on { -85 } else { i16::MIN },
-                euicc_slot1_enabled: 1,
-                euicc_slot1_disabled: 0,
-                euicc_slot2_enabled: 0,
-                euicc_slot2_disabled: 0,
-                baseband_version: self.cfg.baseband_version.clone().unwrap_or_else(|| "OneiOS-sim".to_owned()),
+                euicc_slot1_enabled: u16::try_from(s1.enabled).unwrap_or(u16::MAX),
+                euicc_slot1_disabled: u16::try_from(s1.disabled).unwrap_or(u16::MAX),
+                euicc_slot2_enabled: u16::try_from(s2.enabled).unwrap_or(u16::MAX),
+                euicc_slot2_disabled: u16::try_from(s2.disabled).unwrap_or(u16::MAX),
+                baseband_version,
                 imei: self.cfg.imei.clone().unwrap_or_default(),
                 iccid: String::new(),
                 eid: String::new(),
@@ -961,7 +977,9 @@ impl BasebandBackend for NativeBasebandBackend {
         if data_enabled && rmnet.as_ref().is_some_and(|(_, ip)| !ip.is_empty()) {
             flags |= INFO_DATA_ACTIVE;
         }
-        if props.esim_slotswitch.is_some() {
+        let s1 = euicc_cached[0].unwrap_or_default();
+        let s2 = euicc_cached[1].unwrap_or_default();
+        if props.esim_slotswitch.is_some() || s1.enabled > 0 || s1.disabled > 0 || s2.enabled > 0 || s2.disabled > 0 {
             flags |= INFO_EUICC_PRESENT;
         }
         if props.multisim.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("dsds") || m.eq_ignore_ascii_case("dsda")) {
@@ -969,7 +987,14 @@ impl BasebandBackend for NativeBasebandBackend {
         }
 
         let (data_ifname, data_ipv4) = rmnet.unwrap_or_default();
-        let baseband_version = self.cfg.baseband_version.clone().or(props.baseband).unwrap_or_default();
+        let baseband_version = self
+            .cfg
+            .baseband_version
+            .as_deref()
+            .map(normalize_baseband_version)
+            .filter(|s| !s.is_empty())
+            .or_else(|| props.baseband.as_deref().map(normalize_baseband_version).filter(|s| !s.is_empty()))
+            .unwrap_or_default();
 
         Ok(ModemInfo {
             flags,
@@ -980,10 +1005,10 @@ impl BasebandBackend for NativeBasebandBackend {
             rat,
             signal_bars: 0,
             signal_dbm: i16::MIN,
-            euicc_slot1_enabled: 0,
-            euicc_slot1_disabled: 0,
-            euicc_slot2_enabled: 0,
-            euicc_slot2_disabled: 0,
+            euicc_slot1_enabled: u16::try_from(s1.enabled).unwrap_or(u16::MAX),
+            euicc_slot1_disabled: u16::try_from(s1.disabled).unwrap_or(u16::MAX),
+            euicc_slot2_enabled: u16::try_from(s2.enabled).unwrap_or(u16::MAX),
+            euicc_slot2_disabled: u16::try_from(s2.disabled).unwrap_or(u16::MAX),
             baseband_version,
             imei: self.cfg.imei.clone().unwrap_or_default(),
             iccid: String::new(),
@@ -998,13 +1023,17 @@ impl BasebandBackend for NativeBasebandBackend {
         if !(1..=2).contains(&slot) {
             return Err(-libc::EINVAL);
         }
-        if self.cfg.simulated {
-            return Ok(EuiccCounts { enabled: u32::from(slot == 1), disabled: 0, unknown: 0 });
-        }
-        match euicc::probe_profiles(slot) {
-            Ok(c) => Ok(EuiccCounts { enabled: c.enabled, disabled: c.disabled, unknown: c.unknown }),
-            Err(e) => Err(-e.raw_os_error().unwrap_or(libc::EIO)),
-        }
+        let counts = if self.cfg.simulated {
+            EuiccCounts { enabled: u32::from(slot == 1), disabled: 0, unknown: 0 }
+        } else {
+            match euicc::probe_profiles(slot) {
+                Ok(c) => EuiccCounts { enabled: c.enabled, disabled: c.disabled, unknown: c.unknown },
+                Err(e) => return Err(-e.raw_os_error().unwrap_or(libc::EIO)),
+            }
+        };
+        let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        st.euicc_counts[usize::from(slot - 1)] = Some(counts);
+        Ok(counts)
     }
 
     fn set_radio_power(&self, on: bool) -> Result<bool, i32> {
@@ -2146,6 +2175,134 @@ mod tests {
         assert_eq!(g.opens, 2, "backend must have opened lazily for Session 1 and reopened for Session 2");
         assert_eq!(g.closes, 2, "every open_session must be matched by close_session on disconnect/stop");
         assert!(g.pushed.iter().any(|(k, _)| *k == OB_BB_CLOSE), "QMUX1 close must be sent on disconnect/teardown");
+        assert!(!std::path::Path::new(&sock).exists());
+    }
+
+    #[test]
+    fn simulated_commcenter_qmi_dms_uim_nas_wds_es10_and_euicc_cache() {
+        assert_eq!(normalize_baseband_version("S928BXXU4AYB1,S928BXXU4AYB1"), "S928BXXU4AYB1");
+        assert_eq!(normalize_baseband_version(", S928BXXU4AYB1"), "S928BXXU4AYB1");
+        assert_eq!(normalize_baseband_version(""), "");
+
+        let sock = unique_sock("commcenter-qmi");
+        let mut cfg = BasebandConfig::new(sock.clone(), true);
+        cfg.baseband_version = Some("S928BXXU4AYB1,S928BXXU4AYB1".to_owned());
+        let backend = Arc::new(NativeBasebandBackend::new(cfg.clone()));
+        let mut server = BasebandServer::start_with_backend(cfg, backend).expect("start simulated BasebandServer");
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        let mut framer = WireFramer::new();
+        let (init_kind, init_body) = read_one_frame(&mut client, &mut framer);
+        assert_eq!(init_kind, WIRE_BB_STATE);
+        assert_eq!(ObBbState::parse(&init_body).unwrap().link, OB_BB_LINK_DOWN);
+
+        // Open QMUX1 -> host starts simulated qmux_proxy and reports link UP / AMSS (3).
+        client
+            .write_all(&encode_wire_frame(WIRE_BB_OPEN, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes()).unwrap())
+            .unwrap();
+        let st_body = read_until_kind(&mut client, &mut framer, WIRE_BB_STATE);
+        let st = ObBbState::parse(&st_body).unwrap();
+        assert_eq!((st.link, st.stage), (OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
+
+        let send_qmux = |c: &mut UnixStream, fr: &mut WireFramer, qmux: Vec<u8>| -> Vec<u8> {
+            let mut msg = ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes();
+            msg.extend_from_slice(&qmux);
+            c.write_all(&encode_wire_frame(WIRE_BB_DATA, &msg).unwrap()).unwrap();
+            let reply = read_until_kind(c, fr, WIRE_BB_DATA);
+            assert_eq!(ObBbIf::read_from(&reply[..4]).iface, OB_BB_IF_QMUX1);
+            reply[4..].to_vec()
+        };
+
+        let alloc_cid = |c: &mut UnixStream, fr: &mut WireFramer, txn: u8, svc: u8| -> u8 {
+            let req = encode_qmux_frame(0x00, 0x00, 0x00, &[0x00, txn, 0x22, 0x00, 0x04, 0x00, 0x01, 0x01, 0x00, svc])
+                .unwrap();
+            let reply = send_qmux(c, fr, req);
+            let (_, sdu) = parse_qmux_frame(&reply).unwrap();
+            let pos = sdu.windows(4).position(|w| w == [0x01, 0x02, 0x00, svc]).unwrap();
+            sdu[pos + 4]
+        };
+
+        let svc_req = |svc: u8, cid: u8, txn: u16, msg_id: u16, tlvs: &[u8]| -> Vec<u8> {
+            let mut sdu = Vec::with_capacity(7 + tlvs.len());
+            sdu.push(0x00);
+            sdu.extend_from_slice(&txn.to_le_bytes());
+            sdu.extend_from_slice(&msg_id.to_le_bytes());
+            sdu.extend_from_slice(&(tlvs.len() as u16).to_le_bytes());
+            sdu.extend_from_slice(tlvs);
+            encode_qmux_frame(0x00, svc, cid, &sdu).unwrap()
+        };
+
+        let tlv = |id: u8, data: &[u8]| -> Vec<u8> {
+            let mut out = vec![id];
+            out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+
+        let qmi_res = |reply: &[u8]| -> u16 {
+            let (_, sdu) = parse_qmux_frame(reply).unwrap();
+            assert_eq!(sdu[7], 0x02);
+            u16::from_le_bytes([sdu[10], sdu[11]])
+        };
+
+        let dms = alloc_cid(&mut client, &mut framer, 1, 2);
+        let uim = alloc_cid(&mut client, &mut framer, 2, 11);
+        let nas = alloc_cid(&mut client, &mut framer, 3, 3);
+        let wds = alloc_cid(&mut client, &mut framer, 4, 1);
+
+        // DMS GetDeviceSerialNumbers (0x25) returns 3GPP test TAC IMEI.
+        let sn = send_qmux(&mut client, &mut framer, svc_req(2, dms, 1, 0x25, &[]));
+        assert_eq!(qmi_res(&sn), 0);
+        assert!(sn.windows(15).any(|w| w == b"004999010640000"));
+
+        // UIM GetCardStatus (0x2f) & GetSlotsStatus (0x47).
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(11, uim, 2, 0x2f, &[]))), 0);
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(11, uim, 3, 0x47, &[]))), 0);
+
+        // UIM OpenLogicalChannel (0x42, ISD-R) -> read-only GetEID allowed, write EnableProfile denied.
+        let isdr =
+            [16u8, 0xa0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xff, 0xff, 0xff, 0xff, 0x89, 0x00, 0x00, 0x01, 0x00];
+        let mut open_tlvs = tlv(0x01, &[1]);
+        open_tlvs.extend_from_slice(&tlv(0x10, &isdr));
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(11, uim, 4, 0x42, &open_tlvs))), 0);
+
+        let mut eid_tlvs = tlv(0x01, &[1]);
+        eid_tlvs.extend_from_slice(&tlv(0x02, &[8, 0, 0x81, 0xe2, 0x91, 0x00, 0x03, 0xbf, 0x3e, 0x00]));
+        eid_tlvs.extend_from_slice(&tlv(0x10, &[1]));
+        let eid = send_qmux(&mut client, &mut framer, svc_req(11, uim, 5, 0x3b, &eid_tlvs));
+        assert_eq!(qmi_res(&eid), 0);
+        assert!(eid.windows(2).any(|w| w == [0xbf, 0x3e]));
+
+        let mut write_tlvs = tlv(0x01, &[1]);
+        write_tlvs.extend_from_slice(&tlv(0x02, &[8, 0, 0x81, 0xe2, 0x91, 0x00, 0x03, 0xbf, 0x31, 0x00]));
+        write_tlvs.extend_from_slice(&tlv(0x10, &[1]));
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(11, uim, 6, 0x3b, &write_tlvs))), 1);
+
+        // NAS GetServingSystem (0x24), GetSignalInfo (0x4f), WDS StartNetworkInterface (0x20).
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(3, nas, 7, 0x24, &[]))), 0);
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(3, nas, 8, 0x4f, &[]))), 0);
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(1, wds, 9, 0x20, &[]))), 0);
+
+        // Probe eUICC slot 1, then verify query_info returns normalized baseband_version + cached eUICC counts.
+        let mut euicc_req = [0u8; 8];
+        euicc_req[0..4].copy_from_slice(&21u32.to_le_bytes());
+        euicc_req[4] = EUICC_OP_GET_PROFILES;
+        euicc_req[5] = 1;
+        client.write_all(&encode_wire_frame(WIRE_BB_EUICC_REQ, &euicc_req).unwrap()).unwrap();
+        let _ = read_until_kind(&mut client, &mut framer, WIRE_BB_EUICC_RESP);
+
+        let mut info_req = [0u8; 8];
+        info_req[0..4].copy_from_slice(&22u32.to_le_bytes());
+        client.write_all(&encode_wire_frame(WIRE_BB_INFO_REQ, &info_req).unwrap()).unwrap();
+        let info_body = read_until_kind(&mut client, &mut framer, WIRE_BB_INFO_RESP);
+        let (_, status, info) = decode_info_resp(&info_body).unwrap();
+        assert_eq!(status, 0);
+        let info = info.unwrap();
+        assert_eq!(info.baseband_version, "S928BXXU4AYB1");
+        assert_eq!(info.euicc_slot1_enabled, 1);
+
+        drop(client);
+        server.stop();
         assert!(!std::path::Path::new(&sock).exists());
     }
 }

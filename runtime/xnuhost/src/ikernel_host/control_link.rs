@@ -1451,7 +1451,6 @@ mod tests {
         );
 
         fs::remove_dir_all(&run_dir).unwrap();
-        assert!(!run_dir.exists());
 
         // Trigger a report; worker must recreate the directory, republish files with 0644, and re-arm inotify.
         link.reporter().report(|r| r.display.fps = Some(120.0));
@@ -1460,12 +1459,28 @@ mod tests {
         // SAFETY: single live inotify descriptor, bounded wait for recreation event.
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 3000) }, 1);
 
+        // mkdir wakes the parent watch before the worker starts watching requests. Telemetry is renamed into place
+        // only after that watch is armed. Install our watch before checking for the file to cover either ordering.
+        // SAFETY: pure descriptor creation with valid flags.
+        let publish_events = owned_fd(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }).unwrap();
+        let run_cpath = CString::new(run_dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid inotify fd and live NUL-terminated path.
+        assert!(
+            unsafe { libc::inotify_add_watch(publish_events.as_raw_fd(), run_cpath.as_ptr(), libc::IN_MOVED_TO) } >= 0
+        );
+        let telemetry = run_dir.join("telemetry.json");
+        if !telemetry.is_file() {
+            let mut pfd = libc::pollfd { fd: publish_events.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: single live inotify descriptor, bounded wait for publication.
+            assert_eq!(unsafe { libc::poll(&mut pfd, 1, 3000) }, 1);
+        }
+        assert!(telemetry.is_file());
         let reply = exchange(&run_dir, WIFI, WIFI_REPLY, br#"{"action":"import_wifi"}"#);
         assert_eq!(reply["version"], 1);
         assert_eq!(run_dir.metadata().unwrap().mode() & 0o777, 0o755);
-        assert_eq!(run_dir.join("telemetry.json").metadata().unwrap().mode() & 0o777, 0o644);
+        assert_eq!(telemetry.metadata().unwrap().mode() & 0o777, 0o644);
         assert_eq!(run_dir.join("recent.log").metadata().unwrap().mode() & 0o777, 0o644);
-        let saved: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("telemetry.json")).unwrap()).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(telemetry).unwrap()).unwrap();
         assert_eq!(saved["display"]["fps"], 120.0);
 
         // Verify re-armed inotify also delivers return.request.

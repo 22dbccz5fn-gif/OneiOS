@@ -743,7 +743,11 @@ fn sock_path() -> Option<String> {
     if let Some(p) = SOCK_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some(p);
     }
-    let shm = crate::path::shm_dir().to_bytes();
+    socket_beside_shm(crate::path::shm_dir())
+}
+
+fn socket_beside_shm(shm: &std::ffi::CStr) -> Option<String> {
+    let shm = shm.to_bytes();
     if shm.is_empty() {
         return None;
     }
@@ -1381,6 +1385,8 @@ mod tests {
     use super::*;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+    static CONTROL_TEST: Mutex<()> = Mutex::new(());
+
     fn state_bytes() -> Vec<u8> {
         // The bytes xnuhost's LiveWifi::encode writes (net_uplink.rs checks the same offsets).
         let mut b = vec![0u8; CTL_STATE_LEN];
@@ -1679,6 +1685,7 @@ mod tests {
 
     #[test]
     fn client_talks_to_the_control_and_event_sockets_get_filtered_events() {
+        let _guard = CONTROL_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
@@ -1763,12 +1770,13 @@ mod tests {
 
     #[test]
     fn sock_path_resolves_scratch_parent_and_userclient_answers_driver_version() {
+        let _guard = CONTROL_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("oneios-ik-wifi-uc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let scratch = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).unwrap();
-        crate::path::set_shm_parent(&scratch);
-        set_sock_path_for_test(None);
-        assert_eq!(sock_path(), Some(dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned()));
+        let shm = std::ffi::CString::new(dir.join(".ikernel-shm").as_os_str().as_encoded_bytes()).unwrap();
+        let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
+        assert_eq!(socket_beside_shm(&shm), Some(path.clone()));
+        set_sock_path_for_test(Some(path));
 
         let ver = userclient_request(false, IOC_DRIVER_VERSION, 0, &[], 0x180, WifiState::default).expect("driver ver");
         assert!(ver.starts_with(b"oneios-ikernel-wifi 2\0"), "bind sanity test reads driver version C-string");
@@ -1779,6 +1787,7 @@ mod tests {
             userclient_request(true, IOC_POWER, 24, &u32s(&[1, 1, 1, 0, 0, 0]), 0, WifiState::default),
             Ok(Vec::new())
         );
+        set_sock_path_for_test(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

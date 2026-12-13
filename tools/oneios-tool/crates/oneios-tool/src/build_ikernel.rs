@@ -43,6 +43,8 @@ pub enum Target {
     Guest,
     Gpu,
     Gpuhost,
+    /// Opt-in rootless Procursus + Sileo bootstrap bundle (`out/ikernel-cache/jailbreak/jb.tar.gz`)
+    Jailbreak,
 }
 
 /// Every target in build order (all of them independent).
@@ -112,7 +114,10 @@ pub fn plan(targets: &[Target], skip: &[Target]) -> Result<Vec<Target>> {
     } else {
         targets
     };
-    let out: Vec<Target> = EVERY.into_iter().filter(|t| wanted.contains(t) && !skip.contains(t)).collect();
+    let mut out: Vec<Target> = EVERY.into_iter().filter(|t| wanted.contains(t) && !skip.contains(t)).collect();
+    if wanted.contains(&Target::Jailbreak) && !skip.contains(&Target::Jailbreak) {
+        out.push(Target::Jailbreak);
+    }
     if out.is_empty() {
         return Err("nothing to build (every target named is skipped)".into());
     }
@@ -128,6 +133,7 @@ fn name(t: Target) -> &'static str {
         Target::Guest => "guest",
         Target::Gpu => "gpu",
         Target::Gpuhost => "gpuhost",
+        Target::Jailbreak => "jailbreak",
     }
 }
 
@@ -1001,6 +1007,14 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     }
 }
 
+fn build_jailbreak(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    job::step("assemble opt-in rootless jailbreak bootstrap (Procursus + Sileo)");
+    let opts = crate::jailbreak::BuildOptions::default();
+    let manifest = crate::jailbreak::build_jailbreak_bundle(&ctx.root, &opts)?;
+    let dir = ctx.root.join(crate::jailbreak::CACHE_REL_DIR);
+    Ok(vec![dir.join(&manifest.archive_name), dir.join("manifest.json"), dir.join("manifest.txt")])
+}
+
 // ---------------------------------------------------------------- the command
 
 fn build_one(ctx: &Ctx, target: Target) -> Outcome {
@@ -1011,6 +1025,7 @@ fn build_one(ctx: &Ctx, target: Target) -> Outcome {
         Target::Guest => crate::build_ikernel_guest::build(ctx).map(Outcome::Built),
         Target::Gpu => crate::build_ikernel_gpu::build(ctx).map(Outcome::Built),
         Target::Gpuhost => build_and_stage_port(ctx, "ikernel-gpuhost"),
+        Target::Jailbreak => build_jailbreak(ctx).map(Outcome::Built),
         Target::All => unreachable!("all is expanded by plan"),
     };
     result.unwrap_or_else(Outcome::Failed)

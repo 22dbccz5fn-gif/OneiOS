@@ -2822,8 +2822,11 @@ pub fn task_destroy(t: c_int, pid: i32) {
             drop_send((*tk).registered[i]);
         }
         // Its threads and semaphores go with it (whoever else holds a right has a dead name).
-        while (*tk).owned_head != 0 {
+        loop {
             let id = (*tk).owned_head;
+            if id == 0 {
+                break;
+            }
             owner_unlink(id);
             kill_port(id, true);
         }

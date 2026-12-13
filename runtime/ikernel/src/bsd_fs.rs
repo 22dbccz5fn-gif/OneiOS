@@ -534,7 +534,17 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                     let uid = a[k] as u32;
                     let gid = a[k + 1] as u32;
                     let cr = *proc::cred();
-                    if cr.euid != 0 && ((uid != u32::MAX && uid != st.st_uid) || st.st_uid != cr.euid) {
+                    let jb_chown_ok = host_opt.is_some_and(|hp_cstr| {
+                        let root_str = path::root().to_str().unwrap_or("");
+                        let jb_on = crate::jailbreak::JailbreakGates::resolve_current(std::path::Path::new(root_str))
+                            .jailbreak_enabled;
+                        jb_on
+                            && hp_cstr.to_str().ok().and_then(|s| s.strip_prefix(root_str)).is_some_and(|gp| {
+                                let gp = if gp.starts_with('/') { gp } else { "" };
+                                crate::jailbreak::allow_var_jb_chown(gp, true)
+                            })
+                    });
+                    if !jb_chown_ok && cr.euid != 0 && ((uid != u32::MAX && uid != st.st_uid) || st.st_uid != cr.euid) {
                         Sys::fail(d::EPERM_)
                     } else {
                         let err_own = d::set_owner(
@@ -1072,7 +1082,8 @@ mod tests {
             libc::close(rfd);
             libc::close(wfd);
         }
-        assert!(fs_call(&mut ctx, B_fsync, &[rfd as u64], &mut out));
+        // Other host tests may acquire the pipe's fd numbers as soon as we close them.
+        assert!(fs_call(&mut ctx, B_fsync, &[(-1_i64) as u64], &mut out));
         assert_eq!(out.err, d::EBADF_);
 
         assert!(fs_call(&mut ctx, B_getdtablesize, &[0], &mut out));
@@ -2098,14 +2109,14 @@ unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     let mut ts = [zeroed::<libc::timespec>(); 2];
     let has_times = a[1] != 0;
     if has_times {
-        let v = read_unaligned(a[1] as *const [i64; 4]);
-        tv[0] = libc::timeval { tv_sec: v[0] as libc::time_t, tv_usec: v[1] as libc::suseconds_t };
-        tv[1] = libc::timeval { tv_sec: v[2] as libc::time_t, tv_usec: v[3] as libc::suseconds_t };
-        if !(0..1_000_000).contains(&v[1]) || !(0..1_000_000).contains(&v[3]) {
+        let raw = read_unaligned(a[1] as *const [u8; 32]);
+        let Ok([(sec0, usec0), (sec1, usec1)]) = crate::jailbreak::decode_darwin_timeval_pair(&raw) else {
             return Sys::fail(d::EINVAL_);
-        }
-        ts[0] = libc::timespec { tv_sec: v[0] as libc::time_t, tv_nsec: (v[1] * 1000) as libc::c_long };
-        ts[1] = libc::timespec { tv_sec: v[2] as libc::time_t, tv_nsec: (v[3] * 1000) as libc::c_long };
+        };
+        tv[0] = libc::timeval { tv_sec: sec0 as libc::time_t, tv_usec: usec0 as libc::suseconds_t };
+        tv[1] = libc::timeval { tv_sec: sec1 as libc::time_t, tv_usec: usec1 as libc::suseconds_t };
+        ts[0] = libc::timespec { tv_sec: sec0 as libc::time_t, tv_nsec: (i64::from(usec0) * 1000) as libc::c_long };
+        ts[1] = libc::timespec { tv_sec: sec1 as libc::time_t, tv_nsec: (i64::from(usec1) * 1000) as libc::c_long };
     }
     if n == B_futimes {
         let fd = a[0] as c_int;

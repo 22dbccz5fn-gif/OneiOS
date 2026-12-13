@@ -2600,6 +2600,125 @@ unsafe fn get_u8_or_int_opt(fd: c_int, level: c_int, opt: c_int, out: &mut [u8])
     }
 }
 
+const DARWIN_TCP_INFO: c_int = 0x200;
+
+/// Linux UAPI `struct tcp_info` prefix through `tcpi_rcv_wnd` (236 bytes) matching `<linux/tcp.h>`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxTcpInfoRaw {
+    tcpi_state: u8,
+    tcpi_ca_state: u8,
+    tcpi_retransmits: u8,
+    tcpi_probes: u8,
+    tcpi_backoff: u8,
+    tcpi_options: u8,
+    tcpi_wscale: u8, // snd_wscale:4, rcv_wscale:4 (little-endian)
+    tcpi_flags: u8,
+    tcpi_rto: u32,
+    tcpi_ato: u32,
+    tcpi_snd_mss: u32,
+    tcpi_rcv_mss: u32,
+    tcpi_unacked: u32,
+    tcpi_sacked: u32,
+    tcpi_lost: u32,
+    tcpi_retrans: u32,
+    tcpi_fackets: u32,
+    tcpi_last_data_sent: u32,
+    tcpi_last_ack_sent: u32,
+    tcpi_last_data_recv: u32,
+    tcpi_last_ack_recv: u32,
+    tcpi_pmtu: u32,
+    tcpi_rcv_ssthresh: u32,
+    tcpi_rtt: u32,
+    tcpi_rttvar: u32,
+    tcpi_snd_ssthresh: u32,
+    tcpi_snd_cwnd: u32,
+    tcpi_advmss: u32,
+    tcpi_reordering: u32,
+    tcpi_rcv_rtt: u32,
+    tcpi_rcv_space: u32,
+    tcpi_total_retrans: u32,
+    tcpi_pacing_rate: u64,
+    tcpi_max_pacing_rate: u64,
+    tcpi_bytes_acked: u64,
+    tcpi_bytes_received: u64,
+    tcpi_segs_out: u32,
+    tcpi_segs_in: u32,
+    tcpi_notsent_bytes: u32,
+    tcpi_min_rtt: u32,
+    tcpi_data_segs_in: u32,
+    tcpi_data_segs_out: u32,
+    tcpi_delivery_rate: u64,
+    tcpi_busy_time: u64,
+    tcpi_rwnd_limited: u64,
+    tcpi_sndbuf_limited: u64,
+    tcpi_delivered: u32,
+    tcpi_delivered_ce: u32,
+    tcpi_bytes_sent: u64,
+    tcpi_bytes_retrans: u64,
+    tcpi_dsack_dups: u32,
+    tcpi_reord_seen: u32,
+    tcpi_rcv_ooopack: u32,
+    tcpi_snd_wnd: u32,
+    tcpi_rcv_wnd: u32,
+}
+
+unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
+    if a[3] == 0 || a[4] == 0 || !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let len_ptr = gp::<socklen_t>(a[4]);
+    let cap = len_ptr.read_unaligned() as usize;
+    let copy_len = cap.min(size_of::<crate::carplay::DarwinTcpInfo>());
+    if copy_len > 0 && !vm::range_in_guest(a[3], copy_len as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let mut raw: LinuxTcpInfoRaw = zeroed();
+    let mut raw_len = size_of::<LinuxTcpInfoRaw>() as socklen_t;
+    if getsockopt(fd, IPPROTO_TCP, libc::TCP_INFO, ptr::from_mut(&mut raw).cast(), &mut raw_len) < 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    let mut queued: c_int = 0;
+    let _ = ioctl(fd, TIOCOUTQ, ptr::from_mut(&mut queued));
+    let queued_bytes = queued.max(0) as u32;
+    let has_rcv_wnd = (raw_len as usize) >= size_of::<LinuxTcpInfoRaw>();
+    let snap = crate::carplay::LinuxTcpSnapshot {
+        state: raw.tcpi_state,
+        ca_state: raw.tcpi_ca_state,
+        options: raw.tcpi_options,
+        snd_wscale: raw.tcpi_wscale & 0x0f,
+        rcv_wscale: (raw.tcpi_wscale >> 4) & 0x0f,
+        rto_us: raw.tcpi_rto,
+        snd_mss: raw.tcpi_snd_mss,
+        rcv_mss: raw.tcpi_rcv_mss,
+        rtt_us: raw.tcpi_rtt,
+        rttvar_us: raw.tcpi_rttvar,
+        min_rtt_us: raw.tcpi_min_rtt,
+        snd_ssthresh: raw.tcpi_snd_ssthresh,
+        snd_cwnd: raw.tcpi_snd_cwnd,
+        rcv_space: raw.tcpi_rcv_space,
+        rcv_wnd: has_rcv_wnd.then_some(raw.tcpi_rcv_wnd),
+        snd_wnd: raw.tcpi_snd_wnd,
+        segs_out: u64::from(raw.tcpi_segs_out),
+        segs_in: u64::from(raw.tcpi_segs_in),
+        bytes_sent: raw.tcpi_bytes_sent,
+        bytes_retrans: raw.tcpi_bytes_retrans,
+        bytes_received: raw.tcpi_bytes_received,
+        notsent_bytes: raw.tcpi_notsent_bytes,
+        delivery_rate_bytes_per_sec: raw.tcpi_delivery_rate,
+    };
+    let mut bound: sockaddr_storage = zeroed();
+    let mut blen = size_of::<sockaddr_storage>() as socklen_t;
+    let is_lo = getsockname(fd, ptr::from_mut(&mut bound).cast(), &mut blen) == 0 && loopback(&bound);
+    let darwin_iface = if is_lo { 1 } else { 2 };
+    let info = crate::carplay::translate_tcp_info(&snap, queued_bytes, darwin_iface);
+    if copy_len > 0 {
+        ptr::copy_nonoverlapping(ptr::from_ref(&info).cast::<u8>(), gp::<u8>(a[3]), copy_len);
+    }
+    len_ptr.write_unaligned(copy_len as socklen_t);
+    Sys::ok(0)
+}
+
 fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
     let mut level = a[1] as c_int;
     let mut opt = a[2] as c_int;
@@ -2767,7 +2886,8 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 0x10 => opt = TCP_KEEPIDLE,   // Darwin TCP_KEEPALIVE
                 0x101 => opt = TCP_KEEPINTVL, // Darwin TCP_KEEPINTVL
                 0x102 => opt = TCP_KEEPCNT,   // Darwin TCP_KEEPCNT
-                0x201 => opt = 25,            // Darwin TCP_NOTSENT_LOWAT -> Linux TCP_NOTSENT_LOWAT (25)
+                DARWIN_TCP_INFO if get => return get_darwin_tcp_info(fd, a),
+                0x201 => opt = 25, // Darwin TCP_NOTSENT_LOWAT -> Linux TCP_NOTSENT_LOWAT (25)
                 0x20 | 0x105 => {
                     // TCP_CONNECTIONTIMEOUT, TCP_FASTOPEN
                     if !get {

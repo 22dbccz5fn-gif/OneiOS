@@ -21,6 +21,8 @@ mod build_kit;
 mod build_package;
 mod build_progress;
 mod build_runtime;
+#[allow(dead_code)]
+mod jailbreak;
 
 #[derive(Subcommand)]
 enum BuildCommand {

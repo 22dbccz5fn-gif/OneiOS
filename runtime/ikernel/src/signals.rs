@@ -1530,30 +1530,30 @@ fn dump_guest_threads(si: *mut libc::siginfo_t, uc: *mut ucontext_t) {
         if (*si).si_code == libc::SI_USER {
             let fd = libc::open(c"/proc/self/task".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
             let mut buf = [0u8; 4096];
-            while fd >= 0 {
-                let n = libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len());
-                if n <= 0 {
-                    break;
-                }
-                let mut at = 0usize;
-                while at < n as usize {
-                    // linux_dirent64: ino, off, reclen (u16 at 16), type, name (at 19)
-                    let len = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
-                    if len == 0 {
+            if fd >= 0 {
+                loop {
+                    let n = libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len());
+                    if n <= 0 {
                         break;
                     }
-                    let tid = libc::atoi(buf.as_ptr().add(at + 19).cast());
-                    at += len;
-                    if tid <= 0 || tid == self_ {
-                        continue;
-                    }
-                    if libc::syscall(libc::SYS_tgkill, libc::syscall(libc::SYS_getpid), tid, kDumpSignal) == 0 {
-                        let ts = libc::timespec { tv_sec: 0, tv_nsec: 20 * 1000 * 1000 };
-                        libc::nanosleep(&ts, null_mut());
+                    let mut at = 0usize;
+                    while at < n as usize {
+                        // linux_dirent64: ino, off, reclen (u16 at 16), type, name (at 19)
+                        let len = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
+                        if len == 0 {
+                            break;
+                        }
+                        let tid = libc::atoi(buf.as_ptr().add(at + 19).cast());
+                        at += len;
+                        if tid <= 0 || tid == self_ {
+                            continue;
+                        }
+                        if libc::syscall(libc::SYS_tgkill, libc::syscall(libc::SYS_getpid), tid, kDumpSignal) == 0 {
+                            let ts = libc::timespec { tv_sec: 0, tv_nsec: 20 * 1000 * 1000 };
+                            libc::nanosleep(&ts, null_mut());
+                        }
                     }
                 }
-            }
-            if fd >= 0 {
                 libc::close(fd);
             }
         }
@@ -2154,7 +2154,7 @@ struct sock_fprog {
     len: u16,
     filter: *const sock_filter,
 }
-const BPF_LD_W_ABS: u16 = 0x00 | 0x00 | 0x20;
+const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JGE_K: u16 = 0x05 | 0x30 | 0x00;
 const BPF_RET_K: u16 = 0x06 | 0x00;
 const SECCOMP_RET_TRAP: u32 = 0x00030000;

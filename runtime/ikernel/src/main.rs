@@ -26,6 +26,7 @@ mod bsd_net;
 mod bsd_proc;
 mod bsd_sysctl;
 mod bt;
+mod carplay;
 mod codec;
 mod codesign;
 mod commpage;
@@ -40,6 +41,7 @@ mod iokit;
 mod iosurface;
 mod ipc;
 mod isa_compat;
+mod jailbreak;
 mod kevent;
 mod loader;
 mod lock;
@@ -167,6 +169,8 @@ mod main_cpp {
             let mut scratch: *const c_char = null();
             let mut battery_socket: *const c_char = null();
             let mut torch_socket: *const c_char = null();
+            let mut carplay_socket: *const c_char = null();
+            let mut avc_socket: *const c_char = null();
             let mut first_pid: c_int = -1;
             let mut envs: [*const c_char; 64] = [null(); 64];
             let mut nenv = 0usize;
@@ -278,6 +282,16 @@ mod main_cpp {
                 } else if eq(a, c"--codec-socket") && has {
                     i += 1;
                     crate::codec::set_socket(cstr(arg(i)));
+                } else if eq(a, c"--carplay-socket") && has {
+                    i += 1;
+                    carplay_socket = arg(i);
+                } else if eq(a, c"--avc-socket") && has {
+                    i += 1;
+                    avc_socket = arg(i);
+                } else if eq(a, c"--jailbreak") {
+                    crate::jailbreak::set_jailbreak_enabled(true);
+                } else if eq(a, c"--tweaks") {
+                    crate::jailbreak::set_tweaks_enabled(true);
                 } else if eq(a, c"--refresh") && has {
                     // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation takes its
                     // display's beat from its default (60 a second) or from this variable of its render server's
@@ -324,6 +338,20 @@ mod main_cpp {
                 path::set_shm_parent(cstr(scratch));
             }
             path::set_root(cstr(root));
+            crate::carplay::init_from_env();
+            if !carplay_socket.is_null() || !avc_socket.is_null() {
+                crate::carplay::set_enabled(true);
+                crate::carplay::set_sockets(
+                    (!carplay_socket.is_null()).then(|| cstr(carplay_socket).to_str().unwrap_or("")),
+                    (!avc_socket.is_null()).then(|| cstr(avc_socket).to_str().unwrap_or("")),
+                );
+            }
+            let root_path = std::path::Path::new(cstr(root).to_str().unwrap_or(""));
+            if crate::jailbreak::JailbreakGates::resolve_current(root_path).jailbreak_enabled {
+                envs[0] =
+                    c"PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+                        .as_ptr();
+            }
             if !display.is_null() {
                 if !identity::configure_display(cstr(display)) {
                     usage();

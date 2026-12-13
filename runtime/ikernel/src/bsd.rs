@@ -1880,6 +1880,13 @@ fn parse_container_extension_token(tok: &[u8]) -> Option<&CStr> {
 
 pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
     match num {
+        crate::carplay::VT_BRIDGE_SYSCALL => {
+            let exe = cbuf(unsafe { &*crate::g_exe_path.get() }).to_str().unwrap_or("");
+            if !crate::carplay::bsd_vt_bridge_allowed(exe) {
+                return Sys::ok(1);
+            }
+            Sys::ok(1)
+        }
         B_exit => do_exit(a[0] as c_int),
         B_read | B_read_nocancel => unsafe {
             let mut r = read(a[0] as c_int, gp(a[1]), a[2] as usize);

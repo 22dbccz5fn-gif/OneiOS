@@ -1772,8 +1772,9 @@ unsafe fn control_bytes_to_host(
                     return (d::EINVAL_, ptr::null_mut(), 0);
                 }
                 let mut pkt = payload_ptr.cast::<in6_pktinfo>().read_unaligned();
-                pkt.ipi6_ifindex = match translate_darwin_ifindex_to_linux(pkt.ipi6_ifindex) {
-                    Ok(i) => i,
+                // libc declares IPv6 interface indexes as signed on Android and unsigned on Linux.
+                pkt.ipi6_ifindex = match translate_darwin_ifindex_to_linux(pkt.ipi6_ifindex as u32) {
+                    Ok(i) => i as _,
                     Err(e) => return (e, ptr::null_mut(), 0),
                 };
                 inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Pktinfo(pkt));
@@ -1956,7 +1957,7 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
             }
             (IPPROTO_IPV6, LINUX_IPV6_PKTINFO) if data_len >= size_of::<in6_pktinfo>() => {
                 let mut pkt = CMSG_DATA(c).cast::<in6_pktinfo>().read_unaligned();
-                pkt.ipi6_ifindex = bsd_if::net_if_darwin_index_for_linux(pkt.ipi6_ifindex).unwrap_or(0);
+                pkt.ipi6_ifindex = bsd_if::net_if_darwin_index_for_linux(pkt.ipi6_ifindex as u32).unwrap_or(0) as _;
                 let bytes = core::slice::from_raw_parts(ptr::from_ref(&pkt).cast::<u8>(), size_of::<in6_pktinfo>());
                 push_darwin_cmsg(dst, room, &mut at, IPPROTO_IPV6, DARWIN_IPV6_PKTINFO, bytes, truncated);
             }
@@ -2554,7 +2555,7 @@ unsafe fn get_ipv6_multicast_if(fd: c_int) -> Result<u32, c_int> {
 }
 
 fn translate_ipv6_mreq_to_linux(mut mreq: ipv6_mreq) -> Result<ipv6_mreq, c_int> {
-    mreq.ipv6mr_interface = translate_darwin_ifindex_to_linux(mreq.ipv6mr_interface)?;
+    mreq.ipv6mr_interface = translate_darwin_ifindex_to_linux(mreq.ipv6mr_interface as u32)? as _;
     Ok(mreq)
 }
 
@@ -3777,10 +3778,11 @@ mod tests {
         assert_eq!(translate_darwin_ifindex_to_linux(999), Err(d::EADDRNOTAVAIL_));
 
         let mdns6 = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb];
-        let mreq6 = ipv6_mreq { ipv6mr_multiaddr: in6_addr { s6_addr: mdns6 }, ipv6mr_interface: bsd_if::IFINDEX_LO };
+        let mreq6 =
+            ipv6_mreq { ipv6mr_multiaddr: in6_addr { s6_addr: mdns6 }, ipv6mr_interface: bsd_if::IFINDEX_LO as _ };
         let translated = translate_ipv6_mreq_to_linux(mreq6).unwrap();
         assert_eq!(translated.ipv6mr_multiaddr.s6_addr, mdns6);
-        assert_eq!(translated.ipv6mr_interface, lo_linux);
+        assert_eq!(translated.ipv6mr_interface.to_ne_bytes(), lo_linux.to_ne_bytes());
         let bad_mreq6 = ipv6_mreq { ipv6mr_multiaddr: in6_addr { s6_addr: mdns6 }, ipv6mr_interface: 999 };
         assert_eq!(translate_ipv6_mreq_to_linux(bad_mreq6).err(), Some(d::EADDRNOTAVAIL_));
 
@@ -3957,7 +3959,7 @@ mod tests {
 
             // 3. IPv6 IPV6_PKTINFO (46 <-> 50) + IPV6_HOPLIMIT (47 <-> 52) combined round-trip.
             let mdns6 = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb];
-            let pkt6 = in6_pktinfo { ipi6_addr: in6_addr { s6_addr: mdns6 }, ipi6_ifindex: bsd_if::IFINDEX_LO };
+            let pkt6 = in6_pktinfo { ipi6_addr: in6_addr { s6_addr: mdns6 }, ipi6_ifindex: bsd_if::IFINDEX_LO as _ };
             let hl_in: c_int = 255;
             let mut guest6_in = [0u8; 64];
             let mut at6 = 0usize;
@@ -3991,7 +3993,7 @@ mod tests {
             assert_eq!(((*c6_0).cmsg_level, (*c6_0).cmsg_type), (IPPROTO_IPV6, LINUX_IPV6_PKTINFO));
             let host_pkt6 = CMSG_DATA(c6_0).cast::<in6_pktinfo>().read_unaligned();
             assert_eq!(host_pkt6.ipi6_addr.s6_addr, mdns6);
-            assert_eq!(host_pkt6.ipi6_ifindex, lo_linux);
+            assert_eq!(host_pkt6.ipi6_ifindex.to_ne_bytes(), lo_linux.to_ne_bytes());
             let c6_1 = CMSG_NXTHDR(&msg6, c6_0);
             assert!(!c6_1.is_null());
             assert_eq!(((*c6_1).cmsg_level, (*c6_1).cmsg_type), (IPPROTO_IPV6, LINUX_IPV6_HOPLIMIT));
@@ -4005,7 +4007,7 @@ mod tests {
             assert_eq!((h6_0.len, h6_0.level, h6_0.ty), (32, IPPROTO_IPV6, DARWIN_IPV6_PKTINFO));
             let rt_pkt6 = guest_out.as_ptr().add(12).cast::<in6_pktinfo>().read_unaligned();
             assert_eq!(rt_pkt6.ipi6_addr.s6_addr, mdns6);
-            assert_eq!(rt_pkt6.ipi6_ifindex, bsd_if::IFINDEX_LO);
+            assert_eq!(rt_pkt6.ipi6_ifindex.to_ne_bytes(), bsd_if::IFINDEX_LO.to_ne_bytes());
             let h6_1 = guest_out.as_ptr().add(32).cast::<DarwinCmsg>().read_unaligned();
             assert_eq!((h6_1.len, h6_1.level, h6_1.ty), (16, IPPROTO_IPV6, DARWIN_IPV6_HOPLIMIT));
             assert_eq!(guest_out.as_ptr().add(44).cast::<c_int>().read_unaligned(), 255);

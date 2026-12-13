@@ -11,14 +11,13 @@
 //! | `fwprep` | iDroid's fwprep (Go with cgo), for Android and for this computer | `bin/fwprep`, `host/fwprep` |
 //! | `guest` | iDroid's iOS-side programs (guest/dns, guest/audio, guest/installer, tests/guest, tests/abi) with OneiOS's iOS toolchain, signed | `guest/` (laid out as in the iOS root) |
 //! | `gpu` | reims-vgpu + metal2vulkan (+ libadrenotools and Mesa's Turnip) at gpu/sources.lock with iDroid's gpu/patches; gpu-host, its library, the Metal bundle | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
-//! | `gpuhost` | the Rust port of gpu-host, `runtime/ikernel-gpuhost` | `gpu/bin/ikernel-gpuhost` |
+//! | `gpuhost` | the Rust port of gpu-host, `runtime/ikernel-gpuhost` | `bin/ikernel-gpuhost` |
 //!
-//! `all` (the default) is every target; `--skip T` leaves one out. The pinned source is read with `git archive`
+//! The default is `rust gpuhost`. Explicit `all` selects every target; `--skip T` leaves one out.
+//! The pinned source is read with `git archive`
 //! from the submodule's object store (its working copy, which other work may have on another branch, is not
 //! used) into `out/ikernel-cache/src/<commit>`; the build caches are in `out/ikernel-cache`. Every step uses all
-//! CPUs (`JOBS` / `--jobs` limit them) and prints the common progress records. The Rust port is being written:
-//! a target whose crate is not there yet is skipped with a line saying so, and `--rust-optional` (what
-//! `build all` passes) reports a port that does not compile without failing the run.
+//! CPUs (`JOBS` / `--jobs` limit them) and prints the common progress records.
 
 use clap::{Args as ClapArgs, ValueEnum};
 use oneios_common::job;
@@ -48,10 +47,11 @@ pub enum Target {
 
 /// Every target in build order (all of them independent).
 const EVERY: [Target; 6] = [Target::Ref, Target::Rust, Target::Fwprep, Target::Guest, Target::Gpu, Target::Gpuhost];
+const RUST_PORTS: [Target; 2] = [Target::Rust, Target::Gpuhost];
 
 #[derive(ClapArgs, Debug, Default)]
 pub struct Args {
-    /// What to build: all (default), ref, rust, fwprep, guest, gpu, gpuhost
+    /// What to build (default: rust gpuhost)
     #[arg(value_enum)]
     targets: Vec<Target>,
     /// Leave a target out (repeatable)
@@ -73,12 +73,14 @@ pub fn plan(targets: &[Target], skip: &[Target]) -> Result<Vec<Target>> {
     if skip.contains(&Target::All) {
         return Err("--skip all leaves nothing to build".into());
     }
-    let wanted: Vec<Target> = if targets.is_empty() || targets.contains(&Target::All) {
-        EVERY.to_vec()
+    let wanted = if targets.is_empty() {
+        &RUST_PORTS[..]
+    } else if targets.contains(&Target::All) {
+        &EVERY[..]
     } else {
-        EVERY.iter().copied().filter(|t| targets.contains(t)).collect()
+        targets
     };
-    let out: Vec<Target> = wanted.into_iter().filter(|t| !skip.contains(t)).collect();
+    let out: Vec<Target> = EVERY.into_iter().filter(|t| wanted.contains(t) && !skip.contains(t)).collect();
     if out.is_empty() {
         return Err("nothing to build (every target named is skipped)".into());
     }
@@ -101,7 +103,6 @@ fn name(t: Target) -> &'static str {
 #[derive(Debug)]
 pub enum Outcome {
     Built(Vec<PathBuf>),
-    Skipped(String),
     Failed(String),
 }
 
@@ -146,7 +147,18 @@ pub(crate) fn pinned_commit(root: &Path) -> Result<String> {
     Ok(commit)
 }
 
-/// Whether the submodule's object store has the pinned commit (what `build all` checks before it starts).
+/// Whether the Rust ikernel and ikernel-gpuhost crates (and GPL license) exist in the checkout.
+pub(crate) fn check_rust_ports(root: &Path) -> Result<()> {
+    for rel in ["runtime/ikernel/Cargo.toml", "runtime/ikernel/LICENSE", "runtime/ikernel-gpuhost/Cargo.toml"] {
+        let path = root.join(rel);
+        if !path.is_file() {
+            return Err(format!("missing {} (required for --with-ikernel)", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the submodule's object store has the pinned commit.
 pub(crate) fn check_source(root: &Path) -> Result<String> {
     let commit = pinned_commit(root)?;
     let ok = Command::new("git")
@@ -158,7 +170,7 @@ pub(crate) fn check_source(root: &Path) -> Result<String> {
         .is_ok_and(|s| s.success());
     if !ok {
         return Err(format!(
-            "the submodule {SUBMODULE} does not have the pinned iDroid commit {}: git submodule update --init --checkout -- {SUBMODULE} (or build all --no-ikernel)",
+            "the submodule {SUBMODULE} does not have the pinned iDroid commit {}: git submodule update --init --checkout -- {SUBMODULE}, or pass --src DIR",
             &commit[..12]
         ));
     }
@@ -166,6 +178,17 @@ pub(crate) fn check_source(root: &Path) -> Result<String> {
 }
 
 impl Ctx {
+    fn new(root: &Path, out: PathBuf, jobs: usize, src_override: Option<PathBuf>) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            out,
+            cache: root.join("out/ikernel-cache"),
+            jobs,
+            src_override,
+            source: Mutex::new(None),
+        }
+    }
+
     /// iDroid's source: `--src`, or the pinned commit unpacked once into the cache.
     pub(crate) fn source(&self) -> Result<PathBuf> {
         let mut held = self.source.lock().unwrap();
@@ -387,60 +410,81 @@ pub(crate) fn android_cargo_env(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// One Rust crate of `runtime/` with its own workspace, built for Android; `bin` staged at `dest`.
-/// `Ok(None)`: the crate is not there yet.
-fn build_port(ctx: &Ctx, dir: &str, bin: &str, dest: &Path) -> Result<Option<PathBuf>> {
-    let manifest = ctx.root.join(dir).join("Cargo.toml");
+/// Build a Rust port in its own Cargo workspace and return the Android executable.
+fn build_port(ctx: &Ctx, bin: &str) -> Result<PathBuf> {
+    let dir = format!("runtime/{bin}");
+    let manifest = ctx.root.join(&dir).join("Cargo.toml");
     if !manifest.is_file() {
-        return Ok(None);
+        return Err(format!("missing {}", manifest.display()));
     }
     let target_dir = ctx.cache.join("cargo").join(bin);
     let mut command = Command::new("cargo");
     command
-        .current_dir(ctx.root.join(dir))
-        .args(["build", "--release", "--keep-going", "--target", TARGET])
+        .current_dir(ctx.root.join(&dir))
+        .args(["build", "--release", "--keep-going", "--target", TARGET, "--bin", bin])
         .arg("--manifest-path")
         .arg(&manifest)
         .arg("--target-dir")
         .arg(&target_dir)
         .arg("--jobs")
         .arg(ctx.jobs.to_string());
-    if ctx.root.join(dir).join("Cargo.lock").is_file() {
+    if manifest.with_file_name("Cargo.lock").is_file() {
         command.arg("--locked");
+    }
+    if bin == "ikernel" {
+        // Match the crate's Android config even when the invoking shell has generic RUSTFLAGS.
+        command.env("CARGO_ENCODED_RUSTFLAGS", "-C\x1ftarget-feature=+crt-static");
     }
     android_cargo_env(&mut command)?;
     job::step(&format!("compile {bin} (Rust, {dir})"));
     let log = ctx.cache.join(format!("logs/{bin}-cargo.log"));
-    if let Err(error) = logged(&mut command, &log, &format!("cargo ({dir})"), cargo_progress(&format!("compile {bin}")))
-    {
-        let text = fs::read_to_string(&log).unwrap_or_default();
-        let errors = text.lines().filter(|l| l.starts_with("error")).count();
-        return Err(format!("{error} ({errors} error lines; the port is being written: what exists was built)"));
-    }
+    logged(&mut command, &log, &format!("cargo ({dir})"), cargo_progress(&format!("compile {bin}")))?;
     let built = target_dir.join(TARGET).join("release").join(bin);
     if !built.is_file() {
         return Err(format!("cargo built {dir} but no binary {bin} (a [[bin]] named {bin}, or src/main.rs)"));
     }
-    stage(&built, dest)?;
-    Ok(Some(dest.to_path_buf()))
+    Ok(built)
 }
 
-fn build_rust(ctx: &Ctx) -> Result<Outcome> {
-    let dest = ctx.out.join("bin/ikernel");
-    Ok(match build_port(ctx, "runtime/ikernel", "ikernel", &dest)? {
-        Some(path) => Outcome::Built(vec![path]),
-        None => Outcome::Skipped("runtime/ikernel/Cargo.toml is not there yet (the port is being written)".into()),
-    })
+fn stage_port(ctx: &Ctx, built: &Path, bin: &str) -> Result<PathBuf> {
+    let dest = ctx.out.join("bin").join(bin);
+    stage(built, &dest)?;
+    Ok(dest)
 }
 
-fn build_gpuhost(ctx: &Ctx) -> Result<Outcome> {
-    let dest = ctx.out.join("gpu/bin/ikernel-gpuhost");
-    Ok(match build_port(ctx, "runtime/ikernel-gpuhost", "ikernel-gpuhost", &dest)? {
-        Some(path) => Outcome::Built(vec![path]),
-        None => {
-            Outcome::Skipped("runtime/ikernel-gpuhost/Cargo.toml is not there yet (the port is being written)".into())
+fn stage_runtime_from_dir(ikernel_dir: &Path, out: &Path) -> Result<()> {
+    for bin in ["ikernel", "ikernel-gpuhost"] {
+        let src = ikernel_dir.join("bin").join(bin);
+        if !src.is_file() {
+            return Err(format!(
+                "IKERNEL_DIR={} is missing bin/{bin} (build it with `oneios-tool build ikernel`)",
+                ikernel_dir.display()
+            ));
         }
-    })
+        let dest = out.join("bin").join(bin);
+        stage(&src, &dest)?;
+        println!("build ikernel: {}", dest.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
+    if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
+        return stage_runtime_from_dir(Path::new(&dir), out);
+    }
+    let ctx = Ctx::new(root, out.to_path_buf(), jobs()?, None);
+    let engine = build_port(&ctx, "ikernel")?;
+    let gpuhost = build_port(&ctx, "ikernel-gpuhost")?;
+    for (built, bin) in [(&engine, "ikernel"), (&gpuhost, "ikernel-gpuhost")] {
+        let path = stage_port(&ctx, built, bin)?;
+        println!("build ikernel: {}", path.display());
+    }
+    Ok(())
+}
+
+fn build_and_stage_port(ctx: &Ctx, bin: &str) -> Result<Outcome> {
+    let built = build_port(ctx, bin)?;
+    Ok(Outcome::Built(vec![stage_port(ctx, &built, bin)?]))
 }
 
 // ---------------------------------------------------------------- fwprep (Go)
@@ -489,11 +533,11 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 fn build_one(ctx: &Ctx, target: Target) -> Outcome {
     let result = match target {
         Target::Ref => build_ref(ctx).map(Outcome::Built),
-        Target::Rust => build_rust(ctx),
+        Target::Rust => build_and_stage_port(ctx, "ikernel"),
         Target::Fwprep => build_fwprep(ctx).map(Outcome::Built),
         Target::Guest => crate::build_ikernel_guest::build(ctx).map(Outcome::Built),
         Target::Gpu => crate::build_ikernel_gpu::build(ctx).map(Outcome::Built),
-        Target::Gpuhost => build_gpuhost(ctx),
+        Target::Gpuhost => build_and_stage_port(ctx, "ikernel-gpuhost"),
         Target::All => unreachable!("all is expanded by plan"),
     };
     result.unwrap_or_else(Outcome::Failed)
@@ -521,15 +565,14 @@ pub fn main(args: Args, root: &Path) -> i32 {
             return 2;
         }
     };
-    let out = std::path::absolute(args.out.unwrap_or_else(|| root.join("out/ikernel"))).unwrap_or_default();
-    let ctx = Ctx {
-        root: root.to_path_buf(),
-        out,
-        cache: root.join("out/ikernel-cache"),
-        jobs,
-        src_override: args.src,
-        source: Mutex::new(None),
+    let out = match std::path::absolute(args.out.unwrap_or_else(|| root.join("out/ikernel"))) {
+        Ok(out) => out,
+        Err(error) => {
+            eprintln!("build ikernel: output path: {error}");
+            return 2;
+        }
     };
+    let ctx = Ctx::new(root, out, jobs, args.src);
     let mut outcomes = Vec::new();
     for target in targets {
         let _prefix = job::step_prefix(name(target));
@@ -540,7 +583,6 @@ pub fn main(args: Args, root: &Path) -> i32 {
                     println!("build ikernel: {}: {}", name(target), p.display());
                 }
             }
-            Outcome::Skipped(why) => println!("build ikernel: {}: skipped: {why}", name(target)),
             Outcome::Failed(why) => eprintln!("build ikernel: {}: FAILED: {why}", name(target)),
         }
         outcomes.push((target, outcome));
@@ -553,7 +595,6 @@ pub fn main(args: Args, root: &Path) -> i32 {
                 name(*t),
                 match o {
                     Outcome::Built(_) => "built",
-                    Outcome::Skipped(_) => "skipped",
                     Outcome::Failed(_) => "FAILED",
                 }
             )
@@ -576,7 +617,8 @@ mod tests {
 
     #[test]
     fn plans() {
-        assert_eq!(plan(&[], &[]).unwrap(), EVERY.to_vec());
+        assert_eq!(plan(&[], &[]).unwrap(), RUST_PORTS);
+        assert_eq!(plan(&[Target::All], &[]).unwrap(), EVERY);
         assert_eq!(plan(&[Target::All], &[Target::Gpu]).unwrap().len(), 5);
         assert_eq!(plan(&[Target::Fwprep, Target::Ref, Target::Ref], &[]).unwrap(), [Target::Ref, Target::Fwprep]);
         assert!(plan(&[Target::Ref], &[Target::Ref]).is_err());
@@ -606,7 +648,6 @@ mod tests {
         assert!(!failed(&rust_failed, true));
         let ref_failed = vec![(Target::Ref, Outcome::Failed("x".into()))];
         assert!(failed(&ref_failed, true));
-        assert!(!failed(&[(Target::Gpu, Outcome::Skipped("x".into()))], false));
     }
 
     #[test]
@@ -664,5 +705,46 @@ mod tests {
         let e = logged(Command::new("sh").args(["-c", "exit 3"]), &log, "t", |_| {}).unwrap_err();
         assert!(e.contains("x.log"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stage_runtime_from_dir_validates_and_copies_both_rust_ports() {
+        let dir = std::env::temp_dir().join(format!("oneios-ikernel-stage-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("ikernel-out");
+        let dst = dir.join("runtime-stage");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        assert!(stage_runtime_from_dir(&src, &dst).is_err());
+
+        let mut header = [0u8; 64];
+        header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        header[16..18].copy_from_slice(&2u16.to_le_bytes());
+        header[18..20].copy_from_slice(&183u16.to_le_bytes());
+        header[24] = 1;
+        fs::write(src.join("bin/ikernel"), header).unwrap();
+        assert!(stage_runtime_from_dir(&src, &dst).is_err(), "missing ikernel-gpuhost must fail");
+        fs::write(src.join("bin/ikernel-gpuhost"), header).unwrap();
+
+        stage_runtime_from_dir(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("bin/ikernel")).unwrap(), header);
+        assert_eq!(fs::read(dst.join("bin/ikernel-gpuhost")).unwrap(), header);
+        assert_eq!(dst.join("bin/ikernel").metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(dst.join("bin/ikernel-gpuhost").metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_rust_ports_requires_both_crates_and_license() {
+        let dir = std::env::temp_dir().join(format!("oneios-ikernel-ports-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(check_rust_ports(&dir).is_err());
+        fs::create_dir_all(dir.join("runtime/ikernel")).unwrap();
+        fs::create_dir_all(dir.join("runtime/ikernel-gpuhost")).unwrap();
+        fs::write(dir.join("runtime/ikernel/Cargo.toml"), "[package]\n").unwrap();
+        fs::write(dir.join("runtime/ikernel/LICENSE"), "GPL-3.0\n").unwrap();
+        assert!(check_rust_ports(&dir).is_err());
+        fs::write(dir.join("runtime/ikernel-gpuhost/Cargo.toml"), "[package]\n").unwrap();
+        check_rust_ports(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

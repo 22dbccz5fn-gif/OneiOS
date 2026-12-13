@@ -13,7 +13,8 @@ const NDK_REVISION: &str = "28.2.13676358";
 const STATIC: &[&str] =
     &["xnuhost", "gpuctl", "bridgectl", "wifictl", "brightctl", "batteryctl", "thermalctl", "sensorctl"];
 const DYNAMIC: &[&str] = &["oneios-audio", "oneios-camera", "camctl", "oneios-encoder", "encctl", "oneios-drm-blit"];
-const USAGE: &str = "usage: oneios-tool build runtime [--with-gunyah] STAGE | display OUT | gunyah [OUT] | --test";
+const USAGE: &str =
+    "usage: oneios-tool build runtime [--with-gunyah] [--with-ikernel] STAGE | display OUT | gunyah [OUT] | --test";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Component {
@@ -221,7 +222,7 @@ pub(crate) fn android_ndk() -> io::Result<(PathBuf, PathBuf)> {
     Ok((ndk, tools))
 }
 
-fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Result<()> {
+fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikernel: bool) -> io::Result<()> {
     oneios_common::job::step("Android runtime");
     let root = std::path::absolute(oneios_phone::cycle::repo_root().map_err(io::Error::other)?)?;
     let stage = std::path::absolute(stage)?;
@@ -354,6 +355,9 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
         mode(&dex, 0o644)?;
     }
 
+    if with_ikernel {
+        crate::build_ikernel::stage_runtime(&root, &stage).map_err(io::Error::other)?;
+    }
     let output = stage.join(match component {
         Component::Gunyah => "bin/oneios-gunyah",
         Component::Display => "bin/oneios-display",
@@ -367,6 +371,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool) -> io::Resu
 
 pub fn run(args: &[String]) -> i32 {
     let mut with_gunyah = setting("WITH_GUNYAH").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let mut with_ikernel = setting("WITH_IKERNEL").as_deref() == Some(std::ffi::OsStr::new("1"));
     let mut literal = false;
     let mut paths = Vec::new();
     for arg in args {
@@ -388,6 +393,7 @@ pub fn run(args: &[String]) -> i32 {
                 };
             }
             "--with-gunyah" if !literal => with_gunyah = true,
+            "--with-ikernel" if !literal => with_ikernel = true,
             "--" if !literal => literal = true,
             option if !literal && option.starts_with('-') => {
                 eprintln!("{USAGE}");
@@ -397,15 +403,19 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let result = match paths.as_slice() {
-        ["gunyah"] => {
+        ["gunyah"] if !with_ikernel => {
             let path = setting("GUNYAH_STAGE").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
                 oneios_phone::cycle::repo_root().map(|root| root.join("out/gunyah")).map_err(io::Error::other)
             });
-            path.and_then(|path| runtime(&path, Component::Gunyah, true))
+            path.and_then(|path| runtime(&path, Component::Gunyah, true, false))
         }
-        ["gunyah", stage] => runtime(Path::new(stage), Component::Gunyah, true),
-        ["display", stage] if !with_gunyah => runtime(Path::new(stage), Component::Display, false),
-        [stage] if !stage.is_empty() => runtime(Path::new(stage), Component::All, with_gunyah),
+        ["gunyah", stage] if !with_ikernel => runtime(Path::new(stage), Component::Gunyah, true, false),
+        ["display", stage] if !with_gunyah && !with_ikernel => {
+            runtime(Path::new(stage), Component::Display, false, false)
+        }
+        [stage] if !stage.is_empty() && *stage != "gunyah" => {
+            runtime(Path::new(stage), Component::All, with_gunyah, with_ikernel)
+        }
         _ => {
             eprintln!("{USAGE}");
             return 2;

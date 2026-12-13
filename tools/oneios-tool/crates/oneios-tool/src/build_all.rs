@@ -85,7 +85,7 @@ struct Options {
     /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
     #[arg(long)]
     with_radeon: bool,
-    /// Build the experimental Rust ikernel as a separate local artifact.
+    /// Build and stage the Rust ikernel and ikernel-gpuhost executables.
     #[arg(long)]
     with_ikernel: bool,
     /// Omit the camera plugin from the guest kit and image.
@@ -116,6 +116,7 @@ struct Plan {
     sapd: PathBuf,
     kit: PathBuf,
     radeon: PathBuf,
+    ikernel: PathBuf,
     image_out: PathBuf,
     runtime_stage: PathBuf,
 }
@@ -137,6 +138,7 @@ impl Plan {
             sapd: root.join("out/sapd"),
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
+            ikernel: root.join("out/ikernel"),
             image_out,
             runtime_stage,
             options,
@@ -228,15 +230,24 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
     let helpers = Lane::new("helpers", jobs, vec!["helpers".into(), "core".into(), text(&plan.helpers)]);
 
     let runtime_or_package = if plan.options.no_package {
-        Lane::new("runtime", jobs, vec!["runtime".into(), text(&plan.runtime_stage)])
+        let mut runtime_args = vec!["runtime".into()];
+        if plan.options.with_ikernel {
+            runtime_args.push("--with-ikernel".into());
+        }
+        runtime_args.push(text(&plan.runtime_stage));
+        Lane::new("runtime", jobs, runtime_args)
     } else {
-        let mut package =
-            Lane::new("package", jobs, vec!["package".into(), "all".into(), plan.options.package_version.clone()])
-                .env("KERNEL_DIR", text(&plan.hosted_kernel))
-                .env("METAL_DIR", text(&plan.guest))
-                .env("ONEIOS_GPUADDON", text(&plan.guest.join("kernel.kc.gpuaddon")))
-                .env("REQUIRE_KERNEL", "1")
-                .env("REQUIRE_METAL", "1");
+        let mut package_args = vec!["package".into()];
+        if plan.options.with_ikernel {
+            package_args.push("--with-ikernel".into());
+        }
+        package_args.extend(["all".into(), plan.options.package_version.clone()]);
+        let mut package = Lane::new("package", jobs, package_args)
+            .env("KERNEL_DIR", text(&plan.hosted_kernel))
+            .env("METAL_DIR", text(&plan.guest))
+            .env("ONEIOS_GPUADDON", text(&plan.guest.join("kernel.kc.gpuaddon")))
+            .env("REQUIRE_KERNEL", "1")
+            .env("REQUIRE_METAL", "1");
         if plan.options.no_camera {
             // An inherited CAMERA_DIR must not undo an explicit opt-out.
             package.remove_env.push("CAMERA_DIR");
@@ -245,6 +256,9 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         }
         if plan.options.with_radeon {
             package = package.env("METAL_AMD_DIR", text(&plan.radeon)).env("REQUIRE_METAL_AMD", "1");
+        }
+        if plan.options.with_ikernel {
+            package = package.env("IKERNEL_DIR", text(&plan.ikernel));
         }
         package
     };
@@ -256,8 +270,8 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
             vec!["guest".into(), "radeon".into(), "--out".into(), text(&plan.radeon)],
         ));
     }
-    if plan.options.with_ikernel {
-        lanes.push(Lane::new("ikernel", jobs, vec!["ikernel".into()]));
+    if plan.options.with_ikernel && !plan.options.no_package {
+        lanes.push(Lane::new("ikernel", jobs, vec!["ikernel".into(), "--out".into(), text(&plan.ikernel)]));
     }
     lanes.push(runtime_or_package);
     if !plan.options.no_kit && !plan.options.no_sapd {
@@ -702,7 +716,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         }
     };
     if options.with_ikernel {
-        if let Err(error) = crate::build_ikernel::check_source(&root) {
+        if let Err(error) = crate::build_ikernel::check_rust_ports(&root) {
             eprintln!("build all: {error}");
             return 1;
         }
@@ -834,16 +848,28 @@ mod tests {
 
     #[test]
     fn ikernel_runs_once_only_when_requested() {
-        for (args, total) in [(&[][..], 0), (&["--with-ikernel"][..], 1), (&["--with-ikernel", "--no-package"], 1)] {
-            let plan = Plan::new(Path::new("/repo"), parse(args).unwrap());
-            let lanes = build_lanes(&plan, 12);
-            let native: Vec<_> = lanes.iter().filter(|lane| lane.name == "ikernel").collect();
-            assert_eq!(native.len(), total);
-            for lane in native {
-                assert_eq!(lane.args, ["ikernel"]);
-                assert_eq!(lane.jobs, 12);
-            }
-        }
+        let default_plan = Plan::new(Path::new("/repo"), parse(&[]).unwrap());
+        let default_lanes = build_lanes(&default_plan, 12);
+        assert!(!default_lanes.iter().any(|lane| lane.name == "ikernel"));
+        let pkg = default_lanes.iter().find(|lane| lane.name == "package").unwrap();
+        assert!(!pkg.args.contains(&"--with-ikernel".to_owned()));
+        assert!(!pkg.env.iter().any(|(k, _)| *k == "IKERNEL_DIR"));
+
+        let pkg_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel"]).unwrap());
+        let pkg_lanes = build_lanes(&pkg_plan, 12);
+        let native: Vec<_> = pkg_lanes.iter().filter(|lane| lane.name == "ikernel").collect();
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0].args, ["ikernel", "--out", "/repo/out/ikernel"]);
+        assert_eq!(native[0].jobs, 12);
+        let pkg = pkg_lanes.iter().find(|lane| lane.name == "package").unwrap();
+        assert!(pkg.args.contains(&"--with-ikernel".to_owned()));
+        assert!(pkg.env.contains(&("IKERNEL_DIR", "/repo/out/ikernel".into())));
+
+        let rt_plan = Plan::new(Path::new("/repo"), parse(&["--with-ikernel", "--no-package"]).unwrap());
+        let rt_lanes = build_lanes(&rt_plan, 12);
+        assert!(!rt_lanes.iter().any(|lane| lane.name == "ikernel"));
+        let rt = rt_lanes.iter().find(|lane| lane.name == "runtime").unwrap();
+        assert_eq!(rt.args, ["runtime", "--with-ikernel", "/repo/out/runtime/0.0.0-dev"]);
     }
 
     #[test]

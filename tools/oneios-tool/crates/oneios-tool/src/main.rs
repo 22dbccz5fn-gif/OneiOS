@@ -32,7 +32,7 @@ enum BuildCommand {
     Kernel(build_kernel::Args),
     /// Build the Android runtime and display helpers
     Runtime,
-    /// Build the experimental Rust ikernel executable for Android ARM64
+    /// Build the Rust ikernel, ikernel-gpuhost, and pinned iDroid artifacts for Android ARM64
     Ikernel(build_ikernel::Args),
     /// Build the guest Metal and camera plugins or pack a boot addon
     Guest,

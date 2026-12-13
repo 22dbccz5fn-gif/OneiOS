@@ -19,7 +19,7 @@ const NDK_REVISION: &str = "28.2.13676358";
 const TARGET: &str = "aarch64-linux-android";
 const IOSPLUS10_PIN: &str = "146e889430bab755329dde7104cc0fa002f44bfb";
 const ENT_NB: &str = "NativeAdrenoMetal";
-const USAGE: &str = "usage: oneios-tool build package [--with-gunyah] [all] VERSION\n       oneios-tool build package runtime [--with-gunyah] STAGE\n       oneios-tool build package phone-tool VERSION STAGE\n       oneios-tool build package catalogs STAGE";
+const USAGE: &str = "usage: oneios-tool build package [--with-gunyah] [--with-ikernel] [all] VERSION\n       oneios-tool build package runtime [--with-gunyah] [--with-ikernel] STAGE\n       oneios-tool build package phone-tool VERSION STAGE\n       oneios-tool build package catalogs STAGE";
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -232,7 +232,7 @@ fn copy_tree_contents(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, workers: usize) -> Result<bool> {
+fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, with_ikernel: bool, workers: usize) -> Result<bool> {
     job::step("Android runtime");
     let tool = tool()?;
     if root.join("runtime/build.sh").is_file() || root.join("runtime/Cargo.toml").is_file() {
@@ -242,6 +242,9 @@ fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, workers: usize) -
         command.env("JOBS", workers.max(1).to_string());
         if with_gunyah && setting("GUNYAH_BIN").is_none() && root.join("runtime/gunyah/Cargo.toml").is_file() {
             command.arg("--with-gunyah");
+        }
+        if with_ikernel {
+            command.arg("--with-ikernel");
         }
         command.arg(stage).env("ONEIOS_ROOT", root).env("SOURCE_DATE_EPOCH", source_epoch(root)?);
         if let Some(ndk) = path_setting("NDK") {
@@ -253,6 +256,9 @@ fn runtime_stage(root: &Path, stage: &Path, with_gunyah: bool, workers: usize) -
         }
         Ok(false)
     } else {
+        if with_ikernel {
+            return fail("--with-ikernel requires the runtime builder");
+        }
         println!("package: no runtime builder yet: placeholder xnuhost");
         let ndk = ndk()?;
         fs::create_dir_all(stage.join("bin"))?;
@@ -855,13 +861,24 @@ fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn notices(root: &Path, stage: &Path, version: &str, have_metal: bool, have_kernel: bool) -> Result<()> {
+fn notices(
+    root: &Path,
+    stage: &Path,
+    version: &str,
+    have_metal: bool,
+    have_kernel: bool,
+    with_ikernel: bool,
+) -> Result<()> {
     let mut notice = format!("OneiOS runtime {version} (https://github.com/akshaynexus/OneiOS)\n\nThis package holds OneiOS's own code and builds only. It holds no Apple firmware: the iOS image set is\nbuilt by its owner from Apple's restore files and is never part of a release.\n");
     if have_metal {
         notice.push_str("\nlib/guest/ holds OneiOS's iOS plug-ins (the Metal plug-in, the capture plug-in), built from source: their\nlicences and sources are in lib/guest/NOTICE.\n");
     }
     if have_kernel {
         notice.push_str(&fs::read_to_string(root.join("kernel/NOTICE.kernel"))?);
+    }
+    if with_ikernel {
+        notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
+        copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
     }
     fs::write(stage.join("NOTICE"), notice)?;
     let license = root.join("LICENSE");
@@ -913,6 +930,21 @@ fn validate_gunyah(stage: &Path, with_gunyah: bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
+    if !with_ikernel {
+        return Ok(());
+    }
+    for bin in ["bin/ikernel", "bin/ikernel-gpuhost"] {
+        if !executable(&stage.join(bin)) {
+            return fail(format!("--with-ikernel requires {bin} to be staged"));
+        }
+    }
+    if !stage.join("LICENSE.ikernel").is_file() {
+        return fail("--with-ikernel requires LICENSE.ikernel to be staged");
+    }
+    Ok(())
+}
+
 fn elf_check(root: &Path, stage: &Path, ndk: &Ndk) -> Result<()> {
     job::step("package ELF checks");
     let mut command = Command::new(root.join("runtime/package/elf-check.sh"));
@@ -951,7 +983,7 @@ fn source_epoch(root: &Path) -> Result<String> {
         .to_owned())
 }
 
-fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
+fn package(root: &Path, version: &str, with_gunyah: bool, with_ikernel: bool) -> Result<()> {
     if !valid_version(version) {
         return Err(Failure { message: format!("usage: expected N.N.N or N.N.N-suffix; got '{version}'"), code: 2 });
     }
@@ -976,13 +1008,13 @@ fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
         let tool_workers = workers / 2;
         std::thread::scope(|scope| {
             let phone = scope.spawn(|| phone_tool(&root, &stage, version, &ndk, tool_workers));
-            let runtime = runtime_stage(&root, &stage, with_gunyah, runtime_workers);
+            let runtime = runtime_stage(&root, &stage, with_gunyah, with_ikernel, runtime_workers);
             let phone = phone.join().map_err(|_| Failure::new("phone tool worker panicked"))?;
             phone?;
             runtime
         })?
     } else {
-        let placeholder = runtime_stage(&root, &stage, with_gunyah, workers)?;
+        let placeholder = runtime_stage(&root, &stage, with_gunyah, with_ikernel, workers)?;
         phone_tool(&root, &stage, version, &ndk, workers)?;
         placeholder
     };
@@ -998,8 +1030,9 @@ fn package(root: &Path, version: &str, with_gunyah: bool) -> Result<()> {
     scripts(&root, &stage)?;
     let have_kernel = kernel(&root, &stage)?;
     let have_metal = guests(&root, &stage, have_kernel)?;
-    notices(&root, &stage, version, have_metal, have_kernel)?;
+    notices(&root, &stage, version, have_metal, have_kernel, with_ikernel)?;
     validate_gunyah(&stage, with_gunyah)?;
+    validate_ikernel(&stage, with_ikernel)?;
     elf_check(&root, &stage, &ndk)?;
     job::step("runtime manifest");
     let commit =
@@ -1069,6 +1102,7 @@ fn standalone_phone_tool(root: &Path, version: &str, stage: &Path) -> Result<()>
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
     let mut with_gunyah = enabled("WITH_GUNYAH");
+    let mut with_ikernel = enabled("WITH_IKERNEL");
     let mut literal = false;
     let mut words = Vec::new();
     for arg in args {
@@ -1078,6 +1112,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
                 return 0;
             }
             "--with-gunyah" if !literal => with_gunyah = true,
+            "--with-ikernel" if !literal => with_ikernel = true,
             "--" if !literal => literal = true,
             option if !literal && option.starts_with('-') => {
                 eprintln!("{USAGE}");
@@ -1087,11 +1122,13 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
         }
     }
     let result = match words.as_slice() {
-        ["runtime", stage] => runtime_stage(root, Path::new(stage), with_gunyah, jobs()).map(|_| ()),
-        ["phone-tool", version, stage] if !with_gunyah => standalone_phone_tool(root, version, Path::new(stage)),
-        ["catalogs", stage] if !with_gunyah => catalogs(root, Path::new(stage)),
-        [version] => package(root, version, with_gunyah),
-        ["all", version] => package(root, version, with_gunyah),
+        ["runtime", stage] => runtime_stage(root, Path::new(stage), with_gunyah, with_ikernel, jobs()).map(|_| ()),
+        ["phone-tool", version, stage] if !with_gunyah && !with_ikernel => {
+            standalone_phone_tool(root, version, Path::new(stage))
+        }
+        ["catalogs", stage] if !with_gunyah && !with_ikernel => catalogs(root, Path::new(stage)),
+        [version] => package(root, version, with_gunyah, with_ikernel),
+        ["all", version] => package(root, version, with_gunyah, with_ikernel),
         _ => {
             eprintln!("{USAGE}");
             return 2;
@@ -1112,7 +1149,7 @@ pub fn run(root: &Path, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_version;
+    use super::*;
 
     #[test]
     fn versions_match_the_release_rule() {
@@ -1122,5 +1159,58 @@ mod tests {
         for bad in ["", "v0.1.0", "1.2", "1.2.3.4", "1.2.3-", "1.2.3-rc_1", "1.2.3-.rc1"] {
             assert!(!valid_version(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn ikernel_package_layout_passes_manifest_and_archive() {
+        let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let stage = dir.join("stage");
+        fs::create_dir_all(root.join("runtime/ikernel")).unwrap();
+        fs::write(root.join("runtime/ikernel/LICENSE"), b"GNU GENERAL PUBLIC LICENSE\n").unwrap();
+        fs::write(root.join("LICENSE"), b"MIT License\n").unwrap();
+        fs::create_dir_all(stage.join("bin")).unwrap();
+
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24] = 1;
+        for bin in ["xnuhost", "ikernel", "ikernel-gpuhost"] {
+            let p = stage.join("bin").join(bin);
+            fs::write(&p, elf).unwrap();
+            mode(&p, 0o755).unwrap();
+        }
+
+        validate_binaries(&stage).unwrap();
+        notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
+        validate_ikernel(&stage, true).unwrap();
+        pack::manifest(&stage, "0.0.0-dev", "deadbeef", "0", "1", "0").unwrap();
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join("runtime.json")).unwrap()).unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        let has = |path: &str, want_mode: &str| files.iter().any(|f| f["path"] == path && f["mode"] == want_mode);
+        assert!(has("bin/xnuhost", "0755"));
+        assert!(has("bin/ikernel", "0755"));
+        assert!(has("bin/ikernel-gpuhost", "0755"));
+        assert!(has("LICENSE.ikernel", "0644"));
+        assert!(has("NOTICE", "0644"));
+        let notice = fs::read_to_string(stage.join("NOTICE")).unwrap();
+        assert!(notice.contains("bin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later"));
+
+        let mut members = vec!["runtime.json".to_owned()];
+        members.extend(walk_files(&stage).unwrap().into_iter().filter(|p| p != "runtime.json"));
+        let list = dir.join("members");
+        fs::write(&list, members.join("\n") + "\n").unwrap();
+        let tar_path = dir.join("out.tar");
+        pack::archive(&stage, &list, "1700000000", &tar_path).unwrap();
+        assert!(tar_path.is_file() && tar_path.metadata().unwrap().len() > 0);
+        assert!(members.contains(&"bin/ikernel".to_owned()));
+        assert!(members.contains(&"bin/ikernel-gpuhost".to_owned()));
+        assert!(members.contains(&"LICENSE.ikernel".to_owned()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

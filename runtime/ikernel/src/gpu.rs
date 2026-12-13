@@ -311,6 +311,32 @@ static g_record: Global<Record> = Global::new(Record {
 });
 static g_info: Global<Vec<u8>> = Global::new(Vec::new()); // the device info, then the video caps
 
+// IOSurface's own alignment of the bytes per row it works out, and the most a host may ask
+// for: a page (reims-vgpu's guest/kext/src/RgfxSurfaceRows.hpp).
+const kSurfaceRowsLeast: u32 = 64;
+const kSurfaceRowsMost: u32 = 4096;
+// RgfxDeviceInfo (reims_graphics_wire.h, device info version 3): its `version` word at 0, and its
+// `linear_row_alignment` word at 0x454, which the host writes where it offers the surfaces'
+// pages to every guest, else 0.
+const kDeviceInfoVersion: u32 = 3;
+const kDeviceInfoRowAlignmentAt: usize = 0x454;
+// From the device info, at adopt (before the first fork).
+static g_surface_rows: AtomicU32 = AtomicU32::new(kSurfaceRowsLeast);
+
+// The alignment the device info asks IOSurface for, as the guest kext reads it.
+fn row_alignment_of(info: &[u8], info_size: u32) -> u32 {
+    if (info_size as usize) < kDeviceInfoRowAlignmentAt + size_of::<u32>() || info.len() < info_size as usize {
+        return kSurfaceRowsLeast;
+    }
+    let version = u32::from_ne_bytes(info[0..4].try_into().unwrap());
+    let host = u32::from_ne_bytes(info[kDeviceInfoRowAlignmentAt..kDeviceInfoRowAlignmentAt + 4].try_into().unwrap());
+    let power = host != 0 && (host & (host - 1)) == 0;
+    if version != kDeviceInfoVersion || !power || host <= kSurfaceRowsLeast || host > kSurfaceRowsMost {
+        return kSurfaceRowsLeast;
+    }
+    host
+}
+
 // ---- contexts ------------------------------------------------------------------------------------
 
 // Who holds each context, by host pid (0: free), in the arena: a number and a range of
@@ -389,6 +415,14 @@ fn adopt(from: &CStr, bytes: &[u8]) -> bool {
     *g!(g_record) = r;
     *g!(g_info) = bytes[size_of::<Record>()..].to_vec();
     *g!(g_present) = true;
+    let rows = row_alignment_of(g!(g_info), r.device_info_size);
+    g_surface_rows.store(rows, Ordering::Relaxed);
+    if rows > kSurfaceRowsLeast {
+        logf!(
+            "ikernel: IOSurface aligns the bytes per row and plane offsets it works out to %u, as the GPU's host takes linear images in place",
+            rows
+        );
+    }
     true
 }
 
@@ -868,6 +902,20 @@ pub fn use_host(socket_path: &CStr) -> bool {
 /// Whether there is a device: the registry has the accelerator only then.
 pub fn present() -> bool {
     *g!(g_present)
+}
+
+/// The bytes IOSurface aligns the bytes per row and the plane offsets it works out to, so that the
+/// host's GPU can lie a linear image over a surface's pages in place (kernel/iosurface.cpp). It is
+/// the device info's linear_row_alignment, read as reims-vgpu's guest kext reads it: a power of two
+/// past 64 and at most a page, else IOSurface's own 64. It is 64 without a device. Set before the
+/// first fork, and so the same in every process.
+pub fn surface_row_alignment() -> u32 {
+    g_surface_rows.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_surface_row_alignment_for_test(rows: u32) {
+    g_surface_rows.store(rows, Ordering::Relaxed);
 }
 
 /// --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
@@ -1430,5 +1478,31 @@ mod tests {
         assert_eq!(core::mem::offset_of!(gpulink::Reply, map_offset), 32);
         assert_eq!(core::mem::offset_of!(gpulink::Reply, out), 48);
         assert_eq!(core::mem::offset_of!(Record, device_info_size), 36);
+    }
+
+    #[test]
+    fn device_info_row_alignment() {
+        let make = |version: u32, align: u32, size: usize| {
+            let mut buf = vec![0u8; size];
+            if size >= 4 {
+                buf[0..4].copy_from_slice(&version.to_ne_bytes());
+            }
+            if size >= kDeviceInfoRowAlignmentAt + 4 {
+                buf[kDeviceInfoRowAlignmentAt..kDeviceInfoRowAlignmentAt + 4].copy_from_slice(&align.to_ne_bytes());
+            }
+            buf
+        };
+        let sz = kDeviceInfoRowAlignmentAt + 4;
+        assert_eq!(row_alignment_of(&make(3, 256, sz), sz as u32), 256);
+        assert_eq!(row_alignment_of(&make(3, 128, sz), sz as u32), 128);
+        assert_eq!(row_alignment_of(&make(3, 4096, sz), sz as u32), 4096);
+        assert_eq!(row_alignment_of(&make(3, 64, sz), sz as u32), 64);
+        assert_eq!(row_alignment_of(&make(3, 32, sz), sz as u32), 64);
+        assert_eq!(row_alignment_of(&make(3, 0, sz), sz as u32), 64);
+        assert_eq!(row_alignment_of(&make(3, 300, sz), sz as u32), 64);
+        assert_eq!(row_alignment_of(&make(3, 8192, sz), sz as u32), 64);
+        assert_eq!(row_alignment_of(&make(2, 256, sz), sz as u32), 64);
+        assert_eq!(row_alignment_of(&make(3, 256, sz - 1), (sz - 1) as u32), 64);
+        assert_eq!(row_alignment_of(&make(3, 256, sz - 1), sz as u32), 64);
     }
 }

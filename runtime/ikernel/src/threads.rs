@@ -16,7 +16,9 @@ use crate::ipc;
 use crate::kevent;
 use crate::lock::{futex_call, Hold, Lock};
 use crate::mig;
-use crate::signals::{create_host_thread, thread_prepare, thread_retire, threads_retired_reset};
+use crate::signals::{
+    create_host_thread, current_thread, guest_signals_set_mask, thread_prepare, thread_retire, threads_retired_reset,
+};
 use crate::sys::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{Ctx, Sys};
 use crate::vm;
@@ -71,12 +73,14 @@ struct Start {
     port: u32,
     kevent_flags: u32, // workqueue start: registers are built on the new thread
     worker: *mut Worker,
+    sigmask: u32, // creator's Darwin signal mask (0 for workqueue threads)
 }
 
 extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
     // SAFETY: arg is the Box<Start> spawn/start_worker leaked for this thread.
     let mut s = unsafe { *Box::from_raw(arg.cast::<Start>()) };
     let th = thread_prepare();
+    guest_signals_set_mask(th, s.sigmask);
     // SAFETY: thread_prepare returns this thread's live block.
     unsafe {
         (*th).thread_port = s.port;
@@ -380,8 +384,13 @@ unsafe fn start_worker(rq: &Request) {
         (*w).req = *rq;
         (*w).port
     };
-    let s =
-        Box::into_raw(Box::new(Start { regs: GuestRegs::default(), port, kevent_flags: rq.upcall_flags, worker: w }));
+    let s = Box::into_raw(Box::new(Start {
+        regs: GuestRegs::default(),
+        port,
+        kevent_flags: rq.upcall_flags,
+        worker: w,
+        sigmask: 0,
+    }));
     let e = detached_attr(|attr| {
         let mut t: libc::pthread_t = 0;
         create_host_thread(&mut t, attr, host_thread_main, s.cast())
@@ -574,7 +583,20 @@ pub fn kevent_request(manager: bool) {
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    let s = Box::into_raw(Box::new(Start { regs: *r, port: thread_port, kevent_flags: 0, worker: ptr::null_mut() }));
+    let cur = current_thread();
+    let sigmask = if !cur.is_null() {
+        // SAFETY: cur is the calling thread's live ThreadHost block.
+        unsafe { (*cur).guest_sigmask }
+    } else {
+        0
+    };
+    let s = Box::into_raw(Box::new(Start {
+        regs: *r,
+        port: thread_port,
+        kevent_flags: 0,
+        worker: ptr::null_mut(),
+        sigmask,
+    }));
     detached_attr(|attr| {
         let mut t: libc::pthread_t = 0;
         create_host_thread(&mut t, attr, host_thread_main, s.cast())

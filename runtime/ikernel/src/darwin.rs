@@ -141,6 +141,10 @@ pub const O_CLOFORK_: c_int = 0x8000000;
 pub const O_NOFOLLOW_ANY_: c_int = 0x20000000;
 
 pub fn open_flags_to_linux(d: c_int) -> c_int {
+    open_flags_to_linux_at(d, None)
+}
+
+pub fn open_flags_to_linux_at(d: c_int, host_path: Option<&CStr>) -> c_int {
     let mut l = d & O_ACCMODE_;
     if d & O_NONBLOCK_ != 0 {
         l |= libc::O_NONBLOCK;
@@ -173,7 +177,20 @@ pub fn open_flags_to_linux(d: c_int) -> c_int {
         l |= libc::O_CLOEXEC;
     }
     if d & O_SYMLINK_ != 0 {
-        l |= libc::O_PATH | libc::O_NOFOLLOW;
+        // O_SYMLINK opens regular files normally. O_PATH would make fremovexattr
+        // fail with EBADF when BrowserEngineKit marks a completed download syncable.
+        // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
+        l |= libc::O_NOFOLLOW;
+        let is_reg = host_path.is_some_and(|p| {
+            // SAFETY: zeroed stat is a valid out buffer; p is a NUL-terminated CStr.
+            unsafe {
+                let mut st: libc::stat = core::mem::zeroed();
+                libc::lstat(p.as_ptr(), &mut st) == 0 && s_isreg(st.st_mode)
+            }
+        });
+        if !is_reg {
+            l |= libc::O_PATH;
+        }
     }
     l
 }
@@ -655,5 +672,61 @@ pub fn apply_guest_mode(
     let n = getx(host_path, fd, follow, kModeAttr, (&mut v as *mut u16).cast(), 2);
     if n == 2 {
         st.st_mode = (st.st_mode & libc::S_IFMT) | (v as u32 & 0o7777);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn o_symlink_preserves_regular_file_access() {
+        let dir = std::env::temp_dir().join(format!("ikernel-darwin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("reg");
+        let lnk = dir.join("lnk");
+        let missing = dir.join("missing");
+        std::fs::write(&reg, b"ok").unwrap();
+        symlink("reg", &lnk).unwrap();
+
+        let reg_c = CString::new(reg.to_str().unwrap()).unwrap();
+        let lnk_c = CString::new(lnk.to_str().unwrap()).unwrap();
+        let missing_c = CString::new(missing.to_str().unwrap()).unwrap();
+        let dflags = O_SYMLINK_ | O_NONBLOCK_;
+
+        // Without a host path or on non-regular files, O_SYMLINK maps to O_NOFOLLOW | O_PATH.
+        assert_eq!(open_flags_to_linux(dflags), libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_PATH);
+        assert_eq!(open_flags_to_linux_at(dflags, Some(&lnk_c)), libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_PATH);
+        assert_eq!(
+            open_flags_to_linux_at(dflags, Some(&missing_c)),
+            libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_PATH
+        );
+
+        // On a regular file, O_SYMLINK keeps O_NOFOLLOW but omits O_PATH so fd operations work.
+        let reg_flags = open_flags_to_linux_at(dflags, Some(&reg_c));
+        assert_eq!(reg_flags, libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        unsafe {
+            let fd = libc::open(reg_c.as_ptr(), reg_flags);
+            assert!(fd >= 0);
+            let mut st: libc::stat = core::mem::zeroed();
+            assert_eq!(libc::fstat(fd, &mut st), 0);
+            assert!(s_isreg(st.st_mode));
+            let mut buf = [0u8; 2];
+            assert_eq!(libc::read(fd, buf.as_mut_ptr().cast(), 2), 2);
+            assert_eq!(&buf, b"ok");
+            libc::close(fd);
+
+            let lfd = libc::open(lnk_c.as_ptr(), open_flags_to_linux_at(dflags, Some(&lnk_c)));
+            assert!(lfd >= 0);
+            let mut lst: libc::stat = core::mem::zeroed();
+            assert_eq!(libc::fstat(lfd, &mut lst), 0);
+            assert!(s_islnk(lst.st_mode));
+            libc::close(lfd);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

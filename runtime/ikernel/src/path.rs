@@ -205,7 +205,11 @@ pub fn resolve(
         out[olen] = 0;
     }
     let mut links = 0;
-    let mut pos = 0usize;
+    // Darwin's /.nofollow/ prefix (XNU vfs_lookup.c) forbids traversing symlinks.
+    // A rename can still address a final symlink itself, as follow_last is false.
+    const PREFIX: &[u8] = b"/.nofollow/";
+    let nofollow = g.starts_with(PREFIX);
+    let mut pos = if nofollow { PREFIX.len() } else { 0 };
     loop {
         while pending[pos] == b'/' {
             pos += 1;
@@ -259,6 +263,9 @@ pub fn resolve(
         }
         if lstat_mode(&tmp) != Some(libc::S_IFLNK) {
             continue;
+        }
+        if nofollow {
+            return darwin::ELOOP_;
         }
         links += 1;
         if links > 32 {
@@ -525,6 +532,22 @@ mod tests {
         // The last component is a link that is not followed.
         assert_eq!(host("/var/mobile/up", false).1, "/private/var/mobile/up");
         assert_eq!(host("/var", false).1, "/var");
+    }
+
+    #[test]
+    fn nofollow_prefix_forbids_traversing_symlinks() {
+        assert_eq!(
+            host("/.nofollow/private/var/file", false),
+            (0, "/private/var/file".into(), "/private/var/file".into())
+        );
+        assert_eq!(
+            host("/.nofollow//private/var/file", true),
+            (0, "/private/var/file".into(), "/private/var/file".into())
+        );
+        assert_eq!(host("/.nofollow/var/file", false).0, darwin::ELOOP_);
+        assert_eq!(host("/.nofollow/var", true).0, darwin::ELOOP_);
+        assert_eq!(host("/.nofollow/var", false), (0, "/var".into(), "/var".into()));
+        assert_eq!(host("/.nofollow-other", true), (0, "/.nofollow-other".into(), "/.nofollow-other".into()));
     }
 
     #[test]

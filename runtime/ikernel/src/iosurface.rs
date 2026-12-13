@@ -193,29 +193,59 @@ fn align(v: u64, a: u64) -> u64 {
     v.wrapping_add(a - 1) / a * a
 }
 
-// IOSurface reports dimensions in pixels, even when one element stores a tile.
-fn layout_rows(width: u64, height: u64, ew: u64, eh: u64, bytes: u64, stride: &mut u64, size: &mut u64) -> bool {
+// IOSurface's own alignment of the rows and plane offsets it works out.
+const kRowAlign: u64 = 64;
+
+// IOSurface reports dimensions in pixels, even when one element stores a tile. A stride left out
+// is the row's bytes rounded up to `row_align`. `bytes_known`: the element's bytes are the
+// creator's or its format's, not a guess. `extent` is what full rows of the stride take, which a
+// size the creator gave may stop short of.
+#[allow(clippy::too_many_arguments)]
+fn layout_rows(
+    width: u64,
+    height: u64,
+    ew: u64,
+    eh: u64,
+    bytes: u64,
+    row_align: u64,
+    bytes_known: bool,
+    stride: &mut u64,
+    size: &mut u64,
+    extent: &mut u64,
+) -> bool {
     let columns = width / ew + (width % ew != 0) as u64;
     let rows = height / eh + (height % eh != 0) as u64;
+    let mut row_bytes = match columns.checked_mul(bytes) {
+        Some(v) => v,
+        None => return false,
+    };
     if *stride == 0 {
-        let row_bytes = match columns.checked_mul(bytes) {
-            Some(v) if v <= u64::MAX - 63 => v,
-            _ => return false,
-        };
-        *stride = align(row_bytes, 64);
+        if row_bytes > u64::MAX - (row_align - 1) {
+            return false;
+        }
+        *stride = align(row_bytes, row_align);
+    } else if !bytes_known {
+        // A row's elements of a guessed size say nothing of the creator's stride: hold it to full rows.
+        row_bytes = *stride;
+    } else if rows != 0 && *stride < row_bytes {
+        return false;
     }
-    let extent = match rows.checked_mul(*stride) {
+    *extent = match rows.checked_mul(*stride) {
         Some(v) => v,
         None => return false,
     };
     if *size == 0 {
-        *size = extent;
+        *size = *extent;
+        return true;
     }
-    extent <= *size
+    // A caller may size the buffer to the last row's elements without trailing stride padding
+    // (e.g. (rows - 1) * stride + row_bytes, or row_bytes for a single row).
+    let min_extent = if rows != 0 { (rows - 1) * *stride + row_bytes } else { 0 };
+    min_extent <= *size
 }
 
-// Fills in what the creator left out, the way IOSurface derives it.
-fn layout(p: &mut Props) -> bool {
+// layout() with the strides and plane offsets it derives aligned to `row_align`.
+fn layout_at(p: &mut Props, row_align: u64) -> bool {
     if p.pixel_format == 0 && p.bytes_per_element == 0 && p.plane_count == 0 && p.alloc_size == 0 {
         p.pixel_format = 0x42475241; // BGRA
     }
@@ -254,6 +284,9 @@ fn layout(p: &mut Props) -> bool {
     if p.plane_count > 4 {
         return false;
     }
+    // The bytes full rows of every plane take: the GPU's copy of a surface (the Metal bundle's
+    // upload and write-back) moves each plane's rows at their stride, the last one's padding too.
+    let mut backed: u64 = 0;
     if p.plane_count != 0 {
         let mut at: u64 = 0;
         for i in 0..p.plane_count as usize {
@@ -264,27 +297,36 @@ fn layout(p: &mut Props) -> bool {
             if pl.element_height == 0 {
                 pl.element_height = 1;
             }
+            let bytes_known = pl.bytes_per_element != 0;
             if pl.bytes_per_element == 0 {
                 pl.bytes_per_element = 1;
             }
+            let mut extent: u64 = 0;
             if !layout_rows(
                 pl.width,
                 pl.height,
                 pl.element_width as u64,
                 pl.element_height as u64,
                 pl.bytes_per_element as u64,
+                row_align,
+                bytes_known,
                 &mut pl.bytes_per_row,
                 &mut pl.size,
+                &mut extent,
             ) {
                 return false;
             }
             if pl.offset == 0 && i != 0 {
-                pl.offset = align(at, 64);
+                pl.offset = align(at, row_align);
             }
             if pl.offset > (1u64 << 31) || pl.size > (1u64 << 31) - pl.offset {
                 return false;
             }
+            if extent > (1u64 << 31) - pl.offset {
+                return false;
+            }
             at = at.max(pl.offset + pl.size);
+            backed = backed.max(pl.offset + extent);
         }
         if p.alloc_size == 0 {
             p.alloc_size = at;
@@ -299,13 +341,18 @@ fn layout(p: &mut Props) -> bool {
             p.bytes_per_element = p.planes[0].bytes_per_element;
         }
     } else {
+        let mut bytes_known = true;
         if p.bytes_per_element == 0 {
             p.bytes_per_element = match p.pixel_format {
                 0x4c303038 | 0x41303038 => 1,              // L008 A008
                 0x4c303068 | 0x4c303136 | 0x32433038 => 2, // L00h L016 2C08
                 0x32433066 | 0x52476841 => 8,              // 2C0f RGhA
                 0x52476641 => 16,                          // RGfA
-                _ => 4,
+                0x42475241 | 0x52474241 => 4,              // BGRA RGBA
+                _ => {
+                    bytes_known = false;
+                    4
+                }
             };
         }
         if !layout_rows(
@@ -314,11 +361,19 @@ fn layout(p: &mut Props) -> bool {
             p.element_width as u64,
             p.element_height as u64,
             p.bytes_per_element as u64,
+            row_align,
+            bytes_known,
             &mut p.bytes_per_row,
             &mut p.alloc_size,
+            &mut backed,
         ) {
             return false;
         }
+    }
+    // A size the creator gave that stops short of the last row's padding is backed to the end of
+    // that padding, so that no copy of whole rows passes the surface's memory.
+    if p.alloc_size != 0 && p.alloc_size < backed {
+        p.alloc_size = backed;
     }
     if p.alloc_size == 0 {
         p.alloc_size = vm::kPage;
@@ -328,6 +383,38 @@ fn layout(p: &mut Props) -> bool {
     }
     p.alloc_size = vm::round_up(p.alloc_size);
     true
+}
+
+// Whether two of the planes laid out share bytes.
+fn planes_overlap(p: &Props) -> bool {
+    for i in 0..p.plane_count as usize {
+        for j in (i + 1)..p.plane_count as usize {
+            let a = &p.planes[i];
+            let b = &p.planes[j];
+            if a.size != 0 && b.size != 0 && a.offset < b.offset + b.size && b.offset < a.offset + a.size {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
+/// linear images in place only at rows wider than IOSurface's 64 bytes (gpu::surface_row_alignment),
+/// the strides and plane offsets left out are aligned to that, so that the GPU can work on the
+/// surface's own pages. A layout the wider rows no longer fit (a size the creator gave, or a plane
+/// at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
+/// copy of the surface, and no surface that a 64-byte layout takes is refused.
+pub fn layout(p: &mut Props) -> bool {
+    let host = gpu::surface_row_alignment() as u64;
+    if host > kRowAlign {
+        let mut wide = *p;
+        if layout_at(&mut wide, host) && !planes_overlap(&wide) {
+            *p = wide;
+            return true;
+        }
+    }
+    layout_at(p, kRowAlign)
 }
 
 fn strerror_now() -> *const c_char {
@@ -647,7 +734,7 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
     }
     let tail: &core::ffi::CStr = if n == limit { c" (no more of these from this process)" } else { c"" };
     logf!(
-        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u size %#llx: %#x%s",
+        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u size %#llx: %#x%s",
         base as *const c_char,
         why.as_ptr(),
         p.width as c_ulonglong,
@@ -655,6 +742,8 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
         p.pixel_format as c_uint,
         fmt.as_ptr() as *const c_char,
         p.plane_count as c_uint,
+        p.bytes_per_row as c_ulonglong,
+        p.bytes_per_element as c_uint,
         p.alloc_size as c_ulonglong,
         ret as u32 as c_uint,
         tail.as_ptr()
@@ -761,9 +850,12 @@ pub fn method(
             // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
             struct_out.clear();
             struct_out.resize(40, 0);
-            // 64-byte alignment for plane offsets and row strides (matches layout())
-            struct_out[0..4].copy_from_slice(&63u32.to_le_bytes());
-            struct_out[4..8].copy_from_slice(&63u32.to_le_bytes());
+            // The alignment masks of plane offsets and row strides, as layout() works them out: 64 bytes,
+            // or the GPU host's linear images' alignment where it is more (gpu::surface_row_alignment),
+            // as reims-vgpu's guest kext updates IOSurfaceRoot's limits with it.
+            let mask = gpu::surface_row_alignment() - 1;
+            struct_out[0..4].copy_from_slice(&mask.to_le_bytes());
+            struct_out[4..8].copy_from_slice(&mask.to_le_bytes());
             let v: [u64; 3] = [16384 * 16, 16384, 16384];
             for (i, x) in v.iter().enumerate() {
                 struct_out[8 + i * 8..16 + i * 8].copy_from_slice(&x.to_le_bytes());
@@ -946,6 +1038,9 @@ mod tests {
 
     #[test]
     fn layout_bgra_and_biplanar() {
+        let _guard = TEST_ROWS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        gpu::set_surface_row_alignment_for_test(64);
+
         let mut p = Props { width: 100, height: 10, ..Default::default() };
         assert!(layout(&mut p));
         assert_eq!(p.pixel_format, 0x42475241);
@@ -963,6 +1058,252 @@ mod tests {
 
         let mut bad = Props { plane_count: 5, ..Default::default() };
         assert!(!layout(&mut bad));
+    }
+
+    static TEST_ROWS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn layout_tight_rows_and_host_alignment() {
+        let _guard = TEST_ROWS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        gpu::set_surface_row_alignment_for_test(64);
+
+        // 514x514 RGBA with 32-byte aligned stride (2080) and tight last-row alloc_size (513*2080 + 514*4).
+        let mut p = Props {
+            width: 514,
+            height: 514,
+            pixel_format: 0x52474241,
+            bytes_per_row: 2080,
+            alloc_size: 0x105028,
+            ..Default::default()
+        };
+        assert!(layout(&mut p));
+        assert_eq!(p.bytes_per_element, 4);
+        assert_eq!(p.bytes_per_row, 2080);
+        assert_eq!(p.alloc_size, vm::round_up(0x105028));
+
+        let mut short = Props {
+            width: 514,
+            height: 514,
+            pixel_format: 0x52474241,
+            bytes_per_row: 2080,
+            alloc_size: 0x105027,
+            ..Default::default()
+        };
+        assert!(!layout(&mut short));
+
+        // 360x1 A008 with omitted stride (derived 384) and exact single-row alloc_size 0x168 (360).
+        let mut p = Props { width: 360, height: 1, pixel_format: 0x41303038, alloc_size: 0x168, ..Default::default() };
+        assert!(layout(&mut p));
+        assert_eq!(p.bytes_per_element, 1);
+        assert_eq!(p.bytes_per_row, 384);
+        assert_eq!(p.alloc_size, vm::kPage);
+
+        let mut p = Props { width: 360, height: 1, pixel_format: 0x41303038, alloc_size: 0x167, ..Default::default() };
+        assert!(!layout(&mut p));
+
+        // Explicit stride narrower than a row's elements must be refused.
+        let mut p = Props {
+            width: 514,
+            height: 514,
+            pixel_format: 0x52474241,
+            bytes_per_row: 2052,
+            alloc_size: 0x200000,
+            ..Default::default()
+        };
+        assert!(!layout(&mut p));
+
+        // Omitted alloc_size still derives full rows * stride (including tiled elements).
+        let mut p = Props { width: 35, height: 33, plane_count: 1, ..Default::default() };
+        p.planes[0] = Plane {
+            width: 35,
+            height: 33,
+            offset: 0,
+            bytes_per_row: 0,
+            size: 0,
+            bytes_per_element: 2048,
+            element_width: 16,
+            element_height: 16,
+        };
+        assert!(layout(&mut p));
+        assert_eq!(p.planes[0].bytes_per_row, 3 * 2048);
+        assert_eq!(p.planes[0].size, 3 * 3 * 2048);
+        assert_eq!(p.alloc_size, vm::round_up(3 * 3 * 2048));
+
+        // Multi-plane surface with tight last-row plane sizes keeps explicit offsets.
+        let mut p = Props { width: 100, height: 2, plane_count: 2, alloc_size: 256 + 100, ..Default::default() };
+        p.planes[0] = Plane {
+            width: 100,
+            height: 2,
+            offset: 0,
+            bytes_per_row: 128,
+            size: 128 + 100,
+            bytes_per_element: 1,
+            element_width: 1,
+            element_height: 1,
+        };
+        p.planes[1] = Plane {
+            width: 50,
+            height: 1,
+            offset: 256,
+            bytes_per_row: 128,
+            size: 100,
+            bytes_per_element: 2,
+            element_width: 1,
+            element_height: 1,
+        };
+        assert!(layout(&mut p));
+        assert_eq!(p.alloc_size, vm::kPage);
+
+        // Raw 1D alloc_size-only surface (0x0 dimensions).
+        let mut p = Props { alloc_size: 4096, ..Default::default() };
+        assert!(layout(&mut p));
+        assert_eq!(p.alloc_size, vm::kPage);
+
+        // Overflow in row_bytes or rows * stride must be refused.
+        let mut p = Props { width: u64::MAX, height: 2, bytes_per_element: 4, ..Default::default() };
+        assert!(!layout(&mut p));
+        let mut p =
+            Props { width: 16, height: u64::MAX, bytes_per_element: 4, bytes_per_row: 64, ..Default::default() };
+        assert!(!layout(&mut p));
+
+        // A tight size whose last row ends on a page boundary is backed to the end of that row's padding.
+        let mut p = Props {
+            width: 128,
+            height: 43,
+            pixel_format: 0x42475241,
+            bytes_per_row: 768,
+            alloc_size: 32768,
+            ..Default::default()
+        };
+        assert!(layout(&mut p));
+        assert!(p.alloc_size >= 43 * 768 && p.alloc_size == vm::round_up(43 * 768));
+
+        let mut p = Props { plane_count: 1, alloc_size: 32768, ..Default::default() };
+        p.planes[0] = Plane {
+            width: 128,
+            height: 43,
+            offset: 0,
+            bytes_per_row: 768,
+            size: 32768,
+            bytes_per_element: 4,
+            element_width: 1,
+            element_height: 1,
+        };
+        assert!(layout(&mut p));
+        assert_eq!(p.alloc_size, vm::round_up(43 * 768));
+
+        // A format whose element size is a guess keeps the creator's stride, held to full rows.
+        let mut p = Props {
+            width: 640,
+            height: 2,
+            pixel_format: 0x00000018,
+            bytes_per_row: 1920,
+            alloc_size: 3840,
+            ..Default::default()
+        };
+        assert!(layout(&mut p));
+        assert_eq!(p.bytes_per_row, 1920);
+        let mut p = Props {
+            width: 640,
+            height: 2,
+            pixel_format: 0x00000018,
+            bytes_per_row: 1920,
+            alloc_size: 3839,
+            ..Default::default()
+        };
+        assert!(!layout(&mut p));
+
+        // GPU host linear alignment = 256 (Turnip, RADV).
+        gpu::set_surface_row_alignment_for_test(256);
+
+        let mut p = Props { width: 1179, height: 10, pixel_format: 0x42475241, ..Default::default() };
+        assert!(layout(&mut p));
+        assert_eq!(p.bytes_per_row, 4864);
+        assert_eq!(p.alloc_size, vm::round_up(4864 * 10));
+
+        let mut p = Props { width: 100, height: 3, pixel_format: 0x34323076, ..Default::default() };
+        assert!(layout(&mut p));
+        assert_eq!(p.planes[0].bytes_per_row, 256);
+        assert_eq!(p.planes[1].bytes_per_row, 256);
+        assert_eq!(p.planes[1].offset, 768);
+
+        let mut p = Props {
+            width: 514,
+            height: 514,
+            pixel_format: 0x52474241,
+            bytes_per_row: 2080,
+            alloc_size: 0x105028,
+            ..Default::default()
+        };
+        assert!(layout(&mut p) && p.bytes_per_row == 2080);
+
+        let mut p = Props { width: 360, height: 1, pixel_format: 0x41303038, alloc_size: 0x168, ..Default::default() };
+        assert!(layout(&mut p) && p.bytes_per_row == 512);
+
+        // Fallback to 64 bytes when 256-byte rows would overlap an explicit second plane offset.
+        let mut p = Props { plane_count: 2, ..Default::default() };
+        p.planes[0] = Plane {
+            width: 128,
+            height: 2,
+            offset: 0,
+            bytes_per_row: 0,
+            size: 0,
+            bytes_per_element: 1,
+            element_width: 1,
+            element_height: 1,
+        };
+        p.planes[1] = Plane {
+            width: 64,
+            height: 1,
+            offset: 256,
+            bytes_per_row: 0,
+            size: 0,
+            bytes_per_element: 1,
+            element_width: 1,
+            element_height: 1,
+        };
+        assert!(layout(&mut p));
+        assert_eq!(p.planes[0].bytes_per_row, 128);
+        assert_eq!(p.planes[0].size, 256);
+        assert_eq!(p.planes[1].offset, 256);
+
+        let mut p = Props { width: 100, height: 2, pixel_format: 0x41303038, alloc_size: 228, ..Default::default() };
+        assert!(layout(&mut p) && p.bytes_per_row == 128);
+
+        let mut p = Props { plane_count: 2, alloc_size: 384, ..Default::default() };
+        p.planes[0] = Plane {
+            width: 100,
+            height: 2,
+            offset: 0,
+            bytes_per_row: 0,
+            size: 0,
+            bytes_per_element: 1,
+            element_width: 1,
+            element_height: 1,
+        };
+        p.planes[1] = Plane {
+            width: 50,
+            height: 1,
+            offset: 0,
+            bytes_per_row: 0,
+            size: 0,
+            bytes_per_element: 2,
+            element_width: 1,
+            element_height: 1,
+        };
+        assert!(layout(&mut p) && p.planes[0].bytes_per_row == 128 && p.planes[1].offset == 256);
+
+        let mut p = Props { width: 128, height: 1, pixel_format: 0x41303038, alloc_size: 128, ..Default::default() };
+        assert!(layout(&mut p) && p.bytes_per_row == 256);
+
+        // Limits selector reports host alignment mask.
+        let mut out_scalars = Vec::new();
+        let mut struct_out = Vec::new();
+        assert_eq!(method(13, &[], &[], None, &mut out_scalars, &mut struct_out), 0);
+        assert_eq!(u32::from_le_bytes(struct_out[0..4].try_into().unwrap()), 255);
+        assert_eq!(u32::from_le_bytes(struct_out[4..8].try_into().unwrap()), 255);
+
+        gpu::set_surface_row_alignment_for_test(64);
     }
 
     #[test]

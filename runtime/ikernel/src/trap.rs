@@ -15,8 +15,8 @@
 use core::ffi::{c_int, CStr};
 
 use crate::log::{log_on, Log};
-use crate::signals::{current_thread, probe_tick};
-use crate::{commpage, gen, proc, vm};
+use crate::signals::{current_thread, guest_sigreturn, probe_tick};
+use crate::{commpage, darwin, gen, proc, vm};
 
 use crate::signals::ThreadHost;
 use crate::sys::ucontext_t;
@@ -25,8 +25,15 @@ pub use crate::bsd::{bsd, reset_sync_after_fork};
 #[allow(unused_imports)] // trap.h's namespace: callers may name these trap::...
 pub use crate::bsd_fs::{volume_dev, volume_dev_fd};
 #[allow(unused_imports)]
+pub use crate::bsd_if::net_ipv4_route;
+#[allow(unused_imports)]
 pub use crate::bsd_lock::do_fcntl_lock;
 pub use crate::bsd_misc::audit_auid_of;
+#[allow(unused_imports)]
+pub use crate::bsd_net::{
+    necp_after_fork, necp_before_fork, necp_clofork, necp_duplicated, necp_reset, necp_route_event, necp_route_tick,
+    net_fd_closed, NecpReset,
+};
 pub use crate::bsd_sysctl::{copy_in, copy_out};
 pub use crate::codesign::entitlement;
 pub use crate::mach::mach;
@@ -191,6 +198,9 @@ pub fn dispatch(uc: *mut ucontext_t) {
             return;
         }
         let mut n = num as c_int;
+        let orig_x0 = x[0];
+        let orig_x16 = x[16];
+        let orig_pstate = (*uc).uc_mcontext.pstate;
         let mut a = [0u64; 9];
         if n == 0 {
             n = x[0] as c_int;
@@ -202,6 +212,24 @@ pub fn dispatch(uc: *mut ucontext_t) {
         ilog!(kEnter, "[%d] > %s(%#llx, %#llx, %#llx, %#llx)", tid, bsd_name(n).as_ptr(), a[0], a[1], a[2], a[3]);
         if log_on(Log::kTrap) && log_on(Log::kCaller) {
             log_frames(tid, uc);
+        }
+        if n == gen::B_sigreturn {
+            let mut err: c_int = 0;
+            if guest_sigreturn(c.th, uc, a[0], a[1] as c_int, &mut err) {
+                ilog!(kTrap, "[%d] sigreturn(%#llx, %#llx) -> pc %#llx", tid, a[0], a[1], (*uc).uc_mcontext.pc);
+                return;
+            }
+            const kCarry: u64 = 1 << 29;
+            let x = core::slice::from_raw_parts_mut(c.x(), 31);
+            if err != 0 {
+                x[0] = err as u64;
+                (*uc).uc_mcontext.pstate |= kCarry;
+            } else {
+                x[0] = 0;
+                x[1] = 0;
+                (*uc).uc_mcontext.pstate &= !kCarry;
+            }
+            return;
         }
         let r = bsd(&mut c, n, &a);
         ilog!(
@@ -219,6 +247,42 @@ pub fn dispatch(uc: *mut ucontext_t) {
         const kCarry: u64 = 1 << 29;
         let x = core::slice::from_raw_parts_mut(c.x(), 31);
         if r.err != 0 {
+            if r.err == darwin::EINTR_ && !c.th.is_null() {
+                match n {
+                    gen::B_read
+                    | gen::B_read_nocancel
+                    | gen::B_write
+                    | gen::B_write_nocancel
+                    | gen::B_pread
+                    | gen::B_pread_nocancel
+                    | gen::B_pwrite
+                    | gen::B_pwrite_nocancel
+                    | gen::B_readv
+                    | gen::B_readv_nocancel
+                    | gen::B_writev
+                    | gen::B_writev_nocancel
+                    | gen::B_wait4
+                    | gen::B_wait4_nocancel
+                    | gen::B_accept
+                    | gen::B_accept_nocancel
+                    | gen::B_recvfrom
+                    | gen::B_recvfrom_nocancel
+                    | gen::B_recvmsg
+                    | gen::B_recvmsg_nocancel
+                    | gen::B_sendto
+                    | gen::B_sendto_nocancel
+                    | gen::B_sendmsg
+                    | gen::B_sendmsg_nocancel
+                    | gen::B_flock => {
+                        (*c.th).restart_pc = (*uc).uc_mcontext.pc - 4;
+                        (*c.th).restart_x0 = orig_x0;
+                        (*c.th).restart_x16 = orig_x16;
+                        (*c.th).restart_pstate = orig_pstate;
+                        (*c.th).can_restart = 1;
+                    }
+                    _ => {}
+                }
+            }
             x[0] = r.err as u64;
             (*uc).uc_mcontext.pstate |= kCarry;
         } else {

@@ -30,6 +30,20 @@ const PROT_EXEC: c_int = libc::PROT_EXEC;
 // <asm-generic/mman-common.h>
 const MADV_FREE: c_int = 8;
 
+/// Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
+/// its own made with MAP_MEM_NAMED_CREATE and MAP_MEM_LEDGER_TAGGED or MAP_MEM_PURGABLE, not
+/// a copy or the pages of a region of no such object. An entry of part of such an object (a
+/// sub-entry, a region over part of its mapping) is the object's own entry here, so it can
+/// give them as XNU's cannot (tests/abi/deviations.txt).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ledger {
+    #[default]
+    kNone = 0,
+    kTagged = 1,
+    kPurgeable = 2,
+}
+
 // An entry (a VM object, in XNU's terms) lives while a port names it or a process has it
 // mapped. Ports are counted here; mappings are not (they end with munmap and with a
 // process's death), so entries no port names are looked for in the processes' maps from
@@ -42,6 +56,7 @@ struct Entry {
     owner: i32,      // host pid of the process that made it
     ports: i32,      // kernel-object ports naming it (and 1 while it is being made)
     size: u64,
+    ledger: Ledger, // what mach_memory_entry_ownership may give away (memobj.h)
 }
 
 const kEntries: usize = 4096;
@@ -752,7 +767,7 @@ fn publish_split_remote(
     false
 }
 
-fn new_backing(len: u64, index: &mut c_int, immutable: bool) -> c_int {
+fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> c_int {
     let tb = g_ptr();
     // SAFETY: unlocked hint check matching C++ `g->collect_at && g->used >= g->collect_at` (re-checked under lock).
     let maybe_collect = unsafe {
@@ -779,7 +794,7 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool) -> c_int {
                 for i in 1..kEntries {
                     if !(*tb).entries[i].used {
                         let owner = libc::getpid();
-                        (*tb).entries[i] = Entry { used: true, immutable, owner, ports: 1, size: len };
+                        (*tb).entries[i] = Entry { used: true, immutable, owner, ports: 1, size: len, ledger };
                         idx = i as c_int;
                         break;
                     }
@@ -1872,7 +1887,7 @@ pub fn vm_copy(src: u64, size: u64, dst: u64) -> c_int {
     let mut mi = MapInfo::new();
     if map_info(src, &mut mi) && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ) != 0 {
         let mut idx: c_int = -1;
-        let fd = new_backing(size, &mut idx, true);
+        let fd = new_backing(size, &mut idx, true, Ledger::kNone);
         if fd >= 0 {
             let guarded = !mi.shared && begin_cow_guard(src, size, mi.prot);
             // SAFETY: a shared mapping of the new entry file.
@@ -1989,7 +2004,16 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
     }
 
     let mut idx: c_int = -1;
-    let fd = new_backing(len, &mut idx, !named_create && want_copy);
+    let ledger = if !named_create {
+        Ledger::kNone
+    } else if (permission & 0x040000/*PURGABLE*/) != 0 {
+        Ledger::kPurgeable
+    } else if (permission & 0x002000/*LEDGER_TAGGED*/) != 0 {
+        Ledger::kTagged
+    } else {
+        Ledger::kNone
+    };
+    let fd = new_backing(len, &mut idx, !named_create && want_copy, ledger);
     if fd < 0 {
         return 6; // KERN_RESOURCE_SHORTAGE
     }
@@ -2076,6 +2100,33 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
         offset as c_ulonglong
     );
     0
+}
+
+pub fn ledger_of(index: u64) -> Ledger {
+    ensure_table();
+    let _h = shm::Hold::new(table_lock());
+    let tb = g_ptr();
+    if index == 0 || index >= kEntries as u64 {
+        return Ledger::kNone;
+    }
+    // SAFETY: g->lock held and index in 1..kEntries.
+    unsafe {
+        if !(*tb).entries[index as usize].used {
+            return Ledger::kNone;
+        }
+        (*tb).entries[index as usize].ledger
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_entry_ledger_for_test(index: usize, used: bool, ledger: Ledger) {
+    ensure_table();
+    let _h = shm::Hold::new(table_lock());
+    // SAFETY: g->lock held; caller passes index in 1..kEntries.
+    unsafe {
+        let tb = g_ptr();
+        (*tb).entries[index] = Entry { used, ledger, ..Default::default() };
+    }
 }
 
 /// Grows an entry's file so a mapping that reaches past the object's end reads zeros there instead of raising SIGBUS.
@@ -2777,5 +2828,40 @@ mod tests {
         assert_eq!(zero(addr, len), kKernProtectionFailure);
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(p, len as usize) };
+    }
+
+    #[test]
+    fn ledger_of_tracks_entry_ledger() {
+        let _shm_guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init();
+        assert_eq!(ledger_of(0), Ledger::kNone);
+        assert_eq!(ledger_of(kEntries as u64), Ledger::kNone);
+        assert_eq!(ledger_of(1), Ledger::kNone);
+        {
+            let _h = shm::Hold::new(table_lock());
+            // SAFETY: g->lock held; entries[1..=3] are in bounds.
+            unsafe {
+                let tb = g_ptr();
+                (*tb).entries[1] = Entry { used: true, ledger: Ledger::kNone, ..Default::default() };
+                (*tb).entries[2] = Entry { used: true, ledger: Ledger::kTagged, ..Default::default() };
+                (*tb).entries[3] = Entry { used: true, ledger: Ledger::kPurgeable, ..Default::default() };
+            }
+        }
+        assert_eq!(ledger_of(1), Ledger::kNone);
+        assert_eq!(ledger_of(2), Ledger::kTagged);
+        assert_eq!(ledger_of(3), Ledger::kPurgeable);
+        {
+            let _h = shm::Hold::new(table_lock());
+            // SAFETY: g->lock held; clear test entries.
+            unsafe {
+                let tb = g_ptr();
+                (*tb).entries[1].used = false;
+                (*tb).entries[2].used = false;
+                (*tb).entries[3].used = false;
+            }
+        }
+        assert_eq!(ledger_of(2), Ledger::kNone);
     }
 }

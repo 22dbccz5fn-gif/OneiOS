@@ -249,7 +249,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
         return Sys::fail(e);
     }
     let host_path = cbuf(&host_path);
-    let mut lflags = d::open_flags_to_linux(dflags);
+    let mut lflags = d::open_flags_to_linux_at(dflags, Some(host_path));
     if (lflags & O_ACCMODE != O_RDONLY || lflags & (O_CREAT | O_TRUNC | O_APPEND) != 0)
         && d::is_macos_sealed_host_path(host_path)
     {
@@ -514,16 +514,37 @@ fn fcntl_flags_from_linux(l: c_int) -> c_int {
     r
 }
 
+fn duplicated(from: c_int, to: c_int, clofork: bool) -> Sys {
+    if to >= 0 {
+        kevent::socket_duplicated(from, to);
+        bsd_net::necp_duplicated(from, to, clofork);
+    }
+    host(to)
+}
+
 unsafe fn do_fcntl(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
     let cmd = a[1] as c_int;
     let arg = a[2];
     unsafe {
         match cmd {
-            0 => host(fcntl(fd, F_DUPFD, arg as c_int)),
-            67 => host(fcntl(fd, F_DUPFD_CLOEXEC, arg as c_int)),
-            1 => host(fcntl(fd, F_GETFD)),
-            2 => host(fcntl(fd, F_SETFD, arg as c_int)),
+            0 => duplicated(fd, fcntl(fd, F_DUPFD, arg as c_int), false),
+            67 => duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, arg as c_int), false),
+            1 => {
+                let flags = fcntl(fd, F_GETFD);
+                if flags < 0 {
+                    host(flags)
+                } else {
+                    Sys::ok((flags | bsd_net::necp_clofork(fd, -1)) as u64)
+                }
+            }
+            2 => {
+                let r = fcntl(fd, F_SETFD, arg as c_int);
+                if r == 0 {
+                    bsd_net::necp_clofork(fd, (arg & 2) as c_int);
+                }
+                host(r)
+            }
             3 => {
                 let r = fcntl(fd, F_GETFL);
                 if r < 0 {
@@ -1787,6 +1808,31 @@ fn eventlink_wait_trap(a: &[u64], signal: bool) -> Sys {
     eventlink_result(kr, count)
 }
 
+// The token format is ikernel's own, shared by issue and consume below.
+const SANDBOX_TOKEN_PREFIX: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000000;\
+00;00000000;00000000;00000000;000000000000001a;";
+const SANDBOX_CONTAINER_CLASS: &[u8] = b"com.apple.sandbox.container";
+const SANDBOX_TOKEN_SUFFIX: &[u8] = b";01;0;";
+
+fn parse_container_extension_token(tok: &[u8]) -> Option<&CStr> {
+    const OFF: usize = SANDBOX_TOKEN_PREFIX.len() + SANDBOX_CONTAINER_CLASS.len() + SANDBOX_TOKEN_SUFFIX.len();
+    if tok.len() <= OFF {
+        return None;
+    }
+    if !tok.starts_with(SANDBOX_TOKEN_PREFIX) {
+        return None;
+    }
+    let after_prefix = &tok[SANDBOX_TOKEN_PREFIX.len()..];
+    if !after_prefix.starts_with(SANDBOX_CONTAINER_CLASS) {
+        return None;
+    }
+    let after_class = &after_prefix[SANDBOX_CONTAINER_CLASS.len()..];
+    if !after_class.starts_with(SANDBOX_TOKEN_SUFFIX) {
+        return None;
+    }
+    CStr::from_bytes_with_nul(&tok[OFF..]).ok()
+}
+
 pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
     match num {
         B_exit => do_exit(a[0] as c_int),
@@ -1904,7 +1950,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EBADF_);
             }
             if fd >= 0 {
-                kevent::fd_closed(fd);
+                let err = kevent::fd_closed(fd);
+                if err != 0 {
+                    return Sys::fail(err);
+                }
                 bsd_net::net_fd_closed(fd);
             }
             let lo = if fd >= 0 { bsd_net::net_lo_closing(fd) } else { -1 };
@@ -1946,7 +1995,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_open_dprotected_np => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[1] as c_int, a[4] as c_int) },
         B_openat_dprotected_np => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[5] as c_int) },
         B_openat | B_openat_nocancel => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[3] as c_int) },
-        B_dup => unsafe { host(dup(a[0] as c_int)) },
+        B_dup => unsafe { duplicated(a[0] as c_int, dup(a[0] as c_int), false) },
         B_dup2 => unsafe {
             let (from, to) = (a[0] as c_int, a[1] as c_int);
             let mut lo = -1;
@@ -1954,11 +2003,14 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EBADF_);
             }
             if from != to && to >= 0 && fcntl(from, F_GETFD) >= 0 {
-                kevent::fd_closed(to);
+                let err = kevent::fd_closed(to);
+                if err != 0 {
+                    return Sys::fail(err);
+                }
                 bsd_net::net_fd_closed(to);
                 lo = bsd_net::net_lo_closing(to);
             }
-            let r = host(dup2(from, to));
+            let r = duplicated(from, dup2(from, to), false);
             bsd_net::net_lo_closed(lo);
             r
         },
@@ -1975,11 +2027,18 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 return Sys::fail(d::EBADF_);
             }
             if to >= 0 && fcntl(from, F_GETFD) >= 0 {
-                kevent::fd_closed(to);
+                let err = kevent::fd_closed(to);
+                if err != 0 {
+                    return Sys::fail(err);
+                }
                 bsd_net::net_fd_closed(to);
                 lo = bsd_net::net_lo_closing(to);
             }
-            let r = host(sys::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 }));
+            let r = duplicated(
+                from,
+                sys::dup3(from, to, if flags & d::O_CLOEXEC_ != 0 { O_CLOEXEC } else { 0 }),
+                flags & d::O_CLOFORK_ != 0,
+            );
             bsd_net::net_lo_closed(lo);
             r
         },
@@ -2250,52 +2309,38 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         },
         B_getrlimit | B_setrlimit => unsafe { do_rlimit(num, a) },
         B_sigsuspend | B_sigsuspend_nocancel => {
-            // No guest signals are delivered yet: the thread waits for good (dispatch_main).
-            static NEVER: AtomicU32 = AtomicU32::new(0);
-            loop {
-                unsafe {
-                    syscall(
-                        SYS_futex,
-                        NEVER.as_ptr(),
-                        FUTEX_WAIT_PRIVATE,
-                        0,
-                        ptr::null::<c_void>(),
-                        ptr::null::<c_void>(),
-                        0,
-                    );
-                }
+            let err = signals::guest_sigsuspend(c.th, a[0] as u32);
+            if err != 0 {
+                Sys::fail(err)
+            } else {
+                Sys::ok(0)
             }
         }
-        B_sigaction => unsafe {
-            // Guest handler delivery is not implemented yet, but propagate SIG_DFL/SIG_IGN on
-            // signals whose disposition directly controls Linux kernel behavior (pipes and tty job control).
-            let dsig = a[0] as c_int;
-            let lsig = proc::darwin_signal_to_linux(dsig);
-            let sync_host = matches!(lsig, SIGPIPE | SIGTTOU | SIGTTIN | SIGTSTP);
-            if a[2] != 0 {
-                ptr::write_bytes(gp::<u8>(a[2]), 0, 16);
-                if sync_host {
-                    let mut old_sa = zeroed::<sigaction>();
-                    if sigaction(lsig, ptr::null(), &mut old_sa) == 0 && old_sa.sa_sigaction == SIG_IGN {
-                        ptr::write_unaligned(gp::<u64>(a[2]), 1u64);
-                    }
-                }
+        B_sigaction => {
+            let err = signals::guest_sigaction(a[0] as c_int, a[1], a[2]);
+            if err != 0 {
+                Sys::fail(err)
+            } else {
+                Sys::ok(0)
             }
-            if sync_host && a[1] != 0 {
-                let h = ptr::read_unaligned(gp::<u64>(a[1]));
-                if h == 0 || h == 1 {
-                    signal(lsig, if h == 1 { SIG_IGN } else { SIG_DFL });
-                }
-            }
-            Sys::ok(0)
-        },
-        B_sigprocmask | B_sigaltstack | B___pthread_sigmask | B___sigwait => {
-            // Guest signal delivery is not there yet; record nothing, succeed.
-            if matches!(num, B_sigprocmask | B___pthread_sigmask) && a[2] != 0 {
-                unsafe { ptr::write_unaligned(gp::<u32>(a[2]), 0) };
-            }
-            Sys::ok(0)
         }
+        B_sigprocmask | B___pthread_sigmask => {
+            let err = signals::guest_sigprocmask(c.th, a[0] as c_int, a[1], a[2]);
+            if err != 0 {
+                Sys::fail(err)
+            } else {
+                Sys::ok(0)
+            }
+        }
+        B_sigaltstack => {
+            let err = signals::guest_sigaltstack(c.th, a[0], a[1]);
+            if err != 0 {
+                Sys::fail(err)
+            } else {
+                Sys::ok(0)
+            }
+        }
+        B___sigwait => Sys::ok(0),
         B_kill => proc::kill(c, a),
         B___pthread_kill => {
             ilog!(kMissing, "%s(%llu, %llu)", bsd_name(num).as_ptr(), a[0], a[1]);
@@ -2431,18 +2476,22 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let n = snprintf(
                     tok.as_mut_ptr().cast(),
                     tok.len(),
-                    c"0000000000000000000000000000000000000000000000000000000000000000;\
-00;00000000;00000000;00000000;000000000000001a;%s;01;0;%s"
-                        .as_ptr(),
+                    c"%.*s%s;01;0;%s".as_ptr(),
+                    SANDBOX_TOKEN_PREFIX.len() as c_int,
+                    SANDBOX_TOKEN_PREFIX.as_ptr().cast::<c_char>(),
                     cls.as_ptr(),
                     subj.as_ptr(),
                 );
                 let len = if n > 0 && (n as usize) < tok.len() { n as usize + 1 } else { tok.len() };
                 tok[len - 1] = 0;
-                if args[4] == 0 || !vm::range_in_guest(args[4], len as u64) {
+                if !bsd_sysctl::copy_out(args[4], tok.as_ptr().cast(), len) {
                     return Sys::fail(d::EFAULT_);
                 }
-                ptr::copy_nonoverlapping(tok.as_ptr(), gp::<u8>(args[4]), len);
+                // macOS secinitd issues this class to a specific pid after spawn. Its HOME is
+                // still the user's home. A file extension alone does not make a container.
+                if n > 0 && (n as usize) < tok.len() && cls.to_bytes() == SANDBOX_CONTAINER_CLASS {
+                    proc::issue_container(args[5] as i32, subj);
+                }
                 return Sys::ok(0);
             }
             if policy_bytes == Some(b"Sandbox") && call == 6 {
@@ -2451,10 +2500,22 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(d::EFAULT_);
                 }
                 let args = ptr::read_unaligned(gp::<[u64; 3]>(a[2]));
-                if args[2] != 0 && vm::range_in_guest(args[2], 8) {
+                if args[2] != 0 {
                     static NEXT_EXT_HANDLE: AtomicI64 = AtomicI64::new(1);
                     let h = NEXT_EXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-                    ptr::write_unaligned(gp::<i64>(args[2]), h);
+                    if !bsd_sysctl::copy_out(args[2], ptr::from_ref(&h).cast(), size_of::<i64>()) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                }
+                // The length includes the trailing NUL. Match the exact class and the path
+                // previously issued to this process before publishing it to call 4.
+                let mut tok = [0u8; 2048];
+                if args[1] <= tok.len() as u64
+                    && bsd_sysctl::copy_in(tok.as_mut_ptr().cast(), args[0], args[1] as usize)
+                {
+                    if let Some(path) = parse_container_extension_token(&tok[..args[1] as usize]) {
+                        proc::consume_container(path);
+                    }
                 }
                 return Sys::ok(0);
             }
@@ -2464,6 +2525,11 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if policy_bytes == Some(b"Quarantine") {
                 if call == 87 {
                     return Sys::ok(0); // qtn_proc_apply_to_self
+                }
+                // macOS xpcproxy sets up process responsibility here. Like call 87 this
+                // is a setter, not a query for an existing quarantine attribute.
+                if call == 181 {
+                    return Sys::ok(0);
                 }
                 return Sys::fail(d::ENOATTR_); // no quarantine attribute on proc/file
             }
@@ -2778,5 +2844,31 @@ mod tests {
         assert!(rw_lower(0xffff_ff00, 0x0000_0100));
         assert!(rw_higher(0x0000_0100, 0xffff_ff00));
         assert_eq!(rw_diff(0x0000_0100, 0xffff_ff00), 2);
+    }
+
+    #[test]
+    fn container_extension_token_parsing() {
+        let mut valid = Vec::new();
+        valid.extend_from_slice(SANDBOX_TOKEN_PREFIX);
+        valid.extend_from_slice(SANDBOX_CONTAINER_CLASS);
+        valid.extend_from_slice(SANDBOX_TOKEN_SUFFIX);
+        valid.extend_from_slice(b"/Users/mobile/Library/Containers/app\0");
+        assert_eq!(parse_container_extension_token(&valid), Some(c"/Users/mobile/Library/Containers/app"));
+
+        // Missing trailing NUL is rejected.
+        assert_eq!(parse_container_extension_token(&valid[..valid.len() - 1]), None);
+
+        // Embedded NUL before final byte is rejected.
+        let mut embedded = valid.clone();
+        embedded.push(0);
+        assert_eq!(parse_container_extension_token(&embedded), None);
+
+        // Non-container extension class is rejected.
+        let mut other = Vec::new();
+        other.extend_from_slice(SANDBOX_TOKEN_PREFIX);
+        other.extend_from_slice(b"com.apple.app-sandbox.read-write");
+        other.extend_from_slice(SANDBOX_TOKEN_SUFFIX);
+        other.extend_from_slice(b"/Users/mobile/file\0");
+        assert_eq!(parse_container_extension_token(&other), None);
     }
 }

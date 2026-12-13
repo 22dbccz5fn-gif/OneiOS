@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! kernel/bsd_net.cpp (iDroid 2340844): Darwin sockets and network path queries.
+//! kernel/bsd_net.cpp (iDroid 3bf37771): Darwin sockets and network path queries.
 
 use core::ffi::{c_int, CStr};
-use core::mem::{offset_of, size_of, size_of_val, zeroed};
+use core::mem::{offset_of, size_of, zeroed};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use libc::*;
 use std::ffi::CString;
 
 use crate::darwin as d;
 use crate::gen::*;
-use crate::global::cbuf;
+use crate::global::{cbuf, Global};
 use crate::sys::{dup3, errno, set_errno};
 use crate::trap::Sys;
-use crate::{kevent, path, vm};
+use crate::{bsd_if, kevent, lock, path, shm, vm};
 
 const INTERFACE_INDEX: u32 = 4;
 const IP_OUT_IF: c_int = 0x25e0;
@@ -400,8 +400,159 @@ pub fn net_route_fd(fd: c_int) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NecpReset {
+    Fork,
+    Spawn,
+    Exec,
+}
+
+// A network-v4 file can outlive its publisher, e.g. a standalone guest
+// running against the app root. Check even when inotify is available.
+pub fn necp_route_tick() {
+    if !G_HAS_NECP.load(Ordering::SeqCst) {
+        return;
+    }
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    unsafe {
+        if have_clients() {
+            refresh_route();
+        } else {
+            stop_unused_route_watch();
+        }
+    }
+}
+
+// Called by the epoll thread, independently of any guest call on the descriptor.
+pub fn necp_route_event() {
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    unsafe {
+        let src = *G_ROUTE_SOURCE.get();
+        if src < 0 {
+            return; // last client already closed
+        }
+        #[repr(C, align(8))]
+        struct InotifyBuf([u8; 4096]);
+        let mut buf = InotifyBuf([0u8; 4096]);
+        let n = read(src, buf.0.as_mut_ptr().cast(), buf.0.len());
+        let mut pos = 0usize;
+        let hdr = size_of::<inotify_event>();
+        while n > 0 && pos + hdr <= n as usize {
+            let e = buf.0.as_ptr().add(pos).cast::<inotify_event>().read_unaligned();
+            let elen = e.len as usize;
+            let name_matches = elen != 0
+                && pos + hdr + elen <= n as usize
+                && before_nul(&buf.0[pos + hdr..pos + hdr + elen]) == b"network-v4";
+            if (e.mask & IN_Q_OVERFLOW) != 0 || name_matches {
+                refresh_route();
+                break;
+            }
+            pos += hdr + elen;
+        }
+    }
+}
+
 pub fn net_fd_closed(fd: c_int) {
     set_inert_ctl(fd, false);
+    if !G_HAS_NECP.load(Ordering::SeqCst) {
+        return;
+    }
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    unsafe {
+        if fd == *G_ROUTE_SOURCE.get() {
+            *G_ROUTE_SOURCE.get() = -1;
+            start_route_watch();
+            return;
+        }
+        let Some(desc) = necp_descriptor(fd) else {
+            return;
+        };
+        desc.fds.retain(|f| f.number != fd);
+        if desc.fds.is_empty() {
+            necp_list().retain(|d| !d.fds.is_empty());
+            stop_unused_route_watch();
+            G_HAS_NECP.store(!necp_list().is_empty(), Ordering::SeqCst);
+        }
+    }
+}
+
+pub fn necp_duplicated(from: c_int, to: c_int, clofork: bool) {
+    if !G_HAS_NECP.load(Ordering::SeqCst) || from == to {
+        return;
+    }
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    unsafe {
+        if let Some(desc) = necp_descriptor(from) {
+            desc.fds.push(NecpFd { number: to, clofork });
+        }
+    }
+}
+
+// Darwin's FD_CLOFORK (sys/fcntl.h) has no Linux fcntl counterpart.
+pub fn necp_clofork(fd: c_int, flags: c_int) -> c_int {
+    if !G_HAS_NECP.load(Ordering::SeqCst) {
+        return 0;
+    }
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    unsafe {
+        for desc in necp_list().iter_mut() {
+            for f in &mut desc.fds {
+                if f.number != fd {
+                    continue;
+                }
+                if flags >= 0 {
+                    f.clofork = (flags & 2) != 0;
+                }
+                return if f.clofork { 2 } else { 0 };
+            }
+        }
+    }
+    0
+}
+
+pub fn necp_before_fork() {
+    G_NECP_LOCK.lock();
+}
+
+pub fn necp_after_fork() {
+    G_NECP_LOCK.unlock();
+}
+
+// XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
+// both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
+pub fn necp_reset(how: NecpReset) {
+    if !G_HAS_NECP.load(Ordering::SeqCst) {
+        return;
+    }
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    unsafe {
+        if *G_ROUTE_SOURCE.get() >= 0 {
+            close(*G_ROUTE_SOURCE.get());
+        }
+        *G_ROUTE_SOURCE.get() = -1;
+        // Keep these numbers occupied until any surviving clients have their new
+        // watch and epoll. Otherwise a just-closed fd still looks open to the child.
+        let mut closing = Vec::new();
+        for desc in necp_list().iter_mut() {
+            desc.fds.retain(|f| {
+                let drop =
+                    if how == NecpReset::Exec { (fcntl(f.number, F_GETFD) & FD_CLOEXEC) != 0 } else { f.clofork };
+                if drop {
+                    closing.push(f.number);
+                }
+                !drop
+            });
+        }
+        necp_list().retain(|d| !d.fds.is_empty());
+        G_HAS_NECP.store(!necp_list().is_empty(), Ordering::SeqCst);
+        if how != NecpReset::Spawn && have_clients() {
+            start_route_watch();
+            refresh_route();
+        }
+        for fd in closing {
+            close(fd);
+        }
+    }
 }
 
 pub fn net_lo_closing(fd: c_int) -> c_int {
@@ -819,6 +970,7 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
             true
         }
         B_connectx => {
+            // Argument failures before dst.read leave the socket as it was: still waiting (kevent.h).
             if !vm::range_in_guest(a[1], size_of::<ConnectxEndpoints>() as u64) {
                 *out = Sys::fail(d::EFAULT_);
                 return true;
@@ -992,6 +1144,9 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
         }
         B_listen => {
             *out = listen_socket(fd, a[1] as c_int);
+            if out.err == 0 {
+                kevent::socket_ready(fd);
+            }
             true
         }
         B_accept | B_accept_nocancel => {
@@ -1007,7 +1162,7 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
             true
         }
         B_necp_open => {
-            *out = host(unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) });
+            *out = necp_open();
             true
         }
         B_necp_client_action => {
@@ -1482,6 +1637,9 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
         if fd >= 0 {
             set_inert_ctl(fd, false);
         }
+        if fd >= 0 && ty == SOCK_STREAM {
+            kevent::socket_waiting(fd);
+        }
         return host(fd);
     }
     // Local sockets: their addresses are paths under the root (Address).
@@ -1495,6 +1653,9 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
         let fd = unsafe { socket(AF_UNIX, ty, 0) };
         if fd >= 0 {
             set_inert_ctl(fd, false);
+        }
+        if fd >= 0 && ty != SOCK_DGRAM {
+            kevent::socket_waiting(fd);
         }
         return host(fd);
     }
@@ -1583,6 +1744,8 @@ fn connect_socket(fd: c_int, dst: &mut Address) -> Sys {
     let result = host(unsafe { connect(fd, dst.ptr(), dst.len) });
     if result.err == 0 || result.err == d::EINPROGRESS_ {
         kevent::socket_connecting(fd);
+    } else {
+        kevent::socket_ready(fd);
     }
     result
 }
@@ -1769,27 +1932,246 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
     }
 }
 
-// A UDP connect selects a route without sending any packets.
-fn ipv4_route() -> bool {
-    unsafe {
-        let fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if fd < 0 {
-            return false;
-        }
-        let mut dst: sockaddr_in = zeroed();
-        dst.sin_family = AF_INET as sa_family_t;
-        dst.sin_port = 80u16.to_be();
-        dst.sin_addr.s_addr = 0xc0000201u32.to_be();
-        let ok = connect(fd, ptr::from_ref(&dst).cast(), size_of::<sockaddr_in>() as socklen_t) == 0;
-        close(fd);
-        ok
-    }
+// The process's NECP descriptors. Like XNU's necp_fd_data (bsd/net/necp_client.c),
+// each open description owns its clients and flows. Its eventfd stays readable
+// as long as any client has an unread result.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NecpClient {
+    id: [u8; 16],
+    read: bool,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct NecpFlow {
+    id: [u8; 16],
+    client: [u8; 16],
+}
+
+// A duplicate can survive fork. Share the results and the eventfd counter's
+// state across that fork, but keep descriptor numbers and flags process-local.
+// An anonymous shared mapping is reclaimed with the last process mapping it.
+// Only the pages actually used by these bounded tables are touched.
+#[repr(C)]
+struct NecpInner {
+    nclients: AtomicUsize, // also sampled to decide whether to watch
+    nflows: usize,
+    signalled: bool,
+    up: bool,
+    client: [NecpClient; 4096],
+    flow: [NecpFlow; 16384],
+}
+
+#[repr(C)]
+struct NecpState {
+    lock: shm::Lock,
+    inner: NecpInner,
+}
+
+impl NecpInner {
+    fn clients(&self) -> &[NecpClient] {
+        &self.client[..self.nclients.load(Ordering::SeqCst)]
+    }
+
+    fn clients_mut(&mut self) -> &mut [NecpClient] {
+        let n = self.nclients.load(Ordering::SeqCst);
+        &mut self.client[..n]
+    }
+
+    fn find_mut(&mut self, mut id: [u8; 16]) -> Option<&mut NecpClient> {
+        for f in &self.flow[..self.nflows] {
+            if f.id == id {
+                id = f.client;
+                break;
+            }
+        }
+        let n = self.nclients.load(Ordering::SeqCst);
+        self.client[..n].iter_mut().find(|c| c.id == id)
+    }
+
+    fn sync(&mut self, fd: c_int) {
+        let unread = self.clients().iter().any(|c| !c.read);
+        if unread == self.signalled {
+            return;
+        }
+        let mut count: u64 = 1;
+        let mut n: ssize_t;
+        loop {
+            // SAFETY: count is an 8-byte stack local; fd is the NECP eventfd.
+            n = unsafe {
+                if unread {
+                    write(fd, ptr::from_ref(&count).cast(), size_of::<u64>())
+                } else {
+                    read(fd, ptr::from_mut(&mut count).cast(), size_of::<u64>())
+                }
+            };
+            if !(n < 0 && errno() == EINTR) {
+                break;
+            }
+        }
+        if n == size_of::<u64>() as ssize_t || (n < 0 && errno() == EAGAIN) {
+            self.signalled = unread;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NecpFd {
+    number: c_int,
+    clofork: bool,
+}
+
+struct NecpMapped(*mut NecpState);
+
+impl Drop for NecpMapped {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was returned by mmap(size_of::<NecpState>()).
+            unsafe { munmap(self.0.cast(), size_of::<NecpState>()) };
+        }
+    }
+}
+
+struct NecpDescriptor {
+    fds: Vec<NecpFd>,
+    state: NecpMapped,
+}
+
+static G_NECP_LOCK: lock::Lock = lock::Lock::new();
+static G_NECP: Global<Vec<NecpDescriptor>> = Global::new(Vec::new());
+static G_HAS_NECP: AtomicBool = AtomicBool::new(false);
+static G_ROUTE_SOURCE: Global<c_int> = Global::new(-1);
+
+unsafe fn necp_list() -> &'static mut Vec<NecpDescriptor> {
+    unsafe { &mut *G_NECP.get() }
+}
+
+unsafe fn necp_descriptor(fd: c_int) -> Option<&'static mut NecpDescriptor> {
+    unsafe { necp_list() }.iter_mut().find(|desc| desc.fds.iter().any(|f| f.number == fd))
+}
+
+// NetworkLink atomically renames network-v4 into place, including when
+// Android loses its default network. Watch the containing directory, not
+// the replaced inode. The kevent timer thread also samples the route in
+// case the panel is absent or has stopped publishing.
+unsafe fn start_route_watch() {
+    unsafe {
+        if *G_ROUTE_SOURCE.get() >= 0 {
+            return;
+        }
+        let mut home = path::root().to_bytes().to_vec();
+        home.extend_from_slice(b"/..");
+        let mut file = home.clone();
+        file.extend_from_slice(b"/network-v4");
+        let mut fd = -1;
+        if let (Ok(home_c), Ok(file_c)) = (CString::new(home), CString::new(file)) {
+            if access(file_c.as_ptr(), F_OK) == 0 {
+                fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+                if fd >= 0 && inotify_add_watch(fd, home_c.as_ptr(), IN_MOVED_TO | IN_DELETE) < 0 {
+                    close(fd);
+                    fd = -1;
+                }
+            }
+        }
+        if kevent::watch_network(fd) {
+            *G_ROUTE_SOURCE.get() = fd;
+        } else {
+            if fd >= 0 {
+                close(fd);
+            }
+            ilog!(kMissing, "necp: cannot watch network changes");
+        }
+    }
+}
+
+unsafe fn have_clients() -> bool {
+    unsafe { necp_list() }.iter().any(|d| unsafe { (*d.state.0).inner.nclients.load(Ordering::SeqCst) != 0 })
+}
+
+unsafe fn stop_unused_route_watch() {
+    unsafe {
+        if *G_ROUTE_SOURCE.get() < 0 || have_clients() {
+            return;
+        }
+        close(*G_ROUTE_SOURCE.get());
+        *G_ROUTE_SOURCE.get() = -1;
+    }
+}
+
+unsafe fn refresh_route() {
+    let up = bsd_if::net_ipv4_route();
+    unsafe {
+        for desc in necp_list().iter_mut() {
+            let state_ptr = desc.state.0;
+            let _hold = shm::Hold::new(&(*state_ptr).lock);
+            let state = &mut (*state_ptr).inner;
+            if up == state.up {
+                continue;
+            }
+            state.up = up;
+            for c in state.clients_mut() {
+                c.read = false;
+            }
+            state.sync(desc.fds[0].number);
+        }
+    }
+}
+
+fn necp_open() -> Sys {
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
+    unsafe {
+        let fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if fd < 0 {
+            return host(fd);
+        }
+        let p =
+            mmap(ptr::null_mut(), size_of::<NecpState>(), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if p == MAP_FAILED {
+            let error = errno();
+            close(fd);
+            return Sys::fail(d::err(error));
+        }
+        necp_list()
+            .push(NecpDescriptor { fds: vec![NecpFd { number: fd, clofork: true }], state: NecpMapped(p.cast()) });
+        G_HAS_NECP.store(true, Ordering::SeqCst);
+        Sys::ok(fd as u64)
+    }
+}
+
+// A client's result in XNU's order (necp_update_client_result): its flags, its id, the
+// policy result, then, with a route, the interface it routes through, the effective MTU and
+// that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
+const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+
+fn necp_result(id: &[u8; 16], up: bool, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
+    let mut n = 0usize;
+    let mut put = |ty: u8, value: &[u8]| {
+        out[n] = ty;
+        out[n + 1..n + 5].copy_from_slice(&(value.len() as u32).to_ne_bytes());
+        out[n + 5..n + 5 + value.len()].copy_from_slice(value);
+        n += 5 + value.len();
+    };
+    put(7, &(if up { 0x24u32 } else { 0u32 }).to_ne_bytes()); // FLAGS: HAS_IPV4 | SATISFIED
+    put(1, id); // CLIENT_ID
+    put(2, &1u32.to_ne_bytes()); // POLICY_RESULT: pass
+    if up {
+        put(5, &INTERFACE_INDEX.to_ne_bytes()); // INTERFACE_INDEX
+        put(10, &1500u32.to_ne_bytes()); // EFFECTIVE_MTU
+        let mut iface = [0u8; 8];
+        iface[..4].copy_from_slice(&1u32.to_ne_bytes());
+        iface[4..8].copy_from_slice(&INTERFACE_INDEX.to_ne_bytes());
+        put(8, &iface); // INTERFACE: generation, index
+    }
+    n
+}
+
+// struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
+// type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct NecpInterface {
-    name: [u8; 16],
+    name: [u8; 24],
     index: u32,
     generation: u32,
     ty: u32,
@@ -1798,18 +2180,7 @@ struct NecpInterface {
     mtu: u32,
 }
 
-const _: () = assert!(size_of::<NecpInterface>() == 40);
-
-// NECP results use packed TLVs with a one-byte type and a native 32-bit length.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct NecpField {
-    ty: u8,
-    length: u32,
-    value: u32,
-}
-
-const _: () = assert!(size_of::<[NecpField; 4]>() == 36);
+const _: () = assert!(size_of::<NecpInterface>() == 48);
 
 fn necp_interface(
     name: &[u8],
@@ -1820,16 +2191,19 @@ fn necp_interface(
     flags: u32,
     mtu: u32,
 ) -> NecpInterface {
-    let mut raw_name = [0u8; 16];
+    let mut raw_name = [0u8; 24];
     raw_name[..name.len()].copy_from_slice(name);
     NecpInterface { name: raw_name, index, generation, ty, delegate, flags, mtu }
 }
 
 fn necp_action(a: &[u64]) -> Sys {
+    let fd = a[0] as c_int;
+    let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
-        if fcntl(a[0] as c_int, F_GETFD) < 0 {
-            return Sys::fail(d::EBADF_);
-        }
+        let Some(owner) = necp_descriptor(fd) else {
+            return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::err(ENODEV) });
+        };
+        let state_ptr = owner.state.0;
         let id = gp::<u8>(a[2]);
         let buf = gp::<u8>(a[4]);
         let size = a[5] as usize;
@@ -1856,56 +2230,136 @@ fn necp_action(a: &[u64]) -> Sys {
             ptr::copy_nonoverlapping(ptr::from_ref(&iface).cast::<u8>(), buf, size_of::<NecpInterface>());
             return Sys::ok(0);
         }
-        if a[3] != 16 {
+        let action = a[1];
+        let copy = matches!(action, 4 | 16 | 26);
+        const WILDCARD: [u8; 16] = [0u8; 16];
+        // A copy without an id is the wildcard; one with an id of another length is ERANGE.
+        if copy && a[2] != 0 && a[3] != 16 {
+            return Sys::fail(d::ERANGE_);
+        }
+        if !copy && a[3] != 16 {
             return Sys::fail(d::EINVAL_);
         }
-        match a[1] {
+        let mut want = WILDCARD;
+        if a[2] != 0 {
+            ptr::copy_nonoverlapping(id, want.as_mut_ptr(), 16);
+        }
+
+        if action == 1 {
+            if size == 0 {
+                return Sys::fail(d::EINVAL_);
+            }
+            start_route_watch(); // subscribe before sampling
+            refresh_route();
+        } else if copy && (action == 4 || *G_ROUTE_SOURCE.get() < 0) {
+            refresh_route();
+        }
+        let _hold = shm::Hold::new(&(*state_ptr).lock);
+        let state = &mut (*state_ptr).inner;
+        let mut result = Sys::ok(0);
+        match action {
             1 => {
                 // ADD
-                let mut raw = [0u8; 16];
-                if !fill_random(&mut raw) {
+                let nclients = state.nclients.load(Ordering::SeqCst);
+                if nclients == state.client.len() {
+                    return Sys::fail(d::ENOMEM_);
+                }
+                let mut c = NecpClient { id: [0u8; 16], read: false };
+                if !fill_random(&mut c.id) {
                     return Sys::fail(d::EIO_);
                 }
-                raw[9] &= !1;
-                ptr::copy_nonoverlapping(raw.as_ptr(), id, raw.len());
-                Sys::ok(0)
+                c.id[9] &= !1;
+                ptr::copy_nonoverlapping(c.id.as_ptr(), id, 16);
+                state.client[nclients] = c;
+                state.nclients.store(nclients + 1, Ordering::SeqCst);
             }
-            2 | 18 => Sys::ok(0),
+            2 => {
+                // REMOVE
+                let mut nf = 0;
+                for i in 0..state.nflows {
+                    if state.flow[i].client != want {
+                        state.flow[nf] = state.flow[i];
+                        nf += 1;
+                    }
+                }
+                state.nflows = nf;
+                let nclients = state.nclients.load(Ordering::SeqCst);
+                let mut nc = 0;
+                for i in 0..nclients {
+                    if state.client[i].id != want {
+                        state.client[nc] = state.client[i];
+                        nc += 1;
+                    }
+                }
+                state.nclients.store(nc, Ordering::SeqCst);
+                stop_unused_route_watch();
+            }
+            18 => {
+                // REMOVE_FLOW
+                let mut nf = 0;
+                for i in 0..state.nflows {
+                    if state.flow[i].id != want {
+                        state.flow[nf] = state.flow[i];
+                        nf += 1;
+                    }
+                }
+                state.nflows = nf;
+            }
             4 | 16 | 26 => {
-                let mut cur = [0u8; 16];
-                ptr::copy_nonoverlapping(id, cur.as_mut_ptr(), cur.len());
-                if cur == [0u8; 16] {
+                // COPY_RESULT, COPY_UPDATED_RESULT(_FINAL)
+                if size == 0 || a[4] == 0 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                let up = state.up;
+                let c = if want == WILDCARD {
+                    state.clients_mut().iter_mut().find(|x| !x.read)
+                } else {
+                    state.find_mut(want)
+                };
+                let Some(c) = c else {
                     return Sys::fail(d::ENOENT_);
+                };
+                if action != 4 && c.read {
+                    return Sys::ok(0); // nothing new
                 }
-                let up = ipv4_route();
-                let result = [
-                    NecpField { ty: 7, length: 4, value: if up { 0x24 } else { 0 } },
-                    NecpField { ty: 2, length: 4, value: 1 },
-                    NecpField { ty: 5, length: 4, value: INTERFACE_INDEX },
-                    NecpField { ty: 10, length: 4, value: 1500 },
-                ];
-                let need = size_of_val(&result);
-                if size < need {
-                    return Sys::fail(d::ERANGE_);
+                let mut out = [0u8; NECP_RESULT_MAX];
+                let n = necp_result(&c.id, up, &mut out);
+                if size < n {
+                    if action == 26 {
+                        c.read = true;
+                    }
+                    state.sync(fd);
+                    return Sys::fail(d::EINVAL_);
                 }
-                ptr::copy_nonoverlapping(result.as_ptr().cast::<u8>(), buf, need);
-                Sys::ok(need as u64)
+                ptr::copy_nonoverlapping(out.as_ptr(), buf, n);
+                c.read = true;
+                result = Sys::ok(n as u64);
             }
             17 => {
                 // ADD_FLOW
                 if size < 36 {
                     return Sys::fail(d::EINVAL_);
                 }
-                let mut flow = [0u8; 16];
-                if !fill_random(&mut flow) {
+                let Some(client) = state.find_mut(want) else {
+                    return Sys::fail(d::ENOENT_);
+                };
+                let client_id = client.id;
+                if state.nflows == state.flow.len() {
+                    return Sys::fail(d::ENOMEM_);
+                }
+                let mut flow_id = [0u8; 16];
+                if !fill_random(&mut flow_id) {
                     return Sys::fail(d::EIO_);
                 }
-                flow[9] |= 1;
-                ptr::copy_nonoverlapping(flow.as_ptr(), buf.add(16), flow.len());
-                Sys::ok(0)
+                flow_id[9] |= 1; // a flow's id
+                ptr::copy_nonoverlapping(flow_id.as_ptr(), buf.add(16), 16);
+                state.flow[state.nflows] = NecpFlow { id: flow_id, client: client_id };
+                state.nflows += 1;
             }
-            _ => Sys::fail(d::ENOTSUP_),
+            _ => return Sys::fail(d::ENOTSUP_),
         }
+        state.sync(fd);
+        result
     }
 }
 
@@ -2017,6 +2471,93 @@ mod tests {
             assert!(net_loopback(&ss));
             sin.sin_addr.s_addr = 0x08080808u32.to_be();
             assert!(!net_loopback(&ss));
+        }
+    }
+
+    #[test]
+    fn necp_interface_layout_and_result_tlvs() {
+        assert_eq!(size_of::<NecpInterface>(), 48);
+        assert_eq!(offset_of!(NecpInterface, index), 24);
+        let iface = necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, 0x1400, 1500);
+        assert_eq!(&iface.name[..4], b"en0\0");
+        assert_eq!((iface.index, iface.ty, iface.mtu), (4, 3, 1500));
+
+        let client_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let mut out = [0u8; NECP_RESULT_MAX];
+
+        let n_down = necp_result(&client_id, false, &mut out);
+        assert_eq!(n_down, 3 * 5 + 16 + 4 + 4);
+        assert_eq!(out[0], 7); // FLAGS first
+        assert_eq!(u32::from_ne_bytes(out[1..5].try_into().unwrap()), 4);
+        assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0);
+        assert_eq!(out[9], 1); // CLIENT_ID
+        assert_eq!(&out[14..30], &client_id);
+        assert_eq!(out[30], 2); // POLICY_RESULT
+        assert_eq!(u32::from_ne_bytes(out[35..39].try_into().unwrap()), 1);
+
+        let n_up = necp_result(&client_id, true, &mut out);
+        assert_eq!(n_up, NECP_RESULT_MAX);
+        assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0x24);
+        assert_eq!(out[39], 5); // INTERFACE_INDEX
+        assert_eq!(u32::from_ne_bytes(out[44..48].try_into().unwrap()), INTERFACE_INDEX);
+        assert_eq!(out[48], 10); // EFFECTIVE_MTU
+        assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1500);
+        assert_eq!(out[57], 8); // INTERFACE (generation, index)
+        assert_eq!(u32::from_ne_bytes(out[62..66].try_into().unwrap()), 1);
+        assert_eq!(u32::from_ne_bytes(out[66..70].try_into().unwrap()), INTERFACE_INDEX);
+    }
+
+    #[test]
+    fn necp_descriptor_clofork_dup_and_sync_readability() {
+        let readable = |fd: c_int| -> bool {
+            let mut p = pollfd { fd, events: POLLIN, revents: 0 };
+            unsafe { poll(&mut p, 1, 0) == 1 && (p.revents & POLLIN) != 0 }
+        };
+
+        let r = necp_open();
+        assert_eq!(r.err, 0);
+        let fd = r.v0 as c_int;
+        assert_eq!(necp_clofork(fd, -1), 2);
+        assert!(!readable(fd));
+
+        let alias = unsafe { dup(fd) };
+        assert!(alias >= 0);
+        necp_duplicated(fd, alias, false);
+        assert_eq!(necp_clofork(alias, -1), 0);
+        assert_eq!(necp_clofork(alias, 2), 2);
+        assert_eq!(necp_clofork(alias, 0), 0);
+
+        // Adding an unread client wakes the shared eventfd; marking it read clears it.
+        {
+            let _lock = lock::Hold::new(&G_NECP_LOCK);
+            unsafe {
+                let desc = necp_descriptor(fd).unwrap();
+                let state = &mut (*desc.state.0).inner;
+                state.client[0] = NecpClient { id: [7u8; 16], read: false };
+                state.nclients.store(1, Ordering::SeqCst);
+                state.sync(fd);
+            }
+        }
+        assert!(readable(fd));
+        assert!(readable(alias));
+
+        {
+            let _lock = lock::Hold::new(&G_NECP_LOCK);
+            unsafe {
+                let desc = necp_descriptor(alias).unwrap();
+                let state = &mut (*desc.state.0).inner;
+                state.client[0].read = true;
+                state.sync(alias);
+            }
+        }
+        assert!(!readable(fd));
+        assert!(!readable(alias));
+
+        net_fd_closed(fd);
+        net_fd_closed(alias);
+        unsafe {
+            close(fd);
+            close(alias);
         }
     }
 }

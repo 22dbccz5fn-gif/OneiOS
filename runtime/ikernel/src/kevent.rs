@@ -13,6 +13,7 @@ use core::ffi::{c_int, c_long, c_uint, c_ulonglong, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::bsd_net;
 use crate::commpage;
 use crate::darwin as d;
 use crate::global::Global;
@@ -21,7 +22,7 @@ use crate::lock::{futex_call, Lock};
 use crate::proc;
 use crate::shm;
 use crate::signals::{create_host_thread, current_thread};
-use crate::sys::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
+use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::threads;
 use crate::trap::{Ctx, Sys};
 
@@ -98,6 +99,8 @@ struct Knote {
     deadline: u64, // timers (mach absolute)
     interval: u64, // timers, in absolute ticks (0: one-shot)
     in_epoll: bool,
+    edge_fd: c_int,
+    edge_token: u64,
     sock_connected: bool, // EVFILT_SOCK: connect completed, now watching for disconnect
     wl_woken: bool,       // workloop sync waiter: SYNC_WAKE arrived
     p_execs: u32,         // EVFILT_PROC: the target's counters when last seen
@@ -125,6 +128,8 @@ impl Knote {
         deadline: 0,
         interval: 0,
         in_epoll: false,
+        edge_fd: -1,
+        edge_token: 0,
         sock_connected: false,
         wl_woken: false,
         p_execs: 0,
@@ -190,6 +195,14 @@ const NOTE_WL_DISCOVER_INTERMEDIATE: u32 = 0x200;
 
 const kSockBits: usize = 1024;
 
+// A sparse set of unconnected streams. A dup shares the socket's serial even
+// after the original descriptor is closed, including above kSockBits.
+#[derive(Clone, Copy)]
+struct WaitingSocket {
+    fd: c_int,
+    serial: u64,
+}
+
 /// The C++'s file-scope tables, all guarded by g_lock.
 struct State {
     wl_waiters: [u32; kMaxKnotes],
@@ -208,6 +221,10 @@ struct State {
     epoll: c_int,
     epoll_thread: libc::pthread_t,
     sock_connecting: [u64; kSockBits / 64],
+    waiting: [WaitingSocket; kMaxKnotes],
+    nwaiting: usize,
+    next_socket: u64,
+    edge_generation: u64,
     timer_thread: libc::pthread_t,
     threads_started: bool,
     proc_thread: libc::pthread_t,
@@ -231,6 +248,10 @@ static g_state: Global<State> = Global::new(State {
     epoll: -1,
     epoll_thread: 0,
     sock_connecting: [0; kSockBits / 64],
+    waiting: [WaitingSocket { fd: 0, serial: 0 }; kMaxKnotes],
+    nwaiting: 0,
+    next_socket: 0,
+    edge_generation: 0,
     timer_thread: 0,
     threads_started: false,
     proc_thread: 0,
@@ -516,6 +537,28 @@ fn set_sock_connecting(fd: c_int, v: bool) {
     }
 }
 
+fn waiting_socket(fd: c_int) -> u64 {
+    let s = st();
+    for w in &s.waiting[..s.nwaiting] {
+        if w.fd == fd {
+            return w.serial;
+        }
+    }
+    0
+}
+
+fn forget_socket(fd: c_int) {
+    let s = st();
+    for i in 0..s.nwaiting {
+        if s.waiting[i].fd != fd {
+            continue;
+        }
+        s.nwaiting -= 1;
+        s.waiting[i] = s.waiting[s.nwaiting];
+        return;
+    }
+}
+
 fn is_sock_connecting(fd: c_int) -> bool {
     if fd < 0 {
         return false;
@@ -575,6 +618,68 @@ fn update_epoll(fd: c_int) {
     }
 }
 
+// EPOLL_CTL_MOD polls again, so sharing the one-shot registration with
+// EV_CLEAR would replay writable events every time the read side is armed.
+fn persistent_edge(flags: u16) -> bool {
+    (flags & (EV_CLEAR | EV_ONESHOT | EV_DISPATCH)) == EV_CLEAR
+}
+
+const kEdgeFdMin: c_int = 900;
+
+fn register_edge(i: c_int, fd: c_int) -> c_int {
+    let ident = kn(i).kev.ident as c_int;
+    // Reserve the private duplicate at EV_ADD, so any allocation error reaches
+    // the caller. Defer EPOLL_CTL_ADD itself until connect or listen.
+    if waiting_socket(ident) != 0 {
+        let k = kn(i);
+        k.edge_fd = fd;
+        k.edge_token = 0;
+        return 0;
+    }
+    let s = st();
+    s.edge_generation = s.edge_generation.wrapping_add(1);
+    let token = (1u64 << 63) | (s.edge_generation << 16) | (i as u32 as u64);
+    let mut ev = libc::epoll_event { events: epoll_events(kn(i)) | (libc::EPOLLET as u32), u64: token };
+    // SAFETY: plain epoll_ctl on this process's epoll.
+    if unsafe { libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+        return d::err(errno());
+    }
+    let k = kn(i);
+    k.edge_fd = fd;
+    k.edge_token = token;
+    0
+}
+
+fn watch_edge(i: c_int) -> c_int {
+    let ident = kn(i).kev.ident as c_int;
+    // SAFETY: plain fcntl dup above kEdgeFdMin.
+    let fd = unsafe { libc::fcntl(ident, libc::F_DUPFD_CLOEXEC, kEdgeFdMin) };
+    if fd < 0 {
+        return d::err(errno());
+    }
+    let err = register_edge(i, fd);
+    if err != 0 {
+        // SAFETY: fd was just allocated above.
+        unsafe { libc::close(fd) };
+    }
+    err
+}
+
+fn unwatch_edge(i: c_int) {
+    let epoll = st().epoll;
+    let k = kn(i);
+    // SAFETY: k.edge_fd is the private duplicate owned by this knote.
+    unsafe {
+        libc::epoll_ctl(epoll, libc::EPOLL_CTL_DEL, k.edge_fd, ptr::null_mut());
+        libc::close(k.edge_fd);
+    }
+    k.edge_fd = -1;
+    k.edge_token = 0;
+}
+
+// Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
+const kNetworkEvent: u64 = 1u64 << 62;
+
 extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
     let mut evs = [libc::epoll_event { events: 0, u64: 0 }; 64];
     loop {
@@ -585,8 +690,27 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
         }
         kev_hold!();
         for e in &evs[..n as usize] {
+            if e.u64 == kNetworkEvent {
+                // The registration path takes the network lock before the kevent lock.
+                temp_unlock();
+                bsd_net::necp_route_event();
+                g_lock.lock();
+                continue;
+            }
             let fd = e.u64 as u32 as c_int;
             let events = e.events;
+            if (e.u64 >> 63) != 0 {
+                let j = fd & 0xffff;
+                let k = kn(j);
+                if k.edge_token != e.u64 {
+                    continue;
+                }
+                if events & (libc::EPOLLHUP | libc::EPOLLRDHUP) as u32 != 0 {
+                    k.kev.flags |= EV_EOF;
+                }
+                activate(j);
+                continue;
+            }
             for j in 0..st().knote_end {
                 let k = kn(j);
                 if !k.used || k.dying || !k.in_epoll || k.kev.ident != fd as u64 {
@@ -758,6 +882,7 @@ fn wl_watchdog() {
 
 extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
     let mut watchdog_at: u64 = 0;
+    let mut network_at: u64 = 0;
     loop {
         let seq = g_timer_seq.load(Ordering::SeqCst);
         let mut next = u64::MAX;
@@ -790,6 +915,10 @@ extern "C" fn timer_main(_: *mut c_void) -> *mut c_void {
         {
             let now = commpage::absolute_time();
             let sec = ns_to_abs(1000000000);
+            if now >= network_at {
+                bsd_net::necp_route_tick();
+                network_at = now + 3 * sec;
+            }
             if now >= watchdog_at {
                 wl_watchdog();
                 watchdog_at = commpage::absolute_time() + sec;
@@ -887,7 +1016,15 @@ fn kick_timers() {
 
 fn epoll_arm(i: c_int) {
     let k = kn(i);
-    if k.in_epoll || epoll_events(k) == 0 {
+    if k.edge_fd >= 0 || k.in_epoll || epoll_events(k) == 0 {
+        return;
+    }
+    // Linux polls a stream socket that was never connected as hung up (and writable). XNU's
+    // read and write filters report nothing there (bsd/kern/uipc_socket.c, filt_soread_common and
+    // filt_sowrite_common): Network.framework adds its filters before it connects, and an EV_EOF
+    // then fails the connection at once (ENETDOWN, "The Internet connection appears to be
+    // offline"). Armed once the socket connects or listens (socket_ready).
+    if (k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE) && waiting_socket(k.kev.ident as c_int) != 0 {
         return;
     }
     k.in_epoll = true;
@@ -954,6 +1091,9 @@ fn find(kq: c_int, ident: u64, filter: i16, udata: u64, udata_specific: bool) ->
 }
 
 fn drop_knote(i: c_int) {
+    if kn(i).edge_fd >= 0 {
+        unwatch_edge(i);
+    }
     let k = kn(i);
     // Out of service before g_lock is dropped below: no collector may produce it then.
     k.enabled = false;
@@ -1089,6 +1229,13 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                     detach_knote(i);
                     return d::EBADF_;
                 }
+                if persistent_edge(c.flags) {
+                    let err = watch_edge(i);
+                    if err != 0 {
+                        detach_knote(i);
+                    }
+                    return err;
+                }
                 epoll_arm(i);
             }
             EVFILT_SOCK => {
@@ -1132,6 +1279,22 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
     // Modify an existing knote.
     let k = kn(i);
     if c.flags & EV_ADD != 0 {
+        if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE)
+            && persistent_edge(c.flags) != persistent_edge(k.kev.flags)
+        {
+            if persistent_edge(c.flags) {
+                let err = watch_edge(i);
+                if err != 0 {
+                    return err;
+                }
+                kn(i).in_epoll = false;
+                update_epoll(c.ident as c_int);
+            } else {
+                unwatch_edge(i);
+                epoll_arm(i);
+            }
+        }
+        let k = kn(i);
         k.kev.udata = c.udata;
         k.kev.flags = (k.kev.flags & EV_EOF) | c.flags;
         if c.filter == EVFILT_SOCK {
@@ -1250,7 +1413,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                 }
             }
             out.data = avail as i64;
-            k.active = false; // re-armed below; level-triggered through EPOLLONESHOT
+            k.active = false;
         }
         EVFILT_MACHPORT => {
             let name = k.kev.ident as u32;
@@ -1914,9 +2077,83 @@ pub fn workloop_collect(
     n
 }
 
+pub fn socket_waiting(fd: c_int) {
+    kev_hold!();
+    let s = st();
+    if s.nwaiting < kMaxKnotes {
+        s.next_socket = s.next_socket.wrapping_add(1);
+        let n = s.nwaiting;
+        s.waiting[n] = WaitingSocket { fd, serial: s.next_socket };
+        s.nwaiting = n + 1;
+    }
+}
+
+pub fn socket_duplicated(from: c_int, to: c_int) {
+    if from == to {
+        return;
+    }
+    kev_hold!();
+    forget_socket(to);
+    let serial = waiting_socket(from);
+    let s = st();
+    if serial != 0 && s.nwaiting < kMaxKnotes {
+        let n = s.nwaiting;
+        s.waiting[n] = WaitingSocket { fd: to, serial };
+        s.nwaiting = n + 1;
+    }
+}
+
+// Arms the read and write filters a waiting socket held back, on fd and on every waiting
+// descriptor for the same socket (dup, dup2, dup3, F_DUPFD): the state is the socket's, as
+// in XNU, so a connect or listen through any one of them wakes them all. Called with g_lock
+// held.
+fn arm_waiting(fd: c_int) {
+    let serial = waiting_socket(fd);
+    if serial == 0 {
+        return;
+    }
+    let mut j = st().nwaiting;
+    while j > 0 {
+        j -= 1;
+        if st().waiting[j].serial != serial {
+            continue;
+        }
+        let alias = st().waiting[j].fd;
+        let s = st();
+        s.nwaiting -= 1;
+        s.waiting[j] = s.waiting[s.nwaiting];
+        for i in 0..st().knote_end {
+            let k = kn(i);
+            if !k.used || k.dying || k.kev.ident != alias as u64 {
+                continue;
+            }
+            if k.edge_fd >= 0 {
+                let edge_fd = k.edge_fd;
+                let err = register_edge(i, edge_fd);
+                if err != 0 {
+                    ilog!(kMissing, "kevent: arming edge fd %d failed: errno %d", edge_fd, err);
+                }
+            } else if k.kev.filter == EVFILT_READ || k.kev.filter == EVFILT_WRITE {
+                epoll_arm(i);
+            }
+        }
+    }
+}
+
+pub fn socket_ready(fd: c_int) {
+    kev_hold!();
+    arm_waiting(fd);
+}
+
+pub fn socket_gone(fd: c_int) {
+    kev_hold!();
+    forget_socket(fd);
+}
+
 pub fn socket_connecting(fd: c_int) {
     kev_hold!();
     set_sock_connecting(fd, true);
+    arm_waiting(fd);
     for i in 0..st().knote_end {
         let k = kn(i);
         if k.used && !k.dying && k.kev.ident == fd as u64 && k.kev.filter == EVFILT_SOCK {
@@ -1931,14 +2168,47 @@ pub fn fd_replaced(fd: c_int) {
         return;
     }
     kev_hold!();
+    forget_socket(fd);
     update_epoll(fd); // the old file's registration went with it: MOD fails, ADD takes the new one
+                      // Loopback conversion replaces every alias, including the edge duplicate.
+                      // Wait for that duplicate's own dup3 before registering the new socket.
+    for i in 0..st().knote_end {
+        let k = kn(i);
+        if !k.used || k.edge_fd != fd {
+            continue;
+        }
+        k.edge_token = 0;
+        let err = register_edge(i, fd);
+        if err != 0 {
+            ilog!(kMissing, "kevent: restoring edge fd %d failed: errno %d", fd, err);
+        }
+        break;
+    }
 }
 
-pub fn fd_closed(fd: c_int) {
+/// Before close or replacement: leave fd intact if moving an internal watch fails.
+pub fn fd_closed(fd: c_int) -> c_int {
     if fd < 0 {
-        return;
+        return 0;
     }
     kev_hold!();
+    // A guest close or dup2 can target the private duplicate. Move the watch
+    // while fd is still occupied, then leave fd itself to the caller.
+    if fd >= kEdgeFdMin {
+        for i in 0..st().knote_end {
+            let k = kn(i);
+            if !k.used || k.edge_fd != fd {
+                continue;
+            }
+            let err = watch_edge(i);
+            if err != 0 {
+                return err;
+            }
+            // SAFETY: fd was the previous edge duplicate in this process's epoll.
+            unsafe { libc::epoll_ctl(st().epoll, libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) };
+            break;
+        }
+    }
     // A later socket may reuse this kqueue's fd. Don't signal the socket or
     // close it in a forked child. -1 is reserved for workloops and workqueues.
     let queue = kq_from_fd(fd);
@@ -1946,8 +2216,13 @@ pub fn fd_closed(fd: c_int) {
         kqp(queue).fd = -2;
     }
     set_sock_connecting(fd, false);
+    forget_socket(fd);
     for i in 0..st().knote_end {
         let k = kn(i);
+        if queue >= 0 && k.used && k.kq == queue && k.edge_fd >= 0 {
+            drop_knote(i);
+            continue;
+        }
         if !k.used || k.dying || k.kev.ident != fd as u64 {
             continue;
         }
@@ -1966,6 +2241,7 @@ pub fn fd_closed(fd: c_int) {
             drop_knote(i);
         }
     }
+    0
 }
 
 /// In a new process: no knotes, kqueues or helper threads.
@@ -1977,10 +2253,16 @@ pub fn reset_after_fork() {
     let s = st();
     s.busy_waiters = 0;
     s.sock_connecting = [0; kSockBits / 64];
+    // Spawn file actions can replace inherited descriptors without fd_closed.
+    s.nwaiting = 0;
     // Only what the parent used is written: the tables are megabytes, and a page that is
     // written becomes this process's own (every guest process is a fork of its parent).
     for i in 0..s.knote_end as usize {
         if s.knotes[i].used {
+            if s.knotes[i].edge_fd >= 0 {
+                // SAFETY: private duplicate owned by the parent's knote.
+                unsafe { libc::close(s.knotes[i].edge_fd) };
+            }
             s.knotes[i] = Knote::ZERO;
         }
         if s.wl_waiters[i] != 0 {
@@ -2027,6 +2309,18 @@ pub fn reset_after_fork() {
     }
     s.epoll = -1;
     s.threads_started = false;
+}
+
+/// Register the process's NECP notification source on the existing epoll thread.
+pub fn watch_network(fd: c_int) -> bool {
+    kev_hold!();
+    start_threads();
+    if fd < 0 {
+        return true; // periodic checks only
+    }
+    let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: kNetworkEvent };
+    // SAFETY: plain epoll_ctl on this process's epoll.
+    unsafe { libc::epoll_ctl(st().epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
 }
 
 pub fn kqueue_create() -> Sys {
@@ -2428,5 +2722,202 @@ mod tests {
         assert!(wl_stale(&c));
         c.ext[2] = 0; // mask 0: never stale
         assert!(!wl_stale(&c));
+    }
+
+    #[test]
+    fn persistent_edge_classification() {
+        assert!(persistent_edge(EV_CLEAR));
+        assert!(persistent_edge(EV_ADD | EV_CLEAR));
+        assert!(!persistent_edge(EV_ADD));
+        assert!(!persistent_edge(EV_ADD | EV_CLEAR | EV_ONESHOT));
+        assert!(!persistent_edge(EV_ADD | EV_CLEAR | EV_DISPATCH));
+    }
+
+    fn kevent_call(kq: c_int, changes: &[Kev], events: &mut [Kev], timeout_ms: i64) -> Sys {
+        let mut ch_buf = vec![0u8; changes.len() * 48];
+        for (i, ch) in changes.iter().enumerate() {
+            store(ch_buf.as_mut_ptr() as u64 + (i * 48) as u64, 369, ch);
+        }
+        let mut ev_buf = vec![0u8; events.len() * 48];
+        let ts = [timeout_ms / 1000, (timeout_ms % 1000) * 1_000_000];
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let args = [
+            kq as u64,
+            if changes.is_empty() { 0 } else { ch_buf.as_ptr() as u64 },
+            changes.len() as u64,
+            if events.is_empty() { 0 } else { ev_buf.as_mut_ptr() as u64 },
+            events.len() as u64,
+            0,
+            ts.as_ptr() as u64,
+        ];
+        let r = kevent(&mut ctx, 369, &args);
+        if r.err == 0 {
+            for i in 0..(r.v0 as usize).min(events.len()) {
+                events[i] = load(ev_buf.as_ptr() as u64 + (i * 48) as u64, 369);
+            }
+        }
+        r
+    }
+
+    fn test_ensure_epoll() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            kev_hold!();
+            let s = st();
+            if !s.threads_started {
+                s.threads_started = true;
+                s.epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+                assert!(s.epoll >= 0);
+                create_host_thread(&mut s.epoll_thread, ptr::null(), epoll_main, ptr::null_mut());
+            }
+        });
+    }
+
+    #[test]
+    fn ev_clear_does_not_replay_and_survives_edge_fd_close() {
+        test_ensure_epoll();
+        let kq_sys = kqueue_create();
+        assert_eq!(kq_sys.err, 0);
+        let kq = kq_sys.v0 as c_int;
+        let mut s = [-1 as c_int; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, s.as_mut_ptr()) }, 0);
+
+        let mut ev = [Kev::ZERO; 2];
+        let wch = Kev { ident: s[0] as u64, filter: EVFILT_WRITE, flags: EV_ADD | EV_CLEAR, ..Kev::ZERO };
+        let r = kevent_call(kq, &[wch], &mut ev[..1], 1000);
+        assert_eq!((r.err, r.v0), (0, 1));
+        assert_eq!((ev[0].flags & EV_ERROR, ev[0].ident, ev[0].filter), (0, s[0] as u64, EVFILT_WRITE));
+
+        // Arming EVFILT_READ must not replay the persistent EV_CLEAR write event.
+        let rch = Kev { ident: s[0] as u64, filter: EVFILT_READ, flags: EV_ADD | EV_CLEAR, ..Kev::ZERO };
+        let r = kevent_call(kq, &[rch], &mut ev[..1], 50);
+        assert_eq!((r.err, r.v0), (0, 0));
+
+        // Write triggers read once; a second poll does not replay before draining.
+        assert_eq!(unsafe { libc::write(s[1], b"x".as_ptr().cast(), 1) }, 1);
+        let r = kevent_call(kq, &[], &mut ev[..1], 1000);
+        assert_eq!((r.err, r.v0), (0, 1));
+        assert_eq!((ev[0].flags & EV_ERROR, ev[0].ident, ev[0].filter), (0, s[0] as u64, EVFILT_READ));
+        let r = kevent_call(kq, &[], &mut ev[..1], 50);
+        assert_eq!((r.err, r.v0), (0, 0));
+        let mut byte = 0u8;
+        assert_eq!(unsafe { libc::read(s[0], &mut byte as *mut u8 as *mut c_void, 1) }, 1);
+
+        // Locate the read knote's private duplicate and simulate guest dup2 over it.
+        let read_edge_fd = {
+            kev_hold!();
+            let q = kq_from_fd(kq);
+            let idx = find(q, s[0] as u64, EVFILT_READ, 0, false);
+            assert!(idx >= 0);
+            kn(idx).edge_fd
+        };
+        assert!(read_edge_fd >= kEdgeFdMin);
+        assert_eq!(fd_closed(read_edge_fd), 0);
+        assert_eq!(unsafe { libc::dup2(s[1], read_edge_fd) }, read_edge_fd);
+
+        // Read watch must still fire after its private duplicate was relocated.
+        assert_eq!(unsafe { libc::write(s[1], b"y".as_ptr().cast(), 1) }, 1);
+        let r = kevent_call(kq, &[], &mut ev[..1], 1000);
+        assert_eq!((r.err, r.v0), (0, 1));
+        assert_eq!((ev[0].flags & EV_ERROR, ev[0].ident, ev[0].filter), (0, s[0] as u64, EVFILT_READ));
+
+        // Closing the kqueue drops its edge watches without closing the guest's fd at read_edge_fd.
+        assert_eq!(fd_closed(kq), 0);
+        unsafe {
+            libc::close(kq);
+            assert!(libc::fcntl(read_edge_fd, libc::F_GETFD) >= 0);
+            libc::close(read_edge_fd);
+            fd_closed(s[0]);
+            fd_closed(s[1]);
+            libc::close(s[0]);
+            libc::close(s[1]);
+        }
+    }
+
+    #[test]
+    fn unconnected_stream_socket_filters_stay_quiet_until_ready_through_dup() {
+        test_ensure_epoll();
+        for edge in [false, true] {
+            let kq = kqueue_create().v0 as c_int;
+            let ls = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+            assert!(ls >= 0);
+            socket_waiting(ls);
+            let ls2 = unsafe { libc::dup(ls) };
+            assert!(ls2 >= 0);
+            socket_duplicated(ls, ls2);
+
+            let mut addr: libc::sockaddr_in = unsafe { core::mem::zeroed() };
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_addr.s_addr = 0x7f000001u32.to_be();
+            let mut sz = core::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            assert_eq!(unsafe { libc::bind(ls, (&addr as *const libc::sockaddr_in).cast(), sz) }, 0);
+            assert_eq!(unsafe { libc::getsockname(ls, (&mut addr as *mut libc::sockaddr_in).cast(), &mut sz) }, 0);
+
+            let mut ev = [Kev::ZERO; 2];
+            let lch = Kev { ident: ls as u64, filter: EVFILT_READ, flags: EV_ADD | EV_ONESHOT, ..Kev::ZERO };
+            let r = kevent_call(kq, &[lch], &mut ev[..1], 50);
+            assert_eq!((r.err, r.v0), (0, 0), "unconnected listener must stay quiet");
+
+            let c = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            assert!(c >= 0);
+            socket_waiting(c);
+            let c2 = unsafe { libc::dup(c) };
+            assert!(c2 >= 0);
+            socket_duplicated(c, c2);
+
+            let c_changes = [
+                Kev {
+                    ident: c as u64,
+                    filter: EVFILT_READ,
+                    flags: EV_ADD | if edge { EV_CLEAR } else { 0 },
+                    ..Kev::ZERO
+                },
+                Kev {
+                    ident: c as u64,
+                    filter: EVFILT_WRITE,
+                    flags: EV_ADD | if edge { EV_CLEAR } else { EV_ONESHOT },
+                    ..Kev::ZERO
+                },
+            ];
+            let r = kevent_call(kq, &c_changes, &mut ev, 50);
+            assert_eq!((r.err, r.v0), (0, 0), "unconnected client must stay quiet");
+
+            assert_eq!(unsafe { libc::listen(ls2, 4) }, 0);
+            socket_ready(ls2);
+            assert_eq!(unsafe { libc::connect(c2, (&addr as *const libc::sockaddr_in).cast(), sz) }, 0);
+            socket_connecting(c2);
+
+            let mut seen = 0u32;
+            for _ in 0..2 {
+                let r = kevent_call(kq, &[], &mut ev[..1], 1000);
+                assert_eq!((r.err, r.v0), (0, 1));
+                assert_eq!(ev[0].flags & (EV_ERROR | EV_EOF), 0);
+                if ev[0].ident == ls as u64 && ev[0].filter == EVFILT_READ {
+                    seen |= 1;
+                } else if ev[0].ident == c as u64 && ev[0].filter == EVFILT_WRITE {
+                    seen |= 2;
+                }
+            }
+            assert_eq!(seen, 3);
+            if edge {
+                let r = kevent_call(kq, &[], &mut ev[..1], 50);
+                assert_eq!((r.err, r.v0), (0, 0), "EV_CLEAR write must not replay");
+            }
+
+            let acc = unsafe { libc::accept(ls, ptr::null_mut(), ptr::null_mut()) };
+            assert!(acc >= 0);
+            assert_eq!(unsafe { libc::write(acc, b"z".as_ptr().cast(), 1) }, 1);
+            let r = kevent_call(kq, &[], &mut ev[..1], 1000);
+            assert_eq!((r.err, r.v0), (0, 1));
+            assert_eq!(
+                (ev[0].ident, ev[0].filter, ev[0].flags & (EV_ERROR | EV_EOF), ev[0].data),
+                (c as u64, EVFILT_READ, 0, 1)
+            );
+
+            for fd in [acc, c2, c, ls2, ls, kq] {
+                let _ = fd_closed(fd);
+                unsafe { libc::close(fd) };
+            }
+        }
     }
 }

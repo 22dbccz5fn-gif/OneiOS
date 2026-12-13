@@ -869,7 +869,16 @@ fn patch_shared_cache_fast_svc() {
                                     && i + 1 < nw
                                     && is_safe_svc_next(unsafe { *w.add(i as usize + 1) })
                                 {
-                                    svc_sites.push(saddr + i * 4);
+                                    // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
+                                    // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
+                                    let prev = if i > 0 { unsafe { *w.add(i as usize - 1) } } else { 0 };
+                                    let skip_fast = prev == 0xD2801710
+                                        || prev == 0x52801710 // movz x16/w16, #184
+                                        || prev == 0xD2800010
+                                        || prev == 0x52800010; // movz x16/w16, #0
+                                    if !skip_fast {
+                                        svc_sites.push(saddr + i * 4);
+                                    }
                                 }
                             }
                         }

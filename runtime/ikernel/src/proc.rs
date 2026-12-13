@@ -6,12 +6,15 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::ptr::{self, addr_of, addr_of_mut, null, null_mut};
-use core::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use crate::darwin as d;
 use crate::global::{cbuf, copy_cstr, find, Global};
 use crate::log::{kLogFd, log_on, log_program, Log};
-use crate::signals::{current_thread, probes_enable, thread_prepare};
+use crate::signals::{
+    current_thread, guest_sigchld_autoreap, guest_signal_has_pending, guest_signal_is_caught, guest_signals_on_exec,
+    guest_signals_on_fork, guest_signals_reset_default, guest_signals_set_mask, probes_enable, thread_prepare,
+};
 use crate::sys::{errno, set_errno};
 use crate::trap::{Ctx, Sys};
 use crate::{
@@ -102,9 +105,11 @@ fn fork_guest() -> libc::pid_t {
     hostlink::volume_before_fork();
     torch::before_fork();
     hostlink::torch_before_fork();
+    trap::necp_before_fork();
     // SAFETY: plain fork(2) after preparing host helper threads.
     let child = unsafe { libc::fork() };
     let saved_errno = errno();
+    trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
     torch::after_fork(child == 0);
     hostlink::volume_after_fork(child == 0);
@@ -131,13 +136,15 @@ struct Proc {
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
     path: [u8; 512],
-    comm: [u8; 17],       // the executable's name (p_comm, MAXCOMLEN), from its full path
-    cred: Cred,           // inherited by spawned children
-    persona: u32,         // kNoPersona, or the persona it was spawned into (inherited)
-    asid: i32,            // audit session id (default 100000, inherited)
-    task_gone: bool,      // its task (port space) has been destroyed
-    sandboxed: bool,      // a sandbox profile was applied to it (inherited); see set_sandboxed
-    container: [u8; 512], // sandbox data container path, if containerized
+    comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
+    cred: Cred,                   // inherited by spawned children
+    persona: u32,                 // kNoPersona, or the persona it was spawned into (inherited)
+    asid: i32,                    // audit session id (default 100000, inherited)
+    task_gone: bool,              // its task (port space) has been destroyed
+    sandboxed: bool,              // a sandbox profile was applied to it (inherited); see set_sandboxed
+    child_exited: AtomicU32,      // nonzero when a child exited (for lock-free SIGCHLD autoreap)
+    container: [u8; 512],         // sandbox data container path, if containerized
+    pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
 }
 
 #[repr(C)]
@@ -625,6 +632,7 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         (*th).suspend_count = 0;
         (*th).stopped = 0;
     }
+    guest_signals_on_exec(th);
 
     let mut lo: u64 = 0;
     let mut hi: u64 = 0;
@@ -675,6 +683,10 @@ pub fn on_exit(status: c_int) {
             let s = self_ptr();
             (*s).status = status;
             (*s).exited = true; // its task slot may be reused; the entry waits for the reaper
+            let parent = by_pid(t, (*s).ppid);
+            if !parent.is_null() {
+                (*parent).child_exited.store(1, Ordering::Release);
+            }
         }
         shm::wake_all(&(*t).events);
     }
@@ -1160,7 +1172,6 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             );
         }
     }
-    let _ = sigmask;
     let setexec = (flags & 0x40) != 0;
     let want_setpgroup = (flags & 0x02) != 0 && (flags & 0x400) == 0;
     let t = table_ptr();
@@ -1271,6 +1282,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
     } else {
+        if guest_sigchld_autoreap() {
+            reap_auto_reaped_children();
+        }
         // SAFETY: t is the live shared process table; lock guards slot allocation.
         let alloc = unsafe {
             let _h = shm::Hold::new(&(*t).lock);
@@ -1429,6 +1443,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         iosurface::reset_after_fork();
         iokit::reset_after_fork();
         trap::reset_sync_after_fork();
+        guest_signals_on_fork(current_thread());
+        trap::necp_reset(trap::NecpReset::Spawn);
     }
 
     // File actions.
@@ -1451,6 +1467,14 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             } else if (0..1024).contains(&fd) && ty != 1 {
                 keep[fd as usize] = true;
             }
+            // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
+            // descriptor an action closes or replaces is no longer the socket it held back.
+            if ty == 1 {
+                if setexec {
+                    kevent::socket_gone(fd);
+                }
+                trap::net_fd_closed(fd);
+            }
             match ty {
                 0 => {
                     // OPEN
@@ -1468,7 +1492,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                         unsafe {
                             let nfd = libc::open(hp.as_ptr().cast(), d::open_flags_to_linux(oflag), mode as c_uint);
                             if nfd >= 0 && nfd != fd {
-                                libc::dup2(nfd, fd);
+                                if libc::dup2(nfd, fd) >= 0 {
+                                    if setexec {
+                                        kevent::socket_gone(fd);
+                                    }
+                                    trap::net_fd_closed(fd);
+                                }
                                 libc::close(nfd);
                             }
                         }
@@ -1484,7 +1513,13 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                     // SAFETY: DUP2 action stores newfd at +8.
                     unsafe {
                         let nfd = ptr::read_unaligned(act.add(8).cast::<c_int>());
-                        libc::dup2(fd, nfd);
+                        if libc::dup2(fd, nfd) >= 0 && fd != nfd {
+                            if setexec {
+                                kevent::socket_duplicated(fd, nfd);
+                            }
+                            trap::net_fd_closed(nfd);
+                            trap::necp_duplicated(fd, nfd, false);
+                        }
                     }
                 }
                 3 => {
@@ -1513,6 +1548,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         // CLOEXEC_DEFAULT: descriptors no action named are closed
         for fd in 0..1024 as c_int {
             if !keep[fd as usize] && fd != kLogFd {
+                if setexec {
+                    kevent::socket_gone(fd);
+                }
+                trap::net_fd_closed(fd);
                 // SAFETY: plain close(2).
                 unsafe { libc::close(fd) };
             }
@@ -1524,17 +1563,17 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         let _ = setpgid(0, spawn_pgroup); // also set by the parent
     }
     if (flags & 0x04) != 0 {
-        // POSIX_SPAWN_SETSIGDEF: reset forwarded signals to SIG_DFL
-        for dsig in [13 /*SIGPIPE*/, 18 /*SIGTSTP*/, 21 /*SIGTTIN*/, 22 /*SIGTTOU*/] {
-            if (sigdefault & (1u32 << (dsig - 1))) != 0 {
-                // SAFETY: resetting signal handler to SIG_DFL.
-                unsafe { libc::signal(darwin_signal_to_linux(dsig), libc::SIG_DFL) };
-            }
-        }
+        // POSIX_SPAWN_SETSIGDEF: reset specified signals to SIG_DFL
+        guest_signals_reset_default(sigdefault);
+    }
+    if (flags & 0x08) != 0 {
+        // POSIX_SPAWN_SETSIGMASK: apply signal mask
+        guest_signals_set_mask(current_thread(), sigmask);
     }
     if setexec {
         note_exec();
     }
+    trap::necp_reset(trap::NecpReset::Exec);
     exec_image(gpath_cstr, argv.cast(), envp.cast());
 }
 
@@ -1542,6 +1581,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
 /// thread, as a new task with an empty port space that inherits the special ports.
 /// Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
 pub fn fork() -> Sys {
+    if guest_sigchld_autoreap() {
+        reap_auto_reaped_children();
+    }
     let t = table_ptr();
     let (pid, slot, pslot) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
@@ -1622,7 +1664,9 @@ pub fn fork() -> Sys {
             (*th).thread_port = thread_port;
             (*th).reply_port = 0;
         }
+        guest_signals_on_fork(th);
     }
+    trap::necp_reset(trap::NecpReset::Fork);
     Sys::ok2(pid as u64, 1)
 }
 
@@ -1657,6 +1701,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
     note_exec();
+    trap::necp_reset(trap::NecpReset::Exec);
     exec_image(cbuf(&path_copy), argv.cast(), envp.cast());
 }
 
@@ -1755,6 +1800,37 @@ pub fn set_container(pid: i32, path_in: &CStr) {
         } else {
             (*p).container[0] = 0;
         }
+    }
+}
+
+/// A targeted sandbox container extension takes effect only when the recipient consumes it.
+pub fn issue_container(pid: i32, path_in: &CStr) {
+    let b = path_in.to_bytes();
+    if pid <= 0 || b.first().copied() != Some(b'/') || b.len() >= 512 {
+        return;
+    }
+    let t = table_ptr();
+    // SAFETY: lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if !p.is_null() {
+            copy_cstr(&mut (*p).pending_container, b);
+        }
+    }
+}
+
+pub fn consume_container(path_in: &CStr) {
+    let t = table_ptr();
+    // SAFETY: lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        if (*p).pending_container[0] == 0 || cbuf(&(*p).pending_container) != path_in {
+            return;
+        }
+        copy_cstr(&mut (*p).container, cbuf(&(*p).pending_container).to_bytes());
+        (*p).pending_container[0] = 0;
     }
 }
 
@@ -2083,8 +2159,82 @@ pub fn guest_pid_of(host_pid: i32) -> i32 {
     }
 }
 
+/// Lock-free scan safe inside signal handlers.
+pub fn guest_pid_of_signal_safe(host_pid: i32) -> i32 {
+    let t = table_ptr();
+    if t.is_null() || host_pid <= 0 {
+        return -1;
+    }
+    for i in 0..kMaxProcs {
+        // SAFETY: t is the live shared table; atomic loads match proc.cpp's lock-free scan.
+        unsafe {
+            let p = addr_of_mut!((*t).procs[i]);
+            let used = AtomicU8::from_ptr(addr_of_mut!((*p).used).cast::<u8>());
+            if used.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let hp = AtomicI32::from_ptr(addr_of_mut!((*p).host_pid));
+            if hp.load(Ordering::Relaxed) == host_pid {
+                let pid = AtomicI32::from_ptr(addr_of_mut!((*p).pid)).load(Ordering::Relaxed);
+                if used.load(Ordering::Acquire) != 0 && hp.load(Ordering::Relaxed) == host_pid {
+                    return pid;
+                }
+            }
+        }
+    }
+    -1
+}
+
+/// Lock-free check-and-clear of child-exited flag for self.
+pub fn take_child_exited() -> bool {
+    let t = table_ptr();
+    if t.is_null() {
+        return false;
+    }
+    // SAFETY: self_ptr() lives in the shared arena.
+    unsafe { (*self_ptr()).child_exited.swap(0, Ordering::AcqRel) != 0 }
+}
+
+/// Reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT.
+pub fn reap_auto_reaped_children() {
+    let t = table_ptr();
+    let mut st: c_int = 0;
+    loop {
+        // SAFETY: plain non-blocking waitpid(2).
+        let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+        if r <= 0 {
+            break;
+        }
+        let mut out_pid: i32 = 0;
+        let mut reap_task: c_int = -1;
+        // SAFETY: lock guards procs.
+        unsafe {
+            let _h = shm::Hold::new(&(*t).lock);
+            let p = by_host_pid(t, r);
+            if !p.is_null() {
+                out_pid = (*p).pid;
+                if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+                    (*p).exited = true;
+                    (*p).used = false;
+                    reap_task = take_task(p);
+                }
+            }
+        }
+        if reap_task >= 0 {
+            ipc::task_destroy(reap_task, out_pid);
+        }
+        if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+            torch::release_process(r);
+        }
+    }
+}
+
 /// wait4(pid, status*, options, rusage*)
-pub fn wait4(_c: &mut Ctx, a: &[u64]) -> Sys {
+pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
+    let autoreap = guest_sigchld_autoreap();
+    if autoreap {
+        reap_auto_reaped_children();
+    }
     let t = table_ptr();
     let gpid = a[0] as i32;
     let mut hpid: libc::pid_t = -1;
@@ -2100,53 +2250,61 @@ pub fn wait4(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
     }
     let options = (a[2] as c_int) & (libc::WNOHANG | libc::WUNTRACED);
-    let mut st: c_int = 0;
-    let mut r: libc::pid_t;
     loop {
-        // SAFETY: plain waitpid(2).
-        r = unsafe { libc::waitpid(hpid, &mut st, options) };
-        if !(r < 0 && errno() == libc::EINTR) {
-            break;
-        }
-    }
-    if r < 0 {
-        return Sys::fail(d::err(errno()));
-    }
-    if r == 0 {
-        return Sys::ok(0);
-    }
-    let mut out_pid: i32 = 0;
-    let mut reap_task: c_int = -1;
-    // SAFETY: lock guards procs.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let p = by_host_pid(t, r);
-        if !p.is_null() {
-            out_pid = (*p).pid;
-            if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
-                (*p).exited = true;
-                (*p).used = false;
-                reap_task = take_task(p);
+        let mut st: c_int = 0;
+        let mut r: libc::pid_t;
+        loop {
+            // SAFETY: plain waitpid(2).
+            r = unsafe { libc::waitpid(hpid, &mut st, options) };
+            if r < 0 && errno() == libc::EINTR && guest_signal_has_pending(c.th) {
+                return Sys::fail(d::EINTR_);
+            }
+            if !(r < 0 && errno() == libc::EINTR) {
+                break;
             }
         }
-    }
-    if reap_task >= 0 {
-        ipc::task_destroy(reap_task, out_pid); // when the child could not (killed)
-    }
-    if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
-        torch::release_process(r);
-    }
-    let dst = wait_status_to_darwin(st);
-    // SAFETY: a[1] and a[3] are guest out pointers when non-null.
-    unsafe {
-        if a[1] != 0 {
-            ptr::write_unaligned(a[1] as *mut c_int, dst);
+        if r < 0 {
+            return Sys::fail(d::err(errno()));
         }
-        if a[3] != 0 {
-            ptr::write_bytes(a[3] as *mut u8, 0, 144);
+        if r == 0 {
+            return Sys::ok(0);
         }
+        let mut out_pid: i32 = 0;
+        let mut reap_task: c_int = -1;
+        // SAFETY: lock guards procs.
+        unsafe {
+            let _h = shm::Hold::new(&(*t).lock);
+            let p = by_host_pid(t, r);
+            if !p.is_null() {
+                out_pid = (*p).pid;
+                if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+                    (*p).exited = true;
+                    (*p).used = false;
+                    reap_task = take_task(p);
+                }
+            }
+        }
+        if reap_task >= 0 {
+            ipc::task_destroy(reap_task, out_pid); // when the child could not (killed)
+        }
+        if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+            torch::release_process(r);
+        }
+        if autoreap && (libc::WIFEXITED(st) || libc::WIFSIGNALED(st)) {
+            continue;
+        }
+        let dst = wait_status_to_darwin(st);
+        // SAFETY: a[1] and a[3] are guest out pointers when non-null.
+        unsafe {
+            if a[1] != 0 {
+                ptr::write_unaligned(a[1] as *mut c_int, dst);
+            }
+            if a[3] != 0 {
+                ptr::write_bytes(a[3] as *mut u8, 0, 144);
+            }
+        }
+        return Sys::ok(out_pid as u64);
     }
-    Sys::ok(out_pid as u64)
 }
 
 /// kill(pid, signum, posix)
@@ -2183,6 +2341,7 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
                     && sig != libc::SIGKILL
                     && sig != libc::SIGSTOP
                     && sig != libc::SIGCONT
+                    && !guest_signal_is_caught(a[1] as c_int)
                 {
                     continue;
                 }
@@ -2236,8 +2395,13 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
     }
-    if gpid == self_pid() && sig != libc::SIGKILL && sig != libc::SIGSTOP && sig != libc::SIGCONT {
-        ilog!(kMissing, "kill(self, %d): guest signal delivery not implemented", a[1] as c_int);
+    if gpid == self_pid()
+        && sig != libc::SIGKILL
+        && sig != libc::SIGSTOP
+        && sig != libc::SIGCONT
+        && !guest_signal_is_caught(a[1] as c_int)
+    {
+        ilog!(kMissing, "kill(self, %d): guest signal has no handler", a[1] as c_int);
         return Sys::ok(0);
     }
     // SAFETY: plain kill(2) to guest host_pid.
@@ -2441,6 +2605,12 @@ mod tests {
         assert_eq!(host_pid_of(1), hp);
         assert_eq!(guest_pid_of(hp), 1);
         assert_eq!(guest_pid_of(-99), -1);
+        assert_eq!(guest_pid_of_signal_safe(hp), 1);
+        assert_eq!(guest_pid_of_signal_safe(-99), -1);
+        assert!(!take_child_exited());
+        unsafe { (*self_ptr()).child_exited.store(1, Ordering::Release) };
+        assert!(take_child_exited());
+        assert!(!take_child_exited());
 
         let mut pids = [0i32; 8];
         assert_eq!(host_pids(&mut pids), 1);
@@ -2471,6 +2641,20 @@ mod tests {
         set_container(0, c"/var/mobile/Containers/Data/Application/TEST");
         assert!(container_of_pid(0, &mut cbuf_out));
         assert_eq!(cbuf(&cbuf_out), c"/var/mobile/Containers/Data/Application/TEST");
+        set_container(1, c"");
+        assert!(!container_of_pid(1, &mut cbuf_out));
+
+        // issue_container + consume_container: only matching path promotes pending_container -> container
+        issue_container(1, c"relative/path"); // ignored (must start with '/')
+        consume_container(c"relative/path");
+        assert!(!container_of_pid(1, &mut cbuf_out));
+        issue_container(1, c"/Users/test/Library/Containers/App/Data");
+        assert!(!container_of_pid(1, &mut cbuf_out));
+        consume_container(c"/Users/test/Library/Containers/Other/Data");
+        assert!(!container_of_pid(1, &mut cbuf_out));
+        consume_container(c"/Users/test/Library/Containers/App/Data");
+        assert!(container_of_pid(1, &mut cbuf_out));
+        assert_eq!(cbuf(&cbuf_out), c"/Users/test/Library/Containers/App/Data");
         set_container(1, c"");
         assert!(!container_of_pid(1, &mut cbuf_out));
 

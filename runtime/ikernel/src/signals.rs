@@ -7,12 +7,16 @@
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{offset_of, size_of};
-use core::ptr::{null, null_mut};
+use core::ptr::{self, null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
+use crate::darwin as d;
 use crate::global::{cbuf, Global};
 use crate::lock::futex_call;
-use crate::sys::{errno, mcontext_t, set_errno, ucontext_t, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, HWCAP_PACA};
+use crate::sys::{
+    _aarch64_ctx, errno, fpsimd_context, mcontext_t, set_errno, ucontext_t, FPSIMD_MAGIC, FUTEX_WAIT_PRIVATE,
+    FUTEX_WAKE_PRIVATE, HWCAP_PACA,
+};
 use crate::{commpage, isa_compat, kevent, loader, memobj, proc, trap, vm};
 
 /// At the base of every guest thread's 256 KiB-aligned alternate signal stack.
@@ -41,6 +45,23 @@ pub struct ThreadHost {
     pub stopped: i32,
     pub stopped_uc: *mut ucontext_t,
     pub call_state: i32, // 1 in a system call, 2 once a suspender took the call's registers
+    // Per-thread guest POSIX signal state (Darwin 32-bit signal masks, bit dsig-1).
+    pub guest_sigmask: u32,
+    pub pending_sigs: u32,
+    pub sigsuspend_restore_mask: u32,
+    pub sigsuspend_temp_mask: u32,
+    pub has_sigsuspend_restore: u8,
+    pub on_altstack: u8,
+    pub _sig_pad: [u8; 2],
+    pub altstack_sp: u64,
+    pub altstack_size: u64,
+    pub altstack_flags: i32,
+    pub can_restart: u8,
+    pub _altstack_pad: [u8; 3],
+    pub restart_pc: u64,
+    pub restart_x0: u64,
+    pub restart_x16: u64,
+    pub restart_pstate: u64,
 }
 
 impl ThreadHost {
@@ -108,6 +129,59 @@ fn exe_path() -> *const c_char {
     unsafe { cbuf(&*crate::g_exe_path.get()).as_ptr() }
 }
 
+// Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
+// Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal) are excluded.
+const kDeliverableDarwinSigs: [c_int; 21] = [
+    1,  // SIGHUP
+    2,  // SIGINT
+    3,  // SIGQUIT
+    6,  // SIGABRT
+    13, // SIGPIPE
+    14, // SIGALRM
+    15, // SIGTERM
+    16, // SIGURG
+    18, // SIGTSTP
+    19, // SIGCONT
+    20, // SIGCHLD
+    21, // SIGTTIN
+    22, // SIGTTOU
+    23, // SIGIO
+    24, // SIGXCPU
+    25, // SIGXFSZ
+    26, // SIGVTALRM
+    27, // SIGPROF
+    28, // SIGWINCH
+    30, // SIGUSR1
+    31, // SIGUSR2
+];
+
+fn is_deliverable_darwin_sig(dsig: c_int) -> bool {
+    kDeliverableDarwinSigs.contains(&dsig)
+}
+
+fn deliverable_linux_to_darwin(lsig: c_int) -> c_int {
+    if lsig == libc::SIGSYS
+        || lsig == libc::SIGSEGV
+        || lsig == libc::SIGBUS
+        || lsig == libc::SIGILL
+        || lsig == libc::SIGTRAP
+        || lsig == libc::SIGFPE
+        || lsig == kDumpSignal
+        || lsig == kSuspendSignal
+    {
+        return 0;
+    }
+    let dsig = proc::linux_signal_to_darwin(lsig);
+    if is_deliverable_darwin_sig(dsig) {
+        dsig
+    } else {
+        0
+    }
+}
+
+const kUncatchableDarwinMask: u32 = (1u32 << (9 - 1)) | (1u32 << (17 - 1));
+
 pub fn create_host_thread(
     t: *mut libc::pthread_t,
     attr: *const libc::pthread_attr_t,
@@ -121,6 +195,12 @@ pub fn create_host_thread(
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, kDumpSignal);
         libc::sigaddset(&mut set, kSuspendSignal);
+        for dsig in kDeliverableDarwinSigs {
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            if lsig > 0 {
+                libc::sigaddset(&mut set, lsig);
+            }
+        }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
         let r = libc::pthread_create(t, attr, main, arg);
         libc::pthread_sigmask(libc::SIG_SETMASK, &old, null_mut());
@@ -267,6 +347,502 @@ fn park(th: *mut ThreadHost, uc: *mut ucontext_t) {
     set_errno(saved);
 }
 
+// Darwin arm64 signal ABI structures (public XNU/Darwin layouts for 64-bit arm64).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DarwinSigInfo {
+    signo: i32,
+    err: i32,
+    code: i32,
+    pid: i32,
+    uid: u32,
+    status: i32,
+    addr: u64,
+    value: u64,
+    band: i64,
+    pad: [u64; 7],
+}
+const _: () = assert!(size_of::<DarwinSigInfo>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DarwinSigAltStack {
+    ss_sp: u64,
+    ss_size: u64,
+    ss_flags: i32,
+    _pad: i32,
+}
+const _: () = assert!(size_of::<DarwinSigAltStack>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DarwinUContext64 {
+    uc_onstack: i32,
+    uc_sigmask: u32,
+    uc_stack: DarwinSigAltStack,
+    uc_link: u64,
+    uc_mcsize: u64,
+    uc_mcontext: u64,
+}
+const _: () = assert!(size_of::<DarwinUContext64>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DarwinExceptionState64 {
+    far: u64,
+    esr: u32,
+    exception: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DarwinThreadState64 {
+    x: [u64; 29],
+    fp: u64,
+    lr: u64,
+    sp: u64,
+    pc: u64,
+    cpsr: u32,
+    pad: u32,
+}
+const _: () = assert!(size_of::<DarwinThreadState64>() == 272);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DarwinNeonState64 {
+    v: [u64; 64],
+    fpsr: u32,
+    fpcr: u32,
+    pad: u64,
+}
+impl Default for DarwinNeonState64 {
+    fn default() -> Self {
+        Self { v: [0; 64], fpsr: 0, fpcr: 0, pad: 0 }
+    }
+}
+const _: () = assert!(size_of::<DarwinNeonState64>() == 528);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DarwinMContext64 {
+    es: DarwinExceptionState64,
+    ss: DarwinThreadState64,
+    ns: DarwinNeonState64,
+}
+const _: () = assert!(size_of::<DarwinMContext64>() == 816);
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Default)]
+struct DarwinSigFrame {
+    si: DarwinSigInfo,
+    _pad0: [u8; 8],
+    uc: DarwinUContext64,
+    _pad1: [u8; 8],
+    mc: DarwinMContext64,
+}
+const _: () = assert!(offset_of!(DarwinSigFrame, uc) == 112);
+const _: () = assert!(offset_of!(DarwinSigFrame, mc) == 176);
+const _: () = assert!((size_of::<DarwinSigFrame>() & 15) == 0);
+
+const kDarwinSaOnstack: i32 = 0x0001;
+const kDarwinSaRestart: i32 = 0x0002;
+const kDarwinSaResethand: i32 = 0x0004;
+const kDarwinSaNocldstop: i32 = 0x0008;
+const kDarwinSaNodefer: i32 = 0x0010;
+const kDarwinSaNocldwait: i32 = 0x0020;
+const kDarwinSaSiginfo: i32 = 0x0040;
+const kDarwinSsOnstack: i32 = 0x0001;
+const kDarwinSsDisable: i32 = 0x0004;
+const kUcTrad: i32 = 1;
+const kUcFlavor: i32 = 30;
+const kUcSetAltStack: u32 = 0x40000000;
+const kUcResetAltStack: u32 = 0x80000000;
+
+#[derive(Clone, Copy, Default)]
+struct GuestSigAction {
+    handler: u64, // 0 = SIG_DFL, 1 = SIG_IGN, else user handler
+    tramp: u64,   // _sigtramp address from libsystem_platform
+    mask: u32,    // Darwin 32-bit sa_mask
+    flags: i32,   // Darwin SA_* flags
+}
+
+const kNoGuestSigAction: GuestSigAction = GuestSigAction { handler: 0, tramp: 0, mask: 0, flags: 0 };
+static g_guest_actions: Global<[GuestSigAction; 32]> = Global::new([kNoGuestSigAction; 32]);
+static g_sigact_lock: AtomicI32 = AtomicI32::new(0);
+static g_pending_guest_sigs: AtomicU32 = AtomicU32::new(0);
+static g_sigchld_autoreap: AtomicBool = AtomicBool::new(false);
+static g_sigchld_caught: AtomicBool = AtomicBool::new(false);
+static g_need_reap_children: AtomicBool = AtomicBool::new(false);
+static g_pending_siginfo: Global<[[u8; size_of::<libc::siginfo_t>()]; 32]> =
+    Global::new([[0u8; size_of::<libc::siginfo_t>()]; 32]);
+static g_pending_sender_pid: Global<[i32; 32]> = Global::new([0; 32]);
+
+#[inline]
+unsafe fn si_pid(si: *const libc::siginfo_t) -> libc::pid_t {
+    // SAFETY: 64-bit Linux/Android <asm-generic/siginfo.h>: _sifields._kill._pid / _sigchld._pid is at offset 16.
+    unsafe { si.cast::<u8>().add(16).cast::<libc::pid_t>().read() }
+}
+
+#[inline]
+unsafe fn si_uid(si: *const libc::siginfo_t) -> u32 {
+    // SAFETY: 64-bit Linux/Android <asm-generic/siginfo.h>: _sifields._kill._uid / _sigchld._uid is at offset 20.
+    unsafe { si.cast::<u8>().add(20).cast::<u32>().read() }
+}
+
+#[inline]
+unsafe fn si_status(si: *const libc::siginfo_t) -> c_int {
+    // SAFETY: 64-bit Linux/Android <asm-generic/siginfo.h>: _sifields._sigchld._status is at offset 24.
+    unsafe { si.cast::<u8>().add(24).cast::<c_int>().read() }
+}
+
+fn translate_sender_pid(lsi: *const libc::siginfo_t) -> i32 {
+    if lsi.is_null() {
+        return 0;
+    }
+    // SAFETY: lsi is a valid siginfo_t from the kernel.
+    let lpid = unsafe { si_pid(lsi) };
+    let gpid = if lpid > 0 { proc::guest_pid_of_signal_safe(lpid) } else { -1 };
+    if gpid > 0 {
+        gpid
+    } else {
+        lpid
+    }
+}
+
+struct SigActHold;
+impl SigActHold {
+    fn new() -> Self {
+        while g_sigact_lock.swap(1, Ordering::Acquire) != 0 {
+            // SAFETY: sched_yield has no precondition.
+            unsafe { libc::sched_yield() };
+        }
+        SigActHold
+    }
+}
+impl Drop for SigActHold {
+    fn drop(&mut self) {
+        g_sigact_lock.store(0, Ordering::Release);
+    }
+}
+
+fn find_fpsimd(m: &mut mcontext_t) -> *mut fpsimd_context {
+    let mut p = m.__reserved.as_mut_ptr();
+    // SAFETY: end is one past the end of m.__reserved.
+    let end = unsafe { p.add(m.__reserved.len()) };
+    // SAFETY: walking _aarch64_ctx records bounded within m.__reserved.
+    unsafe {
+        while (end as usize - p as usize) >= size_of::<_aarch64_ctx>() {
+            let hdr = p.cast::<_aarch64_ctx>();
+            let sz = (*hdr).size as usize;
+            if sz < size_of::<_aarch64_ctx>() || (sz & 15) != 0 || sz > (end as usize - p as usize) {
+                break;
+            }
+            if (*hdr).magic == FPSIMD_MAGIC && sz == size_of::<fpsimd_context>() {
+                return p.cast::<fpsimd_context>();
+            }
+            p = p.add(sz);
+        }
+    }
+    null_mut()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_fpsr_fpcr() -> (u32, u32) {
+    let fpsr: u64;
+    let fpcr: u64;
+    // SAFETY: reading FPSR/FPCR on aarch64 has no memory preconditions.
+    unsafe {
+        core::arch::asm!("mrs {}, fpsr", out(reg) fpsr, options(nomem, nostack));
+        core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack));
+    }
+    (fpsr as u32, fpcr as u32)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn read_fpsr_fpcr() -> (u32, u32) {
+    (0, 0)
+}
+
+fn sync_host_sigmask(dmask: u32) {
+    // SAFETY: plain sigemptyset/sigaddset/pthread_sigmask on local sigset_t values.
+    unsafe {
+        let mut add: libc::sigset_t = core::mem::zeroed();
+        let mut del: libc::sigset_t = core::mem::zeroed();
+        libc::sigemptyset(&mut add);
+        libc::sigemptyset(&mut del);
+        for dsig in kDeliverableDarwinSigs {
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            if lsig <= 0 {
+                continue;
+            }
+            if (dmask & (1u32 << (dsig - 1))) != 0 {
+                libc::sigaddset(&mut add, lsig);
+            } else {
+                libc::sigaddset(&mut del, lsig);
+            }
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &add, null_mut());
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &del, null_mut());
+    }
+}
+
+fn read_host_sigmask_darwin() -> u32 {
+    // SAFETY: plain pthread_sigmask query into local sigset_t.
+    unsafe {
+        let mut cur: libc::sigset_t = core::mem::zeroed();
+        libc::sigemptyset(&mut cur);
+        libc::pthread_sigmask(libc::SIG_SETMASK, null(), &mut cur);
+        let mut dmask = 0u32;
+        for dsig in kDeliverableDarwinSigs {
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            if lsig > 0 && libc::sigismember(&cur, lsig) == 1 {
+                dmask |= 1u32 << (dsig - 1);
+            }
+        }
+        dmask
+    }
+}
+
+fn apply_darwin_mask_to_sigset(dmask: u32, set: &mut libc::sigset_t) {
+    // SAFETY: sigaddset/sigdelset on a valid sigset_t.
+    unsafe {
+        for dsig in kDeliverableDarwinSigs {
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            if lsig <= 0 {
+                continue;
+            }
+            if (dmask & (1u32 << (dsig - 1))) != 0 {
+                libc::sigaddset(set, lsig);
+            } else {
+                libc::sigdelset(set, lsig);
+            }
+        }
+    }
+}
+
+/// Applies a Darwin 32-bit signal mask onto the 64-bit Linux arm64 `ucontext_t::uc_sigmask` word
+/// (signals 1..=64 are bits `lsig - 1`, matching Linux arm64 rt_sigreturn).
+fn apply_darwin_mask_to_uc_sigmask(dmask: u32, uc_mask: &mut u64) {
+    for dsig in kDeliverableDarwinSigs {
+        let lsig = proc::darwin_signal_to_linux(dsig);
+        if lsig <= 0 || lsig > 64 {
+            continue;
+        }
+        let bit = 1u64 << (lsig - 1);
+        if (dmask & (1u32 << (dsig - 1))) != 0 {
+            *uc_mask |= bit;
+        } else {
+            *uc_mask &= !bit;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_guest_signal_frame(
+    th: *mut ThreadHost,
+    uc: *mut ucontext_t,
+    dsig: c_int,
+    act: &GuestSigAction,
+    lsi: *const libc::siginfo_t,
+    sender_pid: i32,
+    saved_dmask: u32,
+    from_host_signal: bool,
+) -> bool {
+    if act.handler <= 1 || act.tramp == 0 || !vm::in_guest(act.tramp) {
+        return false;
+    }
+    // SAFETY: uc is the live signal/fast-svc frame; th is null or this thread's live ThreadHost block.
+    unsafe {
+        let m = &mut (*uc).uc_mcontext;
+        let frame_sp: u64;
+        let mut use_alt = false;
+        let frame_size = size_of::<DarwinSigFrame>() as u64;
+        if (act.flags & kDarwinSaOnstack) != 0
+            && !th.is_null()
+            && ((*th).altstack_flags & kDarwinSsDisable) == 0
+            && (*th).on_altstack == 0
+            && (*th).altstack_sp != 0
+            && (*th).altstack_size >= frame_size + 128
+        {
+            frame_sp = ((*th).altstack_sp + (*th).altstack_size - frame_size) & !15u64;
+            use_alt = true;
+        } else {
+            if m.sp < frame_size + 128 {
+                return false;
+            }
+            frame_sp = (m.sp - 128 - frame_size) & !15u64;
+        }
+        if !vm::range_in_guest(frame_sp, frame_size) {
+            return false;
+        }
+
+        let mut frame = DarwinSigFrame::default();
+        frame.si.signo = dsig;
+        if !lsi.is_null() {
+            frame.si.err = if (*lsi).si_errno != 0 { d::err((*lsi).si_errno) } else { 0 };
+            frame.si.code = (*lsi).si_code;
+            frame.si.pid = sender_pid;
+            frame.si.uid = si_uid(lsi);
+            frame.si.status = si_status(lsi);
+        }
+        frame.uc.uc_onstack = if !th.is_null() && (*th).on_altstack != 0 { 1 } else { 0 };
+        frame.uc.uc_sigmask = saved_dmask;
+        if !th.is_null() {
+            frame.uc.uc_stack.ss_sp = (*th).altstack_sp;
+            frame.uc.uc_stack.ss_size = (*th).altstack_size;
+            frame.uc.uc_stack.ss_flags =
+                (*th).altstack_flags | if (*th).on_altstack != 0 { kDarwinSsOnstack } else { 0 };
+        } else {
+            frame.uc.uc_stack.ss_flags = kDarwinSsDisable;
+        }
+        frame.uc.uc_mcsize = size_of::<DarwinMContext64>() as u64;
+        frame.uc.uc_mcontext = frame_sp + offset_of!(DarwinSigFrame, mc) as u64;
+
+        frame.mc.ss.x.copy_from_slice(&m.regs[..29]);
+        frame.mc.ss.fp = m.regs[29];
+        frame.mc.ss.lr = m.regs[30];
+        frame.mc.ss.sp = m.sp;
+        frame.mc.ss.pc = m.pc;
+        frame.mc.ss.cpsr = (m.pstate & 0xffffffffu64) as u32;
+
+        if !th.is_null() && uc == &raw mut (*th).fast_uc {
+            ptr::copy_nonoverlapping((*th).fast_q.as_ptr(), frame.mc.ns.v.as_mut_ptr(), 64);
+            let (fpsr, fpcr) = read_fpsr_fpcr();
+            frame.mc.ns.fpsr = fpsr;
+            frame.mc.ns.fpcr = fpcr;
+        } else {
+            let fp = find_fpsimd(m);
+            if !fp.is_null() {
+                ptr::copy_nonoverlapping(
+                    (*fp).vregs.as_ptr().cast::<u8>(),
+                    frame.mc.ns.v.as_mut_ptr().cast::<u8>(),
+                    size_of_val(&frame.mc.ns.v),
+                );
+                frame.mc.ns.fpsr = (*fp).fpsr;
+                frame.mc.ns.fpcr = (*fp).fpcr;
+            }
+        }
+
+        ptr::copy_nonoverlapping((&raw const frame).cast::<u8>(), frame_sp as *mut u8, size_of::<DarwinSigFrame>());
+
+        let mut new_dmask = saved_dmask | act.mask;
+        if (act.flags & kDarwinSaNodefer) == 0 {
+            new_dmask |= 1u32 << (dsig - 1);
+        }
+        new_dmask &= !kUncatchableDarwinMask;
+        if !th.is_null() {
+            (*th).guest_sigmask = new_dmask;
+            if use_alt {
+                (*th).on_altstack = 1;
+            }
+        }
+        if from_host_signal {
+            apply_darwin_mask_to_uc_sigmask(new_dmask, &mut (*uc).uc_sigmask);
+        } else {
+            sync_host_sigmask(new_dmask);
+        }
+
+        let orig_pc = m.pc;
+        m.regs[0] = act.handler;
+        m.regs[1] = if (act.flags & kDarwinSaSiginfo) != 0 { kUcFlavor } else { kUcTrad } as u64;
+        m.regs[2] = dsig as u64;
+        m.regs[3] = frame_sp + offset_of!(DarwinSigFrame, si) as u64;
+        m.regs[4] = frame_sp + offset_of!(DarwinSigFrame, uc) as u64;
+        m.regs[5] = 0;
+        m.regs[30] = orig_pc;
+        m.sp = frame_sp;
+        m.pc = act.tramp;
+        m.pstate &= !0xf0000000u64;
+        true
+    }
+}
+
+#[inline(never)]
+fn deliver_pending_guest_signal(th: *mut ThreadHost, uc: *mut ucontext_t) {
+    if g_need_reap_children.swap(false, Ordering::AcqRel)
+        || (g_sigchld_autoreap.load(Ordering::Acquire)
+            && !g_sigchld_caught.load(Ordering::Acquire)
+            && proc::take_child_exited())
+    {
+        proc::reap_auto_reaped_children();
+    }
+    if th.is_null() {
+        return;
+    }
+    // SAFETY: th is this thread's live ThreadHost block; uc is the live frame.
+    unsafe {
+        let from_sigsuspend = (*th).has_sigsuspend_restore != 0;
+        let check_mask = if from_sigsuspend { (*th).sigsuspend_temp_mask } else { (*th).guest_sigmask };
+        let restore_mask = if from_sigsuspend { (*th).sigsuspend_restore_mask } else { (*th).guest_sigmask };
+        let can_restart = (*th).can_restart != 0;
+        (*th).can_restart = 0;
+
+        let pend_atom = AtomicU32::from_ptr(&raw mut (*th).pending_sigs);
+        let th_pend = pend_atom.load(Ordering::Acquire);
+        let gl_pend = g_pending_guest_sigs.load(Ordering::Acquire);
+        let avail = (th_pend | gl_pend) & !check_mask;
+        if avail == 0 {
+            if from_sigsuspend {
+                (*th).has_sigsuspend_restore = 0;
+            }
+            return;
+        }
+
+        for dsig in 1..=31 {
+            let bit = 1u32 << (dsig - 1);
+            if (avail & bit) == 0 {
+                continue;
+            }
+            let mut claimed = false;
+            if (th_pend & bit) != 0 && (pend_atom.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
+                claimed = true;
+            }
+            if !claimed && (gl_pend & bit) != 0 && (g_pending_guest_sigs.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
+                claimed = true;
+            }
+            if !claimed {
+                continue;
+            }
+
+            let act;
+            {
+                let _h = SigActHold::new();
+                let actions = &mut *g_guest_actions.get();
+                act = actions[dsig as usize];
+                if act.handler > 1 && (act.flags & kDarwinSaResethand) != 0 {
+                    actions[dsig as usize] = kNoGuestSigAction;
+                    if dsig == 20 {
+                        g_sigchld_autoreap.store(false, Ordering::Release);
+                        g_sigchld_caught.store(false, Ordering::Release);
+                    }
+                    let lsig = proc::darwin_signal_to_linux(dsig);
+                    if lsig > 0 {
+                        libc::signal(lsig, libc::SIG_DFL);
+                    }
+                }
+            }
+            let si_copy =
+                ptr::read_unaligned((&(*g_pending_siginfo.get())[dsig as usize]).as_ptr().cast::<libc::siginfo_t>());
+            let sender_pid = (*g_pending_sender_pid.get())[dsig as usize];
+            if act.handler > 1 && act.tramp != 0 {
+                (*th).has_sigsuspend_restore = 0;
+                if can_restart && (act.flags & kDarwinSaRestart) != 0 {
+                    (*uc).uc_mcontext.pc = (*th).restart_pc;
+                    (*uc).uc_mcontext.regs[0] = (*th).restart_x0;
+                    (*uc).uc_mcontext.regs[16] = (*th).restart_x16;
+                    (*uc).uc_mcontext.pstate = (*th).restart_pstate;
+                }
+                if deliver_guest_signal_frame(th, uc, dsig, &act, &si_copy, sender_pid, restore_mask, false) {
+                    return;
+                }
+            }
+        }
+        if from_sigsuspend {
+            (*th).has_sigsuspend_restore = 0;
+        }
+    }
+}
+
 /// The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
 /// call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
 /// thread's (the thread is then stopped without a signal, which would interrupt the call).
@@ -288,6 +864,17 @@ fn call_leave(th: *mut ThreadHost, uc: *mut ucontext_t) {
             park(th, uc);
         }
         AtomicPtr::from_ptr(&raw mut (*th).in_call).store(null_mut(), Ordering::Release);
+        // Fast path after the SEQ_CST exchange above: skip atomic RMWs and signal delivery when
+        // no pending signal, autoreap state, or syscall restart/sigsuspend restore is active.
+        let work = AtomicU32::from_ptr(&raw mut (*th).pending_sigs).load(Ordering::Relaxed)
+            | g_pending_guest_sigs.load(Ordering::Relaxed)
+            | u32::from(g_need_reap_children.load(Ordering::Relaxed))
+            | u32::from(g_sigchld_autoreap.load(Ordering::Relaxed))
+            | u32::from((*th).can_restart)
+            | u32::from((*th).has_sigsuspend_restore);
+        if work != 0 {
+            deliver_pending_guest_signal(th, uc);
+        }
     }
 }
 
@@ -535,6 +1122,15 @@ pub fn thread_prepare() -> *mut ThreadHost {
         (*th).stopped = 0;
         (*th).stopped_uc = null_mut();
         (*th).call_state = 0;
+        (*th).pending_sigs = 0;
+        (*th).sigsuspend_restore_mask = 0;
+        (*th).sigsuspend_temp_mask = 0;
+        (*th).has_sigsuspend_restore = 0;
+        (*th).on_altstack = 0;
+        (*th).altstack_sp = 0;
+        (*th).altstack_size = 0;
+        (*th).altstack_flags = kDarwinSsDisable;
+        (*th).can_restart = 0;
     }
     g_tls_th.with(|t| t.set(th));
     live_add(th);
@@ -549,6 +1145,15 @@ pub fn thread_prepare() -> *mut ThreadHost {
         fatal!("sigaltstack");
     }
     dump_signal_mask(libc::SIG_UNBLOCK);
+    // SAFETY: th is this thread's live block.
+    unsafe {
+        if (*th).host_tid == getpid_() {
+            (*th).guest_sigmask = read_host_sigmask_darwin();
+        } else {
+            // Non-leader threads inherit the creator's mask in host_thread_main (threads.cpp).
+            (*th).guest_sigmask = 0;
+        }
+    }
     // Apple's code signs pointers; with the address keys off every PAC* leaves the
     // pointer as it is and every AUT* passes, as the preprocessed cache expects.
     // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
@@ -1098,6 +1703,435 @@ pub fn install_signal_handlers() {
     dump_signal_mask(libc::SIG_BLOCK);
 }
 
+/// Guest POSIX signal disposition, mask, sigsuspend, sigaltstack, and sigreturn.
+pub fn guest_sigaction(dsig: c_int, nsa_addr: u64, osa_addr: u64) -> c_int {
+    if !(1..=31).contains(&dsig) {
+        return d::EINVAL_;
+    }
+    if nsa_addr != 0 && (dsig == 9 || dsig == 17) {
+        return d::EINVAL_;
+    }
+    if osa_addr != 0 && !vm::range_in_guest(osa_addr, 16) {
+        return d::EFAULT_;
+    }
+    if nsa_addr != 0 && !vm::range_in_guest(nsa_addr, 24) {
+        return d::EFAULT_;
+    }
+
+    let mut old_act: GuestSigAction;
+    let mut new_act = GuestSigAction::default();
+    if nsa_addr != 0 {
+        // SAFETY: nsa_addr..nsa_addr+24 was verified in_guest above.
+        unsafe {
+            let src = nsa_addr as *const u8;
+            new_act.handler = ptr::read_unaligned(src.cast::<u64>());
+            new_act.tramp = ptr::read_unaligned(src.add(8).cast::<u64>());
+            new_act.mask = ptr::read_unaligned(src.add(16).cast::<u32>()) & !kUncatchableDarwinMask;
+            new_act.flags = ptr::read_unaligned(src.add(20).cast::<i32>());
+        }
+    }
+
+    {
+        let _h = SigActHold::new();
+        // SAFETY: guarded by g_sigact_lock.
+        unsafe {
+            let actions = &mut *g_guest_actions.get();
+            old_act = actions[dsig as usize];
+            if old_act.handler == 0 && is_deliverable_darwin_sig(dsig) {
+                let lsig = proc::darwin_signal_to_linux(dsig);
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if lsig > 0 && libc::sigaction(lsig, null(), &mut cur) == 0 && cur.sa_sigaction == libc::SIG_IGN {
+                    old_act.handler = 1;
+                }
+            }
+            if nsa_addr != 0 {
+                actions[dsig as usize] = new_act;
+                if is_deliverable_darwin_sig(dsig) {
+                    let lsig = proc::darwin_signal_to_linux(dsig);
+                    if lsig > 0 {
+                        let mut sa: libc::sigaction = core::mem::zeroed();
+                        libc::sigemptyset(&mut sa.sa_mask);
+                        if dsig == 20 {
+                            // SIGCHLD
+                            let autoreap = new_act.handler == 1 || (new_act.flags & kDarwinSaNocldwait) != 0;
+                            let caught = new_act.handler > 1 && new_act.tramp != 0 && vm::in_guest(new_act.tramp);
+                            g_sigchld_autoreap.store(autoreap, Ordering::Release);
+                            g_sigchld_caught.store(caught, Ordering::Release);
+                            if autoreap {
+                                g_need_reap_children.store(true, Ordering::Release);
+                            }
+                            // Never forward SIG_IGN or SA_NOCLDWAIT on SIGCHLD to Linux: kernel auto-reaping
+                            // would bypass ikernel's waitpid cleanup and leak shared Proc table slots.
+                            // When SIGCHLD is not caught by the guest (SIG_DFL, SIG_IGN, or SIG_DFL|SA_NOCLDWAIT),
+                            // keep Linux SIG_DFL so exiting children never interrupt blocking syscalls (read,
+                            // poll, select, pselect, nanosleep, ...) with EINTR; ikernel reaps zombies internally.
+                            if !caught {
+                                sa.sa_sigaction = libc::SIG_DFL;
+                                if (new_act.flags & kDarwinSaNocldstop) != 0 {
+                                    sa.sa_flags |= libc::SA_NOCLDSTOP;
+                                }
+                                libc::sigaction(lsig, &sa, null_mut());
+                            } else {
+                                sa.sa_sigaction = signal_entry_addr();
+                                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                                if (new_act.flags & kDarwinSaNodefer) != 0 {
+                                    sa.sa_flags |= libc::SA_NODEFER;
+                                }
+                                if (new_act.flags & kDarwinSaNocldstop) != 0 {
+                                    sa.sa_flags |= libc::SA_NOCLDSTOP;
+                                }
+                                apply_darwin_mask_to_sigset(new_act.mask, &mut sa.sa_mask);
+                                libc::sigaction(lsig, &sa, null_mut());
+                            }
+                        } else if new_act.handler == 0 || new_act.handler == 1 {
+                            sa.sa_sigaction = if new_act.handler == 1 { libc::SIG_IGN } else { libc::SIG_DFL };
+                            libc::sigaction(lsig, &sa, null_mut());
+                        } else if new_act.tramp != 0 && vm::in_guest(new_act.tramp) {
+                            // Do not set Linux SA_RESTART: caught signals must interrupt blocking host
+                            // syscalls so call_leave delivers the guest handler immediately; eligible
+                            // syscalls with guest SA_RESTART are rewound in deliver_pending_guest_signal.
+                            sa.sa_sigaction = signal_entry_addr();
+                            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+                            if (new_act.flags & kDarwinSaNodefer) != 0 {
+                                sa.sa_flags |= libc::SA_NODEFER;
+                            }
+                            apply_darwin_mask_to_sigset(new_act.mask, &mut sa.sa_mask);
+                            libc::sigaction(lsig, &sa, null_mut());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if osa_addr != 0 {
+        // SAFETY: osa_addr..osa_addr+16 was verified in_guest above.
+        unsafe {
+            let dst = osa_addr as *mut u8;
+            ptr::write_bytes(dst, 0, 16);
+            ptr::write_unaligned(dst.cast::<u64>(), old_act.handler);
+            ptr::write_unaligned(dst.add(8).cast::<u32>(), old_act.mask);
+            ptr::write_unaligned(dst.add(12).cast::<i32>(), old_act.flags);
+        }
+    }
+    0
+}
+
+pub fn guest_sigprocmask(th: *mut ThreadHost, how: c_int, set_addr: u64, oset_addr: u64) -> c_int {
+    if oset_addr != 0 && !vm::range_in_guest(oset_addr, 4) {
+        return d::EFAULT_;
+    }
+    if set_addr != 0 && !vm::range_in_guest(set_addr, 4) {
+        return d::EFAULT_;
+    }
+    if set_addr != 0 && how != 1 && how != 2 && how != 3 {
+        return d::EINVAL_;
+    }
+    // SAFETY: th is null or this thread's live ThreadHost block; addresses verified in_guest above.
+    unsafe {
+        let old = if !th.is_null() { (*th).guest_sigmask } else { read_host_sigmask_darwin() };
+        if oset_addr != 0 {
+            ptr::write_unaligned(oset_addr as *mut u32, old);
+        }
+        if set_addr != 0 {
+            let dmask = ptr::read_unaligned(set_addr as *const u32) & !kUncatchableDarwinMask;
+            let next = if how == 1 {
+                // SIG_BLOCK
+                old | dmask
+            } else if how == 2 {
+                // SIG_UNBLOCK
+                old & !dmask
+            } else {
+                dmask
+            };
+            if !th.is_null() {
+                (*th).guest_sigmask = next;
+            }
+            sync_host_sigmask(next);
+        }
+    }
+    0
+}
+
+pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
+    dmask &= !kUncatchableDarwinMask;
+    // SAFETY: th is null or this thread's live ThreadHost block; sigmask/sigsuspend on locals.
+    unsafe {
+        let old_dmask = if !th.is_null() { (*th).guest_sigmask } else { read_host_sigmask_darwin() };
+        // Block all deliverable host signals before checking pending bits so a signal arriving
+        // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+        let mut all_deliv: libc::sigset_t = core::mem::zeroed();
+        let mut saved_lmask: libc::sigset_t = core::mem::zeroed();
+        libc::sigemptyset(&mut all_deliv);
+        for dsig in kDeliverableDarwinSigs {
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            if lsig > 0 {
+                libc::sigaddset(&mut all_deliv, lsig);
+            }
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &all_deliv, &mut saved_lmask);
+        let mut lmask = saved_lmask;
+        apply_darwin_mask_to_sigset(dmask, &mut lmask);
+
+        loop {
+            if g_need_reap_children.swap(false, Ordering::AcqRel)
+                || (g_sigchld_autoreap.load(Ordering::Acquire)
+                    && !g_sigchld_caught.load(Ordering::Acquire)
+                    && proc::take_child_exited())
+            {
+                proc::reap_auto_reaped_children();
+            }
+            let th_pend = if !th.is_null() {
+                AtomicU32::from_ptr(&raw mut (*th).pending_sigs).load(Ordering::Acquire)
+            } else {
+                0
+            };
+            let gl_pend = g_pending_guest_sigs.load(Ordering::Acquire);
+            if ((th_pend | gl_pend) & !dmask) != 0 {
+                if !th.is_null() {
+                    (*th).sigsuspend_restore_mask = old_dmask;
+                    (*th).sigsuspend_temp_mask = dmask;
+                    (*th).has_sigsuspend_restore = 1;
+                }
+                libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
+                return d::EINTR_;
+            }
+            libc::sigsuspend(&lmask);
+        }
+    }
+}
+
+pub fn guest_sigaltstack(th: *mut ThreadHost, nss_addr: u64, oss_addr: u64) -> c_int {
+    let sz = size_of::<DarwinSigAltStack>() as u64;
+    if oss_addr != 0 && !vm::range_in_guest(oss_addr, sz) {
+        return d::EFAULT_;
+    }
+    if nss_addr != 0 && !vm::range_in_guest(nss_addr, sz) {
+        return d::EFAULT_;
+    }
+    // SAFETY: th is null or this thread's live block; addresses verified in_guest above.
+    unsafe {
+        if oss_addr != 0 {
+            let mut oss = DarwinSigAltStack::default();
+            if !th.is_null() {
+                oss.ss_sp = (*th).altstack_sp;
+                oss.ss_size = (*th).altstack_size;
+                oss.ss_flags = (*th).altstack_flags | if (*th).on_altstack != 0 { kDarwinSsOnstack } else { 0 };
+            } else {
+                oss.ss_flags = kDarwinSsDisable;
+            }
+            ptr::write_unaligned(oss_addr as *mut DarwinSigAltStack, oss);
+        }
+        if nss_addr != 0 && !th.is_null() {
+            if (*th).on_altstack != 0 {
+                return d::EPERM_;
+            }
+            let nss = ptr::read_unaligned(nss_addr as *const DarwinSigAltStack);
+            if (nss.ss_flags & !kDarwinSsDisable) != 0 {
+                return d::EINVAL_;
+            }
+            if (nss.ss_flags & kDarwinSsDisable) != 0 {
+                (*th).altstack_sp = 0;
+                (*th).altstack_size = 0;
+                (*th).altstack_flags = kDarwinSsDisable;
+            } else {
+                if nss.ss_size < 32768 {
+                    return d::ENOMEM_;
+                }
+                (*th).altstack_sp = nss.ss_sp;
+                (*th).altstack_size = nss.ss_size;
+                (*th).altstack_flags = 0;
+            }
+        }
+    }
+    0
+}
+
+pub fn guest_sigreturn(
+    th: *mut ThreadHost,
+    uc: *mut ucontext_t,
+    uctx_addr: u64,
+    infostyle: c_int,
+    err_out: &mut c_int,
+) -> bool {
+    *err_out = 0;
+    if uctx_addr == 0 {
+        let style = infostyle as u32;
+        if !th.is_null() {
+            // SAFETY: th is this thread's live ThreadHost block.
+            unsafe {
+                if style == kUcSetAltStack {
+                    (*th).on_altstack = 1;
+                } else if style == kUcResetAltStack {
+                    (*th).on_altstack = 0;
+                }
+            }
+        }
+        return false;
+    }
+    if !vm::range_in_guest(uctx_addr, size_of::<DarwinUContext64>() as u64) {
+        *err_out = d::EFAULT_;
+        return false;
+    }
+    // SAFETY: uctx_addr verified in_guest above.
+    let duc = unsafe { ptr::read_unaligned(uctx_addr as *const DarwinUContext64) };
+    if !vm::range_in_guest(duc.uc_mcontext, size_of::<DarwinMContext64>() as u64) {
+        *err_out = d::EFAULT_;
+        return false;
+    }
+    // SAFETY: duc.uc_mcontext verified in_guest above.
+    let dmc = unsafe { ptr::read_unaligned(duc.uc_mcontext as *const DarwinMContext64) };
+    if !vm::in_guest(dmc.ss.pc) {
+        *err_out = d::EINVAL_;
+        return false;
+    }
+
+    // SAFETY: uc is the live signal/fast-svc frame; th is null or this thread's live block.
+    unsafe {
+        let m = &mut (*uc).uc_mcontext;
+        m.regs[..29].copy_from_slice(&dmc.ss.x);
+        m.regs[29] = dmc.ss.fp;
+        m.regs[30] = dmc.ss.lr;
+        m.sp = dmc.ss.sp;
+        m.pc = dmc.ss.pc;
+        m.pstate = (m.pstate & !0xf0000000u64) | (u64::from(dmc.ss.cpsr) & 0xf0000000u64);
+
+        if !th.is_null() && uc == &raw mut (*th).fast_uc {
+            ptr::copy_nonoverlapping(dmc.ns.v.as_ptr(), (*th).fast_q.as_mut_ptr(), 64);
+        } else {
+            let fp = find_fpsimd(m);
+            if !fp.is_null() {
+                ptr::copy_nonoverlapping(
+                    dmc.ns.v.as_ptr().cast::<u8>(),
+                    (*fp).vregs.as_mut_ptr().cast::<u8>(),
+                    size_of_val(&dmc.ns.v),
+                );
+                (*fp).fpsr = dmc.ns.fpsr;
+                (*fp).fpcr = dmc.ns.fpcr;
+            }
+        }
+
+        let restored_mask = duc.uc_sigmask & !kUncatchableDarwinMask;
+        if !th.is_null() {
+            (*th).on_altstack = if duc.uc_onstack != 0 { 1 } else { 0 };
+            (*th).guest_sigmask = restored_mask;
+        }
+        sync_host_sigmask(restored_mask);
+    }
+    true
+}
+
+pub fn guest_signal_is_caught(dsig: c_int) -> bool {
+    if !(1..=31).contains(&dsig) || !is_deliverable_darwin_sig(dsig) {
+        return false;
+    }
+    let _h = SigActHold::new();
+    // SAFETY: guarded by g_sigact_lock.
+    let act = unsafe { (*g_guest_actions.get())[dsig as usize] };
+    act.handler > 1 && act.tramp != 0
+}
+
+pub fn guest_signal_has_pending(th: *mut ThreadHost) -> bool {
+    // SAFETY: th is null or this thread's live ThreadHost block.
+    let (mask, th_pend) = if !th.is_null() {
+        unsafe { ((*th).guest_sigmask, AtomicU32::from_ptr(&raw mut (*th).pending_sigs).load(Ordering::Acquire)) }
+    } else {
+        (0, 0)
+    };
+    let gl_pend = g_pending_guest_sigs.load(Ordering::Acquire);
+    ((th_pend | gl_pend) & !mask) != 0
+}
+
+pub fn guest_sigchld_autoreap() -> bool {
+    g_sigchld_autoreap.load(Ordering::Acquire)
+}
+
+pub fn guest_signals_set_mask(th: *mut ThreadHost, mut dmask: u32) {
+    dmask &= !kUncatchableDarwinMask;
+    if !th.is_null() {
+        // SAFETY: th is this thread's live ThreadHost block.
+        unsafe { (*th).guest_sigmask = dmask };
+    }
+    sync_host_sigmask(dmask);
+}
+
+pub fn guest_signals_reset_default(dmask: u32) {
+    let _h = SigActHold::new();
+    // SAFETY: guarded by g_sigact_lock.
+    unsafe {
+        let actions = &mut *g_guest_actions.get();
+        for dsig in kDeliverableDarwinSigs {
+            if (dmask & (1u32 << (dsig - 1))) == 0 {
+                continue;
+            }
+            actions[dsig as usize] = kNoGuestSigAction;
+            if dsig == 20 {
+                g_sigchld_autoreap.store(false, Ordering::Release);
+                g_sigchld_caught.store(false, Ordering::Release);
+            }
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            if lsig > 0 {
+                libc::signal(lsig, libc::SIG_DFL);
+            }
+        }
+    }
+}
+
+pub fn guest_signals_on_fork(th: *mut ThreadHost) {
+    g_sigact_lock.store(0, Ordering::Relaxed);
+    g_pending_guest_sigs.store(0, Ordering::Relaxed);
+    g_need_reap_children.store(false, Ordering::Relaxed);
+    // SAFETY: single-threaded in forked child.
+    unsafe {
+        *g_pending_sender_pid.get() = [0; 32];
+        if !th.is_null() {
+            (*th).pending_sigs = 0;
+            (*th).has_sigsuspend_restore = 0;
+            (*th).can_restart = 0;
+        }
+    }
+}
+
+pub fn guest_signals_on_exec(th: *mut ThreadHost) {
+    {
+        let _h = SigActHold::new();
+        // SAFETY: guarded by g_sigact_lock.
+        unsafe {
+            let actions = &mut *g_guest_actions.get();
+            for dsig in 1..=31 {
+                if actions[dsig as usize].handler > 1 {
+                    actions[dsig as usize] = kNoGuestSigAction;
+                    if dsig == 20 {
+                        g_sigchld_autoreap.store(false, Ordering::Release);
+                        g_sigchld_caught.store(false, Ordering::Release);
+                    }
+                    if is_deliverable_darwin_sig(dsig) {
+                        let lsig = proc::darwin_signal_to_linux(dsig);
+                        if lsig > 0 {
+                            libc::signal(lsig, libc::SIG_DFL);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    g_pending_guest_sigs.store(0, Ordering::Relaxed);
+    g_need_reap_children.store(false, Ordering::Relaxed);
+    // SAFETY: single-threaded at exec.
+    unsafe {
+        *g_pending_sender_pid.get() = [0; 32];
+        if !th.is_null() {
+            (*th).pending_sigs = 0;
+            (*th).has_sigsuspend_restore = 0;
+            (*th).can_restart = 0;
+            (*th).on_altstack = 0;
+            (*th).altstack_sp = 0;
+            (*th).altstack_size = 0;
+            (*th).altstack_flags = kDarwinSsDisable;
+        }
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "android"))]
 fn signal_entry_addr() -> libc::sighandler_t {
     idroid_signal_entry as *const () as usize as libc::sighandler_t
@@ -1206,6 +2240,66 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         }
         return;
     }
+    let dsig = deliverable_linux_to_darwin(sig);
+    if dsig != 0 {
+        // Capture guest sender PID before signalling autoreap, so deferred delivery still sees
+        // the child's guest PID even if automatic reaping retires its Proc slot first.
+        let sender_pid = translate_sender_pid(si);
+        if dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(Ordering::Acquire) {
+            g_need_reap_children.store(true, Ordering::Release);
+        }
+        let mut th = current_thread();
+        if th.is_null() {
+            th = tls_th();
+        }
+        if vm::in_guest(pc) && !th.is_null() && g_sigact_lock.swap(1, Ordering::Acquire) == 0 {
+            // SAFETY: acquired g_sigact_lock.
+            let act = unsafe {
+                let actions = &mut *g_guest_actions.get();
+                let act = actions[dsig as usize];
+                if act.handler > 1 && (act.flags & kDarwinSaResethand) != 0 {
+                    actions[dsig as usize] = kNoGuestSigAction;
+                    if dsig == 20 {
+                        g_sigchld_autoreap.store(false, Ordering::Release);
+                        g_sigchld_caught.store(false, Ordering::Release);
+                    }
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                act
+            };
+            g_sigact_lock.store(0, Ordering::Release);
+            if act.handler > 1 && act.tramp != 0 {
+                // SAFETY: th is this thread's live block.
+                let saved_mask = unsafe { (*th).guest_sigmask };
+                if deliver_guest_signal_frame(th, uc, dsig, &act, si, sender_pid, saved_mask, true) {
+                    return;
+                }
+            }
+            return;
+        }
+        if dsig == 20 && g_sigchld_autoreap.load(Ordering::Acquire) && !g_sigchld_caught.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: pending siginfo/sender_pid slots indexed by 1..=31.
+        unsafe {
+            if !si.is_null() {
+                ptr::copy_nonoverlapping(
+                    si.cast::<u8>(),
+                    (&mut (*g_pending_siginfo.get())[dsig as usize]).as_mut_ptr(),
+                    size_of::<libc::siginfo_t>(),
+                );
+            }
+            (*g_pending_sender_pid.get())[dsig as usize] = sender_pid;
+        }
+        let bit = 1u32 << (dsig - 1);
+        if !th.is_null() {
+            // SAFETY: th is this thread's live block.
+            unsafe { AtomicU32::from_ptr(&raw mut (*th).pending_sigs).fetch_or(bit, Ordering::Release) };
+        } else {
+            g_pending_guest_sigs.fetch_or(bit, Ordering::Release);
+        }
+        return;
+    }
     // A write into memory that is being made shareable: it waited, and goes again.
     if sig == libc::SIGSEGV && vm::write_held(addr) {
         return;
@@ -1280,6 +2374,10 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
             trap::dispatch(uc);
             if !th.is_null() {
                 call_leave(th, uc);
+                // Linux rt_sigreturn restores uc_sigmask on return from SIGSYS; mirror the
+                // thread's final Darwin mask so sigprocmask/sigreturn/signal delivery persist.
+                // SAFETY: th and uc are live for this signal frame.
+                unsafe { apply_darwin_mask_to_uc_sigmask((*th).guest_sigmask, &mut (*uc).uc_sigmask) };
             }
             return;
         }
@@ -1426,5 +2524,74 @@ mod tests {
         let mut count = 70u32;
         assert_eq!(thread_get_state_port(0, 6, out.as_mut_ptr(), &mut count), 4);
         assert_eq!(thread_get_state_port(0xdead, 6, out.as_mut_ptr(), &mut count), 4);
+    }
+
+    #[test]
+    fn darwin_signal_abi_and_helpers() {
+        assert_eq!(size_of::<DarwinSigInfo>(), 104);
+        assert_eq!(size_of::<DarwinSigAltStack>(), 24);
+        assert_eq!(size_of::<DarwinUContext64>(), 56);
+        assert_eq!(size_of::<DarwinThreadState64>(), 272);
+        assert_eq!(size_of::<DarwinNeonState64>(), 528);
+        assert_eq!(size_of::<DarwinMContext64>(), 816);
+        assert_eq!(offset_of!(DarwinSigFrame, uc), 112);
+        assert_eq!(offset_of!(DarwinSigFrame, mc), 176);
+        assert_eq!(size_of::<DarwinSigFrame>() & 15, 0);
+
+        // Deliverable signal filtering excludes fault/uncatchable/internal signals.
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGSYS), 0);
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGSEGV), 0);
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGKILL), 0);
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGSTOP), 0);
+        assert_eq!(deliverable_linux_to_darwin(kDumpSignal), 0);
+        assert_eq!(deliverable_linux_to_darwin(kSuspendSignal), 0);
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGCHLD), 20);
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGUSR1), 30);
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGUSR2), 31);
+        assert_eq!(deliverable_linux_to_darwin(libc::SIGINT), 2);
+
+        // apply_darwin_mask_to_uc_sigmask sets/clears mapped Linux bits without touching unrelated bits.
+        let mut uc_mask = 1u64 << (libc::SIGSEGV - 1);
+        let dmask = (1u32 << (20 - 1)) | (1u32 << (30 - 1)); // SIGCHLD | SIGUSR1
+        apply_darwin_mask_to_uc_sigmask(dmask, &mut uc_mask);
+        assert_ne!(uc_mask & (1u64 << (libc::SIGSEGV - 1)), 0);
+        assert_ne!(uc_mask & (1u64 << (libc::SIGCHLD - 1)), 0);
+        assert_ne!(uc_mask & (1u64 << (libc::SIGUSR1 - 1)), 0);
+        assert_eq!(uc_mask & (1u64 << (libc::SIGUSR2 - 1)), 0);
+        apply_darwin_mask_to_uc_sigmask(0, &mut uc_mask);
+        assert_ne!(uc_mask & (1u64 << (libc::SIGSEGV - 1)), 0);
+        assert_eq!(uc_mask & (1u64 << (libc::SIGCHLD - 1)), 0);
+        assert_eq!(uc_mask & (1u64 << (libc::SIGUSR1 - 1)), 0);
+
+        // sigaction validation & sigreturn altstack toggle.
+        assert_eq!(guest_sigaction(0, 0, 0), d::EINVAL_);
+        assert_eq!(guest_sigaction(32, 0, 0), d::EINVAL_);
+        assert_eq!(guest_sigaction(9, 1, 0), d::EINVAL_);
+        assert_eq!(guest_sigaction(17, 1, 0), d::EINVAL_);
+        assert!(!guest_signal_is_caught(0));
+        assert!(!guest_signal_is_caught(9));
+        assert!(!guest_signal_is_caught(32));
+
+        // SAFETY: zeroed ThreadHost / ucontext_t for host unit testing.
+        let mut th: ThreadHost = unsafe { core::mem::zeroed() };
+        let mut uc: ucontext_t = unsafe { core::mem::zeroed() };
+        let mut err = 0;
+        assert!(!guest_sigreturn(&raw mut th, &raw mut uc, 0, kUcSetAltStack as c_int, &mut err));
+        assert_eq!(err, 0);
+        assert_eq!(th.on_altstack, 1);
+        assert!(!guest_sigreturn(&raw mut th, &raw mut uc, 0, kUcResetAltStack as c_int, &mut err));
+        assert_eq!(err, 0);
+        assert_eq!(th.on_altstack, 0);
+
+        // guest_signal_has_pending respects per-thread mask.
+        th.pending_sigs = 1u32 << (30 - 1);
+        th.guest_sigmask = 0;
+        assert!(guest_signal_has_pending(&raw mut th));
+        th.guest_sigmask = 1u32 << (30 - 1);
+        assert!(!guest_signal_has_pending(&raw mut th));
+        guest_signals_on_fork(&raw mut th);
+        assert_eq!(th.pending_sigs, 0);
+        guest_signals_on_exec(&raw mut th);
+        assert_eq!(th.altstack_flags, kDarwinSsDisable);
     }
 }

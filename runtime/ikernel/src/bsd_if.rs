@@ -191,31 +191,41 @@ fn gateway_to(dest: u32, src: u32, routed: &mut bool) -> u32 {
     }
 }
 
-fn net_if_info() -> NetIfInfo {
-    let mut info = NetIfInfo::default();
-    // SAFETY: plain socket and stdio calls on local buffers of the stated sizes.
+// The same effective route as Network.framework's NECP path, including CLAT
+// and VPNs. The UDP connect sends no packet.
+fn ipv4_source(destination: u32) -> u32 {
+    // SAFETY: plain socket calls on local buffers of the stated sizes.
     unsafe {
-        // The same route as Network.framework's NECP path. No packet leaves the socket.
         let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
         if fd < 0 {
-            return info;
+            return 0;
         }
         let mut dest: libc::sockaddr_in = zeroed();
         let mut src: libc::sockaddr_in = zeroed();
         dest.sin_family = libc::AF_INET as libc::sa_family_t;
         dest.sin_port = 80u16.to_be();
-        dest.sin_addr.s_addr = htonl(0xc0000201);
+        dest.sin_addr.s_addr = destination;
         let mut len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
-        if libc::connect(fd, addr_of!(dest).cast(), size_of::<libc::sockaddr_in>() as libc::socklen_t) == 0
-            && libc::getsockname(fd, addr_of_mut!(src).cast(), &mut len) == 0
-        {
-            info.addr = src.sin_addr.s_addr;
-        }
+        let ok = libc::connect(fd, addr_of!(dest).cast(), size_of::<libc::sockaddr_in>() as libc::socklen_t) == 0
+            && libc::getsockname(fd, addr_of_mut!(src).cast(), &mut len) == 0;
         libc::close(fd);
-        if info.addr == 0 {
-            return info;
+        if ok {
+            src.sin_addr.s_addr
+        } else {
+            0
         }
+    }
+}
 
+fn net_if_info() -> NetIfInfo {
+    let mut info = NetIfInfo::default();
+    let dest = htonl(0xc0000201);
+    info.addr = ipv4_source(dest);
+    if info.addr == 0 {
+        return info;
+    }
+    // SAFETY: plain socket and stdio calls on local buffers of the stated sizes.
+    unsafe {
         // The Android app receives LinkProperties for its default network. Match the
         // source, even during handover, before taking its prefix or next hop.
         let mut file = [0u8; path::kMax + 32];
@@ -261,7 +271,7 @@ fn net_if_info() -> NetIfInfo {
         if !found {
             return NetIfInfo::default();
         }
-        info.gateway = gateway_to(dest.sin_addr.s_addr, info.addr, &mut info.has_default);
+        info.gateway = gateway_to(dest, info.addr, &mut info.has_default);
     }
     info
 }
@@ -504,6 +514,10 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
         return read_blob(out.as_ptr().cast(), out.len() as u64, oldp, oldlenp);
     }
     Sys::fail(d::ENOENT_)
+}
+
+pub fn net_ipv4_route() -> bool {
+    ipv4_source(htonl(0xc0000201)) != 0
 }
 
 /// Declared in bsd_sysctl.cpp. name.len() is the C++ n.
@@ -846,5 +860,41 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             answer(out, arg, &result)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_match_linux_and_darwin() {
+        assert_eq!(size_of::<nlmsghdr>(), 16);
+        assert_eq!(size_of::<rtmsg>(), 12);
+        assert_eq!(size_of::<Request>(), 44);
+        assert_eq!(nlmsg_length(size_of::<rtmsg>()), 28);
+        let mut sa = [0xffu8; 16];
+        put_sin(&mut sa, htonl(0x7f000001));
+        assert_eq!(sa, [16, 2, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let info = NetIfInfo::default();
+        assert_eq!(info.flags(), 0x8822);
+        assert_eq!(NetIfInfo { addr: 1, ..info }.flags(), 0x8863);
+    }
+
+    #[test]
+    fn sysctl_paths_that_touch_no_guest_memory() {
+        // No length pointer: a size query with no buffer succeeds, a buffer without one is EFAULT.
+        assert_eq!(read_blob(core::ptr::null(), 4, 0, 0), Sys::ok(0));
+        assert_eq!(read_blob(core::ptr::null(), 4, 0x1000, 0), Sys::fail(d::EFAULT_));
+        assert_eq!(net_mib(&[4, 17, 0, 0, 3, 0], 0, 0), Sys::ok(0)); // NET_RT_IFLIST
+        assert_eq!(net_mib(&[4, 17, 0, 0, 99, 0], 0, 0), Sys::fail(d::ENOENT_));
+        assert_eq!(net_mib(&[4, 18, 1, 1, 1], 0, 8), Sys::fail(d::ENOENT_)); // not NETLINK_GENERIC
+        assert_eq!(net_mib(&[4, 2, 0], 0, 0), Sys::fail(d::ENOENT_));
+        assert_eq!(net_route_write(-1, 0, 91), Sys::fail(d::EINVAL_));
+        assert_eq!(net_route_write(-1, 0, 65536), Sys::fail(d::EINVAL_));
+        let mut out = Sys::default();
+        assert!(!net_ioctl(-1, 0x4004667f, 0, &mut out)); // FIONREAD: not an interface ioctl
+        assert!(net_ioctl(-1, 0xc0206933, 0, &mut out)); // SIOCGIFMTU on a bad descriptor
+        assert_eq!(out, Sys::fail(d::err(libc::EBADF)));
     }
 }

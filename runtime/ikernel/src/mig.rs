@@ -8,9 +8,10 @@ use core::ffi::{c_int, c_void, CStr};
 use core::ptr;
 
 use crate::gen::*;
+use crate::global::cbuf;
 use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port};
 use crate::trap::Ctx;
-use crate::{ipc, memobj, proc, vm};
+use crate::{ipc, memobj, proc, trap, vm};
 
 /// enum class Kobj : uint8_t. A newtype, not a Rust enum: the byte is read back from shared memory.
 #[repr(transparent)]
@@ -1011,6 +1012,45 @@ pub fn serve(
             *n = r.simple(KERN_SUCCESS, &bytes_of(&reply)[..(4 * (cnt + 2)) as usize]);
             return 0;
         }
+        MIG_mach_memory_entry_ownership_from_user => {
+            // (memory entry) [owner] ledger_tag, ledger_flags: whose footprint the entry's pages count
+            // in. Core Audio's MemorySample gives a client's sound (a system sound, the keyboard's
+            // click) to the client's identity token this way before it maps it, and drops the sound
+            // where the call fails. There are no ledgers here, so nothing moves; what XNU answers
+            // (tests/abi/memory_entry_ownership.c), in its order: flags other than
+            // VM_LEDGER_FLAGS_USER are refused; giving the pages to another task, the network tag
+            // and the no-footprint flags need com.apple.private.memory.ownership_transfer (audiomxd
+            // has it); then refused are tags outside VM_LEDGER_TAG_UNCHANGED..VM_LEDGER_TAG_MAX and
+            // what is no entry or has no object of its own to give, and VM_LEDGER_TAG_NONE for one
+            // that is not purgeable. An owner that is no task is none.
+            let tag: i32 = arg(rq, 0);
+            let flags: i32 = arg(rq, 4);
+            if (flags & !3) != 0 {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            let me = ipc::current_task();
+            let mut od: u64 = 0;
+            let owner = if rq.nports != 0 { ipc::kobject_of(rq.ports[0], Some(&mut od)) } else { Kobj::kNone };
+            let other = (owner == Kobj::kTask && (od as c_int) != me)
+                || (owner == Kobj::kTaskIdentityToken
+                    && ((od as u32 as c_int) != me || ((od >> 32) as i32) != ipc::pid_of_task(me)));
+            let mut value = [0u8; 16];
+            // SAFETY: g_exe_path is set at exec before guest threads run.
+            let exe = cbuf(unsafe { &*crate::g_exe_path.get() });
+            if (other || tag == 2 /*VM_LEDGER_TAG_NETWORK*/ || flags != 0)
+                && !trap::entitlement(exe, c"com.apple.private.memory.ownership_transfer", &mut value)
+            {
+                *n = r.simple(8 /*KERN_NO_ACCESS*/, &[]);
+                return 0;
+            }
+            let ledger = if kind == Kobj::kMemEntry { memobj::ledger_of(rq.kobj_data) } else { memobj::Ledger::kNone };
+            let ok = (-1..=5).contains(&tag)
+                && ledger != memobj::Ledger::kNone
+                && (tag != 0 || ledger == memobj::Ledger::kPurgeable);
+            *n = r.simple(if ok { KERN_SUCCESS } else { KERN_INVALID_ARGUMENT }, &[]);
+            return 0;
+        }
         _ => {}
     }
     // Routines that only need success: set-calls and policy hints.
@@ -1207,5 +1247,68 @@ mod tests {
         r.inband(&[1, 2]);
         r.u64(0x0102030405060708);
         assert_eq!(r.payload, [2, 0, 0, 0, 1, 2, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn memory_entry_ownership_rules() {
+        let _shm_guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        memobj::init();
+
+        let call_own = |kind: Kobj, kobj_data: u64, tag: i32, flags: i32| -> i32 {
+            let mut data = [0u8; 8];
+            data[0..4].copy_from_slice(&tag.to_ne_bytes());
+            data[4..8].copy_from_slice(&flags.to_ne_bytes());
+            let rq = Request {
+                id: MIG_mach_memory_entry_ownership_from_user,
+                kobj_data,
+                data: data.as_ptr(),
+                data_size: data.len() as u32,
+                ..Default::default()
+            };
+            let mut out = [0u8; 64];
+            let mut n = 0u32;
+            let mut notifier = 0u64;
+            let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr(), out.len() as u32, &mut n, &mut notifier), 0);
+            assert!(n >= 36);
+            // Simple reply layout: 24-byte header + 8-byte NDR + 4-byte RetCode.
+            i32::from_ne_bytes(out[32..36].try_into().unwrap())
+        };
+
+        memobj::set_entry_ledger_for_test(1, true, memobj::Ledger::kNone);
+        memobj::set_entry_ledger_for_test(2, true, memobj::Ledger::kTagged);
+        memobj::set_entry_ledger_for_test(3, true, memobj::Ledger::kPurgeable);
+
+        // Flags outside VM_LEDGER_FLAGS_USER (bits 0..=1) are refused before entitlement check.
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 3, 4), KERN_INVALID_ARGUMENT);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 3, i32::MIN), KERN_INVALID_ARGUMENT);
+        // Network tag (2) and user flags (1, 2) require entitlement -> KERN_NO_ACCESS (8).
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 2, 0), 8);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 3, 1), 8);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 3, 2), 8);
+        // Entitlement check runs before tag range.
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 6, 1), 8);
+        // Tagged entry accepts UNCHANGED(-1), DEFAULT(1), MEDIA(3), GRAPHICS(4), MAX(5), rejects NONE(0) and out-of-range.
+        assert_eq!(call_own(Kobj::kMemEntry, 2, -1, 0), KERN_SUCCESS);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 1, 0), KERN_SUCCESS);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 3, 0), KERN_SUCCESS);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 5, 0), KERN_SUCCESS);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 0, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, -2, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(call_own(Kobj::kMemEntry, 2, 6, 0), KERN_INVALID_ARGUMENT);
+        // Purgeable entry accepts NONE(0) and MEDIA(3).
+        assert_eq!(call_own(Kobj::kMemEntry, 3, 0, 0), KERN_SUCCESS);
+        assert_eq!(call_own(Kobj::kMemEntry, 3, 3, 0), KERN_SUCCESS);
+        // Plain entry (kNone), non-entry kobject, or unused entry -> KERN_INVALID_ARGUMENT.
+        assert_eq!(call_own(Kobj::kMemEntry, 1, 3, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(call_own(Kobj::kTask, 2, 3, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(call_own(Kobj::kMemEntry, 0, 3, 0), KERN_INVALID_ARGUMENT);
+        assert_eq!(call_own(Kobj::kMemEntry, 9999, 3, 0), KERN_INVALID_ARGUMENT);
+
+        memobj::set_entry_ledger_for_test(1, false, memobj::Ledger::kNone);
+        memobj::set_entry_ledger_for_test(2, false, memobj::Ledger::kNone);
+        memobj::set_entry_ledger_for_test(3, false, memobj::Ledger::kNone);
     }
 }

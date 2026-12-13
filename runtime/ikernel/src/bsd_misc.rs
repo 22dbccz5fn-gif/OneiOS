@@ -8,10 +8,12 @@ use core::mem::size_of;
 use core::ptr;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
+use crate::bsd_net;
 use crate::darwin as d;
 use crate::gen::*;
 use crate::identity;
 use crate::ipc;
+use crate::kevent;
 use crate::mig::Kobj;
 use crate::proc;
 use crate::shm::{Hold, Lock};
@@ -195,6 +197,8 @@ fn fileport_makeport(fd: c_int, name_out: u64) -> Sys {
     if keep < 0 {
         return Sys::fail(d::err(errno()));
     }
+    kevent::socket_duplicated(fd, keep);
+    bsd_net::necp_duplicated(fd, keep, true);
     let idx = unsafe {
         let _hold = Hold::new(&(*t).lock);
         let idx = (*t).n % 4096;
@@ -222,7 +226,12 @@ fn fileport_makefd(name: u32) -> Sys {
     // SAFETY: kernel calls use scalar arguments and the path is built in a local buffer.
     let fd = unsafe {
         if fp.host_pid == libc::getpid() {
-            libc::fcntl(fp.fd, libc::F_DUPFD, 0)
+            let fd = libc::fcntl(fp.fd, libc::F_DUPFD, 0);
+            if fd >= 0 {
+                kevent::socket_duplicated(fp.fd, fd);
+                bsd_net::necp_duplicated(fp.fd, fd, false);
+            }
+            fd
         } else {
             let mut fd = -1;
             let pfd = libc::syscall(libc::SYS_pidfd_open, fp.host_pid, 0) as c_int;

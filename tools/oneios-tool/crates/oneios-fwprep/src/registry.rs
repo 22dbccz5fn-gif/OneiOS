@@ -272,11 +272,196 @@ pub fn im4p_payload(b: &[u8]) -> Result<Vec<u8>> {
     Ok(payload.to_vec())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DeviceKind {
     Phone,
+    PhoneV54,
     Watch,
     Pad,
+}
+
+/// Optional per-device identity overrides parsed from `xnuhost.conf` (`identity-serial`, `identity-mlb`,
+/// `identity-imei`, `identity-model`, `identity-ecid`, `identity-udid-version`, `identity-region`,
+/// `identity-regulatory-model`) plus host baseband firmware version, matching hosted `runtime/loader/src/machine.rs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdentityProfile {
+    pub serial: Option<String>,
+    pub mlb: Option<String>,
+    pub imei: Option<String>,
+    pub model_number: Option<String>,
+    pub region_info: Option<String>,
+    pub regulatory_model_number: Option<String>,
+    pub ecid: Option<u64>,
+    pub udid_version: Option<u32>,
+    pub baseband_version: Option<String>,
+}
+
+fn padded32(text: &str) -> Option<Vec<u8>> {
+    let s = text.as_bytes();
+    if s.is_empty() || s.len() >= 32 || !s.iter().all(|b| b.is_ascii() && *b != 0) {
+        return None;
+    }
+    let mut p = vec![0u8; 32];
+    p[..s.len()].copy_from_slice(s);
+    Some(p)
+}
+
+fn upper_alnum_field(text: &str, min: usize) -> Option<Vec<u8>> {
+    let s = text.as_bytes();
+    if !(min..=20).contains(&s.len()) || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        return None;
+    }
+    padded32(text)
+}
+
+fn serial_number_property(serial: &str) -> Option<Vec<u8>> {
+    upper_alnum_field(serial, 8)
+}
+
+fn mlb_property(mlb: &str) -> Option<Vec<u8>> {
+    upper_alnum_field(mlb, 12)
+}
+
+fn imei_property(imei: &str) -> Option<Vec<u8>> {
+    let s = imei.as_bytes();
+    if s.len() != 15 || !s.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    padded32(imei)
+}
+
+fn model_number_property(model: &str) -> Option<Vec<u8>> {
+    let s = model.as_bytes();
+    if !(6..=15).contains(&s.len())
+        || !model.starts_with('M')
+        || !model.ends_with("/A")
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
+        || s.iter().filter(|c| **c == b'/').count() != 1
+    {
+        return None;
+    }
+    padded32(model)
+}
+
+fn region_info_property(region: &str) -> Option<Vec<u8>> {
+    let s = region.as_bytes();
+    if !(3..=15).contains(&s.len())
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'/')
+        || s.iter().filter(|c| **c == b'/').count() != 1
+        || s[0] == b'/'
+        || *s.last().unwrap() == b'/'
+    {
+        return None;
+    }
+    padded32(region)
+}
+
+fn regulatory_model_property(reg: &str) -> Option<Vec<u8>> {
+    let s = reg.as_bytes();
+    if !(4..=12).contains(&s.len())
+        || !reg.starts_with('A')
+        || !s.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return None;
+    }
+    padded32(reg)
+}
+
+/// Extracts Apple's region suffix (e.g. `HN/A`, `LL/A`, `J/A`) from a part number like `MXYZ3HN/A`.
+fn derive_region_from_model(model: &str) -> Option<String> {
+    let slash = model.find('/')?;
+    let before = &model[..slash];
+    let after_digit = before.rfind(|c: char| c.is_ascii_digit()).map(|i| i + 1)?;
+    let region = &model[after_digit..];
+    region_info_property(region).map(|_| region.to_string())
+}
+
+impl IdentityProfile {
+    /// Parses `identity-*` settings from a `xnuhost.conf` file (ignoring comments, blanks, `off`, and invalid entries).
+    pub fn from_xnuhost_conf(text: &str) -> Self {
+        let mut p = Self::default();
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            if v.is_empty() || v.eq_ignore_ascii_case("off") {
+                continue;
+            }
+            match k {
+                "identity-serial" if serial_number_property(v).is_some() => p.serial = Some(v.to_string()),
+                "identity-mlb" if mlb_property(v).is_some() => p.mlb = Some(v.to_string()),
+                "identity-imei" if imei_property(v).is_some() => p.imei = Some(v.to_string()),
+                "identity-model" if model_number_property(v).is_some() => p.model_number = Some(v.to_string()),
+                "identity-region" if region_info_property(v).is_some() => p.region_info = Some(v.to_string()),
+                "identity-regulatory-model" if regulatory_model_property(v).is_some() => {
+                    p.regulatory_model_number = Some(v.to_string());
+                }
+                "identity-ecid" => {
+                    let hex = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+                    if let Ok(n) = u64::from_str_radix(hex, 16) {
+                        if n != 0 {
+                            p.ecid = Some(n);
+                        }
+                    }
+                }
+                "identity-udid-version" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        if n > 0 {
+                            p.udid_version = Some(n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if p.region_info.is_none() {
+            if let Some(ref model) = p.model_number {
+                p.region_info = derive_region_from_model(model);
+            }
+        }
+        p
+    }
+
+    /// Appends populated identity fields to `System/Library/Caches/idroid/identity` text (unknown keys are ignored
+    /// safely by `ikernel`'s `identity.rs` parser while keeping full device identity inspectable on disk).
+    pub fn append_identity_lines(&self, chip_id: u32, out: &mut String) {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if let Some(ref s) = self.serial {
+            out.push_str(&format!("serial={s}\n"));
+        }
+        if let Some(ref m) = self.mlb {
+            out.push_str(&format!("mlb={m}\n"));
+        }
+        if let Some(ref i) = self.imei {
+            out.push_str(&format!("imei={i}\n"));
+        }
+        if let Some(ref m) = self.model_number {
+            out.push_str(&format!("model_number={m}\n"));
+        }
+        if let Some(ref r) = self.region_info {
+            out.push_str(&format!("region_info={r}\n"));
+        }
+        if let Some(ref r) = self.regulatory_model_number {
+            out.push_str(&format!("regulatory_model_number={r}\n"));
+        }
+        if let Some(ecid) = self.ecid {
+            out.push_str(&format!("ecid=0x{ecid:016X}\n"));
+        }
+        if let Some(v) = self.udid_version {
+            out.push_str(&format!("udid_version={v}\n"));
+        }
+        if self.udid_version == Some(2) {
+            let ecid = self.ecid.unwrap_or(0x001a_2b3c_4d5e_6f70);
+            out.push_str(&format!("udid={chip_id:08X}-{ecid:016X}\n"));
+        }
+        if let Some(ref bb) = self.baseband_version {
+            if !bb.is_empty() {
+                out.push_str(&format!("baseband_version={bb}\n"));
+            }
+        }
+    }
 }
 
 // Values iBoot would fill in from syscfg; anything else left as a placeholder is dropped.
@@ -302,6 +487,15 @@ fn default_fill(name: &str) -> Option<Vec<u8>> {
 fn device_fill(kind: DeviceKind, name: &str) -> Option<Vec<u8>> {
     match kind {
         DeviceKind::Phone => None,
+        DeviceKind::PhoneV54 => match name {
+            // Hosted OneiOS userland/config/device-iphone18,2.toml + runtime/loader/src/machine.rs parity
+            // for iPhone18,2 (V54AP, T8150): keeps IOPlatformUUID stable for existing private/xarts/*.gl.
+            "chip-id" => Some(u32(0x8150)),
+            "board-id" => Some(u32(0x0e)),
+            "region-info" => Some(b"LL/A\0".to_vec()),
+            "regulatory-model-number" => Some(b"A3257\0".to_vec()),
+            _ => None,
+        },
         DeviceKind::Watch => match name {
             "chip-id" => Some(u32(0x8310)),
             "board-id" => Some(u32(0x08)),
@@ -350,11 +544,31 @@ fn phone_chosen_added() -> Vec<Kv> {
 }
 
 fn device_added(kind: DeviceKind, name: &str) -> Vec<Kv> {
+    if name == "product" && kind == DeviceKind::PhoneV54 {
+        // Hosted OneiOS machine.rs + device-iphone18,2.toml parity: our scanout surface is 8-bit sRGB
+        // (matching OneiOSDisplay.cpp) and CoreUI/MobileGestalt need the Pro Max @3x phone artwork traits.
+        return vec![
+            kv("artwork-device-idiom", Value::Data(b"phone\0".to_vec())),
+            kv("artwork-scale-factor", Value::Data(u32(3))),
+            kv("artwork-device-subtype", Value::Data(u32(2868))),
+            kv("artwork-display-gamut", Value::Data(b"sRGB\0".to_vec())),
+            kv("island-notch-location", Value::Data(u32(144))),
+        ];
+    }
     if name != "chosen" {
         return Vec::new();
     }
     match kind {
         DeviceKind::Phone => phone_chosen_added(),
+        DeviceKind::PhoneV54 => {
+            let mut chosen = phone_chosen_added();
+            chosen.push(kv("display-scale", Value::Data(u32(3))));
+            chosen.push(kv("display-rotation", Value::Data(u32(0))));
+            chosen.push(kv("amfi-only-platform-code", Value::Data(u32(1))));
+            chosen.push(kv("osenvironment", Value::Data(b"main\0".to_vec())));
+            chosen.push(kv("crypto-hash-method", Value::Data(b"sha2-384\0".to_vec())));
+            chosen
+        }
         DeviceKind::Watch => vec![kv("display-scale", Value::Data(u32(2)))],
         DeviceKind::Pad => {
             let mut chosen = phone_chosen_added();
@@ -384,6 +598,28 @@ fn dt_to_nodes(n: &DtNode, id: &mut Ids, kind: DeviceKind) -> RegNode {
     }
     for e in device_added(kind, &name) {
         props.set(e.k, e.v);
+    }
+    if kind == DeviceKind::PhoneV54 && name == "product" {
+        // Hosted OneiOS machine.rs:498: strip Apple SoC exclaves flags absent on Android hosts.
+        props.del("exclaves-enabled");
+        props.del("has-exclaves");
+        // MobileGestalt's HWModelDescriptionForCamera reads /product unique-model to resolve
+        // CMCapture.framework/<TARGET>/AVCaptureSession.plist (stripping trailing "AP").
+        // Real V54AP DeviceTrees already include unique-model="V54AP\0"; guarantee it on stripped trees.
+        if props.get("unique-model").is_none() {
+            props.set("unique-model", Value::Data(b"V54AP\0".to_vec()));
+        }
+        // Guarantee OLED / Always-On Display and UDID-v2 capabilities on V54AP (real V54AP trees already carry them).
+        for (prop, val) in [
+            ("oled-display", 1u32),
+            ("supports-burnin-mitigation", 1u32),
+            ("always-on-time", 1u32),
+            ("udid-version", 2u32),
+        ] {
+            if props.get(prop).is_none() {
+                props.set(prop, Value::Data(u32(val)));
+            }
+        }
     }
     let mut r = RegNode {
         name,
@@ -463,7 +699,27 @@ fn drop_named(n: &mut RegNode, name: &str) {
     }
 }
 
+fn is_ext_display_subsystem(n: &RegNode) -> bool {
+    let raw = match n.props.get("device_type") {
+        Some(Value::Data(b)) | Some(Value::Str(b)) => b.as_slice(),
+        _ => return false,
+    };
+    let trimmed = raw.strip_suffix(b"\0").unwrap_or(raw);
+    trimmed == b"ext-display-subsystem"
+}
+
+fn drop_ext_display_subsystems(n: &mut RegNode) {
+    n.children.retain(|c| !is_ext_display_subsystem(c));
+    for c in &mut n.children {
+        drop_ext_display_subsystems(c);
+    }
+}
+
 pub fn build_registry(dt: &DtNode, camera: bool) -> RegNode {
+    build_registry_with_identity(dt, camera, &IdentityProfile::default())
+}
+
+pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &IdentityProfile) -> RegNode {
     use Value::{Bool, Data, Dict, Num, U32};
 
     let mut id = Ids { next: 0x100000100 };
@@ -473,10 +729,39 @@ pub fn build_registry(dt: &DtNode, camera: bool) -> RegNode {
         DeviceKind::Watch
     } else if model_str.starts_with("iPad") {
         DeviceKind::Pad
+    } else if model_str == "iPhone18,2" {
+        DeviceKind::PhoneV54
     } else {
         DeviceKind::Phone
     };
     let mut tree = dt_to_nodes(dt, &mut id, kind);
+
+    // Apply per-device identity profile (serial, MLB, model-number, region, regulatory-model, ECID, UDID version).
+    if let Some(p) = profile.serial.as_deref().and_then(serial_number_property) {
+        tree.props.set("serial-number", Data(p));
+    }
+    if let Some(p) = profile.mlb.as_deref().and_then(mlb_property) {
+        tree.props.set("mlb-serial-number", Data(p));
+    }
+    if let Some(p) = profile.model_number.as_deref().and_then(model_number_property) {
+        tree.props.set("model-number", Data(p));
+    }
+    if let Some(p) = profile.region_info.as_deref().and_then(region_info_property) {
+        tree.props.set("region-info", Data(p));
+    }
+    if let Some(p) = profile.regulatory_model_number.as_deref().and_then(regulatory_model_property) {
+        tree.props.set("regulatory-model-number", Data(p));
+    }
+    if let Some(ecid) = profile.ecid {
+        if let Some(chosen) = find_mut(&mut tree, "chosen") {
+            chosen.props.set("unique-chip-id", Data(u64(ecid)));
+        }
+    }
+    if let Some(udid_ver) = profile.udid_version {
+        if let Some(product) = find_mut(&mut tree, "product") {
+            product.props.set("udid-version", Data(u32(udid_ver)));
+        }
+    }
 
     // Only services the kernel implements (or that are harmless when present) are published:
     // a published service sends its clients down the hardware path.
@@ -503,6 +788,17 @@ pub fn build_registry(dt: &DtNode, camera: bool) -> RegNode {
     ];
     if camera {
         services.extend(camera_services(&mut id));
+    }
+    if kind == DeviceKind::PhoneV54 {
+        // Hosted OneiOS drivers/haptics/OneiOSButtonHaptics.cpp parity: ButtonResolver (BRInterfaceAOP) and
+        // Haptics.framework (HAButtonHapticsLoader) match AppleSPUHapticsAudioDriver for Power/Side button readiness.
+        services.push(service(
+            "AppleSPUHapticsAudioDriver",
+            "AppleSPUHapticsAudioDriver",
+            BASE,
+            VDict(vec![kv("Button Haptics Asset Interface", Num(1))]),
+            &mut id,
+        ));
     }
     services.push(service("IOKitDiagnostics", "IOKitDiagnostics", BASE, VDict::default(), &mut id));
     services.push(service("IOUserServer", "IOUserServer", BASE, VDict::default(), &mut id));
@@ -662,30 +958,98 @@ pub fn build_registry(dt: &DtNode, camera: bool) -> RegNode {
     if let Some(fs) = find_mut(&mut tree, "filesystems") {
         fs.props.del("e-apfs");
     }
-    // No Wi-Fi chip or modem is emulated: drop wlan and baseband nodes.
+    // No Wi-Fi chip or physical baseband PCIe hardware is emulated: drop raw wlan and baseband nodes.
     drop_named(&mut tree, "wlan");
     drop_named(&mut tree, "baseband");
+    // No external display pipeline is emulated: drop dispext* and its DART nodes (matching macos.rs) so
+    // IOMobileFramebuffer.framework (_iomfb_populate_all_display_infos) does not count an unbacked
+    // "ext-display-subsystem" under IODeviceTree:/arm-io and stall backboardd for 30 s.
+    drop_named(&mut tree, "dispext0");
+    drop_named(&mut tree, "dispext1");
+    drop_named(&mut tree, "dart-dispext0");
+    drop_named(&mut tree, "dart-dispext1");
+    drop_ext_display_subsystems(&mut tree);
+    // Re-add a clean minimal /baseband identity node (no `compatible`, matching hosted machine.rs:893-917 so no
+    // missing hardware driver matches it) whenever IMEI or baseband firmware version is configured.
+    if profile.imei.is_some() || profile.baseband_version.is_some() {
+        let mut bb_props = VDict(vec![kv("name", Data(b"baseband\0".to_vec())), kv("imeisv", Data(u32(14)))]);
+        if let Some(imei_bytes) = profile.imei.as_deref().and_then(imei_property) {
+            bb_props.set("device-imei", Data(imei_bytes));
+        }
+        if let Some(ref ver) = profile.baseband_version {
+            if !ver.is_empty() {
+                let mut z = ver.as_bytes().to_vec();
+                z.push(0);
+                bb_props.set("baseband-firmware-version", Data(z.clone()));
+                bb_props.set("firmware-version", Data(z));
+            }
+        }
+        tree.children.push(RegNode {
+            name: "baseband".into(),
+            class: "IOService".into(),
+            chain: BASE.iter().map(|s| (*s).into()).collect(),
+            planes: 2,
+            props: bb_props,
+            id: id.take(),
+            children: Vec::new(),
+        });
+    }
     // Display: the framebuffer service sits on the DeviceTree's display pipe (disp0).
     if let Some(disp0) = find_mut(&mut tree, "disp0") {
+        let mut fb_props = VDict(vec![
+            kv("IOClass", v_str("IOMobileFramebufferShim")),
+            kv("IOProviderClass", v_str("AppleARMIODevice")),
+            kv("IOUserClientClass", v_str("IOMobileFramebufferUserClient")),
+            kv("IOMFBDisplayExternal", Bool(false)),
+            // Hosted OneiOSDisplay.cpp SDR/linear display-pipe parity: keeps QuartzCore off 10-bit
+            // extended-range / compressed multi-plane framebuffers and aligns linear surfaces to
+            // ikernel-gpuhost's 256-byte row alignment.
+            kv("IOMFBSupportsICC", Bool(false)),
+            kv("IOMFBNumLayers", Dict(VDict(vec![kv("MaxNumLayers", U32(1)), kv("FullFrameRequired", Bool(true))]))),
+            kv("IOMFBCompressionSupport", U32(0)),
+            kv(
+                "DisplayPipeStrideRequirements",
+                Dict(VDict(vec![kv("StrideLinearHorizontal", U32(256)), kv("StrideLinearVertical", U32(256))])),
+            ),
+            kv("DisplayPipePlaneBaseAlignment", Dict(VDict(vec![kv("PlaneBaseAlignmentLinear", U32(256))]))),
+        ]);
+        if kind == DeviceKind::PhoneV54 {
+            // QuartzCore AppleDisplay constructor reads `primary` and `SupportsAOTPowerSaving` for AOD on OLED panels.
+            fb_props.set("primary", Bool(true));
+            fb_props.set("SupportsAOTPowerSaving", Bool(true));
+        }
         disp0.children.push(RegNode {
             name: "disp0".into(),
             class: "IOMobileFramebufferShim".into(),
             chain: cat(BASE, &["IOMobileFramebufferShim", "IOMobileFramebuffer"]),
             planes: 1,
             id: id.take(),
-            props: VDict(vec![
-                kv("IOClass", v_str("IOMobileFramebufferShim")),
-                kv("IOProviderClass", v_str("AppleARMIODevice")),
-                kv("IOUserClientClass", v_str("IOMobileFramebufferUserClient")),
-                kv("IOMFBDisplayExternal", Bool(false)),
-            ]),
+            props: fb_props,
             children: Vec::new(),
         });
     }
     if lcd(dt) {
         if let Some(node) = find_mut(&mut tree, "backlight") {
-            let svc = backlight_service(node, &mut id);
+            let svc = backlight_service(node, &mut id, false);
             node.children.push(svc);
+        }
+    } else if kind == DeviceKind::PhoneV54 {
+        // Hosted OneiOS drivers/brightness/OneiOSBacklight.cpp parity: publish AppleARMBacklight on V54AP so
+        // CoreBrightness (BCAppleBacklightBrtControl) and Settings -> Display & Brightness initialize cleanly.
+        if let Some(node) = find_mut(&mut tree, "backlight") {
+            let svc = backlight_service(node, &mut id, true);
+            node.children.push(svc);
+        } else {
+            let empty = RegNode {
+                name: "backlight".into(),
+                class: "IOService".into(),
+                chain: BASE.iter().map(|s| (*s).into()).collect(),
+                planes: 2,
+                props: VDict::default(),
+                id: 0,
+                children: Vec::new(),
+            };
+            services.push(backlight_service(&empty, &mut id, true));
         }
     }
 
@@ -705,6 +1069,7 @@ pub fn build_registry(dt: &DtNode, camera: bool) -> RegNode {
             board = cstr(c);
         }
     }
+    let platform_serial = profile.serial.as_deref().unwrap_or("F2LXJ0NN0D27");
     let platform = RegNode {
         name: board,
         class: "AppleARMPE".into(),
@@ -715,7 +1080,7 @@ pub fn build_registry(dt: &DtNode, camera: bool) -> RegNode {
         planes: 1,
         id: id.take(),
         props: VDict(vec![
-            kv("IOPlatformSerialNumber", v_str("F2LXJ0NN0D27")),
+            kv("IOPlatformSerialNumber", v_str(platform_serial)),
             kv("IOPlatformUUID", v_str("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")),
             kv("model", Data(model)),
             kv("compatible", Data(compatible)),
@@ -753,7 +1118,17 @@ fn lcd(dt: &DtNode) -> bool {
     false
 }
 
-fn backlight_service(node: &RegNode, id: &mut Ids) -> RegNode {
+fn backlight_marketing_table(least: u64, most: u64) -> Vec<u8> {
+    // 17-point squared nits table matching hosted drivers/brightness/OneiOSBacklight.cpp (OBL_TABLE_POINTS = 17).
+    let mut out = Vec::with_capacity(17 * 4);
+    for i in 0..17u64 {
+        let nits = ((most * i * i) / (16 * 16)).max(least);
+        out.extend_from_slice(&(nits as u32).to_le_bytes());
+    }
+    out
+}
+
+fn backlight_service(node: &RegNode, id: &mut Ids, oled_defaults: bool) -> RegNode {
     use Value::{Bool, Data, Dict, Num};
 
     let fixed = |name: &str| -> u64 {
@@ -762,44 +1137,63 @@ fn backlight_service(node: &RegNode, id: &mut Ids) -> RegNode {
             _ => 0,
         }
     };
-    let (most, mid, least) = (fixed("LmaxProduct"), fixed("LmidProduct"), fixed("LminProduct"));
+    let (mut most, mut mid, mut least) = (fixed("LmaxProduct"), fixed("LmidProduct"), fixed("LminProduct"));
+    let (mut max_cur, mut mid_cur) = (fixed("calibratedMaxCurrent"), fixed("calibratedMidCurrent"));
+    if oled_defaults {
+        if most == 0 {
+            most = 500 << 16;
+        }
+        if mid == 0 {
+            mid = 140 << 16;
+        }
+        if least == 0 {
+            least = 2 << 16;
+        }
+        if max_cur == 0 {
+            max_cur = 20 << 16;
+        }
+        if mid_cur == 0 {
+            mid_cur = 10 << 16;
+        }
+    }
     let level = |min: u64, max: u64, v: u64| -> Value {
         Dict(VDict(vec![kv("min", Num(min)), kv("max", Num(max)), kv("value", Num(v))]))
     };
     let milli = |f: u64| -> u64 { (f * 1000) >> 16 };
-    service(
-        "AppleARMBacklight",
-        "AppleARMBacklight",
-        BASE,
-        VDict(vec![
-            kv("IOProviderClass", v_str("AppleARMIODevice")),
-            kv("backlight-control", Bool(true)),
-            kv(
-                "IODisplayParameters",
-                Dict(VDict(vec![
-                    kv("brightness", level(0, 0x10000, 0x8000)),
-                    kv("BrightnessMilliNits", level(milli(least), milli(most), milli(mid))),
-                    kv(
-                        "BrightnessMicroAmps",
-                        level(0, milli(fixed("calibratedMaxCurrent")), milli(fixed("calibratedMidCurrent"))),
-                    ),
-                ])),
-            ),
-            kv(
-                "backlight-calibration-parameters",
-                Dict(VDict(vec![
-                    kv("lMaxProduct", Num(most)),
-                    kv("lMidProduct", Num(mid)),
-                    kv("lMinProduct", Num(least)),
-                    kv("lMaxPanel", Num(most)),
-                    kv("lMidPanel", Num(mid)),
-                    kv("lMinPanel", Num(least)),
-                    kv("milliAmps2NitsScaleFactor", Num(1 << 16)),
-                ])),
-            ),
-        ]),
-        id,
-    )
+    let mut props = VDict(vec![
+        kv("IOProviderClass", v_str("AppleARMIODevice")),
+        kv("backlight-control", Bool(true)),
+        kv(
+            "IODisplayParameters",
+            Dict(VDict(vec![
+                kv("brightness", level(0, 0x10000, 0x8000)),
+                kv("BrightnessMilliNits", level(milli(least), milli(most), milli(mid))),
+                kv("BrightnessMicroAmps", level(0, milli(max_cur), milli(mid_cur))),
+            ])),
+        ),
+        kv(
+            "backlight-calibration-parameters",
+            Dict(VDict(vec![
+                kv("lMaxProduct", Num(most)),
+                kv("lMidProduct", Num(mid)),
+                kv("lMinProduct", Num(least)),
+                kv("lMaxPanel", Num(most)),
+                kv("lMidPanel", Num(mid)),
+                kv("lMinPanel", Num(least)),
+                kv("milliAmps2NitsScaleFactor", Num(1 << 16)),
+            ])),
+        ),
+    ]);
+    if oled_defaults {
+        props.set("max-nits", Num(most));
+        props.set("min-nits", Num(least));
+        props.set("brightness-nits", Num(mid));
+        props.set("LmaxProduct", Data(u32(most as u32)));
+        props.set("LmidProduct", Num(mid >> 16));
+        props.set("LminProduct", Num(least >> 16));
+        props.set("backlight-marketing-table", Data(backlight_marketing_table(least, most)));
+    }
+    service("AppleARMBacklight", "AppleARMBacklight", BASE, props, id)
 }
 
 pub fn battery_service(id: &mut Ids) -> RegNode {
@@ -962,7 +1356,7 @@ pub fn make_registry(devicetree: &Path, out: &Path, camera: bool) -> Result<()> 
     write_file(out, &serialize_registry(&node_value(&reg)), 0o644)
 }
 
-pub const REGISTRY_VERSION: &str = "6\n";
+pub const REGISTRY_VERSION: &str = "7\n";
 pub const WATCH_REGISTRY_VERSION: &str = "3.1\n";
 pub const MAC_REGISTRY_VERSION: &str = "mac-1\n";
 pub const PAD_REGISTRY_VERSION: &str = "1\n";
@@ -1363,5 +1757,302 @@ mod tests {
             other => panic!("backlight-calibration-parameters = {other:?}"),
         };
         assert_eq!(cal.get("lMaxPanel"), Some(&Value::Num(500 << 16)));
+    }
+
+    #[test]
+    fn test_disp0_framebuffer_shim_sdr_linear_props() {
+        let dt = DtNode {
+            props: vec![DtProp { name: "model".into(), value: b"iPhone18,2\0".to_vec(), placeholder: false }],
+            children: vec![DtNode {
+                props: vec![DtProp { name: "name".into(), value: b"disp0\0".to_vec(), placeholder: false }],
+                children: Vec::new(),
+            }],
+        };
+        let reg = build_registry(&dt, false);
+        let raw = serialize_registry(&node_value(&reg));
+        let mut reader = RegistryReader::new(&raw[4..]);
+        let decoded = reader.value(0).unwrap();
+
+        fn find_shim(v: &Value) -> Option<&VDict> {
+            let (node, children) = registry_nodes(v)?;
+            if node.get("class") == Some(&v_str("IOMobileFramebufferShim")) {
+                if let Some(Value::Dict(props)) = node.get("props") {
+                    return Some(props);
+                }
+            }
+            children.iter().find_map(find_shim)
+        }
+
+        let props = find_shim(&decoded).expect("disp0/IOMobileFramebufferShim missing from serialized registry");
+        assert_eq!(props.get("IOMFBSupportsICC"), Some(&Value::Bool(false)));
+        let layers = match props.get("IOMFBNumLayers") {
+            Some(Value::Dict(d)) => d,
+            other => panic!("IOMFBNumLayers = {other:?}"),
+        };
+        assert_eq!(layers.get("MaxNumLayers"), Some(&Value::U32(1)));
+        assert_eq!(layers.get("FullFrameRequired"), Some(&Value::Bool(true)));
+        assert_eq!(props.get("IOMFBCompressionSupport"), Some(&Value::U32(0)));
+
+        let stride = match props.get("DisplayPipeStrideRequirements") {
+            Some(Value::Dict(d)) => d,
+            other => panic!("DisplayPipeStrideRequirements = {other:?}"),
+        };
+        assert_eq!(stride.get("StrideLinearHorizontal"), Some(&Value::U32(256)));
+        assert_eq!(stride.get("StrideLinearVertical"), Some(&Value::U32(256)));
+
+        let align = match props.get("DisplayPipePlaneBaseAlignment") {
+            Some(Value::Dict(d)) => d,
+            other => panic!("DisplayPipePlaneBaseAlignment = {other:?}"),
+        };
+        assert_eq!(align.get("PlaneBaseAlignmentLinear"), Some(&Value::U32(256)));
+    }
+
+    #[test]
+    fn test_v54ap_strips_exclaves_and_sets_hosted_product_and_chosen_props() {
+        let dt = DtNode {
+            props: vec![
+                DtProp { name: "model".into(), value: b"iPhone18,2\0".to_vec(), placeholder: false },
+                DtProp {
+                    name: "compatible".into(),
+                    value: b"V54AP\0iPhone18,2\0AppleARM\0".to_vec(),
+                    placeholder: false,
+                },
+                DtProp { name: "regulatory-model-number".into(), value: Vec::new(), placeholder: true },
+            ],
+            children: vec![
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"chosen\0".to_vec(), placeholder: false },
+                        DtProp { name: "chip-id".into(), value: Vec::new(), placeholder: true },
+                    ],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"product\0".to_vec(), placeholder: false },
+                        DtProp { name: "exclaves-enabled".into(), value: u32(1), placeholder: false },
+                        DtProp { name: "has-exclaves".into(), value: u32(1), placeholder: false },
+                        DtProp { name: "artwork-display-gamut".into(), value: b"P3\0".to_vec(), placeholder: false },
+                    ],
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let reg = build_registry(&dt, false);
+        let dt_root = &reg.children[1];
+        assert_eq!(dt_root.props.get("regulatory-model-number"), Some(&Value::Data(b"A3257\0".to_vec())));
+        let chosen = dt_root.children.iter().find(|c| c.name == "chosen").unwrap();
+        assert_eq!(chosen.props.get("chip-id"), Some(&Value::Data(u32(0x8150))));
+        assert_eq!(chosen.props.get("display-scale"), Some(&Value::Data(u32(3))));
+        assert_eq!(chosen.props.get("display-rotation"), Some(&Value::Data(u32(0))));
+        assert_eq!(chosen.props.get("amfi-only-platform-code"), Some(&Value::Data(u32(1))));
+        let product = dt_root.children.iter().find(|c| c.name == "product").unwrap();
+        assert!(product.props.get("exclaves-enabled").is_none());
+        assert!(product.props.get("has-exclaves").is_none());
+        assert_eq!(product.props.get("artwork-display-gamut"), Some(&Value::Data(b"sRGB\0".to_vec())));
+        assert_eq!(product.props.get("artwork-device-subtype"), Some(&Value::Data(u32(2868))));
+        assert_eq!(product.props.get("artwork-scale-factor"), Some(&Value::Data(u32(3))));
+        assert_eq!(product.props.get("island-notch-location"), Some(&Value::Data(u32(144))));
+        assert_eq!(product.props.get("unique-model"), Some(&Value::Data(b"V54AP\0".to_vec())));
+
+        // With camera enabled, AppleCamera (FirmwareLoaded=true) and AppleM2ScalerCSCDriver are published.
+        let reg_cam = build_registry(&dt, true);
+        let platform = &reg_cam.children[0];
+        let cam = platform.children.iter().find(|s| s.class == "AppleCamera").expect("AppleCamera missing");
+        assert_eq!(cam.props.get("FirmwareLoaded"), Some(&Value::Bool(true)));
+        assert!(
+            platform.children.iter().any(|s| s.class == "AppleM2ScalerCSCDriver"),
+            "AppleM2ScalerCSCDriver missing"
+        );
+    }
+
+    #[test]
+    fn test_identity_profile_from_xnuhost_conf_and_identity_lines() {
+        let conf = "\
+# comment
+identity-serial=BCDFGH2345
+identity-mlb=BCDFGHJKLMNPQRSTV
+identity-imei=352099001761481
+identity-model=MXYZ3HN/A
+identity-ecid=0x1A2B3C4D5E6F
+identity-udid-version=2
+identity-regulatory-model=A3257
+";
+        let mut profile = IdentityProfile::from_xnuhost_conf(conf);
+        profile.baseband_version = Some("S928BXXS6EZJ1".into());
+        assert_eq!(profile.serial.as_deref(), Some("BCDFGH2345"));
+        assert_eq!(profile.mlb.as_deref(), Some("BCDFGHJKLMNPQRSTV"));
+        assert_eq!(profile.imei.as_deref(), Some("352099001761481"));
+        assert_eq!(profile.model_number.as_deref(), Some("MXYZ3HN/A"));
+        assert_eq!(profile.region_info.as_deref(), Some("HN/A"));
+        assert_eq!(profile.regulatory_model_number.as_deref(), Some("A3257"));
+        assert_eq!(profile.ecid, Some(0x1a2b_3c4d_5e6f));
+        assert_eq!(profile.udid_version, Some(2));
+
+        let mut text = "machine=iPhone18,2\n".to_string();
+        profile.append_identity_lines(0x8150, &mut text);
+        assert!(text.contains("serial=BCDFGH2345\n"));
+        assert!(text.contains("mlb=BCDFGHJKLMNPQRSTV\n"));
+        assert!(text.contains("imei=352099001761481\n"));
+        assert!(text.contains("model_number=MXYZ3HN/A\n"));
+        assert!(text.contains("region_info=HN/A\n"));
+        assert!(text.contains("udid_version=2\n"));
+        assert!(text.contains("udid=00008150-00001A2B3C4D5E6F\n"));
+        assert!(text.contains("baseband_version=S928BXXS6EZJ1\n"));
+    }
+
+    #[test]
+    fn test_v54ap_registry_identity_baseband_backlight_aod_and_button_haptics() {
+        let dt = DtNode {
+            props: vec![
+                DtProp { name: "model".into(), value: b"iPhone18,2\0".to_vec(), placeholder: false },
+                DtProp {
+                    name: "compatible".into(),
+                    value: b"V54AP\0iPhone18,2\0AppleARM\0".to_vec(),
+                    placeholder: false,
+                },
+            ],
+            children: vec![
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"chosen\0".to_vec(), placeholder: false }],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"product\0".to_vec(), placeholder: false }],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"disp0\0".to_vec(), placeholder: false }],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"backlight\0".to_vec(), placeholder: false }],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"baseband\0".to_vec(), placeholder: false },
+                        DtProp { name: "compatible".into(), value: b"baseband,n41\0".to_vec(), placeholder: false },
+                    ],
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let mut profile = IdentityProfile::from_xnuhost_conf(
+            "identity-serial=BCDFGH2345\nidentity-mlb=BCDFGHJKLMNPQRSTV\nidentity-imei=352099001761481\n\
+             identity-model=MXYZ3HN/A\nidentity-ecid=0x1A2B3C4D5E6F\nidentity-udid-version=2\n",
+        );
+        profile.baseband_version = Some("S928BXXS6EZJ1".into());
+        let reg = build_registry_with_identity(&dt, true, &profile);
+
+        // Platform expert serial matches identity-serial.
+        let platform = &reg.children[0];
+        assert_eq!(platform.props.get("IOPlatformSerialNumber"), Some(&v_str("BCDFGH2345")));
+        // Button haptics stand-in is published on V54AP for Power/Side button readiness.
+        let haptics = platform
+            .children
+            .iter()
+            .find(|s| s.class == "AppleSPUHapticsAudioDriver")
+            .expect("AppleSPUHapticsAudioDriver missing");
+        assert_eq!(haptics.props.get("Button Haptics Asset Interface"), Some(&Value::Num(1)));
+
+        // Device tree root carries 32-byte NUL-padded serial, MLB, model-number, and region-info.
+        let dt_root = &reg.children[1];
+        assert_eq!(dt_root.props.get("serial-number"), Some(&Value::Data(padded32("BCDFGH2345").unwrap())));
+        assert_eq!(dt_root.props.get("mlb-serial-number"), Some(&Value::Data(padded32("BCDFGHJKLMNPQRSTV").unwrap())));
+        assert_eq!(dt_root.props.get("model-number"), Some(&Value::Data(padded32("MXYZ3HN/A").unwrap())));
+        assert_eq!(dt_root.props.get("region-info"), Some(&Value::Data(padded32("HN/A").unwrap())));
+
+        // Chosen ECID and product OLED/AOD/UDID properties.
+        let chosen = dt_root.children.iter().find(|c| c.name == "chosen").unwrap();
+        assert_eq!(chosen.props.get("unique-chip-id"), Some(&Value::Data(u64(0x1a2b_3c4d_5e6f))));
+        let product = dt_root.children.iter().find(|c| c.name == "product").unwrap();
+        assert_eq!(product.props.get("udid-version"), Some(&Value::Data(u32(2))));
+        assert_eq!(product.props.get("oled-display"), Some(&Value::Data(u32(1))));
+        assert_eq!(product.props.get("supports-burnin-mitigation"), Some(&Value::Data(u32(1))));
+        assert_eq!(product.props.get("always-on-time"), Some(&Value::Data(u32(1))));
+
+        // Clean /baseband node has IMEI + modem firmware version, and NO `compatible`.
+        let bb = dt_root.children.iter().find(|c| c.name == "baseband").expect("/baseband missing");
+        assert!(bb.props.get("compatible").is_none(), "/baseband must not carry hardware compatible");
+        assert_eq!(bb.props.get("device-imei"), Some(&Value::Data(padded32("352099001761481").unwrap())));
+        assert_eq!(bb.props.get("baseband-firmware-version"), Some(&Value::Data(b"S928BXXS6EZJ1\0".to_vec())));
+
+        // disp0/IOMobileFramebufferShim carries primary + SupportsAOTPowerSaving for AOD.
+        let disp0 = dt_root.children.iter().find(|c| c.name == "disp0").unwrap();
+        let shim = disp0.children.iter().find(|c| c.class == "IOMobileFramebufferShim").unwrap();
+        assert_eq!(shim.props.get("primary"), Some(&Value::Bool(true)));
+        assert_eq!(shim.props.get("SupportsAOTPowerSaving"), Some(&Value::Bool(true)));
+
+        // backlight/AppleARMBacklight is published on V54AP with non-zero calibration & marketing table.
+        let bl_node = dt_root.children.iter().find(|c| c.name == "backlight").unwrap();
+        let bl = bl_node.children.iter().find(|c| c.class == "AppleARMBacklight").expect("AppleARMBacklight missing");
+        assert_eq!(bl.props.get("backlight-control"), Some(&Value::Bool(true)));
+        assert_eq!(bl.props.get("max-nits"), Some(&Value::Num(500 << 16)));
+        assert!(matches!(bl.props.get("backlight-marketing-table"), Some(Value::Data(d)) if d.len() == 68));
+    }
+
+    #[test]
+    fn test_v54ap_drops_unbacked_dispext_display_subsystems() {
+        let dt = DtNode {
+            props: vec![
+                DtProp { name: "name".into(), value: b"device-tree\0".to_vec(), placeholder: false },
+                DtProp { name: "model".into(), value: b"iPhone18,2\0".to_vec(), placeholder: false },
+                DtProp { name: "compatible".into(), value: b"V54AP\0iPhone18,2\0".to_vec(), placeholder: false },
+            ],
+            children: vec![DtNode {
+                props: vec![DtProp { name: "name".into(), value: b"arm-io\0".to_vec(), placeholder: false }],
+                children: vec![
+                    DtNode {
+                        props: vec![
+                            DtProp { name: "name".into(), value: b"disp0\0".to_vec(), placeholder: false },
+                            DtProp {
+                                name: "device_type".into(),
+                                value: b"display-subsystem\0".to_vec(),
+                                placeholder: false,
+                            },
+                        ],
+                        children: Vec::new(),
+                    },
+                    DtNode {
+                        props: vec![
+                            DtProp { name: "name".into(), value: b"dispext0\0".to_vec(), placeholder: false },
+                            DtProp {
+                                name: "device_type".into(),
+                                value: b"ext-display-subsystem\0".to_vec(),
+                                placeholder: false,
+                            },
+                        ],
+                        children: Vec::new(),
+                    },
+                    DtNode {
+                        props: vec![DtProp {
+                            name: "name".into(),
+                            value: b"dart-dispext0\0".to_vec(),
+                            placeholder: false,
+                        }],
+                        children: Vec::new(),
+                    },
+                    DtNode {
+                        props: vec![
+                            DtProp { name: "name".into(), value: b"dispext-custom\0".to_vec(), placeholder: false },
+                            DtProp {
+                                name: "device_type".into(),
+                                value: b"ext-display-subsystem\0".to_vec(),
+                                placeholder: false,
+                            },
+                        ],
+                        children: Vec::new(),
+                    },
+                ],
+            }],
+        };
+
+        let reg = build_registry(&dt, false);
+        let dt_root = &reg.children[1];
+        let arm_io = dt_root.children.iter().find(|c| c.name == "arm-io").expect("arm-io missing");
+        let names: Vec<&str> = arm_io.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["disp0"], "all unbacked ext-display-subsystem / dispext nodes must be dropped");
+        assert!(arm_io.children[0].children.iter().any(|c| c.class == "IOMobileFramebufferShim"));
     }
 }

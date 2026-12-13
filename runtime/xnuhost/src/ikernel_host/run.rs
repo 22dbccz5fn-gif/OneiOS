@@ -18,7 +18,7 @@ use xh_core::{loge, logi};
 
 use super::bridge::{Bridge, Paths};
 use super::childlog::{self, Event};
-use super::options::{self, Panel, Resources};
+use super::options::{self, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
 use crate::config::Config;
@@ -99,6 +99,12 @@ pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<Stri
 /// `userland/metal/rt/RtSwitches.inc` (disables concurrent binning while letting Turnip select GMEM/sysmem).
 pub const DEFAULT_TURNIP_TU_DEBUG: &str = "nocb";
 
+fn set_env_var(out: &mut Vec<String>, key: &str, value: &str) {
+    let prefix = format!("{key}=");
+    out.retain(|e| !e.starts_with(&prefix));
+    out.push(format!("{prefix}{value}"));
+}
+
 /// Child environment for `ikernel-gpuhost`:
 /// - prepends `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) to `LD_LIBRARY_PATH` so
 ///   `libreims_vgpu.so` resolves to the staged patched library before any system path;
@@ -108,6 +114,17 @@ pub fn gpu_host_env(
     base_env: &[String],
     runtime: &str,
     custom_driver: bool,
+    has_dir: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    gpu_host_env_for_settings(base_env, runtime, custom_driver, &Settings::default(), has_dir)
+}
+
+/// Child environment for `ikernel-gpuhost` including 120 FPS rollback switches from `Settings`.
+pub fn gpu_host_env_for_settings(
+    base_env: &[String],
+    runtime: &str,
+    custom_driver: bool,
+    settings: &Settings,
     has_dir: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
     let rt = runtime.trim_end_matches('/');
@@ -121,10 +138,7 @@ pub fn gpu_host_env(
     }
     let has_tu_debug = base_env.iter().any(|e| e.starts_with("TU_DEBUG="));
     let add_tu_debug = custom_driver && !has_tu_debug;
-    if prefixes.is_empty() && !add_tu_debug {
-        return base_env.to_vec();
-    }
-    let mut out = Vec::with_capacity(base_env.len() + 2);
+    let mut out = Vec::with_capacity(base_env.len() + 5);
     let mut existing = Vec::new();
     for entry in base_env {
         if !prefixes.is_empty() {
@@ -152,11 +166,54 @@ pub fn gpu_host_env(
     if add_tu_debug {
         out.push(format!("TU_DEBUG={DEFAULT_TURNIP_TU_DEBUG}"));
     }
+    if settings.refresh_source == RefreshSource::Legacy {
+        set_env_var(&mut out, "IKERNEL_REFRESH_LEGACY", "1");
+    }
+    if !settings.gpu_deadline_submit {
+        set_env_var(&mut out, "IKERNEL_GPU_DEADLINE_SUBMIT", "0");
+    }
+    if !settings.scanout_ubwc {
+        set_env_var(&mut out, "IKERNEL_SCANOUT_UBWC", "0");
+    }
+    out
+}
+
+/// Child environment for `ikernel` including `IDROID_RESOLV_CONF` and 120 FPS rollback switches from `Settings`.
+pub fn ikernel_env(base_env: &[String], settings: &Settings, resolv_conf: Option<&str>) -> Vec<String> {
+    let mut out = base_env.to_vec();
+    if let Some(resolv) = resolv_conf {
+        set_env_var(&mut out, "IDROID_RESOLV_CONF", resolv);
+    }
+    if !settings.vsync {
+        set_env_var(&mut out, "IKERNEL_VSYNC", "0");
+    }
+    if !settings.swap_release {
+        set_env_var(&mut out, "IKERNEL_SWAP_RELEASE", "0");
+    }
     out
 }
 
 fn env() -> Vec<String> {
     std::env::vars_os().filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?))).collect()
+}
+
+fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
+    let enabled = |key| {
+        config
+            .boot_args
+            .split_ascii_whitespace()
+            .filter_map(|arg| arg.split_once('='))
+            .rfind(|&(k, _)| k == key)
+            .is_some_and(|(_, value)| value == "1")
+    };
+    (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
+        hz: config.sensors_hz,
+        light_index: config.sensors_light.map(|index| index as usize),
+        coalesce_motion: config.coalesce_motion(),
+        pressure: enabled("oneios-baro"),
+        proximity: enabled("oneios-prox"),
+        ..onebridges::sensors::Options::default()
+    })
 }
 
 fn follow_thread(child_log: std::os::fd::OwnedFd, who: &'static str, on_event: Arc<dyn Fn(Event) + Send + Sync>) {
@@ -209,17 +266,43 @@ pub fn main(config: &Config) -> i32 {
         loge!("ikernel: no ikernel at {} (ikernel-bin=)", s.bin);
         return EXIT_SETUP;
     }
-    // 3. the panel
+    // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
+    // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
+    configure_hw_backends(&config.hw);
+    // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let panel = Panel { width, height, hz };
     // the adapters (bridge.rs): the device readers now, each link when its line comes
+    let root_parent = std::path::Path::new(&s.root).parent().map(|p| p.display().to_string()).unwrap_or_default();
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
+        root_parent,
         battery_socket: s.battery_socket(),
         torch_socket: s.torch_socket(),
         haptic_socket: s.haptic_socket(),
         camera_socket: s.camera_socket(),
+        bt_socket: s.bt_socket(),
+        brightness_socket: s.brightness_socket(),
+        gnss_socket: s.gnss_socket(),
+        baseband_socket: s.baseband_socket(),
+        baseband_enabled: config.session_mode == crate::config::SessionMode::Takeover
+            && (config.native_cellular_request() == Some(true)
+                || std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1")),
+        baseband_sim: std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1"),
+        bt_sim: config.bluetooth == crate::config::Bluetooth::Sim,
+        bt_disabled: config.bluetooth == crate::config::Bluetooth::Virtual,
+        pen_enabled: config.pen == crate::config::Pen::Auto,
+        pen_rotate: config.pen_rotate.degrees(),
+        pen_mirror: config.pen_mirror,
+        panel_width: panel.width,
+        panel_height: panel.height,
+        thermal_level_file: s.thermal_level_file(),
+        thermal_cap_dwell_ms: config.thermal_cap_dwell_ms,
+        sensor_hub: sensor_hub_options(config),
+        require_ssc_light: config.sensors == crate::config::Sensors::Ssc,
+        cell_iradio: config.session_mode == crate::config::SessionMode::Takeover
+            && config.cell_iradio.unwrap_or_else(|| std::env::var("ONEIOS_CELL_IRADIO").is_ok_and(|v| v == "1")),
         scanout_socket: SCANOUT_SOCKET.to_owned(),
         panel_hz: panel.hz,
         gpu_level: config.gpu_level,
@@ -233,6 +316,30 @@ pub fn main(config: &Config) -> i32 {
     bridge.stop();
     display::close();
     code
+}
+
+fn configure_hw_backends(hw: &onebridges::hw::HwSettings) {
+    onebridges::hw::hw_configure(hw);
+    use onebridges::hw::{Backend, Bridge};
+    let (disp, disp_why) = hw.choose(Bridge::Display, Backend::Unset);
+    let (hap, hap_why) = hw.choose(Bridge::Haptics, Backend::Unset);
+    let (therm, therm_why) = hw.choose(Bridge::Thermal, Backend::Unset);
+    let (bat, bat_why) = hw.choose(Bridge::Battery, Backend::Unset);
+    let (bl, bl_why) = hw.choose(Bridge::Backlight, Backend::Unset);
+    logi!(
+        "ikernel: hw backends: display={} ({}), backlight={} ({}), battery={} ({}), thermal={} ({}), haptics={} ({}), fallback={}",
+        disp.name(),
+        disp_why,
+        bl.name(),
+        bl_why,
+        bat.name(),
+        bat_why,
+        therm.name(),
+        therm_why,
+        hap.name(),
+        hap_why,
+        if hw.fallback_allowed() { 1 } else { 0 }
+    );
 }
 
 fn run_children(
@@ -252,7 +359,9 @@ fn run_children(
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
         let argv = gpu_host_argv(path, panel, gpu_driver);
-        let gpu_env = gpu_host_env(&env, &config.runtime, gpu_driver.is_some(), &|d| std::path::Path::new(d).is_dir());
+        let gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
+            std::path::Path::new(d).is_dir()
+        });
         logi!("ikernel: gpu host: {}", argv.join(" "));
         match supervisor::spawn(&argv, &gpu_env, policy) {
             Ok(gpu) => {
@@ -279,7 +388,9 @@ fn run_children(
     bridge.panel.set_scanout_active(scanout_active);
     let argv = options::argv(s, panel);
     logi!("ikernel: {}", argv.join(" "));
-    let ik = match supervisor::spawn(&argv, &env, policy) {
+    let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref());
+    set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
+    let ik = match supervisor::spawn(&argv, &ik_env, policy) {
         Ok(c) => c,
         Err(e) => {
             loge!("ikernel: cannot start {}: {}", s.bin, e);
@@ -319,6 +430,23 @@ fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensor_options_follow_hosted_switches_and_keep_front_als_enabled() {
+        let mut config = Config::default();
+        config.sensors = crate::config::Sensors::Auto;
+        config.sensors_hz = 25;
+        config.sensors_light = Some(1);
+        config.boot_args = "oneios-baro=1 oneios-prox=1 oneios-prox=0".into();
+        let options = sensor_hub_options(&config).unwrap();
+        assert!(options.light && options.motion && options.pressure);
+        assert!(!options.proximity);
+        assert_eq!(options.hz, 25);
+        assert_eq!(options.light_index, Some(1));
+
+        config.sensors = crate::config::Sensors::Off;
+        assert!(sensor_hub_options(&config).is_none());
+    }
 
     #[test]
     fn cpu_lists() {
@@ -389,5 +517,66 @@ mod tests {
         let tu_entries: Vec<&str> =
             env_override.iter().filter(|e| e.starts_with("TU_DEBUG=")).map(String::as_str).collect();
         assert_eq!(tu_entries, vec!["TU_DEBUG=sysmem,nocb"]);
+    }
+
+    #[test]
+    fn rollback_120fps_env_vars_wire_to_ikernel_and_gpuhost() {
+        let base = vec!["PATH=/system/bin".to_owned()];
+
+        // Defaults emit none of the rollback override variables.
+        let defaults = Settings::default();
+        let ik_default = ikernel_env(&base, &defaults, Some("/tmp/resolv.conf"));
+        assert!(ik_default.contains(&"IDROID_RESOLV_CONF=/tmp/resolv.conf".to_owned()));
+        assert!(!ik_default.iter().any(|e| e.starts_with("IKERNEL_VSYNC=")));
+        assert!(!ik_default.iter().any(|e| e.starts_with("IKERNEL_SWAP_RELEASE=")));
+
+        let gpu_default = gpu_host_env_for_settings(&base, "/data/runtime", false, &defaults, &|_| false);
+        assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_REFRESH_LEGACY=")));
+        assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_GPU_DEADLINE_SUBMIT=")));
+        assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC=")));
+
+        // Disabling each switch sets the exact rollback environment variable on the right child process.
+        let mut rolled_back = Settings::default();
+        rolled_back.set("ikernel-vsync", "0").unwrap();
+        rolled_back.set("ikernel-swap-release", "0").unwrap();
+        rolled_back.set("ikernel-refresh-source", "legacy").unwrap();
+        rolled_back.set("ikernel-gpu-deadline-submit", "0").unwrap();
+        rolled_back.set("ikernel-scanout-ubwc", "0").unwrap();
+
+        let ik_rb = ikernel_env(&base, &rolled_back, None);
+        assert!(ik_rb.contains(&"IKERNEL_VSYNC=0".to_owned()));
+        assert!(ik_rb.contains(&"IKERNEL_SWAP_RELEASE=0".to_owned()));
+        assert!(!ik_rb.iter().any(|e| e.starts_with("IKERNEL_REFRESH_LEGACY=")));
+        assert!(!ik_rb.iter().any(|e| e.starts_with("IKERNEL_GPU_DEADLINE_SUBMIT=")));
+        assert!(!ik_rb.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC=")));
+
+        let gpu_rb = gpu_host_env_for_settings(&base, "/data/runtime", false, &rolled_back, &|_| false);
+        assert!(gpu_rb.contains(&"IKERNEL_REFRESH_LEGACY=1".to_owned()));
+        assert!(gpu_rb.contains(&"IKERNEL_GPU_DEADLINE_SUBMIT=0".to_owned()));
+        assert!(gpu_rb.contains(&"IKERNEL_SCANOUT_UBWC=0".to_owned()));
+        assert!(!gpu_rb.iter().any(|e| e.starts_with("IKERNEL_VSYNC=")));
+        assert!(!gpu_rb.iter().any(|e| e.starts_with("IKERNEL_SWAP_RELEASE=")));
+    }
+
+    #[test]
+    fn configure_hw_backends_propagates_treble_settings_to_onebridges() {
+        struct Restore(onebridges::hw::HwSettings);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                onebridges::hw::hw_configure(&self.0);
+            }
+        }
+        let _restore = Restore(onebridges::hw::hw_current());
+        let mut hw = onebridges::hw::HwSettings::default();
+        hw.all = onebridges::hw::Backend::Treble;
+        hw.fallback = Some(true);
+        configure_hw_backends(&hw);
+        let cur = onebridges::hw::hw_current();
+        assert_eq!(cur.all, onebridges::hw::Backend::Treble);
+        assert!(cur.fallback_allowed());
+        assert_eq!(
+            cur.backend(onebridges::hw::Bridge::Haptics, onebridges::hw::Backend::Unset),
+            onebridges::hw::Backend::Treble
+        );
     }
 }

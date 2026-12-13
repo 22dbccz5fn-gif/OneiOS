@@ -13,7 +13,9 @@
 
 #[macro_use]
 mod log;
+mod baseband;
 mod battery;
+mod brightness;
 mod bsd;
 mod bsd_fd;
 mod bsd_fs;
@@ -23,11 +25,13 @@ mod bsd_misc;
 mod bsd_net;
 mod bsd_proc;
 mod bsd_sysctl;
+mod bt;
 mod codesign;
 mod commpage;
 mod darwin;
 mod gen;
 mod global;
+mod gnss;
 mod gpu;
 mod hostlink;
 mod identity;
@@ -51,6 +55,7 @@ mod threads;
 mod torch;
 mod trap;
 mod vm;
+mod wifi;
 
 /// namespace idroid { char g_exe_path[1024]; }
 pub static g_exe_path: global::Global<[u8; 1024]> = global::Global::new([0; 1024]);
@@ -257,6 +262,18 @@ mod main_cpp {
                 } else if eq(a, c"--torch-socket") && has {
                     i += 1;
                     torch_socket = arg(i);
+                } else if eq(a, c"--bt-socket") && has {
+                    i += 1;
+                    crate::bt::set_socket(cstr(arg(i)));
+                } else if eq(a, c"--brightness-socket") && has {
+                    i += 1;
+                    crate::brightness::set_socket(cstr(arg(i)));
+                } else if eq(a, c"--gnss-socket") && has {
+                    i += 1;
+                    crate::gnss::set_socket(cstr(arg(i)));
+                } else if eq(a, c"--baseband-socket") && has {
+                    i += 1;
+                    crate::baseband::set_socket(cstr(arg(i)));
                 } else if eq(a, c"--refresh") && has {
                     // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation takes its
                     // display's beat from its default (60 a second) or from this variable of its render server's
@@ -356,6 +373,8 @@ mod main_cpp {
             shm::init();
             iokit::init_panel_power();
             battery::init(); // before the first fork: every guest process reads the same report
+            crate::baseband::init();
+            crate::brightness::init();
             iokit::init();
             if !battery_socket.is_null() && hostlink::serve_battery(cstr(battery_socket)) && !battery::wait_for_report()
             {

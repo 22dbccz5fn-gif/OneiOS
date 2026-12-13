@@ -26,8 +26,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 6] =
-    [GuestPart::Audio, GuestPart::Camera, GuestPart::Clipboard, GuestPart::Dns, GuestPart::Installer, GuestPart::Tests];
+const DEFAULT_PARTS: [GuestPart; 7] = [
+    GuestPart::Audio,
+    GuestPart::Camera,
+    GuestPart::Clipboard,
+    GuestPart::Dns,
+    GuestPart::Gpsd,
+    GuestPart::Installer,
+    GuestPart::Tests,
+];
 
 const SHADER_TESTS: [&str; 4] = ["metaltri", "metalsurf", "metalblur", "metalfetch"];
 
@@ -96,6 +103,320 @@ fn require_file(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Result<String> {
+    let mut parts = src.splitn(2, needle);
+    let head = parts.next().unwrap();
+    let Some(tail) = parts.next() else {
+        return Err(format!("camera provider patch failed: missing anchor '{label}'"));
+    };
+    if tail.contains(needle) {
+        return Err(format!("camera provider patch failed: ambiguous anchor '{label}'"));
+    }
+    let mut out = String::with_capacity(head.len() + replacement.len() + tail.len());
+    out.push_str(head);
+    out.push_str(replacement);
+    out.push_str(tail);
+    Ok(out)
+}
+
+/// Patches upstream iDroid's `guest/camera/provider.m` in our build scratch directory (never touching
+/// `out/ref/idroid/`) so `ISP.mediacapture` resolves `CMCapture.framework/<TARGET>/AVCaptureSession.plist`
+/// dynamically (V54 on iPhone18,2, D27 on iPhone14,7, or any future target), supplies iOS 27 `ModuleInfo` and
+/// `WhiteBalanceGain`, honors `iDroidPortType`, and disables ANE-only SmartStyle/TextureStyle hooks.
+pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
+    let mut out = replace_once(
+        source,
+        "#import <Foundation/Foundation.h>",
+        "#import <Foundation/Foundation.h>\n#import <objc/runtime.h>\n#include <stdlib.h>",
+        "Foundation import",
+    )?;
+    out = replace_once(
+        &out,
+        "  bool front;\n  int control; /* fd + 1 while active, zero-initialized by Core Media */",
+        "  bool front;\n  NSString *portType;\n  uint32_t sensorID;\n  int control; /* fd + 1 while active, zero-initialized by Core Media */",
+        "StreamState fields",
+    )?;
+    out = replace_once(
+        &out,
+        concat!(
+            "    @\"SupportedColorSpaces\" : @[ @0 ],\n",
+            "    @\"FormatIndex\" : @0,\n",
+            "    @\"PortType\" : state->front ? @\"PortTypeFront\" : @\"PortTypeBack\",\n",
+            "    @\"UniqueID\" : state->front ? @\"Front Camera\" : @\"Back Camera\"\n",
+            "  };"
+        ),
+        concat!(
+            "    @\"SupportedColorSpaces\" : @[ @0 ],\n",
+            "    @\"FormatIndex\" : @0,\n",
+            "    @\"PortType\" : state->portType ?: (state->front ? @\"PortTypeFront\" : @\"PortTypeBack\"),\n",
+            "    @\"UniqueID\" : state->front ? @\"Front Camera\" : @\"Back Camera\",\n",
+            "    @\"ModelID\" : state->front ? @\"Front Camera\" : @\"Back Camera\",\n",
+            "    @\"LocalizedName\" : state->front ? @\"Front Camera\" : @\"Back Camera\",\n",
+            "    @\"Manufacturer\" : @\"Apple Inc.\",\n",
+            "    @\"SceneClassifierVersion\" : @0,\n",
+            "    @\"WhiteBalanceGain\" : @{@\"RedGain\" : @4096, @\"GreenGain\" : @4096, @\"BlueGain\" : @4096},\n",
+            "    @\"ModuleInfo\" : @{\n",
+            "      @\"sensorID\" : @(state->sensorID ? state->sensorID : (state->front ? 0x0914u : 0x0903u)),\n",
+            "      @\"ModuleLensID\" : @(state->sensorID ? state->sensorID : (state->front ? 0x0914u : 0x0903u)),\n",
+            "      @\"ModuleActuatorID\" : @(state->sensorID ? state->sensorID : (state->front ? 0x0914u : 0x0903u)),\n",
+            "      @\"ModuleIntegratorID\" : @(state->sensorID ? state->sensorID : (state->front ? 0x0914u : 0x0903u)),\n",
+            "      @\"ModuleFocusID\" : @1,\n",
+            "      @\"ModuleIRFilterID\" : @0\n",
+            "    }\n",
+            "  };"
+        ),
+        "stream_copy values",
+    )?;
+    out = replace_once(
+        &out,
+        concat!(
+            "          CVBufferSetAttachment(pixel, CFSTR(\"MetadataDictionary\"),\n",
+            "                                (CFTypeRef) @{@\"PortType\" : front ? @\"PortTypeFront\" : @\"PortTypeBack\"},\n",
+            "                                kCVAttachmentMode_ShouldPropagate);"
+        ),
+        concat!(
+            "          NSString *metaPort = state->portType ?: (front ? @\"PortTypeFront\" : @\"PortTypeBack\");\n",
+            "          CVBufferSetAttachment(pixel, CFSTR(\"MetadataDictionary\"),\n",
+            "                                (CFTypeRef) @{@\"PortType\" : metaPort},\n",
+            "                                kCVAttachmentMode_ShouldPropagate);"
+        ),
+        "pump MetadataDictionary",
+    )?;
+    out = replace_once(
+        &out,
+        "  [state->properties release];\n  state->properties = nil;",
+        "  [state->properties release];\n  state->properties = nil;\n  [state->portType release];\n  state->portType = nil;",
+        "stream_dispose",
+    )?;
+    out = replace_once(
+        &out,
+        concat!(
+            "int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,\n",
+            "                           CFTypeRef *out) {\n",
+            "  (void)deviceID;\n",
+            "  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:\n",
+            "      @\"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist\"];\n",
+            "  NSMutableArray *streams = [NSMutableArray array];\n",
+            "  NSArray *devices = profile[@\"AVCaptureDevices\"];\n",
+            "  for (NSDictionary *device in devices) {\n",
+            "    NSString *name = device[@\"uniqueName\"];\n",
+            "    BOOL front = [name isEqualToString:@\"Front Camera\"];\n",
+            "    if (!front && ![name isEqualToString:@\"Back Camera\"]) continue;\n",
+            "    NSDictionary *formats = device[@\"MultiStream\"][@\"FigCaptureStreamFormats\"];\n",
+            "    // Prepared profiles have one physical stream format per wide-angle lens.\n",
+            "    NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;\n",
+            "    if (!format) continue;\n",
+            "    CFTypeRef stream = NULL;\n",
+            "    int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);\n",
+            "    if (err) return err;\n",
+            "    struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n",
+            "    pthread_mutex_init(&state->lock, NULL);\n",
+            "    pthread_cond_init(&state->done, NULL);\n",
+            "    state->lockInit = true;\n",
+            "    state->width = [format[@\"SensorWidth\"] intValue];\n",
+            "    state->height = [format[@\"SensorHeight\"] intValue];\n",
+            "    state->front = front;\n",
+            "    state->properties = [device[@\"iDroidLensProperties\"] mutableCopy];\n",
+            "    [streams addObject:(id)stream];\n",
+            "    CFRelease(stream);\n",
+            "  }"
+        ),
+        concat!(
+            "static int oneios_ret_zero_int(id self, SEL _cmd) {\n",
+            "  (void)self;\n",
+            "  (void)_cmd;\n",
+            "  return 0;\n",
+            "}\n",
+            "static BOOL oneios_ret_false_bool(id self, SEL _cmd) {\n",
+            "  (void)self;\n",
+            "  (void)_cmd;\n",
+            "  return NO;\n",
+            "}\n",
+            "static void oneios_disable_ane_smartstyle(void) {\n",
+            "  static bool done = false;\n",
+            "  if (done) return;\n",
+            "  done = true;\n",
+            "  static const struct {\n",
+            "    const char *cls;\n",
+            "    const char *sel;\n",
+            "    bool isInt;\n",
+            "  } hooks[] = {\n",
+            "    {\"FigCaptureSourceCommonSettings\", \"smartStyleRenderingVersion\", true},\n",
+            "    {\"FigCaptureSourceCommonSettings\", \"textureStyleRenderingVersion\", true},\n",
+            "    {\"FigCaptureSourceVideoFormat\", \"isSmartStyleRenderingSupported\", false},\n",
+            "    {\"FigCaptureSourceVideoFormat\", \"isTextureStyleSupported\", false},\n",
+            "    {\"FigCaptureSessionConfiguration\", \"smartStyleRenderingEnabled\", false},\n",
+            "    {\"FigCaptureSessionConfiguration\", \"smartStyleReversibilityEnabled\", false},\n",
+            "    {\"FigCaptureSessionConfiguration\", \"textureStyleEnabled\", false},\n",
+            "    {\"FigCaptureSessionParsedConfiguration\", \"smartStyleRenderingEnabled\", false},\n",
+            "    {\"FigCaptureSessionParsedConfiguration\", \"smartStyleReversibilityEnabled\", false},\n",
+            "    {\"FigCaptureSessionParsedConfiguration\", \"textureStyleEnabled\", false},\n",
+            "  };\n",
+            "  unsigned patched = 0;\n",
+            "  for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {\n",
+            "    Class c = objc_getClass(hooks[i].cls);\n",
+            "    if (!c) continue;\n",
+            "    Method m = class_getInstanceMethod(c, sel_registerName(hooks[i].sel));\n",
+            "    if (!m) continue;\n",
+            "    method_setImplementation(m, hooks[i].isInt ? (IMP)oneios_ret_zero_int : (IMP)oneios_ret_false_bool);\n",
+            "    patched++;\n",
+            "  }\n",
+            "  if (patched > 0)\n",
+            "    fprintf(stderr, \"camera-provider disabled ANE SmartStyle/TextureStyle (%u hooks)\\n\", patched);\n",
+            "}\n",
+            "static void oneios_add_target(NSMutableArray *targets, NSString *raw) {\n",
+            "  NSString *val = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];\n",
+            "  if (!val.length) return;\n",
+            "  if (![targets containsObject:val]) [targets addObject:val];\n",
+            "  if ([val hasSuffix:@\"AP\"] && val.length > 2) {\n",
+            "    NSString *s = [val substringToIndex:val.length - 2];\n",
+            "    if (![targets containsObject:s]) [targets addObject:s];\n",
+            "  } else if ([val hasSuffix:@\"DEV\"] && val.length > 3) {\n",
+            "    NSString *s = [val substringToIndex:val.length - 3];\n",
+            "    if (![targets containsObject:s]) [targets addObject:s];\n",
+            "  }\n",
+            "}\n",
+            "static NSDictionary *oneios_load_camera_profile(NSString **outDir) {\n",
+            "  NSString *base = @\"/System/Library/PrivateFrameworks/CMCapture.framework\";\n",
+            "  NSMutableArray *targets = [NSMutableArray array];\n",
+            "  NSString *ident = [NSString stringWithContentsOfFile:@\"/System/Library/Caches/idroid/identity\"\n",
+            "                                              encoding:NSUTF8StringEncoding\n",
+            "                                                 error:nil];\n",
+            "  if (ident.length) {\n",
+            "    NSArray *lines = [ident componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];\n",
+            "    for (NSString *prefix in @[@\"target_type=\", @\"board=\"]) {\n",
+            "      for (NSString *line in lines) {\n",
+            "        if ([line hasPrefix:prefix])\n",
+            "          oneios_add_target(targets, [line substringFromIndex:prefix.length]);\n",
+            "      }\n",
+            "    }\n",
+            "  }\n",
+            "  oneios_add_target(targets, @\"V54\");\n",
+            "  oneios_add_target(targets, @\"D27\");\n",
+            "  NSFileManager *fm = [NSFileManager defaultManager];\n",
+            "  for (NSString *target in targets) {\n",
+            "    NSString *dir = [base stringByAppendingPathComponent:target];\n",
+            "    NSString *path = [dir stringByAppendingPathComponent:@\"AVCaptureSession.plist\"];\n",
+            "    if ([fm fileExistsAtPath:path]) {\n",
+            "      NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];\n",
+            "      if (dict) {\n",
+            "        if (outDir) *outDir = dir;\n",
+            "        fprintf(stderr, \"camera-provider profile %s\\n\", path.UTF8String);\n",
+            "        return dict;\n",
+            "      }\n",
+            "    }\n",
+            "  }\n",
+            "  NSArray *entries = [[fm contentsOfDirectoryAtPath:base error:nil]\n",
+            "      sortedArrayUsingSelector:@selector(compare:)];\n",
+            "  NSDictionary *fallbackDict = nil;\n",
+            "  NSString *fallbackDir = nil;\n",
+            "  NSString *fallbackPath = nil;\n",
+            "  for (NSString *entry in entries) {\n",
+            "    NSString *dir = [base stringByAppendingPathComponent:entry];\n",
+            "    NSString *path = [dir stringByAppendingPathComponent:@\"AVCaptureSession.plist\"];\n",
+            "    if (![fm fileExistsAtPath:path]) continue;\n",
+            "    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];\n",
+            "    if (!dict) continue;\n",
+            "    NSArray *devs = dict[@\"AVCaptureDevices\"];\n",
+            "    for (NSDictionary *d in devs) {\n",
+            "      if ([d isKindOfClass:[NSDictionary class]] && d[@\"iDroidLensProperties\"]) {\n",
+            "        if (outDir) *outDir = dir;\n",
+            "        fprintf(stderr, \"camera-provider profile %s\\n\", path.UTF8String);\n",
+            "        return dict;\n",
+            "      }\n",
+            "    }\n",
+            "    if (!fallbackDict) {\n",
+            "      fallbackDict = dict;\n",
+            "      fallbackDir = dir;\n",
+            "      fallbackPath = path;\n",
+            "    }\n",
+            "  }\n",
+            "  if (fallbackDict) {\n",
+            "    if (outDir) *outDir = fallbackDir;\n",
+            "    fprintf(stderr, \"camera-provider profile %s\\n\", fallbackPath.UTF8String);\n",
+            "  }\n",
+            "  return fallbackDict;\n",
+            "}\n",
+            "static uint32_t oneios_parse_sensor_id(id val) {\n",
+            "  if ([val isKindOfClass:[NSNumber class]]) return (uint32_t)[(NSNumber *)val unsignedIntValue];\n",
+            "  if ([val isKindOfClass:[NSString class]]) {\n",
+            "    unsigned long parsed = strtoul([(NSString *)val UTF8String], NULL, 0);\n",
+            "    if (parsed > 0 && parsed <= 0xFFFFFFFFUL) return (uint32_t)parsed;\n",
+            "  }\n",
+            "  return 0;\n",
+            "}\n",
+            "static uint32_t oneios_default_sensor_id(NSString *modelDir, NSString *portType, bool front) {\n",
+            "  if (modelDir.length) {\n",
+            "    NSDictionary *setup = [NSDictionary dictionaryWithContentsOfFile:\n",
+            "        [modelDir stringByAppendingPathComponent:@\"CameraSetup.plist\"]];\n",
+            "    NSDictionary *defaults = setup[@\"DefaultSensorIDs\"];\n",
+            "    if ([defaults isKindOfClass:[NSDictionary class]]) {\n",
+            "      uint32_t sid = oneios_parse_sensor_id(defaults[portType]);\n",
+            "      if (sid) return sid;\n",
+            "      if (front) {\n",
+            "        sid = oneios_parse_sensor_id(defaults[@\"PortTypeFrontSuperWide\"]);\n",
+            "        if (sid) return sid;\n",
+            "        sid = oneios_parse_sensor_id(defaults[@\"PortTypeFront\"]);\n",
+            "        if (sid) return sid;\n",
+            "      }\n",
+            "    }\n",
+            "  }\n",
+            "  return front ? 0x0914u : 0x0903u;\n",
+            "}\n",
+            "int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,\n",
+            "                           CFTypeRef *out) {\n",
+            "  (void)deviceID;\n",
+            "  oneios_disable_ane_smartstyle();\n",
+            "  NSString *modelDir = nil;\n",
+            "  NSDictionary *profile = oneios_load_camera_profile(&modelDir);\n",
+            "  NSMutableArray *streams = [NSMutableArray array];\n",
+            "  NSArray *devices = profile[@\"AVCaptureDevices\"];\n",
+            "  for (NSDictionary *device in devices) {\n",
+            "    NSString *name = device[@\"uniqueName\"];\n",
+            "    BOOL front = [name isEqualToString:@\"Front Camera\"] || [name isEqualToString:@\"Front Ultra Wide Camera\"];\n",
+            "    if (!front && ![name isEqualToString:@\"Back Camera\"]) continue;\n",
+            "    NSDictionary *formats = device[@\"MultiStream\"][@\"FigCaptureStreamFormats\"];\n",
+            "    // Prepared profiles have one physical stream format per wide-angle lens.\n",
+            "    NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;\n",
+            "    if (!format) continue;\n",
+            "    CFTypeRef stream = NULL;\n",
+            "    int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);\n",
+            "    if (err) return err;\n",
+            "    struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n",
+            "    pthread_mutex_init(&state->lock, NULL);\n",
+            "    pthread_cond_init(&state->done, NULL);\n",
+            "    state->lockInit = true;\n",
+            "    state->width = [format[@\"SensorWidth\"] intValue];\n",
+            "    state->height = [format[@\"SensorHeight\"] intValue];\n",
+            "    state->front = front;\n",
+            "    NSString *port = [device[@\"iDroidPortType\"] isKindOfClass:[NSString class]]\n",
+            "        ? device[@\"iDroidPortType\"]\n",
+            "        : (front ? @\"PortTypeFront\" : @\"PortTypeBack\");\n",
+            "    state->portType = [port copy];\n",
+            "    state->sensorID = oneios_default_sensor_id(modelDir, state->portType, front);\n",
+            "    state->properties = [device[@\"iDroidLensProperties\"] mutableCopy];\n",
+            "    [streams addObject:(id)stream];\n",
+            "    CFRelease(stream);\n",
+            "  }"
+        ),
+        "ISPCaptureDeviceCreate",
+    )?;
+    Ok(out)
+}
+
+fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
+    let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let patched = patch_camera_provider(&raw)?;
+    let dst = cache.join("guest/camera/provider.m");
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    if fs::read_to_string(&dst).ok().as_deref() != Some(patched.as_str()) {
+        fs::write(&dst, &patched).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(dst)
+}
+
 fn sorted_sources(dir: &Path, exts: &[&str]) -> Result<Vec<PathBuf>> {
     if !dir.is_dir() {
         return Err(format!("missing iDroid source directory {}", dir.display()));
@@ -113,7 +434,9 @@ fn sorted_sources(dir: &Path, exts: &[&str]) -> Result<Vec<PathBuf>> {
 
 /// Plan every iOS guest unit for the selected parts. Returns `(units, skipped_shader_tests)`.
 pub(crate) fn plan_units(
+    repo_root: &Path,
     idroid_src: &Path,
+    cache: &Path,
     parts: &[GuestPart],
     ios_min: &str,
     metallib: Option<&Path>,
@@ -162,13 +485,14 @@ pub(crate) fn plan_units(
                 });
             }
             GuestPart::Camera => {
-                let provider = require_file(&idroid_src.join("guest/camera/provider.m"))?;
+                let upstream_provider = require_file(&idroid_src.join("guest/camera/provider.m"))?;
+                let provider = prepare_camera_provider(cache, &upstream_provider)?;
                 let preview = require_file(&idroid_src.join("guest/camera/preview-layer.m"))?;
                 units.push(GuestUnit {
                     cache_key: "camera".into(),
                     label: "ISP.mediacapture".into(),
                     sources: vec![provider, preview],
-                    extra_inputs: Vec::new(),
+                    extra_inputs: vec![upstream_provider],
                     entitlements: None,
                     plist_copy: None,
                     dest_rel: PathBuf::from("guest/System/Library/MediaCapture/ISP.mediacapture"),
@@ -257,6 +581,30 @@ pub(crate) fn plan_units(
                     .map(str::to_owned)
                     .collect(),
                     sign_id: "idroid-dns".into(),
+                });
+            }
+            GuestPart::Gpsd => {
+                let dir = repo_root.join("userland/ikernel-gpsd");
+                let proto = require_file(&dir.join("coregps_proto.c"))?;
+                let main = require_file(&dir.join("ikernel-gpsd.m"))?;
+                let hdr = require_file(&dir.join("coregps_proto.h"))?;
+                let ent = require_file(&dir.join("entitlements.plist"))?;
+                units.push(GuestUnit {
+                    cache_key: "gpsd".into(),
+                    label: "ikernel-gpsd".into(),
+                    sources: vec![proto, main],
+                    extra_inputs: vec![hdr],
+                    entitlements: Some(ent),
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest/usr/libexec/ikernel-gpsd"),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: ["-O2", "-Wall", "-Wextra", "-fobjc-arc", "-framework", "Foundation"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    sign_id: "com.apple.gpsd".into(),
                 });
             }
             GuestPart::Installer => {
@@ -448,6 +796,36 @@ fn resolve_metallib(ctx: &Ctx, idroid_src: &Path, ios_min: &str) -> Result<Optio
     Ok(Some(lib))
 }
 
+fn audio_plugin_include_dir(ctx: &Ctx, ios_sdk: &Path) -> Option<PathBuf> {
+    if ios_sdk.join("System/Library/Frameworks/CoreAudio.framework/Headers/AudioServerPlugIn.h").is_file() {
+        return None;
+    }
+    // iPhoneOS 26.x SDKs omit AudioServerPlugIn.h / AudioHardwareBase.h even though iOS's
+    // CoreAudio HAL implements the same ABI; borrow those two headers from the sibling MacOSX.sdk
+    // inside the same Platforms directory when present.
+    let platforms = ios_sdk.parent()?.parent()?.parent()?.parent()?;
+    let mac_headers = platforms.join(
+        "MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/CoreAudio.framework/Versions/A/Headers",
+    );
+    let asp = mac_headers.join("AudioServerPlugIn.h");
+    let ahb = mac_headers.join("AudioHardwareBase.h");
+    if !asp.is_file() || !ahb.is_file() {
+        return None;
+    }
+    let inc_root = ctx.cache.join("guest/include");
+    let ca_dir = inc_root.join("CoreAudio");
+    fs::create_dir_all(&ca_dir).ok()?;
+    for (name, src) in [("AudioServerPlugIn.h", asp), ("AudioHardwareBase.h", ahb)] {
+        let dst = ca_dir.join(name);
+        if fs::read_link(&dst).ok().as_deref() != Some(src.as_path()) {
+            let _ = fs::remove_file(&dst);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&src, &dst).ok()?;
+        }
+    }
+    Some(inc_root)
+}
+
 fn build_unit(ctx: &Ctx, ios: &IosEnv, clang: &Path, allocate: &Path, unit: &GuestUnit) -> Result<Vec<PathBuf>> {
     let stamp = unit_stamp(unit, &ios.sdk, &ios.tbd, &ios.ld_version)?;
     let staged = ctx.cache.join("guest/stage").join(&unit.dest_rel);
@@ -474,14 +852,13 @@ fn build_unit(ctx: &Ctx, ios: &IosEnv, clang: &Path, allocate: &Path, unit: &Gue
         let mut cmd = Command::new(clang);
         cmd.current_dir(&ctx.root);
         ios.apply(&mut cmd);
-        cmd.env("IOS_MIN", &unit.min_ios)
-            .env("IOS_TARGET", &unit.target)
-            .arg("-target")
-            .arg(&unit.target)
-            .args(&unit.flags)
-            .args(&unit.sources)
-            .arg("-o")
-            .arg(&staged_tmp);
+        cmd.env("IOS_MIN", &unit.min_ios).env("IOS_TARGET", &unit.target).arg("-target").arg(&unit.target);
+        if unit.cache_key == "audio" {
+            if let Some(inc_dir) = audio_plugin_include_dir(ctx, &ios.sdk) {
+                cmd.arg("-isystem").arg(inc_dir);
+            }
+        }
+        cmd.args(&unit.flags).args(&unit.sources).arg("-o").arg(&staged_tmp);
         let log = ctx.cache.join(format!("logs/guest-{}.log", unit.cache_key));
         logged(&mut cmd, &log, &format!("ios-clang ({})", unit.label), |_| {})?;
 
@@ -542,7 +919,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 
     let metallib = if parts.contains(&GuestPart::Tests) { resolve_metallib(ctx, &idroid_src, &ios_min)? } else { None };
 
-    let (units, skipped) = plan_units(&idroid_src, &parts, &ios_min, metallib.as_deref())?;
+    let (units, skipped) = plan_units(&ctx.root, &idroid_src, &ctx.cache, &parts, &ios_min, metallib.as_deref())?;
     if !skipped.is_empty() {
         eprintln!(
             "build ikernel: guest: skipping {} (Metal shader compilation needs macOS Xcode or IOS_METALLIB=FILE)",
@@ -586,7 +963,60 @@ mod tests {
                 "guest/audio/Info.plist",
                 "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string></dict></plist>",
             ),
-            ("guest/camera/provider.m", "void provider(void) {}\n"),
+            (
+                "guest/camera/provider.m",
+                concat!(
+                    "#import <Foundation/Foundation.h>\n",
+                    "struct StreamState {\n",
+                    "  bool front;\n",
+                    "  int control; /* fd + 1 while active, zero-initialized by Core Media */\n",
+                    "};\n",
+                    "static void s(void) {\n",
+                    "  NSDictionary *values = @{\n",
+                    "    @\"SupportedColorSpaces\" : @[ @0 ],\n",
+                    "    @\"FormatIndex\" : @0,\n",
+                    "    @\"PortType\" : state->front ? @\"PortTypeFront\" : @\"PortTypeBack\",\n",
+                    "    @\"UniqueID\" : state->front ? @\"Front Camera\" : @\"Back Camera\"\n",
+                    "  };\n",
+                    "          CVBufferSetAttachment(pixel, CFSTR(\"MetadataDictionary\"),\n",
+                    "                                (CFTypeRef) @{@\"PortType\" : front ? @\"PortTypeFront\" : @\"PortTypeBack\"},\n",
+                    "                                kCVAttachmentMode_ShouldPropagate);\n",
+                    "  [state->properties release];\n",
+                    "  state->properties = nil;\n",
+                    "}\n",
+                    "int ISPCaptureDeviceCreate(CFAllocatorRef alloc, CFTypeRef deviceID,\n",
+                    "                           CFTypeRef *out) {\n",
+                    "  (void)deviceID;\n",
+                    "  NSDictionary *profile = [NSDictionary dictionaryWithContentsOfFile:\n",
+                    "      @\"/System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist\"];\n",
+                    "  NSMutableArray *streams = [NSMutableArray array];\n",
+                    "  NSArray *devices = profile[@\"AVCaptureDevices\"];\n",
+                    "  for (NSDictionary *device in devices) {\n",
+                    "    NSString *name = device[@\"uniqueName\"];\n",
+                    "    BOOL front = [name isEqualToString:@\"Front Camera\"];\n",
+                    "    if (!front && ![name isEqualToString:@\"Back Camera\"]) continue;\n",
+                    "    NSDictionary *formats = device[@\"MultiStream\"][@\"FigCaptureStreamFormats\"];\n",
+                    "    // Prepared profiles have one physical stream format per wide-angle lens.\n",
+                    "    NSDictionary *format = formats.count == 1 ? [formats allValues].firstObject : nil;\n",
+                    "    if (!format) continue;\n",
+                    "    CFTypeRef stream = NULL;\n",
+                    "    int err = CMDerivedObjectCreate(alloc, &stream_table, FigCaptureStreamGetClassID(), &stream);\n",
+                    "    if (err) return err;\n",
+                    "    struct StreamState *state = CMBaseObjectGetDerivedStorage(stream);\n",
+                    "    pthread_mutex_init(&state->lock, NULL);\n",
+                    "    pthread_cond_init(&state->done, NULL);\n",
+                    "    state->lockInit = true;\n",
+                    "    state->width = [format[@\"SensorWidth\"] intValue];\n",
+                    "    state->height = [format[@\"SensorHeight\"] intValue];\n",
+                    "    state->front = front;\n",
+                    "    state->properties = [device[@\"iDroidLensProperties\"] mutableCopy];\n",
+                    "    [streams addObject:(id)stream];\n",
+                    "    CFRelease(stream);\n",
+                    "  }\n",
+                    "  return 0;\n",
+                    "}\n"
+                ),
+            ),
             ("guest/camera/preview-layer.m", "void preview(void) {}\n"),
             ("guest/clipboard/main.m", "int main(void) { return 0; }\n"),
             (
@@ -606,6 +1036,10 @@ mod tests {
 </dict></plist>"#,
             ),
             ("guest/installer/idroid-installd.m", "int main(void) { return 0; }\n"),
+            ("userland/ikernel-gpsd/coregps_proto.h", "int cg(void);\n"),
+            ("userland/ikernel-gpsd/coregps_proto.c", "#include \"coregps_proto.h\"\nint cg(void) { return 0; }\n"),
+            ("userland/ikernel-gpsd/ikernel-gpsd.m", "int main(void) { return 0; }\n"),
+            ("userland/ikernel-gpsd/entitlements.plist", "<plist><dict/></plist>"),
             ("guest/installer/adhoc_sign.h", "// header\n"),
             ("guest/installer/install_registration.h", "// reg\n"),
             ("guest/installer/install_transaction.h", "// txn\n"),
@@ -665,7 +1099,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         write_fixture_idroid(&dir);
 
-        let (units, skipped) = plan_units(&dir, &DEFAULT_PARTS, "27.0", None).unwrap();
+        let cache = dir.join("cache");
+        let (units, skipped) = plan_units(&dir, &dir, &cache, &DEFAULT_PARTS, "27.0", None).unwrap();
         assert_eq!(skipped, ["metaltri"]);
 
         let by_key = |k: &str| units.iter().find(|u| u.cache_key == k).unwrap();
@@ -682,7 +1117,14 @@ mod tests {
         assert_eq!(camera.expected_arch, "arm64e");
         assert_eq!(camera.target, "arm64e-apple-ios16.0");
         assert_eq!(camera.sources.len(), 2);
+        assert_eq!(camera.sources[0], cache.join("guest/camera/provider.m"));
         assert_eq!(camera.dest_rel, Path::new("guest/System/Library/MediaCapture/ISP.mediacapture"));
+        let patched_provider = fs::read_to_string(&camera.sources[0]).unwrap();
+        assert!(patched_provider.contains("oneios_load_camera_profile"));
+        assert!(patched_provider.contains("oneios_disable_ane_smartstyle"));
+        assert!(patched_provider.contains("ModuleInfo"));
+        assert!(patched_provider.contains("WhiteBalanceGain"));
+        assert!(!patched_provider.contains("CMCapture.framework/D27/AVCaptureSession.plist"));
 
         let clip = by_key("clipboard");
         assert_eq!(clip.expected_arch, "arm64");
@@ -695,6 +1137,12 @@ mod tests {
         assert_eq!(dns.expected_arch, "arm64e");
         assert_eq!(dns.dest_rel, Path::new("guest/usr/libexec/idroid-dns"));
         assert!(dns.entitlements.is_some());
+
+        let gpsd = by_key("gpsd");
+        assert_eq!(gpsd.expected_arch, "arm64e");
+        assert_eq!(gpsd.dest_rel, Path::new("guest/usr/libexec/ikernel-gpsd"));
+        assert_eq!(gpsd.sign_id, "com.apple.gpsd");
+        assert!(gpsd.entitlements.is_some());
 
         let inst = by_key("installer");
         assert_eq!(inst.expected_arch, "arm64e");
@@ -714,7 +1162,7 @@ mod tests {
         // With a metallib, metaltri is included and not skipped.
         let lib = dir.join("metaltri.metallib");
         fs::write(&lib, b"MTLB").unwrap();
-        let (units2, skipped2) = plan_units(&dir, &[GuestPart::Tests], "27.0", Some(&lib)).unwrap();
+        let (units2, skipped2) = plan_units(&dir, &dir, &cache, &[GuestPart::Tests], "27.0", Some(&lib)).unwrap();
         assert!(skipped2.is_empty());
         let tri = units2.iter().find(|u| u.cache_key == "test-metaltri").unwrap();
         assert!(tri.extra_inputs.contains(&lib));
@@ -723,12 +1171,18 @@ mod tests {
     }
 
     #[test]
+    fn patch_camera_provider_fails_loudly_on_missing_anchor() {
+        assert!(patch_camera_provider("void provider(void) {}\n").is_err());
+    }
+
+    #[test]
     fn unit_stamp_changes_when_inputs_or_toolchain_change() {
         let dir = std::env::temp_dir().join(format!("oneios-ikernel-guest-stamp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         write_fixture_idroid(&dir);
 
-        let (units, _) = plan_units(&dir, &[GuestPart::Installer], "27.0", None).unwrap();
+        let cache = dir.join("cache");
+        let (units, _) = plan_units(&dir, &dir, &cache, &[GuestPart::Installer], "27.0", None).unwrap();
         let u = &units[0];
         let s1 = unit_stamp(u, Path::new("/sdk/27"), Path::new("/tbd"), "956.6").unwrap();
         let s2 = unit_stamp(u, Path::new("/sdk/27"), Path::new("/tbd"), "956.6").unwrap();

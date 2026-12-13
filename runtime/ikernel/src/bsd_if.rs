@@ -9,6 +9,7 @@
 use core::ffi::{c_int, c_void};
 use core::mem::{size_of, zeroed};
 use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::bsd_net::net_loopback;
 use crate::darwin as d;
@@ -16,18 +17,98 @@ use crate::path;
 use crate::proc;
 use crate::sys::errno;
 use crate::trap::{copy_in, copy_out, Sys};
+use crate::wifi;
+
+pub const IFINDEX_LO: u32 = 1;
+pub const IFINDEX_WIFI: u32 = 4;
+pub const IFINDEX_CELL: u32 = 5;
+
+const IFT_ETHER: u8 = 0x06;
+const IFT_LOOP: u8 = 0x18;
+const IFT_CELLULAR: u8 = 0xff;
+const IFM_IEEE80211_AUTO: i32 = 0x80; // IFM_IEEE80211 (0x80) | IFM_AUTO (0)
+const DEFAULT_EN0_MAC: [u8; 6] = [0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01];
+const FALLBACK_AP_BSSID: [u8; 6] = [0x02, 0xd2, 0x7a, 0x00, 0x00, 0xfe];
+const DEFAULT_WIFI_FREQ_MHZ: u32 = 5180;
+const DEFAULT_WIFI_RSSI_DBM: i32 = -50;
+const DEFAULT_WIFI_NOISE_DBM: i32 = -95;
+const DEFAULT_WIFI_RATE_MBPS: u32 = 866;
+const ND6_IFF_PERFORMNUD: u32 = 0x1;
+
+/// Per-interface IPv6 ND6 flags (`ND6_IFF_*`, updated by `SIOCSIFINFO_FLAGS`, read by `SIOCGIFINFO_IN6`).
+static ND6_FLAGS_LO: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
+static ND6_FLAGS_WIFI: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
+static ND6_FLAGS_CELL: AtomicU32 = AtomicU32::new(ND6_IFF_PERFORMNUD);
+
+const fn iow(group: u8, num: u32, len: usize) -> u32 {
+    0x8000_0000 | (((len as u32) & 0x1fff) << 16) | ((group as u32) << 8) | num
+}
+
+const fn iowr(group: u8, num: u32, len: usize) -> u32 {
+    0xc000_0000 | (((len as u32) & 0x1fff) << 16) | ((group as u32) << 8) | num
+}
+
+// Darwin arm64 <sys/sockio.h> and <netinet6/in6_var.h> ioctl numbers.
+const SIOCSIFFLAGS: u32 = iow(b'i', 16, 32);
+const SIOCDIFADDR: u32 = iow(b'i', 25, 32);
+const SIOCAIFADDR: u32 = iow(b'i', 26, 64);
+const SIOCPROTODETACH: u32 = iowr(b'i', 81, 32);
+const SIOCGIFAFLAG_IN6: u32 = iowr(b'i', 73, 288);
+const SIOCGIFINFO_IN6: u32 = iowr(b'i', 76, 48);
+const SIOCGIFINFO_IN6_NDI: u32 = iowr(b'i', 76, 72);
+const SIOCSNDFLUSH_IN6: u32 = iowr(b'i', 77, 288);
+const SIOCSPFXFLUSH_IN6: u32 = iowr(b'i', 79, 288);
+const SIOCSRTRFLUSH_IN6: u32 = iowr(b'i', 80, 288);
+const SIOCGIFALIFETIME_IN6: u32 = iowr(b'i', 81, 288);
+// Note: Apple IPConfiguration logs `SIOCSIFINFO_FLAGS` with the typo `"SIOCGIFINFO_FLAGS"` (bootp ifutil.c:908).
+const SIOCSIFINFO_FLAGS: u32 = iowr(b'i', 87, 72);
+const SIOCSIFINFO_FLAGS_ONDI: u32 = iowr(b'i', 87, 48);
+const OSIOCGIFINFO_IN6: u32 = iowr(b'i', 108, 48);
+const OSIOCGIFINFO_IN6_NDI: u32 = iowr(b'i', 108, 72);
+const SIOCPROTODETACH_IN6: u32 = iowr(b'i', 111, 288);
+const SIOCLL_STOP: u32 = iowr(b'i', 131, 288);
+const SIOCAUTOCONF_START: u32 = iowr(b'i', 132, 288);
+const SIOCAUTOCONF_STOP: u32 = iowr(b'i', 133, 288);
+const SIOCSETROUTERMODE_IN6: u32 = iowr(b'i', 136, 288);
+const SIOCGETROUTERMODE_IN6: u32 = iowr(b'i', 137, 288);
+// Apple80211 ioctls (`kernel/patches/oneios-hosted/net/OneiOSWifi.cpp`).
+const SIOCSA80211: u32 = iow(b'i', 200, 40);
+const SIOCGA80211: u32 = iowr(b'i', 201, 40);
+
+const _: () = {
+    assert!(SIOCGIFINFO_IN6 == 0xc030694c);
+    assert!(SIOCSIFINFO_FLAGS == 0xc0486957);
+    assert!(SIOCGIFAFLAG_IN6 == 0xc1206949);
+    assert!(SIOCSPFXFLUSH_IN6 == 0xc120694f);
+    assert!(SIOCSRTRFLUSH_IN6 == 0xc1206950);
+    assert!(SIOCGIFALIFETIME_IN6 == 0xc1206951);
+    assert!(SIOCAUTOCONF_START == 0xc1206984);
+    assert!(SIOCAUTOCONF_STOP == 0xc1206985);
+    assert!(SIOCAIFADDR == 0x8040691a);
+    assert!(SIOCSA80211 == 0x802869c8);
+    assert!(SIOCGA80211 == 0xc02869c9);
+};
 
 const fn htonl(v: u32) -> u32 {
     v.to_be()
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct NetIfInfo {
     addr: u32, // network byte order
     mask: u32,
     gateway: u32,
     has_default: bool,
+    mtu: u32,
+    mac: [u8; 6],
+    linux_name: [u8; 16],
+}
+
+impl Default for NetIfInfo {
+    fn default() -> Self {
+        Self { addr: 0, mask: 0, gateway: 0, has_default: false, mtu: 1500, mac: DEFAULT_EN0_MAC, linux_name: [0; 16] }
+    }
 }
 
 impl NetIfInfo {
@@ -38,6 +119,178 @@ impl NetIfInfo {
             0x8822
         }
     }
+
+    fn cell_flags(&self) -> c_int {
+        if self.addr != 0 {
+            0x8051 // IFF_UP | IFF_POINTOPOINT | IFF_RUNNING | IFF_MULTICAST
+        } else {
+            0x8010 // IFF_POINTOPOINT | IFF_MULTICAST
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct WifiLinkMeta {
+    ssid: [u8; 32],
+    ssid_len: u8,
+    bssid: [u8; 6],
+    has_bssid: bool,
+    freq_mhz: u32,
+    rssi_dbm: i32,
+    rate_mbps: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NetInterfaces {
+    wifi: NetIfInfo,
+    wifi_meta: WifiLinkMeta,
+    cell: NetIfInfo,
+    primary_index: u32, // 0 offline, 4 en0 (Wi-Fi), 5 pdp_ip0 (Cellular)
+}
+
+#[derive(Clone, Copy, Default)]
+struct UplinkHint {
+    wifi_ip: u32,
+    wifi_mask: u32,
+    wifi_gateway: u32,
+    wifi_mtu: u32,
+    wifi_meta: WifiLinkMeta,
+    cell_ip: u32,
+    cell_mask: u32,
+    cell_gateway: u32,
+    cell_mtu: u32,
+    primary_cell: bool,
+}
+
+pub(crate) fn is_wifi_linux_name(name: &[u8]) -> bool {
+    name.starts_with(b"wlan") || name.starts_with(b"swlan")
+}
+
+pub(crate) fn is_cell_linux_name(name: &[u8]) -> bool {
+    name.starts_with(b"rmnet")
+        || name.starts_with(b"v4-rmnet")
+        || name.starts_with(b"ccmni")
+        || name.starts_with(b"v4-ccmni")
+        || name.starts_with(b"seth_")
+}
+
+fn parse_ipv4_be(text: &[u8]) -> Option<u32> {
+    let s = core::str::from_utf8(text).ok()?.trim();
+    let v4 = s.parse::<std::net::Ipv4Addr>().ok()?;
+    Some(u32::from_ne_bytes(v4.octets()))
+}
+
+fn parse_mac_bytes(text: &[u8]) -> Option<[u8; 6]> {
+    let s = core::str::from_utf8(text).ok()?.trim();
+    let mut out = [0u8; 6];
+    let mut count = 0usize;
+    for part in s.split(':') {
+        if count >= 6 {
+            return None;
+        }
+        out[count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    (count == 6).then_some(out)
+}
+
+fn parse_uplink_state(text: &[u8]) -> UplinkHint {
+    let mut h = UplinkHint::default();
+    for line in text.split(|&b| b == b'\n') {
+        let Some(eq) = line.iter().position(|&b| b == b'=') else { continue };
+        let key = &line[..eq];
+        let mut val = &line[eq + 1..];
+        if let Some(s) = val.strip_suffix(b"\r") {
+            val = s;
+        }
+        match key {
+            b"wifi_ip" => h.wifi_ip = parse_ipv4_be(val).unwrap_or(h.wifi_ip),
+            b"wifi_mask" => h.wifi_mask = parse_ipv4_be(val).unwrap_or(h.wifi_mask),
+            b"wifi_gateway" => h.wifi_gateway = parse_ipv4_be(val).unwrap_or(h.wifi_gateway),
+            b"wifi_mtu" => {
+                if let Some(v) = core::str::from_utf8(val).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                    h.wifi_mtu = v;
+                }
+            }
+            b"wifi_ssid" => {
+                let n = val.len().min(32);
+                h.wifi_meta.ssid.fill(0);
+                h.wifi_meta.ssid[..n].copy_from_slice(&val[..n]);
+                h.wifi_meta.ssid_len = n as u8;
+            }
+            b"wifi_bssid" => {
+                if let Some(mac) = parse_mac_bytes(val) {
+                    h.wifi_meta.bssid = mac;
+                    h.wifi_meta.has_bssid = true;
+                }
+            }
+            b"wifi_freq_mhz" => {
+                if let Some(v) = core::str::from_utf8(val).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                    h.wifi_meta.freq_mhz = v;
+                }
+            }
+            b"wifi_rssi" => {
+                if let Some(v) = core::str::from_utf8(val).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                    h.wifi_meta.rssi_dbm = v;
+                }
+            }
+            b"wifi_rate_mbps" => {
+                if let Some(v) = core::str::from_utf8(val).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                    h.wifi_meta.rate_mbps = v;
+                }
+            }
+            b"cell_ip" => h.cell_ip = parse_ipv4_be(val).unwrap_or(h.cell_ip),
+            b"cell_mask" => h.cell_mask = parse_ipv4_be(val).unwrap_or(h.cell_mask),
+            b"cell_gateway" => h.cell_gateway = parse_ipv4_be(val).unwrap_or(h.cell_gateway),
+            b"cell_mtu" => {
+                if let Some(v) = core::str::from_utf8(val).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                    h.cell_mtu = v;
+                }
+            }
+            b"primary" => h.primary_cell = is_cell_linux_name(val),
+            _ => {}
+        }
+    }
+    h
+}
+
+fn read_uplink_hint() -> UplinkHint {
+    let shm = path::shm_dir().to_bytes();
+    if !shm.is_empty() {
+        let mut p = Vec::with_capacity(shm.len() + 20);
+        p.extend_from_slice(shm);
+        p.extend_from_slice(b"/../uplink.state");
+        if let Ok(s) = core::str::from_utf8(&p) {
+            if let Ok(bytes) = std::fs::read(s) {
+                return parse_uplink_state(&bytes);
+            }
+        }
+    }
+    UplinkHint::default()
+}
+
+fn read_sysfs_mac(linux_name: &[u8]) -> Option<[u8; 6]> {
+    let name = core::str::from_utf8(linux_name).ok()?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let bytes = std::fs::read(format!("/sys/class/net/{name}/address")).ok()?;
+    parse_mac_bytes(&bytes)
+}
+
+fn read_sysfs_mtu(linux_name: &[u8]) -> Option<u32> {
+    let name = core::str::from_utf8(linux_name).ok()?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let text = std::fs::read_to_string(format!("/sys/class/net/{name}/mtu")).ok()?;
+    text.trim().parse::<u32>().ok().filter(|&m| (576..=9000).contains(&m))
+}
+
+fn copy_linux_name(dst: &mut [u8; 16], src: &[u8]) {
+    dst.fill(0);
+    let n = src.len().min(15);
+    dst[..n].copy_from_slice(&src[..n]);
 }
 
 // <linux/netlink.h>, <linux/rtnetlink.h>.
@@ -217,63 +470,199 @@ fn ipv4_source(destination: u32) -> u32 {
     }
 }
 
-fn net_if_info() -> NetIfInfo {
-    let mut info = NetIfInfo::default();
-    let dest = htonl(0xc0000201);
-    info.addr = ipv4_source(dest);
-    if info.addr == 0 {
-        return info;
-    }
-    // SAFETY: plain socket and stdio calls on local buffers of the stated sizes.
+fn read_network_v4_entry(target_addr: u32) -> Option<(u32, u32, bool)> {
+    // SAFETY: plain stdio calls on local buffers of the stated sizes.
     unsafe {
-        // The Android app receives LinkProperties for its default network. Match the
-        // source, even during handover, before taking its prefix or next hop.
         let mut file = [0u8; path::kMax + 32];
         libc::snprintf(file.as_mut_ptr().cast(), file.len(), c"%s/../network-v4".as_ptr(), path::root().as_ptr());
         let f = libc::fopen(file.as_ptr().cast(), c"rb".as_ptr());
-        if !f.is_null() {
-            let mut entry = [0u32; 4]; // address, mask, gateway and default route presence in network order
-            while libc::fread(entry.as_mut_ptr().cast(), size_of::<[u32; 4]>(), 1, f) == 1 {
-                if entry[0] != info.addr {
-                    continue;
-                }
-                info.mask = entry[1];
-                info.gateway = entry[2];
-                info.has_default = entry[3] != 0;
-                libc::fclose(f);
-                return info;
-            }
-            libc::fclose(f);
+        if f.is_null() {
+            return None;
         }
-        // A stacked CLAT link can supply IPv4 while LinkProperties lists only
-        // the parent IPv6 link. Match the actual source on Linux in that case
-        // and during handover. Never borrow a different interface's prefix.
-        let mut found = false;
+        let mut entry = [0u32; 4]; // address, mask, gateway and default route presence in network order
+        let mut found = None;
+        while libc::fread(entry.as_mut_ptr().cast(), size_of::<[u32; 4]>(), 1, f) == 1 {
+            if entry[0] == target_addr {
+                found = Some((entry[1], entry[2], entry[3] != 0));
+                break;
+            }
+        }
+        libc::fclose(f);
+        found
+    }
+}
+
+fn is_non_loopback_unicast(addr_be: u32) -> bool {
+    let ip = u32::from_be(addr_be);
+    ip != 0 && (ip >> 24) != 127 && (ip >> 16) != 0xa9fe
+}
+
+fn net_interfaces() -> NetInterfaces {
+    let mut out = NetInterfaces::default();
+    let dest = htonl(0xc0000201);
+    let primary_ip = ipv4_source(dest);
+    let hint = read_uplink_hint();
+
+    let mut primary_non_cell: Option<NetIfInfo> = None;
+    let mut wifi_found = false;
+    let mut cell_found = false;
+    let mut cell_is_clat = false;
+
+    // SAFETY: single getifaddrs walk on local pointers, freed unconditionally before return.
+    unsafe {
         let mut list: *mut libc::ifaddrs = core::ptr::null_mut();
         if libc::getifaddrs(&mut list) == 0 {
             let mut i = list;
             while !i.is_null() {
                 let ia = &*i;
                 i = ia.ifa_next;
-                if ia.ifa_addr.is_null()
+                if ia.ifa_name.is_null()
+                    || ia.ifa_addr.is_null()
                     || (*ia.ifa_addr).sa_family as c_int != libc::AF_INET
                     || ia.ifa_netmask.is_null()
-                    || (*(ia.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr != info.addr
                 {
                     continue;
                 }
-                found = true;
-                info.mask = (*(ia.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr;
-                break;
+                let addr = (*(ia.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr;
+                if !is_non_loopback_unicast(addr) {
+                    continue;
+                }
+                let mask = (*(ia.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr;
+                let name = core::ffi::CStr::from_ptr(ia.ifa_name).to_bytes();
+                let up = (ia.ifa_flags & libc::IFF_UP as u32) != 0;
+
+                if is_wifi_linux_name(name) && up {
+                    if !wifi_found || addr == primary_ip {
+                        let mut info = NetIfInfo {
+                            addr,
+                            mask,
+                            mtu: read_sysfs_mtu(name).unwrap_or(1500),
+                            mac: read_sysfs_mac(name).unwrap_or(DEFAULT_EN0_MAC),
+                            ..NetIfInfo::default()
+                        };
+                        copy_linux_name(&mut info.linux_name, name);
+                        out.wifi = info;
+                        wifi_found = true;
+                    }
+                } else if is_cell_linux_name(name) && up {
+                    let clat = name.starts_with(b"v4-");
+                    let better = !cell_found || addr == primary_ip || (clat && !cell_is_clat);
+                    if better {
+                        let mut info = NetIfInfo {
+                            addr,
+                            mask,
+                            mtu: read_sysfs_mtu(name).unwrap_or(1500),
+                            mac: [0; 6],
+                            ..NetIfInfo::default()
+                        };
+                        copy_linux_name(&mut info.linux_name, name);
+                        out.cell = info;
+                        cell_found = true;
+                        cell_is_clat = clat;
+                    }
+                } else if addr == primary_ip && name != b"lo" {
+                    let mut info = NetIfInfo {
+                        addr,
+                        mask,
+                        mtu: read_sysfs_mtu(name).unwrap_or(1500),
+                        mac: read_sysfs_mac(name).unwrap_or(DEFAULT_EN0_MAC),
+                        ..NetIfInfo::default()
+                    };
+                    copy_linux_name(&mut info.linux_name, name);
+                    primary_non_cell = Some(info);
+                }
             }
             libc::freeifaddrs(list);
         }
-        if !found {
-            return NetIfInfo::default();
-        }
-        info.gateway = gateway_to(dest, info.addr, &mut info.has_default);
     }
-    info
+
+    // On non-Android Linux hosts (eth0/enp*) or VPNs without wlan0, expose the active non-cellular interface as en0.
+    // When wlan0 exists but is unassociated (no IPv4 yet), still report its real MAC and MTU so en0 stays consistent
+    // before and after iOS joins a Wi-Fi network.
+    if !wifi_found {
+        if let Some(info) = primary_non_cell {
+            out.wifi = info;
+            wifi_found = true;
+        } else if let Some(mac) = read_sysfs_mac(b"wlan0") {
+            out.wifi.mac = mac;
+            if let Some(mtu) = read_sysfs_mtu(b"wlan0") {
+                out.wifi.mtu = mtu;
+            }
+            copy_linux_name(&mut out.wifi.linux_name, b"wlan0");
+        }
+    }
+
+    // Fill gateway & default-route status for Wi-Fi (en0).
+    if wifi_found {
+        if let Some((mask, gw, has_def)) = read_network_v4_entry(out.wifi.addr) {
+            if mask != 0 {
+                out.wifi.mask = mask;
+            }
+            out.wifi.gateway = gw;
+            out.wifi.has_default = has_def;
+        } else {
+            out.wifi.gateway = gateway_to(dest, out.wifi.addr, &mut out.wifi.has_default);
+        }
+        if hint.wifi_ip == out.wifi.addr {
+            if out.wifi.gateway == 0 && hint.wifi_gateway != 0 {
+                out.wifi.gateway = hint.wifi_gateway;
+            }
+            if hint.wifi_mtu != 0 {
+                out.wifi.mtu = hint.wifi_mtu;
+            }
+            out.wifi.has_default = true;
+        }
+        out.wifi_meta = hint.wifi_meta;
+    }
+
+    // Fill gateway & default-route status for Cellular (pdp_ip0).
+    if cell_found {
+        if let Some((mask, gw, has_def)) = read_network_v4_entry(out.cell.addr) {
+            if mask != 0 {
+                out.cell.mask = mask;
+            }
+            out.cell.gateway = gw;
+            out.cell.has_default = has_def;
+        } else {
+            out.cell.gateway = gateway_to(dest, out.cell.addr, &mut out.cell.has_default);
+        }
+        if hint.cell_ip == out.cell.addr {
+            if out.cell.gateway == 0 && hint.cell_gateway != 0 {
+                out.cell.gateway = hint.cell_gateway;
+            }
+            if hint.cell_mtu != 0 {
+                out.cell.mtu = hint.cell_mtu;
+            }
+            out.cell.has_default = true;
+        }
+        // An active cellular interface with an IPv4 address is routable even if Wi-Fi is currently primary.
+        if primary_ip == out.cell.addr {
+            out.cell.has_default = true;
+        }
+    }
+
+    // Decide primary interface index matching the kernel's actual effective route.
+    out.primary_index = if primary_ip != 0 && wifi_found && out.wifi.addr == primary_ip {
+        IFINDEX_WIFI
+    } else if primary_ip != 0 && cell_found && out.cell.addr == primary_ip {
+        IFINDEX_CELL
+    } else if wifi_found && out.wifi.has_default && !hint.primary_cell {
+        IFINDEX_WIFI
+    } else if cell_found && out.cell.has_default {
+        IFINDEX_CELL
+    } else if wifi_found && out.wifi.addr != 0 {
+        IFINDEX_WIFI
+    } else if cell_found && out.cell.addr != 0 {
+        IFINDEX_CELL
+    } else {
+        0
+    };
+
+    out
+}
+
+fn net_if_info() -> NetIfInfo {
+    net_interfaces().wifi
 }
 
 fn read_blob(data: *const c_void, len: u64, oldp: u64, oldlenp: u64) -> Sys {
@@ -309,10 +698,11 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
     if oldlenp == 0 {
         return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
     }
-    let info = net_if_info();
-    const kEn0Mac: [u8; 6] = [0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01];
+    let ifaces = net_interfaces();
+    let info = ifaces.wifi;
+    let cell = ifaces.cell;
 
-    let mut out: Vec<u8> = Vec::with_capacity(512);
+    let mut out: Vec<u8> = Vec::with_capacity(768);
     #[allow(clippy::too_many_arguments)]
     let mut append_if = |index: u16,
                          ifname: &[u8],
@@ -369,7 +759,7 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
         if has_ipv4 && (af == 0 || af == 2) {
             // AF_UNSPEC or AF_INET
             // RTM_NEWADDR: ifa_msghdr then its sockaddrs in RTA bit order.
-            // configd reads the destination on loopback as well as the broadcast
+            // configd reads the destination on loopback/cellular as well as the broadcast
             // address on Ethernet. Both occupy the RTA_BRD slot in RTM_NEWADDR.
             const amsg_len: usize = 20 + 3 * 16;
             let abase = out.len();
@@ -390,9 +780,9 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
     };
 
     append_if(
-        1,
+        IFINDEX_LO as u16,
         b"lo0",
-        0x18, /* IFT_LOOP */
+        IFT_LOOP,
         0x8049,
         16384,
         &[],
@@ -402,44 +792,64 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
         false,
     );
     append_if(
-        4,
+        IFINDEX_WIFI as u16,
         b"en0",
-        0x06, /* IFT_ETHER */
+        IFT_ETHER,
         info.flags(),
-        1500,
-        &kEn0Mac,
+        info.mtu,
+        &info.mac,
         info.addr != 0,
         info.addr,
         info.mask,
         info.mask != u32::MAX,
     );
+    if cell.addr != 0 {
+        append_if(
+            IFINDEX_CELL as u16,
+            b"pdp_ip0",
+            IFT_CELLULAR,
+            cell.cell_flags(),
+            cell.mtu,
+            &[],
+            true,
+            cell.addr,
+            cell.mask,
+            false,
+        );
+    }
 
     read_blob(out.as_ptr().cast(), out.len() as u64, oldp, oldlenp)
 }
 
 // NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
 // Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
-// Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
-// configd see a default path.
+// Emits default IPv4 routes via en0 (index 4) and pdp_ip0 (index 5) when online so
+// SCNetworkReachability, idroid-dns, and configd see active Wi-Fi and Cellular paths.
 fn net_rt_dump(af: c_int, op: c_int, flags_arg: c_int, oldp: u64, oldlenp: u64) -> Sys {
     if oldlenp == 0 {
         return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
     }
-    let info = net_if_info();
+    let ifaces = net_interfaces();
     let mut out: Vec<u8> = Vec::new();
-    let flags: i32 = 0x1 | 0x40 | 0x800 | if info.gateway != 0 { 0x2 } else { 0 }; // UP, DONE, STATIC, [GATEWAY]
-    let want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
-    if want_flags && info.addr != 0 && info.has_default && (af == 0 || af == 2) {
+    let append_route = |out: &mut Vec<u8>, idx: u16, iftype: u8, info: &NetIfInfo| {
+        if info.addr == 0 || !info.has_default || (af != 0 && af != 2) {
+            return;
+        }
+        let flags: i32 = 0x1 | 0x40 | 0x800 | if info.gateway != 0 { 0x2 } else { 0 }; // UP, DONE, STATIC, [GATEWAY]
+        let want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
+        if !want_flags {
+            return;
+        }
         let v2 = op == 7;
         const kHdrLen: usize = 92;
         let gwlen: usize = if info.gateway != 0 { 16 } else { 20 }; // sockaddr_in or sockaddr_dl
-        out.resize(kHdrLen + 16 + gwlen + 16, 0);
-        let msglen16 = out.len() as u16;
-        let m = &mut out[..];
-        m[0..2].copy_from_slice(&msglen16.to_ne_bytes());
+        let msg_len = kHdrLen + 16 + gwlen + 16;
+        let base = out.len();
+        out.resize(base + msg_len, 0);
+        let m = &mut out[base..];
+        m[0..2].copy_from_slice(&(msg_len as u16).to_ne_bytes());
         m[2] = 5; // RTM_VERSION
         m[3] = if v2 { 0x14 } else { 0x04 }; // RTM_GET2 / RTM_GET
-        let idx: u16 = 4; // en0
         m[4..6].copy_from_slice(&idx.to_ne_bytes());
         m[8..12].copy_from_slice(&flags.to_ne_bytes());
         let addrs: i32 = 0x1 | 0x2 | 0x4; // RTA_DST | RTA_GATEWAY | RTA_NETMASK
@@ -457,9 +867,16 @@ fn net_rt_dump(af: c_int, op: c_int, flags_arg: c_int, oldp: u64, oldlenp: u64) 
             gw[0] = gwlen as u8;
             gw[1] = 18; // AF_LINK
             gw[2..4].copy_from_slice(&idx.to_ne_bytes());
-            gw[4] = 6; // IFT_ETHER
+            gw[4] = iftype;
         }
         put_sin(&mut gw[gwlen..], 0); // NETMASK: 0.0.0.0
+    };
+    if ifaces.primary_index == IFINDEX_CELL {
+        append_route(&mut out, IFINDEX_CELL as u16, IFT_CELLULAR, &ifaces.cell);
+        append_route(&mut out, IFINDEX_WIFI as u16, IFT_ETHER, &ifaces.wifi);
+    } else {
+        append_route(&mut out, IFINDEX_WIFI as u16, IFT_ETHER, &ifaces.wifi);
+        append_route(&mut out, IFINDEX_CELL as u16, IFT_CELLULAR, &ifaces.cell);
     }
     read_blob(out.as_ptr().cast(), out.len() as u64, oldp, oldlenp)
 }
@@ -474,32 +891,36 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
     if n < 5 || name[2] != 0 {
         return Sys::fail(d::ENOENT_);
     }
+    let ifaces = net_interfaces();
+    let has_cell = ifaces.cell.addr != 0;
     // net.link.generic.system.ifcount (IFMIB_SYSTEM=1, IFMIB_IFCOUNT=1): highest if_index.
     if n == 5 && name[3] == 1 && name[4] == 1 {
-        let ifcount: i32 = 4;
+        let ifcount: i32 = if has_cell { IFINDEX_CELL as i32 } else { IFINDEX_WIFI as i32 };
         return read_blob(addr_of!(ifcount).cast(), size_of::<i32>() as u64, oldp, oldlenp);
     }
-    let info = net_if_info();
     let append_mib = |dst: &mut Vec<u8>, idx: c_int| {
         // ifmibdata: 52B header + 128B pack(4) if_data64 = 180B.
         const kSize: usize = 180;
         let base = dst.len();
         dst.resize(base + kSize, 0);
         let p = &mut dst[base..];
-        let ifn: &[u8] = if idx == 1 { b"lo0" } else { b"en0" };
+        let (ifn, flags, iftype, addrlen, hdrlen, mtu): (&[u8], u32, u8, u8, u8, u32) = match idx {
+            1 => (b"lo0", 0x8049, IFT_LOOP, 0, 0, 16384),
+            5 => (b"pdp_ip0", ifaces.cell.cell_flags() as u32, IFT_CELLULAR, 0, 0, ifaces.cell.mtu),
+            _ => (b"en0", ifaces.wifi.flags() as u32, IFT_ETHER, 6, 14, ifaces.wifi.mtu),
+        };
         p[..ifn.len()].copy_from_slice(ifn);
-        let flags: u32 = if idx == 1 { 0x8049 } else { info.flags() as u32 };
         p[20..24].copy_from_slice(&flags.to_ne_bytes());
         let d = &mut p[52..];
-        d[0] = if idx == 1 { 0x18 } else { 0x06 }; // ifi_type (IFT_LOOP / IFT_ETHER)
-        d[3] = if idx == 1 { 0 } else { 6 }; // ifi_addrlen
-        d[4] = if idx == 1 { 0 } else { 14 }; // ifi_hdrlen
-        let mtu: u32 = if idx == 1 { 16384 } else { 1500 };
+        d[0] = iftype;
+        d[3] = addrlen;
+        d[4] = hdrlen;
         d[8..12].copy_from_slice(&mtu.to_ne_bytes());
     };
     if n == 6 && name[3] == 2 && name[5] == 1 {
         // IFMIB_IFDATA, idx, IFDATA_GENERAL
-        if name[4] != 1 && name[4] != 4 {
+        let ok = name[4] == 1 || name[4] == 4 || (has_cell && name[4] == 5);
+        if !ok {
             return Sys::fail(d::ENOENT_);
         }
         let mut out = Vec::new();
@@ -511,13 +932,74 @@ fn net_if_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
         let mut out = Vec::new();
         append_mib(&mut out, 1);
         append_mib(&mut out, 4);
+        if has_cell {
+            append_mib(&mut out, 5);
+        }
         return read_blob(out.as_ptr().cast(), out.len() as u64, oldp, oldlenp);
     }
     Sys::fail(d::ENOENT_)
 }
 
 pub fn net_ipv4_route() -> bool {
-    ipv4_source(htonl(0xc0000201)) != 0
+    net_primary_ifindex() != 0
+}
+
+/// Active primary Darwin interface index (`4` = `en0` Wi-Fi, `5` = `pdp_ip0` Cellular, `0` = offline).
+pub fn net_primary_ifindex() -> u32 {
+    net_interfaces().primary_index
+}
+
+/// Whether a native Cellular interface (`pdp_ip0` -> `rmnet_data*`) is currently active.
+pub fn net_cell_active() -> bool {
+    net_interfaces().cell.addr != 0
+}
+
+/// Effective MTU for a Darwin interface index (`1` lo0, `4` en0, `5` pdp_ip0).
+pub fn net_if_mtu(index: u32) -> u32 {
+    match index {
+        IFINDEX_LO => 16384,
+        IFINDEX_CELL => net_interfaces().cell.mtu,
+        _ => net_interfaces().wifi.mtu,
+    }
+}
+
+/// Underlying Linux interface name (`wlan0`, `rmnet_data0`, `lo`) for a Darwin interface index.
+pub fn net_if_linux_name(index: u32) -> Option<[u8; 16]> {
+    match index {
+        IFINDEX_LO => {
+            let mut n = [0u8; 16];
+            n[..2].copy_from_slice(b"lo");
+            Some(n)
+        }
+        IFINDEX_WIFI => {
+            let n = net_interfaces().wifi.linux_name;
+            (n[0] != 0).then_some(n)
+        }
+        IFINDEX_CELL => {
+            let n = net_interfaces().cell.linux_name;
+            (n[0] != 0).then_some(n)
+        }
+        _ => None,
+    }
+}
+
+/// Maps a local IPv4 address (network byte order) to its Darwin interface index (`1`, `4`, or `5`).
+pub fn net_ifindex_for_ipv4(addr_be: u32) -> u32 {
+    if (u32::from_be(addr_be) >> 24) == 127 {
+        return IFINDEX_LO;
+    }
+    let ifaces = net_interfaces();
+    if addr_be != 0 && ifaces.cell.addr == addr_be {
+        return IFINDEX_CELL;
+    }
+    if addr_be != 0 && ifaces.wifi.addr == addr_be {
+        return IFINDEX_WIFI;
+    }
+    if ifaces.primary_index != 0 {
+        ifaces.primary_index
+    } else {
+        IFINDEX_WIFI
+    }
 }
 
 /// Declared in bsd_sysctl.cpp. name.len() is the C++ n.
@@ -587,13 +1069,22 @@ pub fn interface_list(arg: u64) -> Sys {
     if size < 0 {
         return Sys::fail(d::EINVAL_);
     }
-    let en = net_if_info();
-    let mut entries = [[0u8; 32]; 2];
+    let ifaces = net_interfaces();
+    let mut entries = [[0u8; 32]; 3];
+    let mut count = 1usize;
     entries[0][..3].copy_from_slice(b"lo0");
     put_sin(&mut entries[0][16..], htonl(0x7f000001));
-    entries[1][..3].copy_from_slice(b"en0");
-    put_sin(&mut entries[1][16..], en.addr);
-    let mut len: i32 = if en.addr != 0 { 64 } else { 32 };
+    if ifaces.wifi.addr != 0 {
+        entries[count][..3].copy_from_slice(b"en0");
+        put_sin(&mut entries[count][16..], ifaces.wifi.addr);
+        count += 1;
+    }
+    if ifaces.cell.addr != 0 {
+        entries[count][..7].copy_from_slice(b"pdp_ip0");
+        put_sin(&mut entries[count][16..], ifaces.cell.addr);
+        count += 1;
+    }
+    let mut len: i32 = (count * 32) as i32;
     if cbuf != 0 {
         len = len.min(size / 32 * 32);
         if len != 0 && !copy_out(cbuf, entries.as_ptr().cast(), len as usize) {
@@ -661,7 +1152,19 @@ pub fn connection_info(fd: c_int, arg: u64) -> Sys {
             return Sys::fail(d::ENOTSUP_);
         }
         req.flags = 0x2 | 0x80; // CIF_CONNECTED | CIF_PREFERRED
-        req.index = if net_loopback(&dst) { 1 } else { 4 };
+        req.index = if net_loopback(&dst) {
+            IFINDEX_LO
+        } else if src.ss_family as c_int == libc::AF_INET {
+            let src_ip = (*(addr_of!(src).cast::<libc::sockaddr_in>())).sin_addr.s_addr;
+            net_ifindex_for_ipv4(src_ip)
+        } else {
+            let p = net_primary_ifindex();
+            if p != 0 {
+                p
+            } else {
+                IFINDEX_WIFI
+            }
+        };
         req.error = 0;
         req.aux_type = 0;
         req.aux_len = 0;
@@ -693,10 +1196,58 @@ fn answer<T>(out: &mut Sys, arg: u64, v: &T) -> bool {
     true
 }
 
+/// The radio's state from `<scratch>/uplink.state` and the interface walk, for an xnuhost without the Wi-Fi control
+/// socket (`wifi::state` asks the control first): powered as this process last set it, up when wlan0 has an address.
+fn fallback_wifi_state(ifaces: &NetInterfaces) -> wifi::WifiState {
+    let powered = wifi::local_power();
+    let up = powered && ifaces.wifi.addr != 0;
+    let meta = &ifaces.wifi_meta;
+    let ssid: &[u8] = if meta.ssid_len > 0 { &meta.ssid[..meta.ssid_len as usize] } else { b"Wi-Fi" };
+    wifi::WifiState {
+        powered,
+        link: if up {
+            wifi::LINK_UP
+        } else if powered {
+            wifi::LINK_IDLE
+        } else {
+            wifi::LINK_OFF
+        },
+        assoc_result: if up { wifi::ASSOC_OK } else { 0 },
+        keyed: up,
+        ssid: if up { ssid.to_vec() } else { Vec::new() },
+        bssid: if meta.has_bssid { meta.bssid } else { FALLBACK_AP_BSSID },
+        freq_mhz: if meta.freq_mhz != 0 { meta.freq_mhz } else { DEFAULT_WIFI_FREQ_MHZ },
+        rssi_dbm: if (-126..0).contains(&meta.rssi_dbm) { meta.rssi_dbm } else { DEFAULT_WIFI_RSSI_DBM },
+        noise_dbm: DEFAULT_WIFI_NOISE_DBM,
+        tx_rate_mbps: if meta.rate_mbps != 0 { meta.rate_mbps } else { DEFAULT_WIFI_RATE_MBPS },
+        ipv4: ifaces.wifi.addr.to_ne_bytes(),
+        mac: ifaces.wifi.mac,
+        country: *b"US",
+        ..wifi::WifiState::default()
+    }
+}
+
+/// en0's SIOCGIFFLAGS: up and running with an address; up (the radio on, no network) without; down with the radio
+/// off (IFF_UP 0x1, IFF_RUNNING 0x40 over BROADCAST | NOTRAILERS | SIMPLEX | MULTICAST).
+fn en0_flags(ifaces: &NetInterfaces, powered: bool) -> c_int {
+    if ifaces.wifi.addr != 0 && powered {
+        ifaces.wifi.flags()
+    } else if powered {
+        0x8823
+    } else {
+        0x8822
+    }
+}
+
 /// Declared in bsd.cpp.
 pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
     if cmd == 0xc0407398 {
         *out = connection_info(fd, arg);
+        return true;
+    }
+    // SIOCSKEVFILT and the other 'e' requests of a kernel-event socket (PF_SYSTEM/SYSPROTO_EVENT).
+    if let Some(r) = wifi::kev_ioctl(fd, cmd, arg) {
+        *out = r;
         return true;
     }
     if (cmd & 0xff00) != ((b'i' as u32) << 8) {
@@ -720,30 +1271,63 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
         return true;
     }
     let name = crate::global::cbuf(&name).to_bytes();
-    let lo = name == b"lo0";
-    if !lo && name != b"en0" {
-        *out = Sys::fail(d::ENXIO_);
-        return true;
-    }
-    let mtu: i32 = if lo { 16384 } else { 1500 };
+    let ifaces = net_interfaces();
+    let (lo, cell) = match name {
+        b"lo0" => (true, false),
+        b"en0" => (false, false),
+        b"pdp_ip0" if ifaces.cell.addr != 0 => (false, true),
+        _ => {
+            *out = Sys::fail(d::ENXIO_);
+            return true;
+        }
+    };
+    let mtu: i32 = if lo {
+        16384
+    } else if cell {
+        ifaces.cell.mtu as i32
+    } else {
+        ifaces.wifi.mtu as i32
+    };
+    let nd6_flags_slot: &AtomicU32 = if lo {
+        &ND6_FLAGS_LO
+    } else if cell {
+        &ND6_FLAGS_CELL
+    } else {
+        &ND6_FLAGS_WIFI
+    };
+    // The radio's live state (xnuhost's control, cached for a burst of requests) for en0's flags and media only.
+    let en0_live = || wifi::state(|| fallback_wifi_state(&ifaces));
     match cmd {
         0xc0206911 => {
             // SIOCGIFFLAGS
-            let v = (if lo { 0x8049 } else { net_if_info().flags() }) as i16;
+            let v = (if lo {
+                0x8049
+            } else if cell {
+                ifaces.cell.cell_flags()
+            } else {
+                en0_flags(&ifaces, en0_live().powered)
+            }) as i16;
             answer(out, arg, &v)
         }
         0xc0206922 => {
-            // SIOCGIFDSTADDR: Ethernet is not point-to-point
-            if !lo {
+            // SIOCGIFDSTADDR: Ethernet is not point-to-point; loopback and cellular PDP are.
+            if !lo && !cell {
                 *out = Sys::fail(d::EADDRNOTAVAIL_);
                 return true;
             }
+            let dst_ip = if lo {
+                htonl(0x7f000001)
+            } else if ifaces.cell.gateway != 0 {
+                ifaces.cell.gateway
+            } else {
+                ifaces.cell.addr
+            };
             let mut sa = [0u8; 16];
-            put_sin(&mut sa, htonl(0x7f000001));
+            put_sin(&mut sa, dst_ip);
             answer(out, arg, &sa)
         }
-        0xc030694c => {
-            // SIOCGIFINFO_IN6, in6_ondireq (bsd/netinet6/nd6.h)
+        SIOCGIFINFO_IN6 | OSIOCGIFINFO_IN6 => {
+            // SIOCGIFINFO_IN6 / OSIOCGIFINFO_IN6, in6_ondireq (bsd/netinet6/nd6.h, 16 + 32 = 48 B)
             #[repr(C)]
             struct NdInfo {
                 link_mtu: u32,
@@ -766,7 +1350,7 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
                 base_reachable: 30000,
                 reachable: 30000,
                 retrans: 1000,
-                flags: 1,
+                flags: nd6_flags_slot.load(Ordering::Relaxed),
                 recalc: 0,
                 hop_limit: 64,
                 received_ra: 0,
@@ -775,28 +1359,122 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             };
             answer(out, arg, &v)
         }
-        // The host already owns protocol attachment and autoconfiguration.
-        // Acknowledge configd's setup requests only for these two interfaces.
-        0xc0206950 /* SIOCPROTOATTACH */
-        | 0xc0206926 /* SIOCAUTOADDR */
-        | 0xc0206928 /* SIOCARPIPLL */
-        | 0xc080696e /* SIOCPROTOATTACH_IN6_64 */
-        | 0xc0806982 /* SIOCLL_START_64 */ => {
-            let mut request = [0u8; 128];
-            *out = if copy_in(request.as_mut_ptr().cast(), arg, ((cmd >> 16) & 0x1fff) as usize) {
+        SIOCGIFINFO_IN6_NDI | OSIOCGIFINFO_IN6_NDI => {
+            // in6_ndireq (bsd/netinet6/nd6.h, 16 + 56 = 72 B)
+            #[repr(C)]
+            struct NdIfInfo {
+                link_mtu: u32,
+                max_mtu: u32,
+                base_reachable: u32,
+                reachable: u32,
+                retrans: u32,
+                flags: u32,
+                recalc: i32,
+                hop_limit: u8,
+                received_ra: u8,
+                randomseed0: [u8; 8],
+                randomseed1: [u8; 8],
+                randomid: [u8; 8],
+                pad: [u8; 2],
+            }
+            const _: () = assert!(size_of::<NdIfInfo>() == 56);
+            let link = mtu as u32;
+            let v = NdIfInfo {
+                link_mtu: link,
+                max_mtu: link,
+                base_reachable: 30000,
+                reachable: 30000,
+                retrans: 1000,
+                flags: nd6_flags_slot.load(Ordering::Relaxed),
+                recalc: 0,
+                hop_limit: 64,
+                received_ra: 0,
+                randomseed0: [0; 8],
+                randomseed1: [0; 8],
+                randomid: [0; 8],
+                pad: [0; 2],
+            };
+            answer(out, arg, &v)
+        }
+        SIOCSIFINFO_FLAGS | SIOCSIFINFO_FLAGS_ONDI => {
+            // SIOCSIFINFO_FLAGS (logged by Apple IPConfiguration as "SIOCGIFINFO_FLAGS"):
+            // `flags` sits at offset 16 + 20 = 36 in both `in6_ndireq` (72 B) and `in6_ondireq` (48 B).
+            let mut flags: u32 = ND6_IFF_PERFORMNUD;
+            if !copy_in(addr_of_mut!(flags).cast(), arg + 36, size_of::<u32>()) {
+                *out = Sys::fail(d::EFAULT_);
+                return true;
+            }
+            nd6_flags_slot.store(flags, Ordering::Relaxed);
+            *out = if copy_out(arg + 36, addr_of!(flags).cast(), size_of::<u32>()) {
                 Sys::ok(0)
             } else {
                 Sys::fail(d::EFAULT_)
             };
             true
         }
+        SIOCGIFAFLAG_IN6 | SIOCGETROUTERMODE_IN6 => {
+            // Valid non-tentative IPv6 address flags (0) / IPV6_ROUTER_MODE_DISABLED (0).
+            let zero: i32 = 0;
+            answer(out, arg, &zero)
+        }
+        SIOCGIFALIFETIME_IN6 => {
+            // struct in6_addrlifetime { time_t expire, preferred; u32 vltime, pltime; } (24 B)
+            #[repr(C)]
+            struct In6AddrLifetime {
+                expire: i64,
+                preferred: i64,
+                vltime: u32,
+                pltime: u32,
+            }
+            const _: () = assert!(size_of::<In6AddrLifetime>() == 24);
+            let lt = In6AddrLifetime { expire: 0, preferred: 0, vltime: u32::MAX, pltime: u32::MAX };
+            answer(out, arg, &lt)
+        }
+        // The host already owns protocol attachment, address assignment, ND6 flushes, and autoconfiguration.
+        // Acknowledge configd / IPConfiguration setup & teardown requests only for our known interfaces.
+        SIOCSIFFLAGS
+        | SIOCDIFADDR
+        | SIOCAIFADDR
+        | SIOCPROTODETACH
+        | 0xc0206950 /* SIOCPROTOATTACH */
+        | 0xc0206926 /* SIOCAUTOADDR */
+        | 0xc0206928 /* SIOCARPIPLL */
+        | 0xc080696e /* SIOCPROTOATTACH_IN6_64 */
+        | 0xc0806982 /* SIOCLL_START_64 */
+        | SIOCSNDFLUSH_IN6
+        | SIOCSPFXFLUSH_IN6
+        | SIOCSRTRFLUSH_IN6
+        | SIOCPROTODETACH_IN6
+        | SIOCLL_STOP
+        | SIOCAUTOCONF_START
+        | SIOCAUTOCONF_STOP
+        | SIOCSETROUTERMODE_IN6 => {
+            let len = ((cmd >> 16) & 0x1fff) as usize;
+            let mut request = [0u8; 288];
+            *out = if len <= request.len() && copy_in(request.as_mut_ptr().cast(), arg, len) {
+                Sys::ok(0)
+            } else {
+                Sys::fail(d::EFAULT_)
+            };
+            true
+        }
+        SIOCGA80211 | SIOCSA80211 => {
+            if lo || cell {
+                *out = Sys::fail(d::ENXIO_);
+                return true;
+            }
+            *out = wifi::ioctl(cmd == SIOCSA80211, arg, || fallback_wifi_state(&ifaces));
+            true
+        }
         0xc0206921 /* SIOCGIFADDR */ | 0xc0206923 /* SIOCGIFBRDADDR */ | 0xc0206925 /* SIOCGIFNETMASK */ => {
             let info = if lo {
-                NetIfInfo { addr: htonl(0x7f000001), mask: htonl(0xff000000), gateway: 0, has_default: false }
+                NetIfInfo { addr: htonl(0x7f000001), mask: htonl(0xff000000), ..NetIfInfo::default() }
+            } else if cell {
+                ifaces.cell
             } else {
-                net_if_info()
+                ifaces.wifi
             };
-            if info.addr == 0 || (lo && cmd == 0xc0206923) {
+            if info.addr == 0 || ((lo || cell) && cmd == 0xc0206923) {
                 *out = Sys::fail(d::EADDRNOTAVAIL_);
                 return true;
             }
@@ -822,25 +1500,42 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
         0xc020695b /* SIOCGIFCAP */ | 0xc020698e /* SIOCGIFEFLAGS */ => answer(out, arg, &0u64),
         0xc020698a => {
             // SIOCGIFLINKQUALITYMETRIC
-            let v: c_int = if lo || net_if_info().addr != 0 { 100 } else { -2 };
+            let up = lo || (if cell { ifaces.cell.addr != 0 } else { ifaces.wifi.addr != 0 });
+            let v: c_int = if up { 100 } else { -2 };
             answer(out, arg, &v)
         }
         0xc02069d9 => answer(out, arg, &1u64), // SIOCGIFGENERATIONID
-        0xc02069a0 => answer(out, arg, &0u32), // SIOCGIFEXPENSIVE
+        0xc02069a0 => {
+            // SIOCGIFEXPENSIVE: cellular is expensive (1), Wi-Fi and loopback are not (0).
+            let v: u32 = u32::from(cell);
+            answer(out, arg, &v)
+        }
         0xc020699f => {
-            // SIOCGIFTYPE: IFT, family, subfamily (ANY)
-            let kind: [u32; 3] = [if lo { 24 } else { 6 }, if lo { 1 } else { 2 }, 0];
+            // SIOCGIFTYPE: [IFT_*, IFNET_FAMILY_*, IFNET_SUBFAMILY_*]
+            let kind: [u32; 3] = if lo {
+                [u32::from(IFT_LOOP), 1, 0]
+            } else if cell {
+                [u32::from(IFT_CELLULAR), 15, 0] // IFNET_FAMILY_CELLULAR = 15
+            } else {
+                [u32::from(IFT_ETHER), 2, 3] // IFNET_FAMILY_ETHERNET = 2, IFNET_SUBFAMILY_WIFI = 3
+            };
             answer(out, arg, &kind)
         }
-        // The functional classification is the one Network.framework already gets
-        // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
+        // The functional classification is the one Network.framework gets from NECP COPY_INTERFACE:
+        // IFRTYPE_FUNCTIONAL_LOOPBACK=1, WIFI_INFRA=3, CELLULAR=5.
         0xc02069ad => {
             // SIOCGIFFUNCTIONALTYPE
-            let v: u32 = if lo { 1 } else { 3 };
+            let v: u32 = if lo {
+                1
+            } else if cell {
+                5
+            } else {
+                3
+            };
             answer(out, arg, &v)
         }
         0xc02c6938 /* SIOCGIFMEDIA */ | 0xc02c6948 /* SIOCGIFXMEDIA */ => {
-            if lo {
+            if lo || cell {
                 *out = Sys::fail(d::ENXIO_);
                 return true;
             }
@@ -850,12 +1545,12 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
                 *out = Sys::fail(d::EFAULT_);
                 return true;
             }
-            let media: i32 = 0x20; // IFM_ETHER | IFM_AUTO
+            let media: i32 = IFM_IEEE80211_AUTO; // IFM_IEEE80211 | IFM_AUTO
             if count > 0 && list != 0 && !copy_out(list, addr_of!(media).cast(), size_of::<i32>()) {
                 *out = Sys::fail(d::EFAULT_);
                 return true;
             }
-            let up = net_if_info().addr != 0;
+            let up = ifaces.wifi.addr != 0 && en0_live().powered;
             let result: [i32; 5] = [media, 0, if up { 3 } else { 1 }, if up { media } else { 0 }, 1];
             answer(out, arg, &result)
         }
@@ -896,5 +1591,88 @@ mod tests {
         assert!(!net_ioctl(-1, 0x4004667f, 0, &mut out)); // FIONREAD: not an interface ioctl
         assert!(net_ioctl(-1, 0xc0206933, 0, &mut out)); // SIOCGIFMTU on a bad descriptor
         assert_eq!(out, Sys::fail(d::err(libc::EBADF)));
+    }
+
+    #[test]
+    fn wifi_and_cellular_name_classification_and_uplink_state_parser() {
+        assert!(is_wifi_linux_name(b"wlan0"));
+        assert!(is_wifi_linux_name(b"swlan0"));
+        assert!(!is_wifi_linux_name(b"rmnet_data0"));
+
+        assert!(is_cell_linux_name(b"rmnet_data0"));
+        assert!(is_cell_linux_name(b"v4-rmnet_data2"));
+        assert!(is_cell_linux_name(b"ccmni0"));
+        assert!(is_cell_linux_name(b"seth_lte0"));
+        assert!(!is_cell_linux_name(b"wlan0"));
+        assert!(!is_cell_linux_name(b"eth0"));
+
+        assert_eq!(parse_mac_bytes(b"aa:bb:cc:dd:ee:ff\n"), Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]));
+        assert_eq!(parse_mac_bytes(b"bad"), None);
+
+        let state = b"primary=rmnet_data0\nwifi_ip=192.168.1.103\nwifi_mask=255.255.255.0\nwifi_gateway=192.168.1.1\nwifi_mtu=1500\nwifi_ssid=MyHome6E\nwifi_bssid=aa:bb:cc:dd:ee:01\nwifi_freq_mhz=5745\nwifi_rssi=-47\nwifi_rate_mbps=1200\ncell_ip=10.42.0.5\ncell_mask=255.255.255.252\ncell_mtu=1420\n";
+        let hint = parse_uplink_state(state);
+        assert!(hint.primary_cell);
+        assert_eq!(hint.wifi_ip, u32::from_ne_bytes([192, 168, 1, 103]));
+        assert_eq!(hint.wifi_gateway, u32::from_ne_bytes([192, 168, 1, 1]));
+        assert_eq!(hint.wifi_mtu, 1500);
+        assert_eq!(&hint.wifi_meta.ssid[..hint.wifi_meta.ssid_len as usize], b"MyHome6E");
+        assert!(hint.wifi_meta.has_bssid);
+        assert_eq!(hint.wifi_meta.bssid, [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01]);
+        assert_eq!(hint.wifi_meta.freq_mhz, 5745);
+        assert_eq!(hint.wifi_meta.rssi_dbm, -47);
+        assert_eq!(hint.wifi_meta.rate_mbps, 1200);
+        assert_eq!(hint.cell_ip, u32::from_ne_bytes([10, 42, 0, 5]));
+        assert_eq!(hint.cell_mtu, 1420);
+
+        let cell = NetIfInfo { addr: hint.cell_ip, ..NetIfInfo::default() };
+        assert_eq!(cell.cell_flags(), 0x8051);
+        assert_eq!(NetIfInfo::default().cell_flags(), 0x8010);
+        assert_eq!(IFM_IEEE80211_AUTO, 0x80);
+    }
+
+    #[test]
+    fn en0_flags_and_the_fallback_wifi_state_follow_the_radio() {
+        assert_eq!(wifi::channel_of(2437), [1, 6, 0x0a]);
+        assert_eq!(wifi::channel_of(5180), [1, 36, 0x12]);
+        assert_eq!(wifi::channel_of(6175), [1, 45, 0x2012]);
+        let caps = wifi::card_caps();
+        assert_eq!(caps[0] & (1 << 2), 1 << 2); // AES
+        assert_eq!(caps[1] & (1 << 6), 1 << 6); // WPA2 (bit 14)
+        assert!(wifi::local_power(), "Wi-Fi power must default ON");
+
+        let mut ifaces = NetInterfaces::default();
+        ifaces.wifi_meta = WifiLinkMeta {
+            ssid: {
+                let mut s = [0u8; 32];
+                s[..8].copy_from_slice(b"MyHome6E");
+                s
+            },
+            ssid_len: 8,
+            bssid: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01],
+            has_bssid: true,
+            freq_mhz: 5745,
+            rssi_dbm: -48,
+            rate_mbps: 1200,
+        };
+        // No address: powered but not associated (IFF_UP without IFF_RUNNING); off: down.
+        assert_eq!(en0_flags(&ifaces, true), 0x8823);
+        assert_eq!(en0_flags(&ifaces, false), 0x8822);
+        let st = fallback_wifi_state(&ifaces);
+        assert_eq!((st.powered, st.link, st.ssid.len()), (true, wifi::LINK_IDLE, 0));
+        assert_eq!(wifi::answer_get(wifi::IOC_SSID, &st), wifi::Answer::Err(d::ENOENT_));
+
+        ifaces.wifi.addr = u32::from_ne_bytes([192, 168, 1, 103]);
+        assert_eq!(en0_flags(&ifaces, true), 0x8863);
+        assert_eq!(en0_flags(&ifaces, false), 0x8822, "radio off: down even while the address lingers");
+        let st = fallback_wifi_state(&ifaces);
+        assert_eq!(
+            (st.link, st.ssid.as_slice(), st.bssid, st.freq_mhz),
+            (wifi::LINK_UP, &b"MyHome6E"[..], [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01], 5745)
+        );
+        assert_eq!(wifi::answer_get(wifi::IOC_STATE, &st), wifi::Answer::Value(4));
+        assert_eq!(wifi::answer_get(wifi::IOC_RATE, &st), wifi::Answer::Value(1200));
+        let rec = wifi::current_network_record(&st, None, 123_456_789);
+        assert_eq!((rec.len(), rec[0x60], &rec[0x61..0x69], &rec[28..34]), (2280, 8, &b"MyHome6E"[..], &st.bssid[..]));
+        assert_eq!(u64::from_ne_bytes(rec[0x8d0..0x8d8].try_into().unwrap()), 123_456_789);
     }
 }

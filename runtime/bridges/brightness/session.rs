@@ -52,6 +52,10 @@ pub struct Options {
     pub start_percent: u32,
     /// The IC is not put to sleep at iOS's display off (ONEIOS_TSP_OFF=0)
     pub no_touch_off: bool,
+    /// Enable Samsung `sec_touchscreen` hardware double-tap wake (`aot_enable,1` on `<tsp>/cmd`) so screen-off
+    /// `1,0`/`1,1` puts the touch IC into LPM listening for `KEY_WAKEUP` instead of deep power-off
+    /// (ONEIOS_TOUCH_WAKE_GESTURE=1, default on via `from_env()`).
+    pub aot_enable: bool,
     /// A non-zero level iOS sets while its display is off is held for the display on, not written to the panel
     /// (ONEIOS_BRIGHTNESS_HOLD_OFF=1; off by default: the S24 Ultra writes it as before until an A/B phone boot).
     /// Clysmic590/OneIOS-s25plus (ddb13693): on its S25+ iOS sent the lock screen's level after its display off, which
@@ -96,6 +100,7 @@ impl Options {
             als_millilux_per_count: env_u32("ONEIOS_ALS_SCALE", 0),
             start_percent: env_u32("ONEIOS_BRIGHT_START", 0),
             no_touch_off: env_u32("ONEIOS_TSP_OFF", 1) == 0,
+            aot_enable: env_u32("ONEIOS_TOUCH_WAKE_GESTURE", 1) != 0,
             pen_ic: env_u32("ONEIOS_PEN_IC", 0) == 1,
             hold_off: env_u32("ONEIOS_BRIGHTNESS_HOLD_OFF", 0) == 1,
             ..Options::default()
@@ -542,6 +547,25 @@ impl Bright {
         } else if b.info.touch_nodes != 0 || b.info.pen_nodes != 0 {
             b.panel.touch_power(true);
             if b.info.touch_nodes != 0 {
+                if o.aot_enable {
+                    let nodes: Vec<PathBuf> = lock(&b.panel.touch).nodes[..b.info.touch_nodes].to_vec();
+                    for node in nodes {
+                        if let Some(cmd) = tsp_cmd_for(&node) {
+                            b.panel.trace("tsp_cmd", "aot_enable,1");
+                            match write_text(&cmd, "aot_enable,1\n") {
+                                Ok(()) => br_info!(
+                                    "brightness: touch: hardware double-tap wake enabled (aot_enable,1 -> {})",
+                                    cmd.display()
+                                ),
+                                Err(e) => br_error!(
+                                    "brightness: touch: {} <- aot_enable,1: {}",
+                                    cmd.display(),
+                                    xh_core::sys::error_text(&e)
+                                ),
+                            }
+                        }
+                    }
+                }
                 br_info!(
                     "brightness: touch: {} IC{} under {touch_dir_text} ({}) woken; {}",
                     b.info.touch_nodes,
@@ -941,6 +965,12 @@ fn touch_find(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Sibling Samsung `sec_input` command node (`<dir>/tsp*/cmd`) for a `sec_touchscreen` `enabled` path.
+fn tsp_cmd_for(enabled_path: &Path) -> Option<PathBuf> {
+    let cmd = enabled_path.parent()?.join("cmd");
+    (fs::metadata(&cmd).is_ok_and(|m| m.is_file()) && writable(&cmd)).then_some(cmd)
+}
+
 /// The S Pen's IC (spen, 2026-11-22): <dir>/sec_epen/enabled, the sec input class's power node of Samsung's Wacom
 /// driver (drivers/input/sec_input/wacom: "sec,enable_sysinput_enabled" in the S24 Ultra's device tree, so `enabled`
 /// takes the same "<display state>,<event>" as the touch IC's: 2,1 runs wacom_enable, 1,0 wacom_disable, which leaves
@@ -1061,6 +1091,50 @@ mod panel_write_tests {
         assert!(p.written.load(Ordering::Relaxed) == 43 && p.failures.load(Ordering::Relaxed) == 0);
         assert!(fs::read_to_string(&node).unwrap().starts_with("43\n")); // at offset 0, as sysfs takes it
         drop(log);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aot_enable_writes_to_tsp_cmd_only_for_touchscreen_not_pen() {
+        let dir = std::env::temp_dir().join(format!("oneios-bright-aot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let panel_dir = dir.join("panel");
+        let sec_dir = dir.join("sec");
+        let tsp = sec_dir.join("tsp");
+        let pen = sec_dir.join("sec_epen");
+        fs::create_dir_all(&panel_dir).unwrap();
+        fs::create_dir_all(tsp.join("input")).unwrap();
+        fs::create_dir_all(pen.join("input")).unwrap();
+        fs::write(panel_dir.join("max_brightness"), "255\n").unwrap();
+        fs::write(panel_dir.join("brightness"), "100\n").unwrap();
+        fs::write(tsp.join("input/name"), "sec_touchscreen\n").unwrap();
+        fs::write(tsp.join("enabled"), "0,0\n").unwrap();
+        fs::write(tsp.join("cmd"), "").unwrap();
+        fs::write(pen.join("input/name"), "sec_e-pen\n").unwrap();
+        fs::write(pen.join("enabled"), "0,0\n").unwrap();
+        fs::write(pen.join("cmd"), "").unwrap();
+
+        let _hw = crate::hw::settings_lock();
+        let o = Options {
+            backlight_dir: Some(dir.clone()),
+            touch_dir: Some(sec_dir.clone()),
+            no_als: true,
+            pen_ic: true,
+            aot_enable: true,
+            ..Options::default()
+        };
+        let b = Bright::open(&o).unwrap();
+        assert_eq!(fs::read_to_string(tsp.join("cmd")).unwrap(), "aot_enable,1\n");
+        assert_eq!(fs::read_to_string(pen.join("cmd")).unwrap(), "");
+        b.close();
+
+        // When aot_enable is false, tsp/cmd is untouched.
+        fs::write(tsp.join("cmd"), "untouched").unwrap();
+        let o_off = Options { aot_enable: false, ..o };
+        let b2 = Bright::open(&o_off).unwrap();
+        assert_eq!(fs::read_to_string(tsp.join("cmd")).unwrap(), "untouched");
+        b2.close();
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

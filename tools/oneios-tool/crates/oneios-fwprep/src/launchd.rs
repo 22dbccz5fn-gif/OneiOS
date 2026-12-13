@@ -187,7 +187,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.coreservices.useractivityd",
     "com.apple.carkitd",
     "com.apple.deviceaccessd",
-    "com.apple.bluetoothuserd",
     "com.apple.wifip2pd",
     "com.apple.MobileInternetSharing",
     "com.apple.mobileassetd",
@@ -224,6 +223,7 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
 // from LaunchAppIntent: nilError", three rounds of every Control widget at each boot
 // (issues #703, #959). Both start only when asked for.
 pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
+    "com.apple.bluetoothuserd",
     "com.apple.videocodecd",
     "com.apple.nanoregistryd",
     "com.apple.nanoregistrylaunchd",

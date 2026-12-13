@@ -136,6 +136,75 @@ pub enum Command {
         #[arg(long)]
         save: Option<String>,
     },
+    /// Atomically update staged runtime binaries/libs (updating runtime.sha256 + runtime.ids so status stays ready 1)
+    /// and/or ikernel-root files (registry.bin, reims-graphics.bundle) without raw adb commands
+    Update {
+        /// Replace staged runtime/bin/ikernel-gpuhost with PATH
+        #[arg(long)]
+        gpuhost: Option<PathBuf>,
+        /// Replace staged runtime/bin/ikernel with PATH
+        #[arg(long)]
+        ikernel: Option<PathBuf>,
+        /// Replace staged runtime/bin/xnuhost with PATH
+        #[arg(long)]
+        xnuhost: Option<PathBuf>,
+        /// Replace any staged runtime/<REL> with PATH (format: REL=LOCAL_PATH, repeatable)
+        #[arg(long = "runtime-file", value_name = "REL=PATH")]
+        runtime_files: Vec<String>,
+        /// Replace /data/local/tmp/oneios/ikernel-root/System/Library/Caches/idroid/registry.bin with PATH
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        /// Replace /data/local/tmp/oneios/ikernel-root/System/Library/Extensions/reims-graphics.bundle/reims-graphics with PATH
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+    },
+    /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
+    /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
+    Diag {
+        /// Also send SIGUSR2 to ikernel-gpuhost to dump all thread stacks
+        #[arg(long)]
+        stacks: bool,
+        /// Save the full xnuhost.log snapshot to PATH
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
+    /// Drive a true high-rate (default 120 Hz) continuous touch-drag benchmark on a live ikernel session with zero
+    /// phone-side usleep forks, and report scanout FPS, delivery latency, KGSL clock, and temperatures
+    Bench {
+        /// Duration of the continuous oscillating drag in seconds (default 6)
+        #[arg(long, default_value_t = 6)]
+        seconds: u64,
+        /// Touch input rate in Hz (default 120)
+        #[arg(long, default_value_t = 120)]
+        hz: u32,
+        /// Save the full xnuhost.log snapshot to PATH
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Perform a bottom-edge unlock swipe before starting the oscillating drag
+        #[arg(long)]
+        unlock: bool,
+    },
+    /// Sync all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to the phone's staged ikernel-root:
+    /// rebuilds V54AP registry.bin (exclaves stripped, sRGB gamut, 256-byte linear display pipe, IOMFBNumLayers dict),
+    /// writes identity, merges hosted prefs.toml plists & disabled.plist, updates launchd.plist (dev.idroid.dns +
+    /// dev.idroid.installd), patches V54/AVCaptureSession.plist and com.apple.camera.plist, optionally stages
+    /// iDroidAudio.driver and ISP.mediacapture, and patches 24B156 preferredScale to @3x
+    SyncV54 {
+        /// Optional local DeviceTree.v54ap.im4p path (default: reads ikernel-root/System/Library/Caches/idroid/DeviceTree)
+        #[arg(long)]
+        devicetree: Option<PathBuf>,
+        /// Optional local directory containing iDroidAudio.driver (iDroidAudio + Info.plist) to stage into
+        /// ikernel-root/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/
+        #[arg(long)]
+        audio_driver: Option<PathBuf>,
+        /// Optional local ISP.mediacapture binary to stage into
+        /// ikernel-root/System/Library/MediaCapture/ISP.mediacapture
+        #[arg(long)]
+        camera_provider: Option<PathBuf>,
+        /// Optional local ikernel-gpsd binary to stage into ikernel-root/usr/libexec/ikernel-gpsd
+        #[arg(long)]
+        gpsd: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -802,6 +871,425 @@ pub fn diff(adb: &Adb, log: &str, timeout: u64, raw: bool, out: Option<&Path>, p
     Ok(false)
 }
 
+// ---------------------------------------------------------------- runtime update & live diag
+
+/// One file to atomically install into `/data/local/tmp/oneios/runtime/<rel>` (or `/data/local/tmp/oneios/ikernel-root/<rel>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateItem {
+    pub local: PathBuf,
+    pub rel: String,
+    pub sha256: String,
+    pub mode: &'static str,
+    pub in_root: bool,
+}
+
+fn sha256_file_local(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Ok(format!("{:x}", h.finalize()))
+}
+
+fn valid_rel_path(rel: &str, what: &str) -> Result<()> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+        || !rel.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/".contains(&b))
+    {
+        bail!("{what} \"{rel}\" is not a safe relative path");
+    }
+    Ok(())
+}
+
+pub fn collect_update_items(
+    gpuhost: Option<&Path>,
+    ikernel: Option<&Path>,
+    xnuhost: Option<&Path>,
+    runtime_files: &[String],
+    registry: Option<&Path>,
+    bundle: Option<&Path>,
+) -> Result<Vec<UpdateItem>> {
+    let mut items = Vec::new();
+    let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
+        valid_rel_path(rel, "runtime file")?;
+        let mode = if rel.starts_with("bin/") { "0755" } else { "0644" };
+        items.push(UpdateItem {
+            local: local.to_path_buf(),
+            rel: rel.to_string(),
+            sha256: sha256_file_local(local)?,
+            mode,
+            in_root: false,
+        });
+        Ok(())
+    };
+    if let Some(p) = gpuhost {
+        push_rt("bin/ikernel-gpuhost", p)?;
+    }
+    if let Some(p) = ikernel {
+        push_rt("bin/ikernel", p)?;
+    }
+    if let Some(p) = xnuhost {
+        push_rt("bin/xnuhost", p)?;
+    }
+    for spec in runtime_files {
+        let (rel, path) =
+            spec.split_once('=').ok_or_else(|| anyhow!("--runtime-file \"{spec}\" must be REL=LOCAL_PATH"))?;
+        push_rt(rel, Path::new(path))?;
+    }
+    if let Some(p) = registry {
+        items.push(UpdateItem {
+            local: p.to_path_buf(),
+            rel: "System/Library/Caches/idroid/registry.bin".into(),
+            sha256: sha256_file_local(p)?,
+            mode: "0644",
+            in_root: true,
+        });
+    }
+    if let Some(p) = bundle {
+        items.push(UpdateItem {
+            local: p.to_path_buf(),
+            rel: "System/Library/Extensions/reims-graphics.bundle/reims-graphics".into(),
+            sha256: sha256_file_local(p)?,
+            mode: "0755",
+            in_root: true,
+        });
+    }
+    if items.is_empty() {
+        bail!(
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, or --bundle"
+        );
+    }
+    Ok(items)
+}
+
+pub fn update_script(items: &[UpdateItem]) -> String {
+    let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
+    if items.iter().any(|i| !i.in_root) {
+        s += "if pidof xnuhost >/dev/null 2>&1; then echo '@@REFUSED xnuhost session is open: return to One UI first'; exit 1; fi\n";
+        s += "[ -d runtime ] && [ -f runtime.sha256 ] && [ -f runtime.ids ] || { echo '@@REFUSED no staged runtime in /data/local/tmp/oneios'; exit 1; }\n";
+    }
+    for (idx, item) in items.iter().enumerate() {
+        let src = format!("$P/f{idx}");
+        let dst =
+            if item.in_root { format!("$S/ikernel-root/{}", item.rel) } else { format!("$S/runtime/{}", item.rel) };
+        s += &format!(
+            "got=$(sha256sum \"{src}\" | cut -d' ' -f1)\n\
+             [ \"$got\" = \"{sha}\" ] || {{ echo \"@@MISMATCH {rel}: $got != {sha}\"; exit 1; }}\n\
+             mkdir -p \"$(dirname \"{dst}\")\"\n\
+             cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\"\n",
+            sha = item.sha256,
+            rel = item.rel,
+            mode = item.mode,
+        );
+        if !item.in_root {
+            s += &format!(
+                "id=$(stat -c '%d:%i:%s:%Y' \"{dst}\")\n\
+                 awk -v p='{rel}' -v s='{sha}' '$2 == p {{ print s \"  \" p; d = 1; next }} {{ print }} END {{ if (!d) print s \"  \" p }}' runtime.sha256 > runtime.sha256.new && mv -f runtime.sha256.new runtime.sha256\n\
+                 awk -v p='{rel}' -v i=\"$id\" '$2 == p {{ print i \" \" p; d = 1; next }} {{ print }} END {{ if (!d) print i \" \" p }}' runtime.ids > runtime.ids.new && mv -f runtime.ids.new runtime.ids\n\
+                 echo \"@@UPDATED runtime/{rel} {sha}\"\n",
+                rel = item.rel,
+                sha = item.sha256,
+            );
+        } else {
+            s += &format!("echo \"@@UPDATED ikernel-root/{rel} {sha}\"\n", rel = item.rel, sha = item.sha256,);
+        }
+    }
+    if items.iter().any(|i| !i.in_root) {
+        s += "chmod 0600 runtime.sha256 runtime.ids\n";
+    }
+    s += "sync; rm -rf \"$P\"\n";
+    s
+}
+
+pub fn update_staged(adb: &Adb, items: &[UpdateItem]) -> Result<()> {
+    let push_dir = format!("{PUSH}-upd");
+    adb.shell(&format!("rm -rf {push_dir} && mkdir -p {push_dir}"))?;
+    for (idx, item) in items.iter().enumerate() {
+        let dest = format!("{push_dir}/f{idx}");
+        adb.push(&item.local.display().to_string(), &dest)
+            .with_context(|| format!("push {} -> {dest}", item.local.display()))?;
+    }
+    let script = update_script(items);
+    let r = adb.root(&script)?;
+    if !r.ok() {
+        let _ = adb.shell(&format!("rm -rf {push_dir}"));
+        bail!("phone ikernel update failed:\n{}{}", r.out, r.err);
+    }
+    for line in r.out.lines() {
+        if let Some(rest) = line.strip_prefix("@@UPDATED ") {
+            println!("updated {rest}");
+        }
+    }
+    Ok(())
+}
+
+pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
+    let sig_script = if stacks {
+        "GPID=$(pidof ikernel-gpuhost 2>/dev/null | awk '{print $1}'); \
+         if [ -n \"$GPID\" ]; then kill -USR1 \"$GPID\" 2>/dev/null || true; kill -USR2 \"$GPID\" 2>/dev/null || true; echo \"@@GPID $GPID\"; \
+         else echo \"@@GPID none\"; fi\n"
+    } else {
+        "GPID=$(pidof ikernel-gpuhost 2>/dev/null | awk '{print $1}'); \
+         if [ -n \"$GPID\" ]; then kill -USR1 \"$GPID\" 2>/dev/null || true; echo \"@@GPID $GPID\"; \
+         else echo \"@@GPID none\"; fi\n"
+    };
+    let sig = adb.root(sig_script)?;
+    let gpid = sig.out.lines().find_map(|l| l.strip_prefix("@@GPID ")).unwrap_or("unknown");
+    println!("ikernel-gpuhost pid: {gpid}");
+
+    let log_res = adb.root("cat /data/local/tmp/oneios/session/xnuhost.log 2>/dev/null || true\n")?;
+    let text = &log_res.out;
+    if let Some(path) = save {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
+            }
+        }
+        fs::write(path, text).with_context(|| path.display().to_string())?;
+        println!("saved {} lines to {}", text.lines().count(), path.display());
+    }
+
+    println!("\n=== scanout / display / framebuffer ===");
+    let mut display_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.contains("scanout:")
+                || l.contains("framebuffer:")
+                || l.contains("first frame")
+                || l.contains("window shown")
+                || l.contains("frame hint:")
+                || l.contains("still in flight")
+                || l.contains("answered 5")
+                || l.contains("TwoPlaneBlend")
+                || l.contains("surface release")
+        })
+        .collect();
+    if display_lines.len() > 30 {
+        display_lines = display_lines.split_off(display_lines.len() - 30);
+    }
+    for l in display_lines {
+        println!("{l}");
+    }
+
+    println!("\n=== latest gpu-host surfaces & clients ===");
+    let summary_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.contains("gpu-host: display:")
+                || l.contains("gpu-host: surfaces:")
+                || l.contains("gpu-host: client ")
+                || l.contains("gpu-host: control ring:")
+        })
+        .collect();
+    for l in summary_lines.iter().rev().take(20).rev() {
+        println!("{l}");
+    }
+
+    println!("\n=== latest delivery latency (last 10) ===");
+    let delivery_lines: Vec<&str> = text.lines().filter(|l| l.contains("gpu-host: delivery")).collect();
+    for l in delivery_lines.iter().rev().take(10).rev() {
+        println!("{l}");
+    }
+
+    if stacks {
+        println!("\n=== latest thread stacks (tail) ===");
+        let stack_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                l.contains("gpu-host: thread ")
+                    || l.contains("gpu-host:   ")
+                        && !l.contains("posted:")
+                        && !l.contains("answers:")
+                        && !l.contains("queue 0x")
+                        && !l.contains("surface ")
+            })
+            .collect();
+        for l in stack_lines.iter().rev().take(120).rev() {
+            println!("{l}");
+        }
+    }
+    Ok(())
+}
+
+fn pack_evdev_octal(kind: u16, code: u16, value: i32) -> String {
+    let mut b = [0u8; 24];
+    b[16..18].copy_from_slice(&kind.to_le_bytes());
+    b[18..20].copy_from_slice(&code.to_le_bytes());
+    b[20..24].copy_from_slice(&value.to_le_bytes());
+    let mut out = String::with_capacity(24 * 4);
+    for x in b {
+        out.push_str(&format!("\\0{x:o}"));
+    }
+    out
+}
+
+pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let seconds = seconds.clamp(1, 30);
+    let hz = hz.clamp(10, 240);
+    let probe = adb.root_ok(
+        "for n in /sys/class/input/event*; do \
+           if grep -q 'sec_touchscreen' \"$n/device/name\" 2>/dev/null; then \
+             echo \"/dev/input/${n##*/}\"; break; \
+           fi; \
+         done\n",
+        "finding touchscreen evdev node",
+    )?;
+    let dev = probe.trim();
+    if !dev.starts_with("/dev/input/event") {
+        bail!("touchscreen evdev node not found (got {dev:?})");
+    }
+
+    let read_hw = || -> String {
+        adb.root(
+            "echo \"case=$(cat /sys/class/power_supply/battery/lrp 2>/dev/null) \
+             batt=$(cat /sys/class/power_supply/battery/temp 2>/dev/null) \
+             min_pwr=$(cat /sys/class/kgsl/kgsl-3d0/min_pwrlevel 2>/dev/null) \
+             gpu_clk=$(cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null)MHz \
+             gpu_busy=$(cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null)\"\n",
+        )
+        .map(|r| r.out.trim().to_string())
+        .unwrap_or_default()
+    };
+
+    println!("before: {}", read_hw());
+
+    // Stream pre-packed frames into a single mksh loop (zero phone-side forks: only builtin `read` + `print`).
+    let remote = format!("su -c 'exec 3>{dev} || exit 2; while IFS= read -r f; do print -nu3 \"$f\"; done; exec 3>&-'");
+    let mut child = Command::new("adb")
+        .args(["-s", &adb.serial, "shell", &remote])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("spawning high-rate evdev injector")?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("missing injector stdin"))?;
+
+    if unlock {
+        let u_down = format!(
+            "{}{}{}{}{}{}{}{}\n",
+            pack_evdev_octal(3, 47, 0),
+            pack_evdev_octal(3, 57, 4241),
+            pack_evdev_octal(3, 53, 2048),
+            pack_evdev_octal(3, 54, 4080),
+            pack_evdev_octal(3, 48, 8),
+            pack_evdev_octal(1, 330, 1),
+            pack_evdev_octal(1, 325, 1),
+            pack_evdev_octal(0, 0, 0),
+        );
+        stdin.write_all(u_down.as_bytes())?;
+        stdin.flush()?;
+        for step in 1..=20i32 {
+            std::thread::sleep(Duration::from_millis(8));
+            let uy = 4080 - step * 180;
+            let mv = format!("{}{}\n", pack_evdev_octal(3, 54, uy), pack_evdev_octal(0, 0, 0));
+            stdin.write_all(mv.as_bytes())?;
+            stdin.flush()?;
+        }
+        let u_up = format!(
+            "{}{}{}{}\n",
+            pack_evdev_octal(3, 57, -1),
+            pack_evdev_octal(1, 330, 0),
+            pack_evdev_octal(1, 325, 0),
+            pack_evdev_octal(0, 0, 0),
+        );
+        stdin.write_all(u_up.as_bytes())?;
+        stdin.flush()?;
+        std::thread::sleep(Duration::from_millis(900));
+    }
+
+    let total_steps = (seconds as usize).saturating_mul(hz as usize);
+    let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
+    let start = Instant::now();
+    let y = 2048i32;
+    let mut x = 3400i32;
+    let mut dir = -36i32;
+
+    // Finger down
+    let down = format!(
+        "{}{}{}{}{}{}{}{}\n",
+        pack_evdev_octal(3, 47, 0),
+        pack_evdev_octal(3, 57, 4242),
+        pack_evdev_octal(3, 53, x),
+        pack_evdev_octal(3, 54, y),
+        pack_evdev_octal(3, 48, 8),
+        pack_evdev_octal(1, 330, 1),
+        pack_evdev_octal(1, 325, 1),
+        pack_evdev_octal(0, 0, 0),
+    );
+    stdin.write_all(down.as_bytes())?;
+    stdin.flush()?;
+
+    for step in 1..=total_steps {
+        let target = start + interval.saturating_mul(step as u32);
+        let now = Instant::now();
+        if target > now {
+            std::thread::sleep(target - now);
+        }
+        x += dir;
+        if x <= 600 {
+            x = 600;
+            dir = 36;
+        } else if x >= 3500 {
+            x = 3500;
+            dir = -36;
+        }
+        let mv = format!("{}{}\n", pack_evdev_octal(3, 53, x), pack_evdev_octal(0, 0, 0));
+        stdin.write_all(mv.as_bytes())?;
+        stdin.flush()?;
+    }
+
+    // Finger up
+    let up = format!(
+        "{}{}{}{}\n",
+        pack_evdev_octal(3, 57, -1),
+        pack_evdev_octal(1, 330, 0),
+        pack_evdev_octal(1, 325, 0),
+        pack_evdev_octal(0, 0, 0),
+    );
+    stdin.write_all(up.as_bytes())?;
+    stdin.flush()?;
+    drop(stdin);
+    let status = child.wait()?;
+    let elapsed_ms = start.elapsed().as_millis();
+    if !status.success() {
+        bail!("evdev injector exited with {status}");
+    }
+    println!(
+        "injected {total_steps} touch moves in {elapsed_ms} ms ({:.1} Hz)",
+        (total_steps as f64) * 1000.0 / (elapsed_ms.max(1) as f64)
+    );
+    println!("after:  {}", read_hw());
+
+    let log_res = adb.root("cat /data/local/tmp/oneios/session/xnuhost.log 2>/dev/null || true\n")?;
+    if let Some(path) = save {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
+            }
+        }
+        fs::write(path, &log_res.out).with_context(|| path.display().to_string())?;
+        println!("saved {} lines to {}", log_res.out.lines().count(), path.display());
+    }
+    println!("\n=== recent scanout FPS & delivery latency ===");
+    let lines: Vec<&str> = log_res
+        .out
+        .lines()
+        .filter(|l| {
+            l.contains("the scanout: ")
+                || l.contains("ikernel: scanout: ")
+                || (l.contains("gpu-host: delivery") && l.contains("backboardd"))
+        })
+        .collect();
+    for l in lines.iter().rev().take(24).rev() {
+        println!("{l}");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- the command
 
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
@@ -809,6 +1297,19 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
+    let update_items = if let Command::Update { gpuhost, ikernel, xnuhost, runtime_files, registry, bundle } = &command
+    {
+        Some(collect_update_items(
+            gpuhost.as_deref(),
+            ikernel.as_deref(),
+            xnuhost.as_deref(),
+            runtime_files,
+            registry.as_deref(),
+            bundle.as_deref(),
+        )?)
+    } else {
+        None
+    };
     let adb = connect(serial)?;
     match command {
         Command::Stage { dir } => stage(&adb, &dir).map(|_| 0),
@@ -828,7 +1329,450 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             log::log(&adb, &log::Options { file: name.to_string(), tail, follow, save, analyze: false }, filter)
                 .map(|_| 0)
         }
+        Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap()).map(|_| 0),
+        Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
+        Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
+        Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd } => {
+            sync_v54(&adb, devicetree.as_deref(), audio_driver.as_deref(), camera_provider.as_deref(), gpsd.as_deref())
+                .map(|_| 0)
+        }
     }
+}
+
+/// Validates optional `--audio-driver` and `--camera-provider` local artifacts for `sync-v54` and builds their
+/// root-staged [`UpdateItem`] entries.
+pub fn sync_v54_extra_items(
+    audio_driver: Option<&Path>,
+    camera_provider: Option<&Path>,
+    gpsd: Option<&Path>,
+) -> Result<Vec<UpdateItem>> {
+    let mut items = Vec::new();
+    if let Some(dir) = audio_driver {
+        let bin = dir.join("iDroidAudio");
+        let plist = dir.join("Info.plist");
+        if !bin.is_file() || !plist.is_file() {
+            bail!("--audio-driver {} must contain both iDroidAudio and Info.plist", dir.display());
+        }
+        items.push(UpdateItem {
+            local: bin,
+            rel: "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio".into(),
+            sha256: String::new(),
+            mode: "0755",
+            in_root: true,
+        });
+        items.push(UpdateItem {
+            local: plist,
+            rel: "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist".into(),
+            sha256: String::new(),
+            mode: "0644",
+            in_root: true,
+        });
+    }
+    if let Some(provider) = camera_provider {
+        if !provider.is_file() {
+            bail!("--camera-provider {} is not a file", provider.display());
+        }
+        items.push(UpdateItem {
+            local: provider.to_path_buf(),
+            rel: "System/Library/MediaCapture/ISP.mediacapture".into(),
+            sha256: String::new(),
+            mode: "0755",
+            in_root: true,
+        });
+    }
+    if let Some(gpsd_bin) = gpsd {
+        if !gpsd_bin.is_file() {
+            bail!("--gpsd {} is not a file", gpsd_bin.display());
+        }
+        items.push(UpdateItem {
+            local: gpsd_bin.to_path_buf(),
+            rel: "usr/libexec/ikernel-gpsd".into(),
+            sha256: String::new(),
+            mode: "0755",
+            in_root: true,
+        });
+    }
+    Ok(items)
+}
+
+/// Builds the `IdentityProfile` for `sync-v54` from `/data/local/tmp/oneios/config/xnuhost.conf` (when present)
+/// and the host phone's `gsm.version.baseband` property (falling back to `"1.50.01"` when empty).
+pub fn load_sync_identity_profile(
+    conf_text: Option<&str>,
+    host_baseband: Option<&str>,
+) -> oneios_fwprep::registry::IdentityProfile {
+    let mut profile = conf_text.map(oneios_fwprep::registry::IdentityProfile::from_xnuhost_conf).unwrap_or_default();
+    let bb = host_baseband.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1.50.01");
+    profile.baseband_version = Some(bb.to_string());
+    profile
+}
+
+/// Appends the resolved `IdentityProfile` keys (`serial`, `mlb`, `imei`, `model_number`, `udid`, `baseband_version`,
+/// etc.) to `System/Library/Caches/idroid/identity`.
+pub fn enrich_identity_file(path: &Path, profile: &oneios_fwprep::registry::IdentityProfile) -> Result<()> {
+    let mut text = fs::read_to_string(path).with_context(|| path.display().to_string())?;
+    profile.append_identity_lines(0x8150, &mut text);
+    fs::write(path, text.as_bytes()).with_context(|| path.display().to_string())
+}
+
+/// Root shell cleanup for `sync-v54`: removes any stale `Managed Preferences/mobile/com.apple.springboard.plist`
+/// (`SBDontLockEver = true`) left by upstream `fwprep install` so the physical Power Button can lock/wake iOS.
+pub fn sync_v54_cleanup_script() -> &'static str {
+    "set -e\n\
+     R=/data/local/tmp/oneios/ikernel-root\n\
+     MP=\"$R/private/var/Managed Preferences/mobile/com.apple.springboard.plist\"\n\
+     if [ -f \"$MP\" ]; then rm -f \"$MP\"; echo '@@CLEANED managed-springboard-dont-lock'; fi\n"
+}
+
+/// Syncs all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to `/data/local/tmp/oneios/ikernel-root`:
+/// 1. Pulls `/data/local/tmp/oneios/config/xnuhost.conf` (`identity-*`) and host `gsm.version.baseband`, then
+///    rebuilds V54AP `registry.bin` (exclaves stripped, sRGB gamut, 256-byte linear display pipe, `AppleARMBacklight`,
+///    `AppleSPUHapticsAudioDriver`, OLED/AOD properties, clean `/baseband` IMEI + modem firmware, serial/MLB/model)
+///    and enriches `System/Library/Caches/idroid/identity`.
+/// 2. Pulls existing preferences, `disabled.plist`, and `System/Library/xpc/launchd.plist`, merges hosted
+///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
+///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
+///    atomically with SHA-256 verification.
+/// 3. Patches `CMCapture.framework/V54/AVCaptureSession.plist` (preserving `.idroid-original`) for 1280x720
+///    Back/Front NV12 camera passthrough and seeds `com.apple.camera.plist` JPEG encoding defaults.
+/// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
+///    `System/Library/MediaCapture/ISP.mediacapture`.
+/// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
+///    (gated on UUID `78b55cff20f43a3981afb6530b7e9789` and exact original/patched words).
+pub fn sync_v54(
+    adb: &Adb,
+    devicetree: Option<&Path>,
+    audio_driver: Option<&Path>,
+    camera_provider: Option<&Path>,
+    gpsd: Option<&Path>,
+) -> Result<()> {
+    let extra_items = sync_v54_extra_items(audio_driver, camera_provider, gpsd)?;
+    let work = std::env::temp_dir().join(format!("oneios-sync-v54-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work);
+    let root_tmp = work.join("root");
+    let idroid_dir = root_tmp.join("System/Library/Caches/idroid");
+    let cs_dir = root_tmp.join("System/Library/CoreServices");
+    let xpc_dir = root_tmp.join("System/Library/xpc");
+    let libexec_dir = root_tmp.join("usr/libexec");
+    let var_dir = root_tmp.join("private/var");
+    let prefs_dir = var_dir.join("mobile/Library/Preferences");
+    let root_prefs_dir = var_dir.join("root/Library/Preferences");
+    let sys_prefs_dir = var_dir.join("preferences");
+    let launchd_dir = var_dir.join("db/com.apple.xpc.launchd");
+    fs::create_dir_all(&idroid_dir)?;
+    fs::create_dir_all(&cs_dir)?;
+    fs::create_dir_all(&xpc_dir)?;
+    fs::create_dir_all(&libexec_dir)?;
+    fs::create_dir_all(&prefs_dir)?;
+    fs::create_dir_all(&root_prefs_dir)?;
+    fs::create_dir_all(&sys_prefs_dir)?;
+    fs::create_dir_all(&launchd_dir)?;
+
+    let pull_dir = format!("{PUSH}-v54pull");
+    let pref_files = [
+        ".GlobalPreferences.plist",
+        "com.apple.springboard.plist",
+        "com.apple.frontboard.plist",
+        "com.apple.PosterBoard.plist",
+        "com.apple.Preferences.plist",
+        "com.apple.assistant.support.plist",
+        "com.apple.purplebuddy.notbackedup.plist",
+    ];
+    let v54_cam_rel = "System/Library/PrivateFrameworks/CMCapture.framework/V54/AVCaptureSession.plist";
+    let launchd_rel = "System/Library/xpc/launchd.plist";
+
+    let mut pull_script = format!(
+        "set -e\nR=/data/local/tmp/oneios/ikernel-root\nP={pull_dir}\n\
+         if pidof xnuhost >/dev/null 2>&1; then echo '@@REFUSED xnuhost session is open: return to One UI first'; exit 1; fi\n\
+         [ -d \"$R/System/Library/Caches/idroid\" ] || {{ echo '@@REFUSED no ikernel-root on phone'; exit 1; }}\n\
+         rm -rf \"$P\" && mkdir -p \"$P\"\n\
+         cp /data/local/tmp/oneios/config/xnuhost.conf \"$P/xnuhost.conf\" 2>/dev/null || true\n\
+         getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || true\n\
+         cp \"$R/System/Library/CoreServices/SystemVersion.plist\" \"$P/SystemVersion.plist\" 2>/dev/null || true\n\
+         cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\" 2>/dev/null || true\n\
+         cp \"$R/private/var/mobile/Library/Preferences/com.apple.camera.plist\" \"$P/com.apple.camera.plist\" 2>/dev/null || true\n\
+         cp \"$R/private/var/root/Library/Preferences/.GlobalPreferences.plist\" \"$P/root_GlobalPreferences.plist\" 2>/dev/null || true\n\
+         cp \"$R/private/var/preferences/.GlobalPreferences.plist\" \"$P/sys_GlobalPreferences.plist\" 2>/dev/null || true\n\
+         LP=\"$R/{launchd_rel}\"\n\
+         if [ -f \"$LP\" ]; then\n\
+           [ -f \"$LP.oneios-bak\" ] || cp \"$LP\" \"$LP.oneios-bak\"\n\
+           cp \"$LP\" \"$P/launchd.plist\"\n\
+         fi\n\
+         if [ -f \"$R/usr/libexec/idroid-dns\" ]; then\n\
+           echo 1 > \"$P/has_idroid_dns\"\n\
+         fi\n\
+         CAM=\"$R/{v54_cam_rel}\"\n\
+         if [ -f \"$CAM\" ]; then\n\
+           [ -f \"$CAM.idroid-original\" ] || cp \"$CAM\" \"$CAM.idroid-original\"\n\
+           cp \"$CAM.idroid-original\" \"$P/AVCaptureSession.plist\"\n\
+         fi\n"
+    );
+    if devicetree.is_none() {
+        pull_script += "cp \"$R/System/Library/Caches/idroid/DeviceTree\" \"$P/DeviceTree\"\n";
+    }
+    for name in pref_files {
+        pull_script +=
+            &format!("cp \"$R/private/var/mobile/Library/Preferences/{name}\" \"$P/{name}\" 2>/dev/null || true\n");
+    }
+    pull_script += "chmod -R 0644 \"$P\"/* 2>/dev/null || true\nchmod 0755 \"$P\"\n";
+    let r = adb.root(&pull_script)?;
+    if !r.ok() {
+        let _ = fs::remove_dir_all(&work);
+        bail!("sync-v54 pull failed:\n{}{}", r.out, r.err);
+    }
+
+    let dt_path = if let Some(p) = devicetree {
+        p.to_path_buf()
+    } else {
+        let dst = work.join("DeviceTree");
+        adb.pull(&format!("{pull_dir}/DeviceTree"), &dst.display().to_string())?;
+        dst
+    };
+    let conf_local = work.join("xnuhost.conf");
+    let conf_text = adb
+        .pull(&format!("{pull_dir}/xnuhost.conf"), &conf_local.display().to_string())
+        .ok()
+        .and_then(|_| fs::read_to_string(&conf_local).ok());
+    let bb_local = work.join("baseband_version");
+    let host_baseband = adb
+        .pull(&format!("{pull_dir}/baseband_version"), &bb_local.display().to_string())
+        .ok()
+        .and_then(|_| fs::read_to_string(&bb_local).ok());
+    let profile = load_sync_identity_profile(conf_text.as_deref(), host_baseband.as_deref());
+
+    let _ =
+        adb.pull(&format!("{pull_dir}/SystemVersion.plist"), &cs_dir.join("SystemVersion.plist").display().to_string());
+    let _ = adb.pull(&format!("{pull_dir}/disabled.plist"), &launchd_dir.join("disabled.plist").display().to_string());
+    let _ = adb.pull(
+        &format!("{pull_dir}/com.apple.camera.plist"),
+        &prefs_dir.join("com.apple.camera.plist").display().to_string(),
+    );
+    let _ = adb.pull(
+        &format!("{pull_dir}/root_GlobalPreferences.plist"),
+        &root_prefs_dir.join(".GlobalPreferences.plist").display().to_string(),
+    );
+    let _ = adb.pull(
+        &format!("{pull_dir}/sys_GlobalPreferences.plist"),
+        &sys_prefs_dir.join(".GlobalPreferences.plist").display().to_string(),
+    );
+    let launchd_local = xpc_dir.join("launchd.plist");
+    let has_launchd_plist =
+        adb.pull(&format!("{pull_dir}/launchd.plist"), &launchd_local.display().to_string()).is_ok()
+            && launchd_local.exists();
+    let dns_flag = work.join("has_idroid_dns");
+    if adb.pull(&format!("{pull_dir}/has_idroid_dns"), &dns_flag.display().to_string()).is_ok() && dns_flag.exists() {
+        // Mirror the presence of /usr/libexec/idroid-dns so ensure_own_jobs() registers dev.idroid.dns.
+        fs::write(libexec_dir.join("idroid-dns"), b"")?;
+    }
+    let cam_orig_local = work.join("AVCaptureSession.plist");
+    let has_v54_cam =
+        adb.pull(&format!("{pull_dir}/AVCaptureSession.plist"), &cam_orig_local.display().to_string()).is_ok()
+            && cam_orig_local.exists();
+    for name in pref_files {
+        let _ = adb.pull(&format!("{pull_dir}/{name}"), &prefs_dir.join(name).display().to_string());
+    }
+    let _ = adb.shell(&format!("rm -rf {pull_dir}"));
+
+    // 1. Rebuild V54AP registry.bin & identity using oneios-fwprep (including xnuhost.conf identity-* & baseband).
+    let dt_raw = fs::read(&dt_path).with_context(|| dt_path.display().to_string())?;
+    let payload = oneios_fwprep::registry::im4p_payload(&dt_raw).map_err(|e| anyhow!("im4p: {e}"))?;
+    let dt = oneios_fwprep::registry::parse_dt(&payload).map_err(|e| anyhow!("parse_dt: {e}"))?;
+    let reg = oneios_fwprep::registry::build_registry_with_identity(&dt, true, &profile);
+    let reg_bin = oneios_fwprep::registry::serialize_registry(&oneios_fwprep::registry::node_value(&reg));
+    let reg_path = idroid_dir.join("registry.bin");
+    fs::write(&reg_path, &reg_bin)?;
+    oneios_fwprep::identity::write_identity(&idroid_dir, &dt).map_err(|e| anyhow!("write_identity: {e}"))?;
+    enrich_identity_file(&idroid_dir.join("identity"), &profile)?;
+
+    // 2. Merge hosted prefs.toml + Wi-Fi defaults + launchd disables + own launchd jobs + camera defaults.
+    oneios_fwprep::data::apply_hosted_ios_prefs(&var_dir).map_err(|e| anyhow!("apply_hosted_ios_prefs: {e}"))?;
+    oneios_fwprep::data::seed_wifi_config(&var_dir).map_err(|e| anyhow!("seed_wifi_config: {e}"))?;
+    oneios_fwprep::data::disable_daemons(&launchd_dir, false).map_err(|e| anyhow!("disable_daemons: {e}"))?;
+    if has_launchd_plist {
+        oneios_fwprep::launchd::ensure_own_jobs(&root_tmp).map_err(|e| anyhow!("ensure_own_jobs: {e}"))?;
+    }
+    oneios_fwprep::camera::default_camera_encoding(&root_tmp).map_err(|e| anyhow!("default_camera_encoding: {e}"))?;
+
+    // 3. Stage all updated files into ikernel-root atomically with SHA-256 verification.
+    let mut items = vec![
+        UpdateItem {
+            local: reg_path,
+            rel: "System/Library/Caches/idroid/registry.bin".into(),
+            sha256: String::new(),
+            mode: "0644",
+            in_root: true,
+        },
+        UpdateItem {
+            local: idroid_dir.join("identity"),
+            rel: "System/Library/Caches/idroid/identity".into(),
+            sha256: String::new(),
+            mode: "0644",
+            in_root: true,
+        },
+        UpdateItem {
+            local: launchd_dir.join("disabled.plist"),
+            rel: "private/var/db/com.apple.xpc.launchd/disabled.plist".into(),
+            sha256: String::new(),
+            mode: "0644",
+            in_root: true,
+        },
+        UpdateItem {
+            local: prefs_dir.join("com.apple.camera.plist"),
+            rel: "private/var/mobile/Library/Preferences/com.apple.camera.plist".into(),
+            sha256: String::new(),
+            mode: "0600",
+            in_root: true,
+        },
+    ];
+    if has_launchd_plist {
+        items.push(UpdateItem {
+            local: launchd_local,
+            rel: launchd_rel.into(),
+            sha256: String::new(),
+            mode: "0644",
+            in_root: true,
+        });
+    }
+    for name in pref_files {
+        items.push(UpdateItem {
+            local: prefs_dir.join(name),
+            rel: format!("private/var/mobile/Library/Preferences/{name}"),
+            sha256: String::new(),
+            mode: "0600",
+            in_root: true,
+        });
+    }
+    items.push(UpdateItem {
+        local: root_prefs_dir.join(".GlobalPreferences.plist"),
+        rel: "private/var/root/Library/Preferences/.GlobalPreferences.plist".into(),
+        sha256: String::new(),
+        mode: "0644",
+        in_root: true,
+    });
+    items.push(UpdateItem {
+        local: sys_prefs_dir.join(".GlobalPreferences.plist"),
+        rel: "private/var/preferences/.GlobalPreferences.plist".into(),
+        sha256: String::new(),
+        mode: "0644",
+        in_root: true,
+    });
+    let sc_dir = var_dir.join("preferences/SystemConfiguration");
+    for sc_name in ["com.apple.wifi.plist", "NetworkInterfaces.plist", "preferences.plist"] {
+        let local = sc_dir.join(sc_name);
+        if local.is_file() {
+            items.push(UpdateItem {
+                local,
+                rel: format!("private/var/preferences/SystemConfiguration/{sc_name}"),
+                sha256: String::new(),
+                mode: "0644",
+                in_root: true,
+            });
+        }
+    }
+    let cl_ff = sys_prefs_dir.join("FeatureFlags/Domain/CoreLocation.plist");
+    if cl_ff.is_file() {
+        items.push(UpdateItem {
+            local: cl_ff,
+            rel: "private/var/preferences/FeatureFlags/Domain/CoreLocation.plist".into(),
+            sha256: String::new(),
+            mode: "0644",
+            in_root: true,
+        });
+    }
+    if has_v54_cam {
+        let source = fs::read(&cam_orig_local)?;
+        let mut lenses = std::collections::HashMap::new();
+        lenses.insert(
+            "Back Camera".to_string(),
+            oneios_fwprep::camera::CameraLens {
+                width: 1280,
+                height: 720,
+                pixel_size: Some(0.0014),
+                focal_length: Some(6.3),
+                lens_f_number: Some(1.7),
+                has_auto_focus: Some(true),
+            },
+        );
+        lenses.insert(
+            "Front Camera".to_string(),
+            oneios_fwprep::camera::CameraLens {
+                width: 1280,
+                height: 720,
+                pixel_size: Some(0.00112),
+                focal_length: Some(3.25),
+                lens_f_number: Some(2.2),
+                has_auto_focus: Some(true),
+            },
+        );
+        let patched = oneios_fwprep::camera::configure_camera_profile(&source, &lenses)
+            .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+        let cam_out = work.join("AVCaptureSession.patched.plist");
+        fs::write(&cam_out, &patched)?;
+        items.push(UpdateItem {
+            local: cam_out,
+            rel: v54_cam_rel.into(),
+            sha256: String::new(),
+            mode: "0644",
+            in_root: true,
+        });
+    }
+    items.extend(extra_items);
+    for item in &mut items {
+        item.sha256 = sha256_file_local(&item.local)?;
+    }
+    update_staged(adb, &items)?;
+    let _ = fs::remove_dir_all(&work);
+
+    // 3b. Clear stale Managed Preferences/mobile/com.apple.springboard.plist (SBDontLockEver = true).
+    let cr = adb.root(sync_v54_cleanup_script())?;
+    if !cr.ok() {
+        bail!("sync-v54 managed-prefs cleanup failed:\n{}{}", cr.out, cr.err);
+    }
+    for line in cr.out.lines() {
+        if line.starts_with("@@CLEANED ") {
+            println!("prefs: {line}");
+        }
+    }
+
+    // 4. Apply 24B156 -[CADisplayMode preferredScale] @3x patch to dyld_shared_cache_arm64e.01 on device
+    //    (strictly gated on cache UUID 78b55cff20f43a3981afb6530b7e9789 and original/patched words).
+    let patch_script = r#"set -e
+C=/data/local/tmp/oneios/ikernel-root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld
+UUID=$(dd if="$C/dyld_shared_cache_arm64e" bs=1 skip=88 count=16 2>/dev/null | od -An -tx1 | tr -d ' \n')
+if [ "$UUID" != "78b55cff20f43a3981afb6530b7e9789" ]; then
+    echo "@@CACHE_SKIPPED uuid=$UUID"
+    exit 0
+fi
+SUB="$C/dyld_shared_cache_arm64e.01"
+W1=$(dd if="$SUB" bs=1 skip=66705220 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+W2=$(dd if="$SUB" bs=1 skip=66705240 count=8 2>/dev/null | od -An -tx1 | tr -d ' \n')
+if [ "$W1" = "69008052" ] && [ "$W2" = "680080521f2003d5" ]; then
+    echo "@@CACHE_OK already-patched"
+    exit 0
+fi
+if [ "$W1" != "49008052" ] || [ "$W2" != "280080520895889a" ]; then
+    echo "@@CACHE_MISMATCH w1=$W1 w2=$W2"
+    exit 1
+fi
+chmod u+w "$SUB"
+printf '\151\000\200\122' | dd of="$SUB" bs=1 seek=66705220 count=4 conv=notrunc 2>/dev/null
+printf '\150\000\200\122\037\040\003\325' | dd of="$SUB" bs=1 seek=66705240 count=8 conv=notrunc 2>/dev/null
+V1=$(dd if="$SUB" bs=1 skip=66705220 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+V2=$(dd if="$SUB" bs=1 skip=66705240 count=8 2>/dev/null | od -An -tx1 | tr -d ' \n')
+[ "$V1" = "69008052" ] && [ "$V2" = "680080521f2003d5" ] || { echo "@@CACHE_VERIFY_FAIL v1=$V1 v2=$V2"; exit 1; }
+sync
+echo "@@CACHE_OK patched-3x"
+"#;
+    let pr = adb.root(patch_script)?;
+    if !pr.ok() {
+        bail!("24B156 preferredScale @3x cache patch failed:\n{}{}", pr.out, pr.err);
+    }
+    for line in pr.out.lines() {
+        if line.starts_with("@@CACHE_") {
+            println!("cache: {line}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -961,5 +1905,126 @@ mod tests {
         fs::write(dir.join("guest/usr/local/bin/a b"), b"x").unwrap();
         assert!(stage_files(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_items_and_script_refresh_sha_and_ids() {
+        let dir = std::env::temp_dir().join(format!("oneios-ikernel-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gh = dir.join("ikernel-gpuhost");
+        let reg = dir.join("registry.bin");
+        fs::write(&gh, b"fake-gpuhost").unwrap();
+        fs::write(&reg, b"fake-reg").unwrap();
+        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].rel, "bin/ikernel-gpuhost");
+        assert_eq!(items[0].mode, "0755");
+        assert!(!items[0].in_root);
+        assert_eq!(items[1].rel, "System/Library/Caches/idroid/registry.bin");
+        assert!(items[1].in_root);
+        let script = update_script(&items);
+        assert!(script.contains("runtime.sha256") && script.contains("runtime.ids"));
+        assert!(script.contains("ikernel-root/System/Library/Caches/idroid/registry.bin"));
+        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_v54_cli_and_extra_items_stage_audio_and_camera_provider() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let parsed = Cli::try_parse_from([
+            "ikernel",
+            "sync-v54",
+            "--devicetree",
+            "/tmp/dt.im4p",
+            "--audio-driver",
+            "/tmp/audio.driver",
+            "--camera-provider",
+            "/tmp/ISP.mediacapture",
+            "--gpsd",
+            "/tmp/ikernel-gpsd",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd } => {
+                assert_eq!(devicetree.as_deref(), Some(Path::new("/tmp/dt.im4p")));
+                assert_eq!(audio_driver.as_deref(), Some(Path::new("/tmp/audio.driver")));
+                assert_eq!(camera_provider.as_deref(), Some(Path::new("/tmp/ISP.mediacapture")));
+                assert_eq!(gpsd.as_deref(), Some(Path::new("/tmp/ikernel-gpsd")));
+            }
+            _ => panic!("expected SyncV54"),
+        }
+
+        let dir = std::env::temp_dir().join(format!("oneios-sync-v54-extras-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let drv = dir.join("iDroidAudio.driver");
+        fs::create_dir_all(&drv).unwrap();
+        fs::write(drv.join("iDroidAudio"), b"bin").unwrap();
+        fs::write(drv.join("Info.plist"), b"plist").unwrap();
+        let cam = dir.join("ISP.mediacapture");
+        fs::write(&cam, b"isp").unwrap();
+        let gpsd_bin = dir.join("ikernel-gpsd");
+        fs::write(&gpsd_bin, b"gpsd").unwrap();
+
+        let items = sync_v54_extra_items(Some(&drv), Some(&cam), Some(&gpsd_bin)).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].rel, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio");
+        assert_eq!(items[0].mode, "0755");
+        assert_eq!(items[1].rel, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist");
+        assert_eq!(items[1].mode, "0644");
+        assert_eq!(items[2].rel, "System/Library/MediaCapture/ISP.mediacapture");
+        assert_eq!(items[2].mode, "0755");
+        assert_eq!(items[3].rel, "usr/libexec/ikernel-gpsd");
+        assert_eq!(items[3].mode, "0755");
+        assert!(items.iter().all(|i| i.in_root));
+
+        assert!(sync_v54_extra_items(None, Some(&dir.join("missing")), None).is_err());
+        assert!(sync_v54_extra_items(None, None, Some(&dir.join("missing"))).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_v54_identity_profile_enriches_identity_and_clears_dont_lock_ever() {
+        let conf = "\
+identity-serial=BCDFGH2345
+identity-mlb=BCDFGHJKLMNPQRSTV
+identity-imei=352099001761481
+identity-model=MXYZ3HN/A
+identity-ecid=0x1A2B3C4D5E6F
+identity-udid-version=2
+";
+        let profile = load_sync_identity_profile(Some(conf), Some("S928BXXS6EZJ1\n"));
+        assert_eq!(profile.serial.as_deref(), Some("BCDFGH2345"));
+        assert_eq!(profile.imei.as_deref(), Some("352099001761481"));
+        assert_eq!(profile.baseband_version.as_deref(), Some("S928BXXS6EZJ1"));
+
+        let fallback = load_sync_identity_profile(None, Some("   \n"));
+        assert_eq!(fallback.baseband_version.as_deref(), Some("1.50.01"));
+
+        let dir = std::env::temp_dir().join(format!("oneios-sync-v54-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let id_path = dir.join("identity");
+        fs::write(&id_path, "machine=iPhone18,2\nboard=V54AP\n").unwrap();
+        enrich_identity_file(&id_path, &profile).unwrap();
+        let out = fs::read_to_string(&id_path).unwrap();
+        assert!(out.contains("machine=iPhone18,2\n"));
+        assert!(out.contains("serial=BCDFGH2345\n"));
+        assert!(out.contains("imei=352099001761481\n"));
+        assert!(out.contains("mlb=BCDFGHJKLMNPQRSTV\n"));
+        assert!(out.contains("model_number=MXYZ3HN/A\n"));
+        assert!(out.contains("udid=00008150-00001A2B3C4D5E6F\n"));
+        assert!(out.contains("baseband_version=S928BXXS6EZJ1\n"));
+        fs::remove_dir_all(&dir).unwrap();
+
+        let cleanup = sync_v54_cleanup_script();
+        assert!(cleanup.contains("Managed Preferences/mobile/com.apple.springboard.plist"));
+        assert!(!cleanup.contains("/sys/power"));
     }
 }

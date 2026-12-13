@@ -171,14 +171,14 @@ static g_audio_owner: AtomicI32 = AtomicI32::new(0); // the process that opened 
 struct PanelState {
     changes: u32,                            // changed() calls (under g_lock)
     host_changes: u32,                       // those of pictures the GPU's host shows itself (under g_lock)
-    power: bool,                             // panel power (under g_lock)
+    power: u8,                               // 0=off, 1=on, 2=aod (under g_lock)
     sensor_us: [u32; kSensors as usize + 1], // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
 }
 
 static g_lock: Global<libc::pthread_mutex_t> = Global::new(libc::PTHREAD_MUTEX_INITIALIZER);
 static g_cond: Global<libc::pthread_cond_t> = Global::new(libc::PTHREAD_COND_INITIALIZER);
 static g_panel: Global<PanelState> =
-    Global::new(PanelState { changes: 0, host_changes: 0, power: true, sensor_us: [0; kSensors as usize + 1] });
+    Global::new(PanelState { changes: 0, host_changes: 0, power: 1, sensor_us: [0; kSensors as usize + 1] });
 static g_scanout_lock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_scanout_unlock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_sink: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -538,8 +538,8 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             if power_changed {
                 sent_power = c_int::from(cur_power);
                 hdr[0] = kPowerMagic;
-                hdr[1] = u32::from(cur_power);
-                hdr[2] = g_refresh_hz.load(Ordering::Relaxed) as u32;
+                hdr[1] = u32::from(cur_power != 0);
+                hdr[2] = if cur_power == 2 { 1 } else { g_refresh_hz.load(Ordering::Relaxed) as u32 };
             } else if sensor != 0 {
                 let us = (*g_panel.get()).sensor_us[sensor];
                 sent_sensor_us[sensor] = us;
@@ -1850,14 +1850,20 @@ pub fn set_input_sink(sink: InputSink) {
     g_sink.store(sink as *mut (), Ordering::SeqCst);
 }
 
-/// The panel is switched on or off (it starts on).
-pub fn power(on: bool) {
+/// The panel power mode: 0 = off, 1 = on (normal refresh), 2 = AOD (on, dimmed, 1 Hz).
+pub fn power_mode(mode: u8) {
     unsafe {
         libc::pthread_mutex_lock(g_lock.get());
-        (*g_panel.get()).power = on;
+        (*g_panel.get()).power = mode.min(2);
         libc::pthread_cond_broadcast(g_cond.get());
         libc::pthread_mutex_unlock(g_lock.get());
     }
+}
+
+/// The panel is switched on or off (it starts on).
+#[allow(dead_code)]
+pub fn power(on: bool) {
+    power_mode(u8::from(on));
 }
 
 /// How often iOS wants a motion sensor's samples (microseconds between them, 0: none).

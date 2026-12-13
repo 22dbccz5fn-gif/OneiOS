@@ -314,10 +314,33 @@ fn cur_task() -> c_int {
 
 // Collects futex words to wake AFTER g->lock is released so SYS_futex(FUTEX_WAKE) never
 // runs inside the global critical section and woken threads don't convoy onto g->lock.
-#[derive(Clone, Copy)]
+// Duplicate task/port wakeups within a locked batch are coalesced while preserving broadcast
+// semantics (`WakeItem::ALL`) and accumulating single-waiter wake counts (`count`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WakeItem {
     addr: *const AtomicU32,
-    all: bool,
+    /// `WakeItem::ALL` for broadcast (`FUTEX_WAKE` all), otherwise number of single-waiter wakes.
+    count: u32,
+}
+
+impl WakeItem {
+    const ALL: u32 = u32::MAX;
+
+    const fn empty() -> Self {
+        Self { addr: ptr::null(), count: 0 }
+    }
+
+    const fn new(addr: *const AtomicU32, all: bool) -> Self {
+        Self { addr, count: if all { Self::ALL } else { 1 } }
+    }
+
+    fn merge(&mut self, all: bool) {
+        if all || self.count == Self::ALL {
+            self.count = Self::ALL;
+        } else {
+            self.count = self.count.saturating_add(1).min(c_int::MAX as u32);
+        }
+    }
 }
 
 const kWakeMax: usize = 32;
@@ -325,47 +348,69 @@ const kWakeMax: usize = 32;
 struct WakeBatch {
     items: [WakeItem; kWakeMax],
     n: usize,
+    extra: Vec<WakeItem>,
 }
 
 impl WakeBatch {
     const fn new() -> Self {
-        Self { items: [WakeItem { addr: ptr::null(), all: false }; kWakeMax], n: 0 }
+        Self { items: [WakeItem::empty(); kWakeMax], n: 0, extra: Vec::new() }
     }
 
     fn push(&mut self, w: *const AtomicU32, all: bool) {
         for i in 0..self.n {
             if self.items[i].addr == w {
-                if all {
-                    self.items[i].all = true;
-                }
+                self.items[i].merge(all);
+                return;
+            }
+        }
+        for item in &mut self.extra {
+            if item.addr == w {
+                item.merge(all);
                 return;
             }
         }
         if self.n < kWakeMax {
-            self.items[self.n] = WakeItem { addr: w, all };
+            self.items[self.n] = WakeItem::new(w, all);
             self.n += 1;
         } else {
-            // SAFETY: w points to a live AtomicU32 in the shared arena.
-            let atom = unsafe { &*w };
-            if all {
-                shm::futex_wake_all(atom);
-            } else {
-                shm::futex_wake_one(atom);
-            }
+            self.extra.push(WakeItem::new(w, all));
         }
     }
 
-    fn flush(&mut self) {
+    fn take_into(&mut self, dst: &mut WakeBatch) {
+        if self.n > 0 {
+            dst.n = self.n;
+            dst.items[..self.n].copy_from_slice(&self.items[..self.n]);
+            self.n = 0;
+        }
+        if !self.extra.is_empty() {
+            core::mem::swap(&mut dst.extra, &mut self.extra);
+        }
+    }
+
+    fn flush_with(&mut self, mut wake_fn: impl FnMut(*const AtomicU32, u32)) {
         for i in 0..self.n {
-            // SAFETY: addr points to a live AtomicU32 in the shared arena.
-            let atom = unsafe { &*self.items[i].addr };
-            if self.items[i].all {
-                shm::futex_wake_all(atom);
-            } else {
-                shm::futex_wake_one(atom);
-            }
+            wake_fn(self.items[i].addr, self.items[i].count);
+        }
+        for item in &self.extra {
+            wake_fn(item.addr, item.count);
         }
         self.n = 0;
+        self.extra.clear();
+    }
+
+    fn flush(&mut self) {
+        self.flush_with(|addr, count| {
+            // SAFETY: addr points to a live AtomicU32 in the shared arena.
+            let atom = unsafe { &*addr };
+            if count == WakeItem::ALL {
+                shm::futex_wake_all(atom);
+            } else if count == 1 {
+                shm::futex_wake_one(atom);
+            } else {
+                lock::futex_call(atom.as_ptr().cast(), libc::FUTEX_WAKE, count as c_int, ptr::null());
+            }
+        });
     }
 }
 
@@ -458,14 +503,7 @@ impl Drop for IpcHold {
         let mut batch = WakeBatch::new();
         G_WAKES.with(|c| {
             // SAFETY: thread-local, G_IN_HOLD is now false.
-            unsafe {
-                let src = &mut *c.get();
-                if src.n > 0 {
-                    batch.n = src.n;
-                    batch.items[..src.n].copy_from_slice(&src.items[..src.n]);
-                    src.n = 0;
-                }
-            }
+            unsafe { (*c.get()).take_into(&mut batch) };
         });
         let mut surfaces = GoneSurfaces::new();
         G_GONE_SURFACES.with(|c| {
@@ -893,7 +931,8 @@ fn post_hook(p: *mut Port, id: u32) {
     // whose arrival nobody hears of stays in its port for good.
     // SAFETY: caller holds g->lock.
     unsafe {
-        if !(*p).hook_posted {
+        let was_posted = (*p).hook_posted;
+        if !was_posted {
             let next = ((*t).ring_tail as usize + 1) % kRing;
             if next != (*t).ring_head as usize {
                 (*t).ring[(*t).ring_tail as usize] = id;
@@ -905,7 +944,11 @@ fn post_hook(p: *mut Port, id: u32) {
         }
         let events = ptr::addr_of!((*t).events);
         (*events).fetch_add(1, Ordering::Release);
-        if (*ptr::addr_of!((*t).waiters)).load(Ordering::Relaxed) > 0 {
+        // When `was_posted` is already true, `id` is already queued in `(*t).ring` (`ring_head != ring_tail`)
+        // and the earlier transition already woke/signaled the task watcher; skip redundant futex wakes while
+        // preserving `events` sequence increments. Multiple distinct ports targeting the same task coalesce in
+        // `WakeBatch` before `g->lock` is released.
+        if !was_posted && (*ptr::addr_of!((*t).waiters)).load(Ordering::Relaxed) > 0 {
             wake_enqueue(events, true);
         }
     }
@@ -4412,4 +4455,137 @@ pub fn mk_timer_cancel(name: u32, result_time: &mut u64) -> c_int {
         (*p).armed = false;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_batch_coalesces_duplicates_preserves_counts_and_handles_overflow() {
+        let words: Vec<AtomicU32> = (0..40).map(|_| AtomicU32::new(0)).collect();
+        let mut batch = WakeBatch::new();
+
+        // Duplicate broadcasts on words[0] coalesce into one broadcast.
+        batch.push(&raw const words[0], true);
+        batch.push(&raw const words[0], true);
+        batch.push(&raw const words[0], false);
+
+        // Two wake-ones on words[1] accumulate to count=2 (never drop a single-waiter wake).
+        batch.push(&raw const words[1], false);
+        batch.push(&raw const words[1], false);
+
+        // Wake-one upgraded by wake-all on words[2] becomes broadcast.
+        batch.push(&raw const words[2], false);
+        batch.push(&raw const words[2], true);
+
+        // Fill past kWakeMax (32) and duplicate both inline and overflow entries.
+        for w in &words[3..] {
+            batch.push(&raw const *w, true);
+        }
+        batch.push(&raw const words[35], true);
+        batch.push(&raw const words[39], false);
+        batch.push(&raw const words[5], true);
+
+        let mut taken = WakeBatch::new();
+        batch.take_into(&mut taken);
+        assert_eq!(batch.n, 0);
+        assert!(batch.extra.is_empty());
+
+        let mut flushed = Vec::new();
+        taken.flush_with(|addr, count| flushed.push((addr, count)));
+        assert_eq!(flushed.len(), 40, "all 40 unique futex words coalesced once each");
+        assert_eq!(flushed[0], (&raw const words[0], WakeItem::ALL));
+        assert_eq!(flushed[1], (&raw const words[1], 2));
+        assert_eq!(flushed[2], (&raw const words[2], WakeItem::ALL));
+        assert_eq!(flushed[35], (&raw const words[35], WakeItem::ALL));
+        assert_eq!(flushed[39], (&raw const words[39], WakeItem::ALL));
+    }
+
+    #[test]
+    fn post_hook_coalesces_task_wakeups_while_preserving_seq_and_ring() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+
+        let t = cur_task();
+        let tk = task_ptr(t);
+        let events_addr = unsafe { ptr::addr_of!((*tk).events) };
+
+        let (p1, p2, set_id) = {
+            let _h = IpcHold::new();
+            let p1 = alloc_port(Kind::kNormal);
+            let p2 = alloc_port(Kind::kNormal);
+            let set_id = alloc_port(Kind::kSet);
+            unsafe {
+                (*tk).ring_head = 0;
+                (*tk).ring_tail = 0;
+                (*tk).ring_overflow = false;
+                (*tk).waiters.store(1, Ordering::Relaxed);
+                for (idx, id) in [p1, p2, set_id].into_iter().enumerate() {
+                    let p = port_ptr(id);
+                    (*p).hook_task = t;
+                    (*p).hook_cookie = 100 + idx as u64;
+                    (*p).hook_posted = false;
+                    (*p).waiters.store(1, Ordering::Relaxed);
+                }
+            }
+            (p1, p2, set_id)
+        };
+
+        // Inside one locked batch, wake p1 twice, p2 once, and set_id once:
+        // - each port's seq increments on every wake;
+        // - task.events increments 4 times (sequence preserved);
+        // - task.ring records each distinct hooked port/set once;
+        // - G_WAKES coalesces all task notifications to `&tk.events` into a single broadcast wake.
+        let mut flushed = Vec::new();
+        let (ev_before, p1_before, p2_before, set_before) = unsafe {
+            (
+                (*tk).events.load(Ordering::Relaxed),
+                (*port_ptr(p1)).seq.load(Ordering::Relaxed),
+                (*port_ptr(p2)).seq.load(Ordering::Relaxed),
+                (*port_ptr(set_id)).seq.load(Ordering::Relaxed),
+            )
+        };
+        {
+            let _h = IpcHold::new();
+            wake(p1, true);
+            wake(p2, true);
+            wake(set_id, true);
+            wake(p1, true);
+
+            let mut captured = WakeBatch::new();
+            G_WAKES.with(|c| unsafe { (*c.get()).take_into(&mut captured) });
+            captured.flush_with(|addr, count| flushed.push((addr, count)));
+        }
+
+        unsafe {
+            assert_eq!((*port_ptr(p1)).seq.load(Ordering::Relaxed), p1_before + 2);
+            assert_eq!((*port_ptr(p2)).seq.load(Ordering::Relaxed), p2_before + 1);
+            assert_eq!((*port_ptr(set_id)).seq.load(Ordering::Relaxed), set_before + 1);
+            assert_eq!((*tk).events.load(Ordering::Relaxed), ev_before + 4);
+            assert_eq!((*tk).ring_head, 0);
+            assert_eq!((*tk).ring_tail, 3);
+            assert_eq!([(*tk).ring[0], (*tk).ring[1], (*tk).ring[2]], [p1, p2, set_id]);
+        }
+
+        let task_wakes: Vec<_> = flushed.iter().filter(|&&(addr, _)| addr == events_addr).collect();
+        assert_eq!(task_wakes, vec![&(events_addr, WakeItem::ALL)], "duplicate task wakes must coalesce to one");
+        assert_eq!(flushed.len(), 4, "3 distinct port seqs + 1 coalesced task events wake");
+
+        // Second locked batch on already-posted p1 still increments task.events but skips redundant task futex wake.
+        let mut flushed2 = Vec::new();
+        {
+            let _h = IpcHold::new();
+            post_hook(port_ptr(p1), p1);
+            let mut captured = WakeBatch::new();
+            G_WAKES.with(|c| unsafe { (*c.get()).take_into(&mut captured) });
+            captured.flush_with(|addr, count| flushed2.push((addr, count)));
+        }
+        unsafe {
+            assert_eq!((*tk).events.load(Ordering::Relaxed), ev_before + 5);
+            (*tk).waiters.store(0, Ordering::Relaxed);
+        }
+        assert!(flushed2.is_empty(), "already-posted port must not amplify task futex wakes");
+    }
 }

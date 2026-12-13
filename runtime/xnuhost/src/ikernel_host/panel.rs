@@ -73,6 +73,28 @@ fn rows_of(sh: usize, dh: usize) -> usize {
     sh.min(dh)
 }
 
+/// Display power mode reported by `ikernel`'s `IDPW` record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerMode {
+    /// Display fully off (`on == false`): panel blanked, touch IC enters LPM (`aot_enable,1`) for DT2W.
+    Off,
+    /// Always-On Display (`on == true`, low refresh `1..=10` Hz): dimmed live display, touch IC stays awake.
+    Aod,
+    /// Normal active display (`on == true`, normal refresh or unspecified `0`).
+    On,
+}
+
+/// Classifies an `IDPW` `(on, refresh_hz)` pair into [`PowerMode::Off`], [`PowerMode::Aod`], or [`PowerMode::On`].
+pub fn classify_power(on: bool, refresh_hz: u32) -> PowerMode {
+    if !on {
+        PowerMode::Off
+    } else if (1..=10).contains(&refresh_hz) {
+        PowerMode::Aod
+    } else {
+        PowerMode::On
+    }
+}
+
 /// The panel link.
 pub struct Panel {
     out: Mutex<Option<TcpStream>>,
@@ -81,6 +103,10 @@ pub struct Panel {
     strips: Strips,
     on_rate: Box<dyn Fn(Sensor, u32) + Send + Sync>,
     on_power: Box<dyn Fn(bool, u32) + Send + Sync>,
+    /// True while `ikernel` reports display power on (active or AOD), false when display is fully off (`IDPW(0)`).
+    panel_on: AtomicBool,
+    /// True while `ikernel` reports dimmed low-refresh Always-On Display (`IDPW(1, 1..=10 Hz)`).
+    panel_aod: AtomicBool,
     /// True when `@oneios-scanout` + `ikernel-gpuhost` are active: sends `IDNP(1)` on connect so `ikernel` skips
     /// GPU-shown CPU downloads (`changed(true)`), and `IDNP(0)` if scanout stops.
     scanout_active: AtomicBool,
@@ -100,9 +126,21 @@ impl Panel {
             strips: Strips::for_cpus("xh-ik-px", cpus),
             on_rate,
             on_power,
+            panel_on: AtomicBool::new(true),
+            panel_aod: AtomicBool::new(false),
             scanout_active: AtomicBool::new(false),
             scanout_owns_kms: Mutex::new(Arc::new(AtomicBool::new(false))),
         })
+    }
+
+    /// True while `ikernel`'s panel power is on (normal active or AOD dimmed); false when fully off.
+    pub fn is_on(&self) -> bool {
+        self.panel_on.load(Ordering::Acquire)
+    }
+
+    /// True while `ikernel`'s panel is in low-refresh Always-On Display mode (`IDPW(on=true, 1..=10 Hz)`).
+    pub fn is_aod(&self) -> bool {
+        self.panel_aod.load(Ordering::Acquire)
     }
 
     /// Binds the shared atomic scanout-owner flag from `scanout_link` so `present()` never competes for KMS planes
@@ -225,7 +263,15 @@ impl Panel {
                     stats.note(shown, xh_core::time::monotonic_ns() - t0, seq, self.strips.threads());
                 }
                 PanelMsg::Power { on, refresh_hz } => {
-                    logi!("ikernel: panel power {}, refresh {} Hz", if on { "on" } else { "off" }, refresh_hz);
+                    let mode = classify_power(on, refresh_hz);
+                    self.panel_on.store(mode != PowerMode::Off, Ordering::Release);
+                    self.panel_aod.store(mode == PowerMode::Aod, Ordering::Release);
+                    let label = match mode {
+                        PowerMode::Off => "off",
+                        PowerMode::Aod => "aod (dimmed)",
+                        PowerMode::On => "on",
+                    };
+                    logi!("ikernel: panel power {}, refresh {} Hz", label, refresh_hz);
                     (self.on_power)(on, refresh_hz);
                 }
                 PanelMsg::SensorRate { sensor, interval_us } => (self.on_rate)(sensor, interval_us),
@@ -444,5 +490,46 @@ mod tests {
         assert!(!panel.present(&[0u8; 16], 2, 2));
         owner.store(false, Ordering::Release);
         assert!(!panel.scanout_owns_kms());
+    }
+
+    #[test]
+    fn classify_power_distinguishes_off_aod_and_on() {
+        assert_eq!(classify_power(false, 0), PowerMode::Off);
+        assert_eq!(classify_power(false, 120), PowerMode::Off);
+        assert_eq!(classify_power(true, 1), PowerMode::Aod);
+        assert_eq!(classify_power(true, 10), PowerMode::Aod);
+        assert_eq!(classify_power(true, 0), PowerMode::On);
+        assert_eq!(classify_power(true, 60), PowerMode::On);
+        assert_eq!(classify_power(true, 120), PowerMode::On);
+    }
+
+    #[test]
+    fn power_messages_track_on_aod_and_off_transitions() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let panel = Panel::new(2, Box::new(|_, _| {}), Box::new(move |on, hz| seen_cb.lock().unwrap().push((on, hz))));
+        assert!(panel.is_on());
+        assert!(!panel.is_aod());
+        panel.connect(addr);
+        let (mut server, _) = l.accept().unwrap();
+
+        // AOD dimmed (1 Hz): stays on, does not blank or sleep TSP.
+        server.write_all(&PanelMsg::Power { on: true, refresh_hz: 1 }.encode()).unwrap();
+        // Full off: panel_on becomes false, panel_aod becomes false.
+        server.write_all(&PanelMsg::Power { on: false, refresh_hz: 0 }.encode()).unwrap();
+        // Full wake (120 Hz): panel_on becomes true, panel_aod stays false.
+        server.write_all(&PanelMsg::Power { on: true, refresh_hz: 120 }.encode()).unwrap();
+        drop(server);
+
+        let ended = panel.ended.0.lock().unwrap();
+        let (ended, _) = panel.ended.1.wait_timeout_while(ended, Duration::from_secs(5), |n| *n == 0).unwrap();
+        assert_eq!(*ended, 1);
+        drop(ended);
+
+        assert!(panel.is_on());
+        assert!(!panel.is_aod());
+        assert_eq!(seen.lock().unwrap().as_slice(), &[(true, 1), (false, 0), (true, 120)]);
     }
 }

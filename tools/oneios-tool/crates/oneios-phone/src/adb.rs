@@ -155,6 +155,17 @@ impl Adb {
         Ok(())
     }
 
+    /// `adb pull REMOTE LOCAL`.
+    pub fn pull(&self, remote: &str, local: &str) -> Result<()> {
+        let mut c = self.adb();
+        c.arg("pull").arg(remote).arg(local);
+        let r = self.ran(c, None)?;
+        if !r.ok() {
+            bail!("adb pull {remote} failed: {}", last_lines(&format!("{}{}", r.out, r.err), 3));
+        }
+        Ok(())
+    }
+
     /// `adb install -r APK`: over the installed app, keeping its data. Never an uninstall.
     pub fn install(&self, apk: &str) -> Result<Ran> {
         let mut c = self.adb();

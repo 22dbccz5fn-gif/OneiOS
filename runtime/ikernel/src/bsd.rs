@@ -303,6 +303,16 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
+            b"/dev/btwake" if crate::bt::is_available() => return crate::bt::open_wake(lflags),
+            b"/dev/cu.bluetooth" | b"/dev/uart.bluetooth" | b"/dev/bt-hci" if crate::bt::is_available() => {
+                return crate::bt::open_device(lflags)
+            }
+            b"/dev/cu.gps" | b"/dev/uart.gps" | b"/dev/tty.gps" | b"/dev/gnss" if crate::gnss::is_available() => {
+                return crate::gnss::open_device(host_path, lflags)
+            }
+            b"/dev/baseband" | b"/dev/qmux1" | b"/dev/qmux2" if crate::baseband::is_available() => {
+                return crate::baseband::handle_device_open(host_path, lflags)
+            }
             b"/dev/fsevents" => return host(open(c"/dev/null".as_ptr(), O_RDONLY | (lflags & O_CLOEXEC))),
             _ => {}
         }
@@ -346,6 +356,22 @@ unsafe fn do_stat(host_path: &CStr, follow: bool, out: u64) -> Sys {
             let out = &mut *gp::<d::stat64_>(out);
             d::stat_from_linux(&st, out);
             out.rdev = rdev as i32;
+            return Sys::ok(0);
+        }
+        if r != 0 && errno() == ENOENT && crate::bt::is_available() && crate::bt::stat_device(host_path, &mut st) {
+            d::stat_from_linux(&st, &mut *gp(out));
+            return Sys::ok(0);
+        }
+        if r != 0 && errno() == ENOENT && crate::gnss::is_available() && crate::gnss::stat_device(host_path, &mut st) {
+            d::stat_from_linux(&st, &mut *gp(out));
+            return Sys::ok(0);
+        }
+        if r != 0
+            && errno() == ENOENT
+            && crate::baseband::is_available()
+            && crate::baseband::stat_device(host_path, &mut st)
+        {
+            d::stat_from_linux(&st, &mut *gp(out));
             return Sys::ok(0);
         }
         if r != 0 && errno() == ENOENT && host_path == crate::torch::kDevice {
@@ -845,6 +871,12 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
     let req = a[1] as u32;
     let fd = a[0] as c_int;
     let arg = a[2];
+    if let Some(res) = crate::bt::ioctl(fd, req, arg) {
+        return res;
+    }
+    if let Some(res) = crate::gnss::ioctl(fd, req, arg) {
+        return res;
+    }
     unsafe {
         match req {
             0x40487413 | 0x80487414 | 0x80487415 | 0x80487416 => return do_ioctl_termios(fd, req, arg),
@@ -903,7 +935,20 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
             0x800c6502 => return Sys::ok(0), // SIOCSKEVFILT
             0xc0644e03 => {
                 if arg != 0 {
-                    ptr::write_unaligned(gp(arg), 1u32);
+                    // struct ctl_info { u32 ctl_id; char ctl_name[96]; }
+                    let name = core::slice::from_raw_parts(gp::<u8>(arg + 4), 96);
+                    let nul = name.iter().position(|&b| b == 0).unwrap_or(96);
+                    if &name[..nul] == crate::bt::kCtlUartName && crate::bt::is_available() {
+                        ptr::write_unaligned(gp(arg), crate::bt::kCtlUartId);
+                    } else if &name[..nul] == crate::bt::kCtlSkName {
+                        if crate::bt::is_available() {
+                            ptr::write_unaligned(gp(arg), crate::bt::kCtlSkId);
+                        } else {
+                            return Sys::fail(d::ENOENT_);
+                        }
+                    } else {
+                        ptr::write_unaligned(gp(arg), 1u32);
+                    }
                 }
                 return Sys::ok(0);
             }
@@ -1955,6 +2000,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     return Sys::fail(err);
                 }
                 bsd_net::net_fd_closed(fd);
+                crate::bt::close_fd(fd);
+                crate::gnss::close_fd(fd);
+                crate::baseband::close_device_fd(fd);
             }
             let lo = if fd >= 0 { bsd_net::net_lo_closing(fd) } else { -1 };
             let r = host(close(fd));
@@ -2088,6 +2136,15 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             let amode = (if num == B_access { a[1] } else { a[2] } as c_int) & 7;
             if hp == torch::kDevice {
+                return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
+            }
+            if crate::bt::is_available() && crate::bt::is_device_path(hp) {
+                return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
+            }
+            if crate::gnss::is_available() && crate::gnss::is_device_path(hp) {
+                return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
+            }
+            if crate::baseband::is_available() && crate::baseband::is_device_path(hp) {
                 return if amode & X_OK != 0 { Sys::fail(d::EACCES_) } else { Sys::ok(0) };
             }
             if amode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
@@ -2739,6 +2796,31 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         }
         B_proc_info => bsd_proc::proc_info(c, a),
         B_proc_info_extended_id => bsd_proc::proc_info_extended_id(c, a),
+        B___channel_open => crate::bt::channel_open(a),
+        B___channel_get_info => crate::bt::channel_get_info(a),
+        B___channel_sync => crate::bt::channel_sync(a),
+        B___channel_get_opt => crate::bt::channel_get_opt(a),
+        B___channel_set_opt => crate::bt::channel_set_opt(a),
+        B_connect | B_connect_nocancel => {
+            if let Some(res) = crate::bt::connect(a[0] as c_int, a[1], a[2]) {
+                return res;
+            }
+            let mut r = Sys::default();
+            if bsd_net::net_call(num, a, &mut r) {
+                return r;
+            }
+            Sys::fail(d::ENOSYS_)
+        }
+        B_getsockopt | B_setsockopt => {
+            if let Some(res) = crate::bt::sockopt(a[0] as c_int, a, num == B_getsockopt) {
+                return res;
+            }
+            let mut r = Sys::default();
+            if bsd_net::net_call(num, a, &mut r) {
+                return r;
+            }
+            Sys::fail(d::ENOSYS_)
+        }
         _ => {
             let mut r = Sys::default();
             if bsd_net::net_call(num, a, &mut r) {

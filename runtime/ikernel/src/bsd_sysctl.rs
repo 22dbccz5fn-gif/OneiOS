@@ -121,7 +121,11 @@ static kEntries: &[Entry] = &[
     e!("kern.osproductversioncompat", [0], || str(id().os_version())),
     e!("kern.osreleasetype", [0], || str(c"User")),
     e!("kern.secure_kernel", [0], || i32(1)),
-    e!("kern.hv_vmm_present", [0], || i32(0)),
+    e!("kern.hv_vmm_present", [0], || {
+        // iOS 27 bluetoothd crashes with SIGSEGV at 0x350 outside VM mode; put only bluetoothd on APPLE_VIRTUAL.
+        let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+        i32(i64::from(crate::bt::is_bluetoothd(exe) && crate::bt::is_available()))
+    }),
     e!("kern.willshutdown", [0], || i32(0)),
     e!("kern.development", [0], || i32(0)),
     e!("kern.num_tasks", [0], || i32(4096)),

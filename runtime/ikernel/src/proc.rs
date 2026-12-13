@@ -6,7 +6,7 @@
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use core::ptr::{self, addr_of, addr_of_mut, null, null_mut};
-use core::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
 use crate::darwin as d;
 use crate::global::{cbuf, copy_cstr, find, Global};
@@ -101,6 +101,8 @@ fn enter_guest(r: &threads::GuestRegs) -> ! {
 
 fn fork_guest() -> libc::pid_t {
     battery::before_fork();
+    crate::baseband::before_fork();
+    crate::brightness::before_fork();
     hostlink::battery_before_fork();
     hostlink::volume_before_fork();
     torch::before_fork();
@@ -114,6 +116,8 @@ fn fork_guest() -> libc::pid_t {
     torch::after_fork(child == 0);
     hostlink::volume_after_fork(child == 0);
     hostlink::battery_after_fork(child == 0);
+    crate::brightness::after_fork(child == 0);
+    crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
     set_errno(saved_errno);
     child
@@ -155,12 +159,16 @@ struct Table {
     next_pid: i32,
     mem_level: AtomicI32, // host memory pressure for every guest process (in the arena,
     // so forks and other processes read pid 1's live value)
-    procs: [Proc; kMaxProcs], // a slot stays taken until the process is reaped
+    sched_setattr_logged: AtomicU32, // 1 once sched_setattr failure errno has been logged
+    sched_readback_logged: AtomicU32, // 1 once UI sched nice/uclamp readback has been logged
+    procs: [Proc; kMaxProcs],        // a slot stays taken until the process is reaped
 }
 
 static g: AtomicPtr<Table> = AtomicPtr::new(null_mut());
 static g_self: AtomicI32 = AtomicI32::new(0); // slot (== task) of this process
 static g_fallback_events: AtomicU32 = AtomicU32::new(0);
+static g_fallback_sched_setattr_logged: AtomicU32 = AtomicU32::new(0);
+static g_fallback_sched_readback_logged: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
 fn table_ptr() -> *mut Table {
@@ -304,10 +312,10 @@ fn only_matches(gpath: &CStr) -> bool {
     false
 }
 
-/// The strings added to a program's environment, into `out` (room for 17): the --guest-env
+/// The strings added to a program's environment, into `out` (room for 18): the --guest-env
 /// ones, or none of them when --only names other programs (some daemons do not survive a
-/// changed environment), and the panel's, which every program gets. Returns how many.
-fn guest_env(gpath: &CStr, out: &mut [*const c_char; 17]) -> usize {
+/// changed environment), the panel's, which every program gets, and bluetoothd's HCI transport.
+fn guest_env(gpath: &CStr, out: &mut [*const c_char; 18]) -> usize {
     let mut n = 0usize;
     if only_matches(gpath) {
         let ng = g_nguest_env.load(Ordering::Relaxed).clamp(0, 16) as usize;
@@ -338,7 +346,33 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; 17]) -> usize {
         out[n] = panel as *const c_char;
         n += 1;
     }
+    if crate::bt::is_bluetoothd(gpath) && crate::bt::is_available() && n < out.len() {
+        out[n] = crate::bt::kBtEnv.as_ptr();
+        n += 1;
+    }
+    if wants_ca_force_timer(gpath.to_bytes(), crate::iokit::vsync_on()) && n < out.len() {
+        out[n] = kCaForceTimerEnv.as_ptr();
+        n += 1;
+        if !g_ca_force_timer_logged.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: display vsync: backboardd starts with CA_FORCE_TIMER=1 (QuartzCore asks for IOMobileFramebuffer vsync, selector 72, only with it on this ChipID; IKERNEL_VSYNC=0: off)");
+        }
+    }
     n
+}
+
+// QuartzCore enables the framebuffer's vsync notifications (IOMobileFramebufferEnableVSyncNotifications,
+// selector 72) in one place, behind a global set once: on when CA_FORCE_TIMER is in the environment or
+// the ChipID is an A7..A10 one, off otherwise (OneiOS-A56 docs/a56-guide.md "Vsync: found and fixed",
+// read from the 20F66 cache; Jesvi-iOS userland/src/inject.c ca_vbl=1). On iPhone18,2 it is off, so
+// backboardd never registered and paced itself on its own fallback timer: Boot #17 never logged
+// "display vsync: client", and ran at 10..60 fps. The hosted kernel's real family code offers the
+// newer mechanism; ikernel offers the type-5 tick (iokit.rs vsync_ticks), so backboardd gets the switch.
+const kCaForceTimerEnv: &CStr = c"CA_FORCE_TIMER=1";
+static g_ca_force_timer_logged: AtomicBool = AtomicBool::new(false);
+
+fn wants_ca_force_timer(path: &[u8], vsync_on: bool) -> bool {
+    let base = path.iter().rposition(|&b| b == b'/').map_or(path, |i| &path[i + 1..]);
+    vsync_on && base == b"backboardd"
 }
 
 /// Copies a NULL-terminated guest string array into the host heap.
@@ -529,6 +563,215 @@ pub fn task_of_pid(pid: i32) -> c_int {
     }
 }
 
+/// Normal-CFS scheduling tier applied at `exec_image` (strictly `SCHED_OTHER`, never realtime) so CoreAnimation
+/// compositing (`backboardd`), SpringBoard UI/Liquid Glass/Control Center, and foreground apps execute on Big/Prime
+/// cores instead of stalling on LITTLE cores while background `.appex` extensions stay at normal priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiSchedTier {
+    /// `backboardd` and `SpringBoard`: `nice -8`, `uclamp.min = 768` (75% utilization clamp -> Big/Prime cores).
+    CompositorOrShell,
+    /// Foreground apps under `/Applications/` or `/var/containers/Bundle/Application/` (excluding `.appex` extensions):
+    /// `nice -4`, `uclamp.min = 512`.
+    ForegroundApp,
+    /// Heavy background wallpaper/poster extensions (`MercuryPosterExtension`, etc.) so they cannot starve compositing:
+    /// `nice +4`, `uclamp.min = 0`.
+    BackgroundPoster,
+    /// All other daemons and helpers: explicit reset to `nice 0`, `uclamp.min = 0` so boosted parents never leak clamp.
+    Default,
+}
+
+impl UiSchedTier {
+    fn nice(self) -> c_int {
+        match self {
+            UiSchedTier::CompositorOrShell => -8,
+            UiSchedTier::ForegroundApp => -4,
+            UiSchedTier::BackgroundPoster => 4,
+            UiSchedTier::Default => 0,
+        }
+    }
+
+    fn uclamp_min(self) -> u32 {
+        match self {
+            UiSchedTier::CompositorOrShell => 768,
+            UiSchedTier::ForegroundApp => 512,
+            UiSchedTier::BackgroundPoster | UiSchedTier::Default => 0,
+        }
+    }
+}
+
+fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
+    let base = match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => &path[slash + 1..],
+        None => path,
+    };
+    if base == b"backboardd" || base == b"SpringBoard" {
+        return UiSchedTier::CompositorOrShell;
+    }
+    if find(base, b"PosterExtension").is_some() || base == b"PosterBoard" {
+        return UiSchedTier::BackgroundPoster;
+    }
+    let is_app_bundle = path.starts_with(b"/Applications/")
+        || path.starts_with(b"/var/containers/Bundle/Application/")
+        || path.starts_with(b"/private/var/containers/Bundle/Application/");
+    if is_app_bundle && find(path, b".appex/").is_none() {
+        return UiSchedTier::ForegroundApp;
+    }
+    UiSchedTier::Default
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+    util_min: u32,
+    util_max: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SchedReadback {
+    policy: u32,
+    nice: c_int,
+    util_min: u32,
+}
+
+/// This process (and, through fork, its children) was refused a uclamp change: EPERM without CAP_SYS_NICE.
+static g_uclamp_denied: AtomicBool = AtomicBool::new(false);
+
+/// Whether a readback misses the tier: the policy must stay SCHED_OTHER and the nice must take; the uclamp
+/// only counts where this process may set it (`uclamp_here`).
+fn ui_sched_mismatch(got: SchedReadback, tier: UiSchedTier, uclamp_here: bool) -> bool {
+    got.policy != crate::sys::SCHED_OTHER as u32
+        || got.nice != tier.nice()
+        || (uclamp_here && got.util_min != tier.uclamp_min())
+}
+
+fn sched_log_once(flag: &AtomicU32) -> bool {
+    flag.swap(1, Ordering::AcqRel) == 0
+}
+
+fn sched_setattr_log_flag() -> &'static AtomicU32 {
+    let t = table_ptr();
+    if t.is_null() {
+        &g_fallback_sched_setattr_logged
+    } else {
+        // SAFETY: t lives in the shared arena for the lifetime of the process.
+        unsafe { &(*t).sched_setattr_logged }
+    }
+}
+
+fn sched_readback_log_flag() -> &'static AtomicU32 {
+    let t = table_ptr();
+    if t.is_null() {
+        &g_fallback_sched_readback_logged
+    } else {
+        // SAFETY: t lives in the shared arena for the lifetime of the process.
+        unsafe { &(*t).sched_readback_logged }
+    }
+}
+
+/// Reads back this thread's effective Linux scheduling policy, nice value, and `uclamp.min` via `SYS_sched_getattr`
+/// and `getpriority(PRIO_PROCESS, 0)`.
+fn read_current_sched() -> Result<SchedReadback, c_int> {
+    let mut attr = SchedAttr::default();
+    let size = core::mem::size_of::<SchedAttr>() as u32;
+    let rc = loop {
+        // SAFETY: valid SchedAttr buffer of `size` bytes passed to SYS_sched_getattr for calling thread (tid 0).
+        let r = unsafe { libc::syscall(libc::SYS_sched_getattr, 0i32, &raw mut attr, size, 0u32) };
+        if r == 0 || errno() != libc::EINTR {
+            break r;
+        }
+    };
+    if rc != 0 {
+        return Err(errno());
+    }
+    set_errno(0);
+    // SAFETY: getpriority(PRIO_PROCESS, 0) queries only the calling thread's nice value.
+    let eff_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    let nice = if eff_nice == -1 && errno() != 0 { attr.nice } else { eff_nice };
+    Ok(SchedReadback { policy: attr.policy, nice, util_min: attr.util_min })
+}
+
+/// Applies the normal-CFS (`SCHED_OTHER`) nice + `uclamp.min` tier for `path` to the current process/thread, verifies
+/// `sched_setattr` / `nice` readback, and logs ONCE if `sched_setattr` fails with `errno` instead of silently ignoring.
+/// Never switches to realtime (`SCHED_FIFO`/`SCHED_RR`) so One UI's return path is always preserved.
+fn apply_ui_sched_tier(path: &[u8]) {
+    let tier = classify_ui_sched_tier(path);
+    let base = match path.iter().rposition(|&b| b == b'/') {
+        Some(slash) => &path[slash + 1..],
+        None => path,
+    };
+    let mut name_buf = [0u8; 64];
+    copy_cstr(&mut name_buf, base);
+    let name_cstr = cbuf(&name_buf);
+
+    // SAFETY: setpriority(PRIO_PROCESS, 0, nice) adjusts only the calling thread under SCHED_OTHER.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, tier.nice()) };
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
+    let attr = SchedAttr {
+        size: core::mem::size_of::<SchedAttr>() as u32,
+        policy: crate::sys::SCHED_OTHER as u32,
+        flags: 0x08 | 0x10 | 0x20,
+        nice: 0,
+        priority: 0,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
+        util_min: tier.uclamp_min(),
+        util_max: 0,
+    };
+    // xnuhost drops CAP_SYS_NICE from the ikernel tree (realtime.rs: it bounds the realtime band), and this
+    // kernel refuses any uclamp change without it (Boot #17: errno 1, even for 0). Once refused in a process,
+    // its children (forked, then exec_image) inherit the answer and skip the call. The nice value above is
+    // within RLIMIT_NICE and takes; xnuhost (kgsl_boost.rs UiClamp, which keeps CAP_SYS_NICE) mirrors the
+    // tier's uclamp.min onto the threads from their nice during touch and animation, SCHED_OTHER only.
+    let denied = g_uclamp_denied.load(Ordering::Relaxed);
+    if !denied {
+        let rc = loop {
+            // SAFETY: complete sched_attr struct passed to SYS_sched_setattr for calling thread (tid 0); stays SCHED_OTHER.
+            let r = unsafe { libc::syscall(libc::SYS_sched_setattr, 0i32, &raw const attr, 0u32) };
+            if r == 0 || errno() != libc::EINTR {
+                break r;
+            }
+        };
+        if rc != 0 {
+            let err = errno();
+            if err == libc::EPERM {
+                g_uclamp_denied.store(true, Ordering::Relaxed);
+            }
+            if sched_log_once(sched_setattr_log_flag()) {
+                logf!(
+                    "ikernel: sched_setattr(uclamp.min=%u) refused for %s: errno %d (no CAP_SYS_NICE in the ikernel tree, by design): nice only here, xnuhost mirrors uclamp.min from nice",
+                    tier.uclamp_min() as c_uint,
+                    name_cstr.as_ptr(),
+                    err
+                );
+            }
+        }
+    }
+    let uclamp_here = !g_uclamp_denied.load(Ordering::Relaxed);
+    if let Ok(got) = read_current_sched() {
+        let mismatch = ui_sched_mismatch(got, tier, uclamp_here);
+        if (mismatch || tier == UiSchedTier::CompositorOrShell) && sched_log_once(sched_readback_log_flag()) {
+            logf!(
+                "ikernel: ui sched %s: policy=%u nice=%d (want %d) uclamp.min=%u (want %u)",
+                name_cstr.as_ptr(),
+                got.policy as c_uint,
+                got.nice,
+                tier.nice(),
+                got.util_min as c_uint,
+                tier.uclamp_min() as c_uint
+            );
+        }
+    }
+}
+
 /// Replaces this process's guest image with `path` and enters it (dyld). The strings are
 /// copied before the old image goes. Used by the first process, posix_spawn's child and
 /// execve. argv and envp are null-terminated arrays of C strings.
@@ -580,6 +823,7 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         }
         log_program(base_cstr);
     }
+    apply_ui_sched_tier(path_cstr.to_bytes());
 
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
     let fd0_open = unsafe { libc::fcntl(0, libc::F_GETFD) >= 0 };
@@ -720,8 +964,12 @@ pub fn memorystatus_level() -> i32 {
 }
 
 fn protected_daemon(path: &[u8]) -> bool {
-    const kProtectedPaths: [&[u8]; 3] =
-        [b"/usr/libexec/idroid-installd", b"/usr/libexec/idroid-dns", b"/usr/libexec/cameracaptured"];
+    const kProtectedPaths: [&[u8]; 4] = [
+        b"/usr/libexec/idroid-installd",
+        b"/usr/libexec/idroid-dns",
+        b"/usr/libexec/cameracaptured",
+        b"/usr/libexec/ikernel-gpsd",
+    ];
     for &prot in &kProtectedPaths {
         if path == prot {
             return true;
@@ -734,7 +982,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    const kCore: [&[u8]; 42] = [
+    const kCore: [&[u8]; 43] = [
         b"launchd",
         b"SpringBoard",
         b"backboardd",
@@ -777,6 +1025,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         b"idroid-installd",
         b"idroid-dns",
         b"cameracaptured",
+        b"ikernel-gpsd",
     ];
     for &k in &kCore {
         if base == k {
@@ -1078,7 +1327,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let gpath = a[1] as *const c_char;
     // SAFETY: guest passed a NUL-terminated path string in a[1].
     let gpath_cstr = unsafe { CStr::from_ptr(gpath) };
-    let e = path::resolve(gpath_cstr, true, &mut hpath, None, None);
+    let effective_gpath = crate::gnss::gpsd_exec_override(gpath_cstr).unwrap_or(gpath_cstr);
+    let e = path::resolve(effective_gpath, true, &mut hpath, None, None);
     if e != 0 {
         return Sys::fail(e);
     }
@@ -1220,7 +1470,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
 
     // SAFETY: a[3] and a[4] are guest argv/envp arrays.
     let argv = unsafe { copy_strings(a[3], &[]) };
-    let mut added: [*const c_char; 17] = [null(); 17];
+    let mut added: [*const c_char; 18] = [null(); 18];
     let nadded = guest_env(gpath_cstr, &mut added);
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_strings(a[4], &added[..nadded]) };
@@ -1688,7 +1938,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     copy_cstr(&mut path_copy, gpath_cstr.to_bytes());
     // SAFETY: a[1] and a[2] are guest argv/envp arrays.
     let argv = unsafe { copy_strings(a[1], &[]) };
-    let mut added: [*const c_char; 17] = [null(); 17];
+    let mut added: [*const c_char; 18] = [null(); 18];
     let nadded = guest_env(gpath_cstr, &mut added);
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
     let envp = unsafe { copy_strings(a[2], &added[..nadded]) };
@@ -2547,6 +2797,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backboardd_alone_gets_ca_force_timer_while_vsync_is_on() {
+        assert!(wants_ca_force_timer(b"/usr/libexec/backboardd", true));
+        assert!(wants_ca_force_timer(b"backboardd", true));
+        assert!(!wants_ca_force_timer(b"/usr/libexec/backboardd", false), "IKERNEL_VSYNC=0: the rollback");
+        assert!(!wants_ca_force_timer(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true));
+        assert!(!wants_ca_force_timer(b"/usr/libexec/backboardd.old", true));
+        assert_eq!(kCaForceTimerEnv.to_bytes(), b"CA_FORCE_TIMER=1");
+    }
+
+    #[test]
+    fn ui_sched_mismatch_ignores_uclamp_where_it_is_refused() {
+        let tier = UiSchedTier::CompositorOrShell;
+        let other = crate::sys::SCHED_OTHER as u32;
+        let nice_only = SchedReadback { policy: other, nice: -8, util_min: 0 };
+        assert!(!ui_sched_mismatch(nice_only, tier, false), "no CAP_SYS_NICE: nice took, xnuhost mirrors uclamp");
+        assert!(ui_sched_mismatch(nice_only, tier, true));
+        assert!(!ui_sched_mismatch(SchedReadback { policy: other, nice: -8, util_min: 768 }, tier, true));
+        assert!(ui_sched_mismatch(SchedReadback { policy: other, nice: 0, util_min: 0 }, tier, false), "nice failed");
+        assert!(ui_sched_mismatch(SchedReadback { policy: 1, nice: -8, util_min: 0 }, tier, false), "never realtime");
+    }
+
+    #[test]
     fn signal_mapping_and_wait_status() {
         assert_eq!(darwin_signal_to_linux(7), 0);
         assert_eq!(darwin_signal_to_linux(29), 0);
@@ -2720,7 +2992,7 @@ mod tests {
         assert!(!info.exited);
 
         // guest_env deduplication
-        let mut out_env: [*const c_char; 17] = [null(); 17];
+        let mut out_env: [*const c_char; 18] = [null(); 18];
         unsafe {
             (*g_guest_env.get())[0] = c"FOO=1".as_ptr();
             (*g_guest_env.get())[1] = c"BAR=2".as_ptr();
@@ -2737,5 +3009,56 @@ mod tests {
         }
         g_nguest_env.store(0, Ordering::Relaxed);
         g_panel_env.store(null_mut(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn ui_sched_tier_boosts_compositor_springboard_and_apps_only() {
+        assert_eq!(classify_ui_sched_tier(b"/usr/libexec/backboardd"), UiSchedTier::CompositorOrShell);
+        assert_eq!(
+            classify_ui_sched_tier(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"),
+            UiSchedTier::CompositorOrShell
+        );
+        assert_eq!(UiSchedTier::CompositorOrShell.nice(), -8);
+        assert_eq!(UiSchedTier::CompositorOrShell.uclamp_min(), 768);
+
+        assert_eq!(classify_ui_sched_tier(b"/Applications/MobileSafari.app/MobileSafari"), UiSchedTier::ForegroundApp);
+        assert_eq!(
+            classify_ui_sched_tier(b"/private/var/containers/Bundle/Application/UUID/Demo.app/Demo"),
+            UiSchedTier::ForegroundApp
+        );
+        assert_eq!(UiSchedTier::ForegroundApp.nice(), -4);
+        assert_eq!(UiSchedTier::ForegroundApp.uclamp_min(), 512);
+
+        // Background poster/widget extensions must not inherit compositor/app boosts.
+        assert_eq!(
+            classify_ui_sched_tier(
+                b"/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension"
+            ),
+            UiSchedTier::BackgroundPoster
+        );
+        assert_eq!(
+            classify_ui_sched_tier(b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget"),
+            UiSchedTier::Default
+        );
+        assert_eq!(classify_ui_sched_tier(b"/sbin/launchd"), UiSchedTier::Default);
+        assert_eq!(UiSchedTier::Default.nice(), 0);
+        assert_eq!(UiSchedTier::Default.uclamp_min(), 0);
+    }
+
+    #[test]
+    fn ui_sched_readback_stays_sched_other_and_logs_once() {
+        let flag = AtomicU32::new(0);
+        assert!(sched_log_once(&flag));
+        assert!(!sched_log_once(&flag));
+        assert!(!sched_log_once(&flag));
+
+        let before = read_current_sched().expect("SYS_sched_getattr must succeed on Linux");
+        assert_eq!(before.policy, libc::SCHED_OTHER as u32, "test thread must run under normal CFS");
+
+        // Default tier resets nice=0, uclamp.min=0 and must never switch to realtime.
+        apply_ui_sched_tier(b"/sbin/launchd");
+        let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
+        assert_eq!(after.policy, libc::SCHED_OTHER as u32);
+        assert_eq!(after.util_min, 0);
     }
 }

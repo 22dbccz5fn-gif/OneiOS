@@ -11,7 +11,7 @@ use plist::{Dictionary, Value};
 
 use crate::flags::FlagSet;
 use crate::launchd::{disabled_labels, ensure_own_jobs, is_watch, prune_launchd_cache, LAUNCHD_REENABLED_LABELS};
-use crate::plistx::{b, dict, int, marshal_xml_indent, s, str_field, unmarshal, write_plist};
+use crate::plistx::{b, dict, int, marshal_xml_indent, s, str_field, strs, unmarshal, write_plist, write_xml_plist};
 use crate::util::{
     chmod, errno_text, errorf, last_lines, mkdir_all, path_err, read_file, remove, remove_all, rename, symlink, touch,
     write_file_atomic, Error, Result,
@@ -90,12 +90,10 @@ pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> 
 
     let managed = v.join("Managed Preferences/mobile");
     mkdir_all(&managed, 0o755)?;
-    let springboard = managed.join("com.apple.springboard.plist");
-    if lockscreen {
-        let _ = remove(springboard);
-    } else {
-        write_plist(springboard, &dict([("SBDontLockEver", b(true))]))?;
-    }
+    // OneiOS forwards the physical Power Button (IDKY 0x0c/0x30) and hardware DT2W (KEY_WAKEUP):
+    // never leave SBDontLockEver=true in Managed Preferences, which prevents SpringBoard from locking.
+    let _ = lockscreen;
+    clear_dont_lock_ever(&v)?;
     let ca_fb_prefs = dict([
         ("CAEnableDeepFramebuffer", b(false)),
         ("CAEnableFramebufferCompression", b(false)),
@@ -118,6 +116,7 @@ pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> 
     write_plist(managed.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
     write_plist(managed.join(".GlobalPreferences.plist"), &ca_fb_prefs)?;
     apply_hosted_ios_prefs(&v)?;
+    seed_wifi_config(&v)?;
     stage_system_apps(root)?;
     mark_migrated(root, &v)?;
     prune_launchd_cache(root)?;
@@ -138,31 +137,65 @@ fn merge_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Res
     write_plist(path, &Value::Dictionary(map))
 }
 
+/// Removes `SBDontLockEver` from `Managed Preferences/mobile/com.apple.springboard.plist` (deleting the file if no
+/// other keys remain) so SpringBoard accepts physical Power Button lock/wake presses and Always-On Display.
+pub fn clear_dont_lock_ever(v: &Path) -> Result<()> {
+    let path = v.join("Managed Preferences/mobile/com.apple.springboard.plist");
+    let raw = match read_file(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.is_not_exist() => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let mut map = match unmarshal(&raw).ok().and_then(Value::into_dictionary) {
+        Some(map) => map,
+        None => {
+            let _ = remove(&path);
+            return Ok(());
+        }
+    };
+    if map.remove("SBDontLockEver").is_none() {
+        return Ok(());
+    }
+    if map.is_empty() {
+        let _ = remove(&path);
+        return Ok(());
+    }
+    write_plist(path, &Value::Dictionary(map))
+}
+
 /// Ported hosted OneiOS `userland/config/prefs.toml` preferences for iPhone18,2 (24B156):
-/// prevents 10 s `0x8BADF00D` watchdog kills on PosterBoard/SpringBoard extensions, prevents
+/// prevents 10 s `0x8BADF00D` watchdog kills on PosterBoard/SpringBoard/Preferences extensions, prevents
 /// the `AFDictationConnection` 105% CPU keyboard spin loop when `assistantd` is disabled,
-/// disables mini-buddy prompts, and keeps the display awake while running.
+/// disables mini-buddy prompts, enables Always-On Display defaults, clears `SBDontLockEver` so Power Button
+/// lock/wake works, and keeps the display from auto-dimming/idle-sleeping unattended.
 pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
     let prefs = v.join("mobile/Library/Preferences");
+    let root_prefs = v.join("root/Library/Preferences");
+    let sys_prefs = v.join("preferences");
     mkdir_all(&prefs, 0o755)?;
+    mkdir_all(&root_prefs, 0o755)?;
+    mkdir_all(&sys_prefs, 0o755)?;
+    clear_dont_lock_ever(v)?;
 
     let poster_exceptions = dict([
         ("com.apple.purplebuddy", Value::Real(100.0)),
+        ("com.apple.Preferences", Value::Real(100.0)),
         ("com.apple.WallpaperKit.CollectionsPoster", Value::Real(100.0)),
         ("com.apple.MercuryPoster", Value::Real(100.0)),
         ("com.apple.NanoUniverse.AegirProxyApp.AegirPoster", Value::Real(100.0)),
         ("com.apple.Posters.WeatherPosterApp.WeatherPoster", Value::Real(100.0)),
     ]);
 
-    merge_plist_entries(
-        prefs.join(".GlobalPreferences.plist"),
-        &[
-            ("CAEnableDeepFramebuffer", b(false)),
-            ("CAEnableFramebufferCompression", b(false)),
-            ("CAEnableIOSurfaceCompression", b(false)),
-            ("BKNoWatchdogs", b(true)),
-        ],
-    )?;
+    let global_entries = [
+        ("CAEnableDeepFramebuffer", b(false)),
+        ("CAEnableFramebufferCompression", b(false)),
+        ("CAEnableIOSurfaceCompression", b(false)),
+        ("BKNoWatchdogs", b(true)),
+    ];
+    merge_plist_entries(prefs.join(".GlobalPreferences.plist"), &global_entries)?;
+    merge_plist_entries(root_prefs.join(".GlobalPreferences.plist"), &global_entries)?;
+    merge_plist_entries(sys_prefs.join(".GlobalPreferences.plist"), &global_entries)?;
+    merge_plist_entries(prefs.join("com.apple.Preferences.plist"), &[("BKNoWatchdogs", b(true))])?;
     merge_plist_entries(
         prefs.join("com.apple.springboard.plist"),
         &[
@@ -174,6 +207,9 @@ pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
             ("SBDontDimOrLockOnAC", b(true)),
             ("SBDisableIdleSleep", b(true)),
             ("SBMinimumLockscreenIdleTime", int(2_147_483_647)),
+            ("SBEnableAlwaysOn", b(true)),
+            ("SBShowWallpaperInAlwaysOn", b(true)),
+            ("SBShowNotificationsInAlwaysOn", b(true)),
         ],
     )?;
     merge_plist_entries(
@@ -192,6 +228,11 @@ pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
             ("FBLaunchWatchdogScale", Value::Real(4.0)),
         ],
     )?;
+    // Disable CoreLocation/CLAutoCohort (matching hosted OneiOS 0048) so locationd keeps
+    // per-silo queues instead of crashing on Cohort:0 queues.
+    let ff_domain = sys_prefs.join("FeatureFlags/Domain");
+    mkdir_all(&ff_domain, 0o755)?;
+    merge_plist_entries(ff_domain.join("CoreLocation.plist"), &[("CLAutoCohort", dict([("Enabled", b(false))]))])?;
     merge_plist_entries(prefs.join("com.apple.assistant.support.plist"), &[("Offline Dictation Status", dict([]))])?;
     merge_plist_entries(
         prefs.join("com.apple.purplebuddy.notbackedup.plist"),
@@ -205,6 +246,103 @@ pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
             ("SilentICDPUpgrade", b(false)),
         ],
     )?;
+    Ok(())
+}
+
+fn merge_xml_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
+    let path = path.as_ref();
+    let mut map = match read_file(path) {
+        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_else(Dictionary::new),
+        Err(err) if err.is_not_exist() => Dictionary::new(),
+        Err(err) => return Err(err),
+    };
+    for (k, v) in entries {
+        map.insert((*k).to_string(), v.clone());
+    }
+    write_xml_plist(path, &Value::Dictionary(map))
+}
+
+/// Seeds `/private/var/preferences/SystemConfiguration/` so iOS boots with Wi-Fi enabled by default
+/// (`AllowEnable = 1`, `Power = 1`, `en0` registered as built-in `IEEE80211` Wi-Fi with `AirPort.PowerEnabled = true`).
+/// Existing `NetworkInterfaces.plist` / `preferences.plist` and known-network keys in `com.apple.wifi.plist` are preserved.
+pub fn seed_wifi_config(v: &Path) -> Result<()> {
+    const SET_ID: &str = "11111111-1111-1111-1111-111111111111";
+    const WIFI_SVC_ID: &str = "22222222-2222-2222-2222-222222222222";
+    const DEFAULT_EN0_MAC: [u8; 6] = [0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01];
+
+    let sc = v.join("preferences/SystemConfiguration");
+    mkdir_all(&sc, 0o755)?;
+
+    merge_xml_plist_entries(
+        sc.join("com.apple.wifi.plist"),
+        &[("AllowEnable", int(1)), ("Power", int(1)), ("JoinMode", s("Automatic"))],
+    )?;
+
+    let net_ifaces = sc.join("NetworkInterfaces.plist");
+    if fs::symlink_metadata(&net_ifaces).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+        let en0 = dict([
+            ("Active", b(true)),
+            ("BSD Name", s("en0")),
+            ("IOBuiltin", b(true)),
+            ("IOInterfaceType", int(6)),
+            ("IOInterfaceUnit", int(0)),
+            ("IOMACAddress", Value::Data(DEFAULT_EN0_MAC.to_vec())),
+            ("SCNetworkInterfaceInfo", dict([("UserDefinedName", s("Wi-Fi"))])),
+            ("SCNetworkInterfaceType", s("IEEE80211")),
+        ]);
+        write_xml_plist(&net_ifaces, &dict([("Interfaces", Value::Array(vec![en0])), ("Model", s("iPhone18,2"))]))?;
+    }
+
+    let sc_prefs = sc.join("preferences.plist");
+    if fs::symlink_metadata(&sc_prefs).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+        let wifi_service = dict([
+            ("DNS", dict([])),
+            ("IPv4", dict([("ConfigMethod", s("DHCP"))])),
+            ("IPv6", dict([("ConfigMethod", s("Automatic"))])),
+            (
+                "Interface",
+                dict([
+                    ("DeviceName", s("en0")),
+                    ("Hardware", s("AirPort")),
+                    ("Type", s("Ethernet")),
+                    ("UserDefinedName", s("Wi-Fi")),
+                ]),
+            ),
+            ("Proxies", dict([("ExceptionsList", strs(&["*.local", "169.254/16"])), ("FTPPassive", int(1))])),
+            ("UserDefinedName", s("Wi-Fi")),
+        ]);
+        let set_entry = dict([
+            (
+                "Network",
+                dict([
+                    ("Global", dict([("IPv4", dict([("ServiceOrder", strs(&[WIFI_SVC_ID]))]))])),
+                    (
+                        "Interface",
+                        dict([(
+                            "en0",
+                            dict([(
+                                "AirPort",
+                                dict([("JoinModeFallback", strs(&["DoNothing"])), ("PowerEnabled", b(true))]),
+                            )]),
+                        )]),
+                    ),
+                    (
+                        "Service",
+                        dict([(WIFI_SVC_ID, dict([("__LINK__", s(&format!("/NetworkServices/{WIFI_SVC_ID}")))]))]),
+                    ),
+                ]),
+            ),
+            ("UserDefinedName", s("Automatic")),
+        ]);
+        write_xml_plist(
+            &sc_prefs,
+            &dict([
+                ("CurrentSet", s(&format!("/Sets/{SET_ID}"))),
+                ("NetworkServices", dict([(WIFI_SVC_ID, wifi_service)])),
+                ("Sets", dict([(SET_ID, set_entry)])),
+            ]),
+        )?;
+    }
     Ok(())
 }
 
@@ -591,5 +729,102 @@ mod tests {
         prune_launchd_cache(root).unwrap();
         fs::remove_file(xpc_dir.join(".launchd.pruned")).unwrap();
         prune_launchd_cache(root).unwrap();
+    }
+
+    #[test]
+    fn test_seed_wifi_config() {
+        let dir = TempDir::new();
+        let v = dir.path().join("private/var");
+        let sc = v.join("preferences/SystemConfiguration");
+        fs::create_dir_all(&sc).unwrap();
+        // Pre-existing known-networks entry in com.apple.wifi.plist must be preserved while AllowEnable/Power are set.
+        write_xml_plist(sc.join("com.apple.wifi.plist"), &dict([("List of known networks", strs(&["Home6E"]))]))
+            .unwrap();
+
+        seed_wifi_config(&v).unwrap();
+
+        let wifi = unmarshal(&fs::read(sc.join("com.apple.wifi.plist")).unwrap()).unwrap();
+        let wd = wifi.as_dictionary().unwrap();
+        assert_eq!(wd.get("AllowEnable").and_then(Value::as_signed_integer), Some(1));
+        assert_eq!(wd.get("Power").and_then(Value::as_signed_integer), Some(1));
+        assert_eq!(wd.get("JoinMode").and_then(Value::as_string), Some("Automatic"));
+        assert!(wd.contains_key("List of known networks"));
+
+        let ifaces = unmarshal(&fs::read(sc.join("NetworkInterfaces.plist")).unwrap()).unwrap();
+        let arr = ifaces.as_dictionary().unwrap().get("Interfaces").and_then(Value::as_array).unwrap();
+        assert_eq!(arr.len(), 1);
+        let en0 = arr[0].as_dictionary().unwrap();
+        assert_eq!(en0.get("BSD Name").and_then(Value::as_string), Some("en0"));
+        assert_eq!(en0.get("SCNetworkInterfaceType").and_then(Value::as_string), Some("IEEE80211"));
+        assert_eq!(en0.get("Active").and_then(Value::as_boolean), Some(true));
+
+        let prefs = unmarshal(&fs::read(sc.join("preferences.plist")).unwrap()).unwrap();
+        let pd = prefs.as_dictionary().unwrap();
+        assert_eq!(pd.get("CurrentSet").and_then(Value::as_string), Some("/Sets/11111111-1111-1111-1111-111111111111"));
+        let airport = pd
+            .get("Sets")
+            .and_then(Value::as_dictionary)
+            .and_then(|s| s.get("11111111-1111-1111-1111-111111111111"))
+            .and_then(Value::as_dictionary)
+            .and_then(|s| s.get("Network"))
+            .and_then(Value::as_dictionary)
+            .and_then(|n| n.get("Interface"))
+            .and_then(Value::as_dictionary)
+            .and_then(|i| i.get("en0"))
+            .and_then(Value::as_dictionary)
+            .and_then(|e| e.get("AirPort"))
+            .and_then(Value::as_dictionary)
+            .unwrap();
+        assert_eq!(airport.get("PowerEnabled").and_then(Value::as_boolean), Some(true));
+
+        // Existing NetworkInterfaces.plist and preferences.plist must be preserved across re-runs.
+        write_xml_plist(sc.join("NetworkInterfaces.plist"), &dict([("Model", s("CUSTOM"))])).unwrap();
+        seed_wifi_config(&v).unwrap();
+        let kept = unmarshal(&fs::read(sc.join("NetworkInterfaces.plist")).unwrap()).unwrap();
+        assert_eq!(kept.as_dictionary().unwrap().get("Model").and_then(Value::as_string), Some("CUSTOM"));
+    }
+
+    #[test]
+    fn test_apply_hosted_ios_prefs_enables_aod_clears_dont_lock_ever_and_protects_preferences() {
+        let dir = TempDir::new();
+        let v = dir.path().join("private/var");
+        let managed = v.join("Managed Preferences/mobile");
+        fs::create_dir_all(&managed).unwrap();
+        let managed_sb = managed.join("com.apple.springboard.plist");
+        write_plist(&managed_sb, &dict([("SBDontLockEver", b(true))])).unwrap();
+
+        apply_hosted_ios_prefs(&v).unwrap();
+        assert!(!managed_sb.exists(), "managed springboard plist with only SBDontLockEver should be removed");
+
+        // Unrelated managed keys must be preserved while SBDontLockEver is stripped.
+        write_plist(&managed_sb, &dict([("SBDontLockEver", b(true)), ("CustomKey", s("keep"))])).unwrap();
+        clear_dont_lock_ever(&v).unwrap();
+        let kept_managed = unmarshal(&fs::read(&managed_sb).unwrap()).unwrap();
+        let km = kept_managed.as_dictionary().unwrap();
+        assert!(!km.contains_key("SBDontLockEver"));
+        assert_eq!(km.get("CustomKey").and_then(Value::as_string), Some("keep"));
+
+        let sb =
+            unmarshal(&fs::read(v.join("mobile/Library/Preferences/com.apple.springboard.plist")).unwrap()).unwrap();
+        let sbd = sb.as_dictionary().unwrap();
+        assert_eq!(sbd.get("SBEnableAlwaysOn").and_then(Value::as_boolean), Some(true));
+        assert_eq!(sbd.get("SBShowWallpaperInAlwaysOn").and_then(Value::as_boolean), Some(true));
+        assert_eq!(sbd.get("SBShowNotificationsInAlwaysOn").and_then(Value::as_boolean), Some(true));
+        let exc = sbd.get("FBLaunchWatchdogExceptions").and_then(Value::as_dictionary).unwrap();
+        assert_eq!(exc.get("com.apple.Preferences").and_then(Value::as_real), Some(100.0));
+
+        for rel in [
+            "mobile/Library/Preferences/.GlobalPreferences.plist",
+            "root/Library/Preferences/.GlobalPreferences.plist",
+            "preferences/.GlobalPreferences.plist",
+            "mobile/Library/Preferences/com.apple.Preferences.plist",
+        ] {
+            let doc = unmarshal(&fs::read(v.join(rel)).unwrap()).unwrap();
+            assert_eq!(
+                doc.as_dictionary().unwrap().get("BKNoWatchdogs").and_then(Value::as_boolean),
+                Some(true),
+                "{rel}"
+            );
+        }
     }
 }

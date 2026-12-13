@@ -1513,6 +1513,7 @@ dependencies = [
  "onecell-parse",
  "oneios-common",
  "oneios-conf",
+ "oneios-fwprep",
  "oneios-ioslog",
  "oneios-log",
  "oneios-switches",

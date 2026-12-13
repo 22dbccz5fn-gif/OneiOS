@@ -26,6 +26,14 @@ pub enum KeyError {
     Bad,
 }
 
+/// Where `ikernel-gpuhost` obtains the panel refresh cadence (`ikernel-refresh-source=kms|legacy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshSource {
+    #[default]
+    Kms,
+    Legacy,
+}
+
 /// The `ikernel-*` keys of xnuhost.conf (docs/booter.md "ikernel mode").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -52,6 +60,16 @@ pub struct Settings {
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
     pub log: String,
+    /// ikernel-vsync=1|0 (1): vsync pacing in `ikernel` (`0` sets `IKERNEL_VSYNC=0`)
+    pub vsync: bool,
+    /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
+    pub swap_release: bool,
+    /// ikernel-refresh-source=kms|legacy (kms): refresh cadence source in `ikernel-gpuhost` (`legacy` sets `IKERNEL_REFRESH_LEGACY=1`)
+    pub refresh_source: RefreshSource,
+    /// ikernel-gpu-deadline-submit=1|0 (1): deadline-paced GPU submission in `ikernel-gpuhost` (`0` sets `IKERNEL_GPU_DEADLINE_SUBMIT=0`)
+    pub gpu_deadline_submit: bool,
+    /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
+    pub scanout_ubwc: bool,
 }
 
 const KEYS: &[&str] = &[
@@ -65,6 +83,11 @@ const KEYS: &[&str] = &[
     "ikernel-ppi",
     "ikernel-realtime",
     "ikernel-log",
+    "ikernel-vsync",
+    "ikernel-swap-release",
+    "ikernel-refresh-source",
+    "ikernel-gpu-deadline-submit",
+    "ikernel-scanout-ubwc",
 ];
 
 impl Default for Settings {
@@ -81,7 +104,20 @@ impl Default for Settings {
             ppi: DEFAULT_PPI,
             realtime: true,
             log: String::new(),
+            vsync: true,
+            swap_release: true,
+            refresh_source: RefreshSource::Kms,
+            gpu_deadline_submit: true,
+            scanout_ubwc: true,
         }
+    }
+}
+
+fn parse_bool(value: &str) -> Result<bool, KeyError> {
+    match value {
+        "1" | "yes" | "true" => Ok(true),
+        "0" | "no" | "false" => Ok(false),
+        _ => Err(KeyError::Bad),
     }
 }
 
@@ -129,19 +165,24 @@ impl Settings {
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
             }
             "ikernel-ppi" => self.ppi = value.parse().ok().filter(|p| (120..=1000).contains(p)).ok_or(KeyError::Bad)?,
-            "ikernel-realtime" => {
-                self.realtime = match value {
-                    "1" | "yes" | "true" => true,
-                    "0" | "no" | "false" => false,
-                    _ => return Err(KeyError::Bad),
-                }
-            }
+            "ikernel-realtime" => self.realtime = parse_bool(value)?,
             "ikernel-log" => {
                 if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b',') || value.len() > 128 {
                     return Err(KeyError::Bad);
                 }
                 self.log = value.to_owned();
             }
+            "ikernel-vsync" => self.vsync = parse_bool(value)?,
+            "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
+            "ikernel-refresh-source" => {
+                self.refresh_source = match value {
+                    "kms" => RefreshSource::Kms,
+                    "legacy" => RefreshSource::Legacy,
+                    _ => return Err(KeyError::Bad),
+                }
+            }
+            "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
+            "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             _ => return Err(KeyError::Unknown),
         }
         self.given.insert(known);
@@ -166,6 +207,11 @@ impl Settings {
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
+                "ikernel-vsync" => self.vsync = lower.vsync,
+                "ikernel-swap-release" => self.swap_release = lower.swap_release,
+                "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
+                "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
+                "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 _ => continue,
             }
             self.given.insert(key);
@@ -231,6 +277,31 @@ impl Settings {
         format!("{}/torch.sock", self.scratch)
     }
 
+    /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`).
+    pub fn bt_socket(&self) -> String {
+        format!("{}/bt.sock", self.scratch)
+    }
+
+    /// Host-served brightness & ALS socket (`<scratch>/brightness.sock`).
+    pub fn brightness_socket(&self) -> String {
+        format!("{}/brightness.sock", self.scratch)
+    }
+
+    /// Host-served GNSS/GPS HAL socket (`<scratch>/gnss.sock`).
+    pub fn gnss_socket(&self) -> String {
+        format!("{}/gnss.sock", self.scratch)
+    }
+
+    /// Host-served Cellular Baseband QMUX/QRTR socket (`<scratch>/baseband.sock`).
+    pub fn baseband_socket(&self) -> String {
+        format!("{}/baseband.sock", self.scratch)
+    }
+
+    /// Host-updated thermal pressure level file (`<scratch>/thermal.level`).
+    pub fn thermal_level_file(&self) -> String {
+        format!("{}/thermal.level", self.scratch)
+    }
+
     /// Where ikernel serves the volume link: `volume.sock` beside the root.
     pub fn volume_socket(&self) -> String {
         let parent = std::path::Path::new(&self.root).parent().map_or_else(|| ".".into(), |p| p.display().to_string());
@@ -277,6 +348,14 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         s.battery_socket(),
         "--torch-socket".into(),
         s.torch_socket(),
+        "--bt-socket".into(),
+        s.bt_socket(),
+        "--brightness-socket".into(),
+        s.brightness_socket(),
+        "--gnss-socket".into(),
+        s.gnss_socket(),
+        "--baseband-socket".into(),
+        s.baseband_socket(),
     ];
     if s.gpu_host().is_some() {
         a.push("--gpu".into());
@@ -427,7 +506,10 @@ mod tests {
             line,
             "/rt/bin/ikernel --root /data/ikernel-root --scratch /data/ikernel-scratch --panel-port 27042 \
              --panel 1440x3120@505 --refresh 120 --battery-socket /data/ikernel-scratch/battery.sock \
-             --torch-socket /data/ikernel-scratch/torch.sock --gpu @oneios-ikernel-gpu /sbin/launchd"
+             --torch-socket /data/ikernel-scratch/torch.sock --bt-socket /data/ikernel-scratch/bt.sock \
+             --brightness-socket /data/ikernel-scratch/brightness.sock --gnss-socket /data/ikernel-scratch/gnss.sock \
+             --baseband-socket /data/ikernel-scratch/baseband.sock \
+             --gpu @oneios-ikernel-gpu /sbin/launchd"
         );
         for cap in ["--ram", "--cpus", "--memory", "--gpu-level", "mlock", "taskset"] {
             assert!(!line.contains(cap), "no cap of ours on the command line: {cap}");
@@ -453,5 +535,42 @@ mod tests {
             r.line(),
             "ikernel: cpus=8 ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=512MiB realtime=on"
         );
+    }
+
+    #[test]
+    fn rollback_120fps_switches_validation_and_merge() {
+        let mut s = Settings::default();
+        assert!(s.vsync);
+        assert!(s.swap_release);
+        assert_eq!(s.refresh_source, RefreshSource::Kms);
+        assert!(s.gpu_deadline_submit);
+        assert!(s.scanout_ubwc);
+
+        // Invalid values are rejected without mutating defaults.
+        assert_eq!(s.set("ikernel-vsync", "2"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-swap-release", "maybe"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-refresh-source", "vrr"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-gpu-deadline-submit", ""), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-scanout-ubwc", "auto"), Err(KeyError::Bad));
+        assert_eq!(s, Settings::default());
+
+        // Higher layer sets explicit overrides; lower layer fills the rest.
+        s.set("ikernel-vsync", "0").unwrap();
+        s.set("ikernel-refresh-source", "legacy").unwrap();
+        s.set("ikernel-scanout-ubwc", "1").unwrap();
+
+        let mut lower = Settings::default();
+        lower.set("ikernel-vsync", "1").unwrap();
+        lower.set("ikernel-swap-release", "0").unwrap();
+        lower.set("ikernel-refresh-source", "kms").unwrap();
+        lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
+        lower.set("ikernel-scanout-ubwc", "0").unwrap();
+
+        s.merge_under(&lower);
+        assert!(!s.vsync, "higher layer vsync=0 wins");
+        assert!(!s.swap_release, "lower layer swap-release=0 fills unset higher key");
+        assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
+        assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
+        assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
     }
 }

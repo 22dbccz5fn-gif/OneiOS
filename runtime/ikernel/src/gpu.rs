@@ -493,8 +493,19 @@ fn dial() -> c_int {
     }
 }
 
+const SMALL_REPLY_MAX: usize = 4096;
+
 #[repr(C, align(8))]
-struct SmallBuf([u8; size_of::<gpulink::Reply>() + 256]);
+struct SmallBuf([u8; size_of::<gpulink::Reply>() + SMALL_REPLY_MAX]);
+
+fn reply_recv_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
+    let rp_size = size_of::<gpulink::Reply>();
+    if op == gpulink::kHello {
+        rp_size + gpulink::kStructMax as usize
+    } else {
+        rp_size + (struct_out_max.min(gpulink::kStructMax as u64) as usize)
+    }
+}
 
 /// One request and its reply. The reply's bytes past its header land in `bytes`, a file it
 /// carries in *passed.
@@ -527,16 +538,15 @@ fn exchange(
         if n != (rq_size + rq.struct_in_size as usize) as isize {
             return false;
         }
-        let small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
-        let mut small_buf = SmallBuf([0; size_of::<gpulink::Reply>() + 256]);
+        let need_cap = reply_recv_cap(rq.op, rq.struct_out_max);
+        let mut small_buf = core::mem::MaybeUninit::<SmallBuf>::uninit();
         let mut large_buf: Vec<u8> = Vec::new();
-        let mut recv_buf: *mut u8 = small_buf.0.as_mut_ptr();
-        let mut recv_cap = small_buf.0.len();
-        if !small_reply {
-            large_buf.resize(rp_size + gpulink::kStructMax as usize, 0);
-            recv_buf = large_buf.as_mut_ptr();
-            recv_cap = large_buf.len();
-        }
+        let (recv_buf, recv_cap) = if need_cap <= size_of::<SmallBuf>() {
+            (small_buf.as_mut_ptr().cast::<u8>(), size_of::<SmallBuf>())
+        } else {
+            large_buf.resize(need_cap, 0);
+            (large_buf.as_mut_ptr(), large_buf.len())
+        };
         let mut in_ = libc::iovec { iov_base: recv_buf.cast(), iov_len: recv_cap };
         let mut control = [0u64; 4];
         let mut reply: libc::msghdr = core::mem::zeroed();
@@ -585,41 +595,71 @@ fn exchange(
 
 /// A connection of this process's client for one call, the client opened at the first.
 fn take_connection(generation: &mut u32) -> c_int {
-    let _hold = g_lock.hold();
-    *generation = *g!(g_generation);
-    if let Some(fd) = g!(g_idle).pop() {
-        g!(g_busy).push(fd);
-        return fd;
-    }
+    let (client, key, gen) = {
+        let _hold = g_lock.hold();
+        *generation = *g!(g_generation);
+        if let Some(fd) = g!(g_idle).pop() {
+            g!(g_busy).push(fd);
+            return fd;
+        }
+        if *g!(g_client) == 0 {
+            // Initial client open: keep g_lock held so only one thread performs kOpen and
+            // records g_client/g_key/g_region_fd.
+            let fd = dial();
+            if fd < 0 {
+                logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), errno());
+                return -1;
+            }
+            let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kOpen, ..Default::default() };
+            let mut rp = gpulink::Reply::default();
+            let mut bytes = Vec::new();
+            let mut region: c_int = -1;
+            if !exchange(fd, &rq, core::ptr::null(), &mut rp, &mut bytes, Some(&mut region))
+                || rp.result != 0
+                || region < 0
+            {
+                if region >= 0 {
+                    close_fd(region);
+                }
+                close_fd(fd);
+                return -1;
+            }
+            *g!(g_client) = rp.client;
+            *g!(g_key) = rp.key;
+            *g!(g_region_fd) = region;
+            g!(g_busy).push(fd);
+            return fd;
+        }
+        (*g!(g_client), *g!(g_key), *generation)
+    };
+
+    // Additional concurrent connection for an already-open client: perform dial() + kAttach
+    // outside g_lock so parallel Metal submit/completion threads never stall behind socket I/O.
     let fd = dial();
     if fd < 0 {
         logf!("ikernel: the GPU's host at %s is gone (errno %d)", host_cstr().as_ptr(), errno());
         return -1;
     }
-    let mut rq = gpulink::Request { magic: gpulink::kMagic, ..Default::default() };
-    rq.op = if *g!(g_client) != 0 { gpulink::kAttach } else { gpulink::kOpen };
-    rq.client = *g!(g_client);
-    rq.key = *g!(g_key);
+    let rq = gpulink::Request { magic: gpulink::kMagic, op: gpulink::kAttach, client, key, ..Default::default() };
     let mut rp = gpulink::Reply::default();
     let mut bytes = Vec::new();
     let mut region: c_int = -1;
-    if !exchange(fd, &rq, core::ptr::null(), &mut rp, &mut bytes, Some(&mut region))
-        || rp.result != 0
-        || (*g!(g_client) == 0 && region < 0)
-    {
+    if !exchange(fd, &rq, core::ptr::null(), &mut rp, &mut bytes, Some(&mut region)) || rp.result != 0 {
         if region >= 0 {
             close_fd(region);
         }
         close_fd(fd);
         return -1;
     }
-    if *g!(g_client) == 0 {
-        *g!(g_client) = rp.client;
-        *g!(g_key) = rp.key;
-        *g!(g_region_fd) = region;
-    } else if region >= 0 {
+    if region >= 0 {
         close_fd(region);
     }
+    let _hold = g_lock.hold();
+    if *g!(g_generation) != gen || *g!(g_client) != client {
+        close_fd(fd);
+        return -1;
+    }
+    *generation = gen;
     g!(g_busy).push(fd);
     fd
 }
@@ -708,14 +748,18 @@ fn tell_gone_ports() {
     if names.is_empty() {
         return;
     }
-    let fd = dial();
+    let fd = take_plain_fd();
     if fd < 0 {
         return;
     }
+    let mut good = true;
     for name in names {
-        plain_call(fd, gpulink::kEventUnname, &[name], None);
+        if plain_call(fd, gpulink::kEventUnname, &[name], None) == kIOReturnNotReady {
+            good = false;
+            break;
+        }
     }
-    close_fd(fd);
+    give_plain_fd(fd, good);
 }
 
 fn host_method(
@@ -1255,15 +1299,16 @@ pub fn event_port_open() -> u64 {
         return 0;
     }
     tell_gone_ports();
-    let fd = dial();
+    let fd = take_plain_fd();
     if fd < 0 {
         return 0;
     }
     let mut name = 0u64;
-    if plain_call(fd, gpulink::kEventPort, &[], Some(&mut name)) != 0 {
+    let r = plain_call(fd, gpulink::kEventPort, &[], Some(&mut name));
+    if r != 0 {
         name = 0;
     }
-    close_fd(fd);
+    give_plain_fd(fd, r != kIOReturnNotReady);
     name
 }
 
@@ -1375,10 +1420,7 @@ pub fn present_surface(surface: u32, copied: Option<&mut bool>, since_ns: u64, p
     shown
 }
 
-fn any_call(op: gpulink::Op, in_: &[u64]) -> i32 {
-    if host_empty() {
-        return kIOReturnUnsupported;
-    }
+fn take_plain_fd() -> c_int {
     let mut fd: c_int = -1;
     {
         let _hold = g_plain_lock.hold();
@@ -1396,20 +1438,32 @@ fn any_call(op: gpulink::Op, in_: &[u64]) -> i32 {
     if fd < 0 {
         fd = dial();
     }
-    if fd < 0 {
-        return kIOReturnNotReady;
-    }
-    let r = plain_call(fd, op, in_, None);
-    if r == kIOReturnNotReady {
+    fd
+}
+
+fn give_plain_fd(fd: c_int, good: bool) {
+    if !good {
         close_fd(fd);
-        return r;
+        return;
     }
     let _hold = g_plain_lock.hold();
-    if *g!(g_plain_pid) == getpid() && g!(g_plain).len() < 4 {
+    if *g!(g_plain_pid) == getpid() && g!(g_plain).len() < 8 {
         g!(g_plain).push(fd);
     } else {
         close_fd(fd);
     }
+}
+
+fn any_call(op: gpulink::Op, in_: &[u64]) -> i32 {
+    if host_empty() {
+        return kIOReturnUnsupported;
+    }
+    let fd = take_plain_fd();
+    if fd < 0 {
+        return kIOReturnNotReady;
+    }
+    let r = plain_call(fd, op, in_, None);
+    give_plain_fd(fd, r != kIOReturnNotReady);
     r
 }
 
@@ -1504,5 +1558,17 @@ mod tests {
         assert_eq!(row_alignment_of(&make(2, 256, sz), sz as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), (sz - 1) as u32), 64);
         assert_eq!(row_alignment_of(&make(3, 256, sz - 1), sz as u32), 64);
+    }
+
+    #[test]
+    fn reply_recv_cap_uses_small_stack_buf_and_exact_large_cap() {
+        let rp_size = size_of::<gpulink::Reply>();
+        assert_eq!(reply_recv_cap(gpulink::kMethod, 0), rp_size);
+        assert_eq!(reply_recv_cap(gpulink::kMethod, 256), rp_size + 256);
+        assert_eq!(reply_recv_cap(gpulink::kMethod, 4096), rp_size + 4096);
+        assert!(reply_recv_cap(gpulink::kMethod, 4096) <= size_of::<SmallBuf>());
+        assert_eq!(reply_recv_cap(gpulink::kMethod, 5000), rp_size + 5000);
+        assert_eq!(reply_recv_cap(gpulink::kMethod, u64::MAX), rp_size + gpulink::kStructMax as usize);
+        assert_eq!(reply_recv_cap(gpulink::kHello, 0), rp_size + gpulink::kStructMax as usize);
     }
 }

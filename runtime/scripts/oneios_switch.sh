@@ -572,6 +572,11 @@ check_list() {
 #   cell cap scales from what is written here (its top: the third column of control/base/clocks).
 CLOCKS_TOP=hardware
 clocks_top_pick() { # <xnuhost to ask>
+    if [ "${ENGINE:-xnu}" = ikernel ]; then
+        CLOCKS_TOP=hardware
+        echo "CPU clock ceiling: clocks-top=hardware (engine=ikernel: uncapped CPU and GPU clocks)"
+        return 0
+    fi
     ci=$("$1" --host-info $(for f in "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf"; do [ -f "$f" ] && echo "--config $f"; done) 2>/dev/null </dev/null | grep -m1 '^host-info: ')
     case "$ci" in *" clocks-top=oneui "*) CLOCKS_TOP=oneui ;; *) CLOCKS_TOP=hardware ;; esac
     echo "CPU clock ceiling: clocks-top=$CLOCKS_TOP (${ci:-no answer from xnuhost --host-info: hardware})"
@@ -647,8 +652,31 @@ clocks_tops() {
 # image/overlay/userland/xnuhost.conf, then config/xnuhost.conf), else hosted. takeover is refused, before anything
 # changes, where the phone's row of OneiOS's host table does not allow it (xnuhost --host-info: takeover=yes), where
 # the runtime's xnuhost is too old to say, and where there is no CPU policy for its cap. hosted adds no line and no step.
+ENGINE=xnu ENGINE_FROM=default
+engine_pick() {
+    if [ -n "${ONEIOS_ENGINE:-}" ]; then
+        ENGINE=$ONEIOS_ENGINE ENGINE_FROM="the app"
+    else
+        v=$(cat "$STAGE/image/xnuhost.conf" "$STAGE/image/overlay/userland/xnuhost.conf" "$STAGE/config/xnuhost.conf" 2>/dev/null |
+            sed -n 's/^[[:space:]]*engine=//p' | tail -n 1 | tr -d ' \t\r')
+        [ -z "$v" ] || ENGINE=$v ENGINE_FROM="xnuhost.conf"
+    fi
+    case "$ENGINE" in
+        xnu|ikernel) ;;
+        *) refuse "engine '$ENGINE' (from $ENGINE_FROM) is not xnu or ikernel" ;;
+    esac
+    if [ "$ENGINE" = ikernel ]; then
+        [ -f "$STAGE/runtime/bin/ikernel" ] && [ -x "$STAGE/runtime/bin/ikernel" ] ||
+            refuse "engine=ikernel (from $ENGINE_FROM): the staged runtime ${R_VERSION:-?} lacks bin/ikernel"
+    fi
+}
 SMODE=hosted SMODE_FROM=default
 session_mode_pick() {
+    engine_pick
+    if [ "$ENGINE" = ikernel ]; then
+        SMODE=takeover SMODE_FROM="engine=ikernel ($ENGINE_FROM)"
+        return 0
+    fi
     if [ -n "${ONEIOS_SESSION_MODE:-}" ]; then
         SMODE=$ONEIOS_SESSION_MODE SMODE_FROM="the app"
     else
@@ -844,6 +872,13 @@ takeover_checks() { # <xnuhost to ask>
         *" takeover=yes "*) ;;
         *) refuse "session-mode=takeover (from $SMODE_FROM) is not supported on this phone (${info#host-info: }): switch without the Android takeover" ;;
     esac
+    if [ "$ENGINE" = ikernel ]; then
+        if [ "$DISPLAY_EXPLICIT" = 1 ] && [ "$DISPLAY_BACK" != drm ]; then
+            refuse "engine=ikernel (from $ENGINE_FROM) requires display=drm (got display=$DISPLAY_BACK)"
+        fi
+        DISPLAY_BACK=drm DISPLAY_FROM_PROFILE=1
+        echo "Display backend: drm (engine=ikernel: zero-copy DRM/KMS takeover)"
+    fi
     case "$DISPLAY_EXPLICIT:$info" in
         "0:"*" takeover-display=drm "*)
             # Use the profile only when the runtime saw no explicit display
@@ -1360,8 +1395,15 @@ case "$MODE" in
         # inherit that: with memory gone the kernel would then end One UI's
         # daemons, or panic. The guest is what goes first; its end is a return.
         echo 500 > /proc/$$/oom_score_adj 2>/dev/null
-        export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
-               ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+        ENG=$(cat /data/control/base/engine 2>/dev/null)
+        [ "$ENG" = ikernel ] || ENG=xnu
+        if [ "$ENG" = ikernel ]; then
+            export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=ikernel ONEIOS_ENGINE=ikernel ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
+                   ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+        else
+            export ONEIOS_SESSION_ABI=$ABI ONEIOS_MODE=takeover ONEIOS_RUNTIME=/data/runtime ONEIOS_IMAGE=/data/image \
+                   ONEIOS_DATA=/data/data ONEIOS_SESSION=/data/session TMPDIR=/data/session/tmp
+        fi
         # The app's versionCode (root's switch verb sets it) for xnuhost's versions: line; a number or nothing.
         case "${ONEIOS_APP_VERSION_CODE:-}" in ''|*[!0-9]*) unset ONEIOS_APP_VERSION_CODE ;; *) export ONEIOS_APP_VERSION_CODE ;; esac
         unset BB ONEIOS_APP ONEIOS_TEST_ROOT
@@ -1374,20 +1416,26 @@ case "$MODE" in
             starting|running) ;;
             *) die_inner "the switch is no longer starting (state '$ST'): xnuhost is not started" ;;
         esac
-        set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode takeover \
-            --runtime /data/runtime --image /data/image --data /data/data --session /data/session
-        # The Android takeover (session-mode=takeover, recorded by the switch in control/base/mode): the same command
-        # line and one setting more.
-        # A hosted switch says so too (2026-12-08, issue #134): a host row whose default is session-mode=takeover (the S24
-        # and S25 Ultra) made xnuhost take the display while SurfaceFlinger, which a hosted switch keeps, still held it
-        # ("display: not the DRM master", exit 2), so every switch with the app's takeover toggle off failed there.
-        if [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ]; then
-            set -- "$@" --set session-mode=takeover
-            if [ "$(cat /data/control/base/display-profile 2>/dev/null)" = drm ]; then
-                set -- "$@" --set display=drm
-            fi
+        if [ "$ENG" = ikernel ]; then
+            set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode ikernel \
+                --runtime /data/runtime --image /data/image --data /data/data --session /data/session \
+                --set session-mode=takeover --set display=drm
         else
-            set -- "$@" --set session-mode=hosted
+            set -- "/data/runtime/$R_XNUHOST" --session-abi $ABI --mode takeover \
+                --runtime /data/runtime --image /data/image --data /data/data --session /data/session
+            # The Android takeover (session-mode=takeover, recorded by the switch in control/base/mode): the same command
+            # line and one setting more.
+            # A hosted switch says so too (2026-12-08, issue #134): a host row whose default is session-mode=takeover (the S24
+            # and S25 Ultra) made xnuhost take the display while SurfaceFlinger, which a hosted switch keeps, still held it
+            # ("display: not the DRM master", exit 2), so every switch with the app's takeover toggle off failed there.
+            if [ "$(cat /data/control/base/mode 2>/dev/null)" = takeover ]; then
+                set -- "$@" --set session-mode=takeover
+                if [ "$(cat /data/control/base/display-profile 2>/dev/null)" = drm ]; then
+                    set -- "$@" --set display=drm
+                fi
+            else
+                set -- "$@" --set session-mode=hosted
+            fi
         fi
         # xnuhost runs as this shell's child, and this shell waits for it: however xnuhost ends, its exit code or
         # the signal that killed it goes to its log and to session/xnuhost.exit, which the watcher copies into
@@ -2031,6 +2079,9 @@ if [ "$SMODE" = takeover ]; then
     if [ "$DISPLAY_FROM_PROFILE" = 1 ]; then
         echo drm > "$B/display-profile" || refuse "could not record the Takeover display backend"
     fi
+fi
+if [ "$ENGINE" = ikernel ]; then
+    echo ikernel > "$B/engine" || refuse "could not make $B/engine (the runtime engine)"
 fi
 echo "Baseline: boot $(cat "$B/boot_id"), SELinux $(cat "$B/selinux"), $(tr '\n' ' ' < "$B/pids")wifi $(cat "$B/wifi_on")"
 

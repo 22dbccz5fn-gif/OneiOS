@@ -60,6 +60,22 @@ const WATCH_CODE_PATCHES: &[CodePatch] = &[
 pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
     &[CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], words: &[0x5280_0008] }];
 
+// iOS 27.2.1 (24B156, iPhone18,2 / V54AP): shares QuartzCore's AccelServer::renderer and
+// CAMetalContextCreate addresses with iPhone14,7 (24B156) — restored in memory by ikernel's
+// restore_metal_compositor() when --gpu runs — plus OneiOS's hosted SCALE_FIXUPS_3X
+// -[CADisplayMode preferredScale] @3x fixup (subcache .01 mapped at 0x180400000, offsets
+// 0x3f9d744 and 0x3f9d758), which stays active with and without a GPU.
+pub const IPHONE18_2_24B156_CACHE_UUID: &str = "78b55cff20f43a3981afb6530b7e9789";
+pub(crate) const IPHONE18_2_24B156_CODE_PATCHES: &[CodePatch] = &[
+    // QuartzCore CPU fallback when --gpu is absent (undone in memory by restore_metal_compositor()).
+    CodePatch { addr: 0x184301bb4, expect: &[0xd503_237f], words: &[branch(0x184301bb4, 0x1846713d8)] },
+    CodePatch { addr: 0x1846ba540, expect: &[0xd503_237f, 0xa9be_4ff4], words: &[0xd280_0000, 0xd65f_03c0] },
+    // -[CADisplayMode preferredScale] @3x fixup: mov w9, #2 -> mov w9, #3
+    CodePatch { addr: 0x1_8439_d744, expect: &[0x5280_0049], words: &[0x5280_0069] },
+    // mov w8, #1; cinc x8, x8, hi -> mov w8, #3; nop
+    CodePatch { addr: 0x1_8439_d758, expect: &[0x5280_0028, 0x9a88_9508], words: &[0x5280_0068, INSN_NOP] },
+];
+
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
 pub(crate) const MAC_CACHE_UUID: &str = "c208f2eb29b03d9eba5645fd90e37b16";
 
@@ -67,6 +83,7 @@ fn patches_by_cache(id: &str) -> Option<&'static [CodePatch]> {
     match id {
         WATCH_CACHE_UUID => Some(WATCH_CODE_PATCHES),
         MAC_CACHE_UUID => Some(MAC_CODE_PATCHES),
+        IPHONE18_2_24B156_CACHE_UUID => Some(IPHONE18_2_24B156_CODE_PATCHES),
         _ => None,
     }
 }
@@ -1414,5 +1431,41 @@ mod tests {
             format!("uuid {UUID}\n183aca964 00000001\n1c3c03cfc 00000004\n")
         );
         assert_eq!(read_text(&dir.join(APPS_RESTORE_FILE)), format!("uuid {UUID}\n1c3c03cfc 00000004\n"));
+    }
+
+    #[test]
+    fn test_iphone18_2_24b156_preferred_scale_3x_patch_is_idempotent() {
+        let dir_guard = TempDir::new();
+        let dir = dir_guard.path();
+        // Minimal main cache header with the 24B156 iPhone18,2 UUID at offset 0x58.
+        let mut main = vec![0u8; 0x200];
+        main[..15].copy_from_slice(b"dyld_v1  arm64e");
+        let uuid_bytes: Vec<u8> =
+            (0..16).map(|i| u8::from_str_radix(&IPHONE18_2_24B156_CACHE_UUID[i * 2..i * 2 + 2], 16).unwrap()).collect();
+        main[0x58..0x68].copy_from_slice(&uuid_bytes);
+        write_file(dir.join("dyld_shared_cache_arm64e"), &main, 0o644).unwrap();
+
+        // Subcache .01 with one mapping covering 0x18439d000..0x18439e000 at file offset 0x1000.
+        let mut sub = vec![0u8; 0x2000];
+        sub[..15].copy_from_slice(b"dyld_v1  arm64e");
+        put_u32_le(&mut sub, 0x10, 0x238);
+        put_u32_le(&mut sub, 0x14, 1);
+        put_u64_le(&mut sub, 0x238, 0x1_8439_d000);
+        put_u64_le(&mut sub, 0x240, 0x1000);
+        put_u64_le(&mut sub, 0x248, 0x1000);
+        put_u32_le(&mut sub, 0x254, 5);
+        put_u32_le(&mut sub, 0x1744, 0x5280_0049);
+        put_u32_le(&mut sub, 0x1758, 0x5280_0028);
+        put_u32_le(&mut sub, 0x175c, 0x9a88_9508);
+        let sub_path = dir.join("dyld_shared_cache_arm64e.01");
+        write_file(&sub_path, &sub, 0o644).unwrap();
+
+        patch_cache(dir).unwrap();
+        patch_cache(dir).unwrap(); // idempotent on second pass
+        let patched = std::fs::read(&sub_path).unwrap();
+        assert_eq!(u32_le(&patched, 0x1744), 0x5280_0069);
+        assert_eq!(u32_le(&patched, 0x1758), 0x5280_0068);
+        assert_eq!(u32_le(&patched, 0x175c), INSN_NOP);
+        assert!(!dir.join(RESTORE_FILE).exists(), "preferredScale @3x patch must not be undone for GPU");
     }
 }

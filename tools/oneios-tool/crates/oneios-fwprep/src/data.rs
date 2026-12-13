@@ -96,12 +96,116 @@ pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> 
     } else {
         write_plist(springboard, &dict([("SBDontLockEver", b(true))]))?;
     }
-    write_plist(managed.join(".GlobalPreferences.plist"), &dict([("CAEnableDeepFramebuffer", b(false))]))?;
+    let ca_fb_prefs = dict([
+        ("CAEnableDeepFramebuffer", b(false)),
+        ("CAEnableFramebufferCompression", b(false)),
+        ("CAEnableIOSurfaceCompression", b(false)),
+    ]);
+    let ca_medina_prefs = dict([("CAEnableMedina", b(false))]);
+    let root_prefs = v.join("root/Library/Preferences");
+    let sys_prefs = v.join("preferences");
+    mkdir_all(&root_prefs, 0o755)?;
+    mkdir_all(&sys_prefs, 0o755)?;
+    // backboardd reads /private/var/preferences/.GlobalPreferences.plist and its own per-user
+    // domains rather than Managed Preferences; without disabling 10-bit/compressed framebuffers
+    // its swaps are rejected, and on Medina (Dynamic Island) devices like iPhone18,2 (24B156)
+    // SpringBoard aborts with CASecureIndicatorLayerInvalidName unless CAEnableMedina is false.
+    write_plist(prefs.join("com.apple.backboardd.plist"), &ca_fb_prefs)?;
+    write_plist(root_prefs.join("com.apple.backboardd.plist"), &ca_fb_prefs)?;
+    write_plist(sys_prefs.join(".GlobalPreferences.plist"), &ca_fb_prefs)?;
+    write_plist(prefs.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
+    write_plist(root_prefs.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
+    write_plist(managed.join("com.apple.coreanimation.plist"), &ca_medina_prefs)?;
+    write_plist(managed.join(".GlobalPreferences.plist"), &ca_fb_prefs)?;
+    apply_hosted_ios_prefs(&v)?;
     stage_system_apps(root)?;
     mark_migrated(root, &v)?;
     prune_launchd_cache(root)?;
     ensure_own_jobs(root)?;
     disable_daemons(&v.join("db/com.apple.xpc.launchd"), watch)
+}
+
+fn merge_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
+    let path = path.as_ref();
+    let mut map = match read_file(path) {
+        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_else(Dictionary::new),
+        Err(err) if err.is_not_exist() => Dictionary::new(),
+        Err(err) => return Err(err),
+    };
+    for (k, v) in entries {
+        map.insert((*k).to_string(), v.clone());
+    }
+    write_plist(path, &Value::Dictionary(map))
+}
+
+/// Ported hosted OneiOS `userland/config/prefs.toml` preferences for iPhone18,2 (24B156):
+/// prevents 10 s `0x8BADF00D` watchdog kills on PosterBoard/SpringBoard extensions, prevents
+/// the `AFDictationConnection` 105% CPU keyboard spin loop when `assistantd` is disabled,
+/// disables mini-buddy prompts, and keeps the display awake while running.
+pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
+    let prefs = v.join("mobile/Library/Preferences");
+    mkdir_all(&prefs, 0o755)?;
+
+    let poster_exceptions = dict([
+        ("com.apple.purplebuddy", Value::Real(100.0)),
+        ("com.apple.WallpaperKit.CollectionsPoster", Value::Real(100.0)),
+        ("com.apple.MercuryPoster", Value::Real(100.0)),
+        ("com.apple.NanoUniverse.AegirProxyApp.AegirPoster", Value::Real(100.0)),
+        ("com.apple.Posters.WeatherPosterApp.WeatherPoster", Value::Real(100.0)),
+    ]);
+
+    merge_plist_entries(
+        prefs.join(".GlobalPreferences.plist"),
+        &[
+            ("CAEnableDeepFramebuffer", b(false)),
+            ("CAEnableFramebufferCompression", b(false)),
+            ("CAEnableIOSurfaceCompression", b(false)),
+            ("BKNoWatchdogs", b(true)),
+        ],
+    )?;
+    merge_plist_entries(
+        prefs.join("com.apple.springboard.plist"),
+        &[
+            ("BKNoWatchdogs", b(true)),
+            ("FBLaunchWatchdogExceptions", poster_exceptions.clone()),
+            ("MCForceShowCloudConfigurationUI", b(false)),
+            ("FBLaunchWatchdogScale", Value::Real(4.0)),
+            ("SBDisableAutoDim", b(true)),
+            ("SBDontDimOrLockOnAC", b(true)),
+            ("SBDisableIdleSleep", b(true)),
+            ("SBMinimumLockscreenIdleTime", int(2_147_483_647)),
+        ],
+    )?;
+    merge_plist_entries(
+        prefs.join("com.apple.frontboard.plist"),
+        &[
+            ("BKNoWatchdogs", b(true)),
+            ("FBLaunchWatchdogExceptions", poster_exceptions.clone()),
+            ("FBLaunchWatchdogScale", Value::Real(4.0)),
+        ],
+    )?;
+    merge_plist_entries(
+        prefs.join("com.apple.PosterBoard.plist"),
+        &[
+            ("BKNoWatchdogs", b(true)),
+            ("FBLaunchWatchdogExceptions", poster_exceptions),
+            ("FBLaunchWatchdogScale", Value::Real(4.0)),
+        ],
+    )?;
+    merge_plist_entries(prefs.join("com.apple.assistant.support.plist"), &[("Offline Dictation Status", dict([]))])?;
+    merge_plist_entries(
+        prefs.join("com.apple.purplebuddy.notbackedup.plist"),
+        &[
+            ("ShouldRunDiagnosticsMiniBuddy", b(false)),
+            ("ShouldRunHSA2MiniBuddy", b(false)),
+            ("ShouldRunKeychainSyncMiniBuddy", b(false)),
+            ("ShouldRunMesaMiniBuddy", b(false)),
+            ("ShouldRunPaymentMiniBuddy", b(false)),
+            ("ShouldRunStandardMiniBuddy", b(false)),
+            ("SilentICDPUpgrade", b(false)),
+        ],
+    )?;
+    Ok(())
 }
 
 const PRUNED_POSTER_APPS: &[&str] = &[

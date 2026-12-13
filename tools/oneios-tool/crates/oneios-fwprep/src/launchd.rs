@@ -14,11 +14,13 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v12\n";
 
 pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
-    // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
+    // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
     "com.apple.fairplayd.H2",
     "com.apple.watchdogd",
     "com.apple.DumpPanic",
     "com.apple.dt.remotepairingdeviced",
+    "com.apple.aned",
+    "com.apple.prngseedd",
     // Apple Watch / Vision / companion sync (includes crash-looping replicatord).
     "com.apple.nanoprefsyncd.2",
     "com.apple.wcd",

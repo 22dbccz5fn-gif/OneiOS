@@ -17,10 +17,11 @@ pub const PHONE_MODEL: &str = "iPhone14,7";
 /// The built-in panels, in pixels and pixels per inch, by model (Apple's published sizes).
 pub fn panel_for_model(model: &str) -> Option<[i32; 3]> {
     match model {
-        "Watch7,1" | "Watch7,3" => Some([352, 430, 326]),   // Series 9, 41 mm
-        "Watch7,2" | "Watch7,4" => Some([396, 484, 326]),   // Series 9, 45 mm
-        "Watch7,5" => Some([410, 502, 338]),                // Ultra 2
-        "MacBookAir10,1" => Some([2560, 1600, 227]),        // MacBook Air 13" M1
+        "iPhone18,2" => Some([1320, 2868, 460]), // iPhone 17 Pro Max (V54AP, @3x 120 Hz ProMotion)
+        "Watch7,1" | "Watch7,3" => Some([352, 430, 326]), // Series 9, 41 mm
+        "Watch7,2" | "Watch7,4" => Some([396, 484, 326]), // Series 9, 45 mm
+        "Watch7,5" => Some([410, 502, 338]),     // Ultra 2
+        "MacBookAir10,1" => Some([2560, 1600, 227]), // MacBook Air 13" M1
         "iPad14,1" | "iPad14,2" => Some([1488, 2266, 326]), // iPad mini (6th generation)
         _ => None,
     }

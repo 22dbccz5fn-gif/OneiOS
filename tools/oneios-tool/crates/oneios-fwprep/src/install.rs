@@ -34,6 +34,7 @@ pub const DEVICE_TREE_DIR: &str = "Firmware/all_flash/";
 pub const DEVICE_TREE_SIZE: u64 = 51_568;
 
 pub const PHONE_DEVICE: &str = "iPhone14,7";
+pub const PHONE_V54_DEVICE: &str = "iPhone18,2";
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
 
 /// A device's firmware: its IPSW and the members of it `install` reads. A watch has no OS
@@ -59,6 +60,16 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             cryptex_size: CRYPTEX_SIZE,
             device_tree: DEVICE_TREE,
             device_tree_size: DEVICE_TREE_SIZE,
+        }),
+        // iPhone 17 Pro Max (V54AP): iOS 27.2.1 (24B156), OneiOS's S24 Ultra target.
+        PHONE_V54_DEVICE => Some(FirmwareSet {
+            ipsw_size: 13_155_803_124,
+            system_image: "141-10103-223.dmg.aea",
+            system_size: 9_261_023_232,
+            cryptex_image: "141-10617-235.dmg.aea",
+            cryptex_size: 2_415_919_104,
+            device_tree: "DeviceTree.v54ap.im4p",
+            device_tree_size: 68_474,
         }),
         "Watch7,1" => Some(FirmwareSet {
             ipsw_size: 5_578_255_034,
@@ -246,12 +257,25 @@ pub fn install(args: &[String]) -> Result<()> {
         local_archive = Some(archive);
     }
 
-    let open = |name: &str| -> Result<Image> {
+    let open = |name: &str, plain_fallback: &str| -> Result<Image> {
         let path = img_path(name);
         if let Some(archive) = &local_archive {
             let (reader, size) = archive.section(name)?;
             open_image_source(&path, reader, size)
+        } else if path.exists() {
+            open_image(&path)
         } else {
+            // OneiOS staged image dirs carry decrypted .dmg or os.img / systemos.img directly.
+            let stripped = name.strip_suffix(".aea").map(&img_path);
+            if let Some(dmg) = stripped.filter(|p| p.exists()) {
+                return open_image(&dmg);
+            }
+            if !plain_fallback.is_empty() {
+                let alt = img_path(plain_fallback);
+                if alt.exists() {
+                    return open_image(&alt);
+                }
+            }
             open_image(&path)
         }
     };
@@ -275,7 +299,7 @@ pub fn install(args: &[String]) -> Result<()> {
     step("system");
     let system_cache = if fw.cryptex_image.is_empty() { IOS_CACHE_DIR } else { "" };
     {
-        let im = open(fw.system_image)?;
+        let im = open(fw.system_image, "os.img")?;
         extract(&im, "", root, install_options(root, true, system_cache), Some(&progress_bytes))
             .map_err(|err| err.wrap("system volume"))?;
     }
@@ -285,7 +309,7 @@ pub fn install(args: &[String]) -> Result<()> {
     let mut cache_dir = root.join(system_cache);
     if !fw.cryptex_image.is_empty() {
         step("cryptex");
-        let im = open(fw.cryptex_image)?;
+        let im = open(fw.cryptex_image, "systemos.img")?;
         let (cryptex_root, cryptex_cache) = if device == MAC_DEVICE {
             (root.join("System/Volumes/Preboot/Cryptexes/OS"), MAC_CACHE_DIR)
         } else {
@@ -368,6 +392,14 @@ mod tests {
         assert_eq!(watch_members.len(), 2);
         assert_eq!(watch_members[0].name, "Firmware/all_flash/DeviceTree.n207sap.im4p");
         assert_eq!(watch_members[1].name, "141-08453-168.dmg.aea");
+
+        let v54 = firmware_for(PHONE_V54_DEVICE).unwrap();
+        let v54_tree = format!("{DEVICE_TREE_DIR}{}", v54.device_tree);
+        let v54_members = v54.members(&v54_tree);
+        assert_eq!(v54_members.len(), 3);
+        assert_eq!(v54_members[0].name, "Firmware/all_flash/DeviceTree.v54ap.im4p");
+        assert_eq!(v54_members[1].name, "141-10617-235.dmg.aea");
+        assert_eq!(v54_members[2].name, "141-10103-223.dmg.aea");
 
         assert!(firmware_for(MAC_DEVICE).is_some());
         assert!(firmware_for("iPad14,1").is_some());

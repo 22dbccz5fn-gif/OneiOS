@@ -89,6 +89,12 @@ pub const DATASPACE_JFIF: i32 = 0x08c2_0000;
 /// `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_SESSION_CONFIGURABLE` (AIDL v2+/v3 `configureStreamsV2`).
 pub const BUFFER_MANAGEMENT_SESSION_CONFIGURABLE: u8 = 1;
 pub const MAX_BUFFERS: usize = 12;
+/// Second output stream ID for optional still capture beside preview (PR #291).
+pub const STILL_STREAM: i32 = 1;
+/// Max gralloc buffers allocated for the optional still output stream.
+pub const STILL_BUFFERS: usize = 2;
+/// Max queued still capture asks before dropping the oldest unserved ask.
+pub const STILL_ASKS_MAX: usize = 8;
 const USAGE_CPU_READ_OFTEN: i64 = 3;
 /// Android BufferUsage::CAMERA_OUTPUT / GRALLOC_USAGE_HW_CAMERA_WRITE (1 << 17).
 pub const USAGE_CAMERA_OUTPUT: u64 = 1 << 17;
@@ -348,7 +354,8 @@ pub fn put_stream_buffer(p: &mut impl Parcel, stream: i32, id: i64, h: Option<&N
     put_end(p, s);
 }
 
-/// Parameters for writing an AIDL `StreamConfiguration` for one YCbCr_420_888 output stream.
+/// Parameters for writing an AIDL `StreamConfiguration` for one YCbCr_420_888 preview output stream
+/// and an optional second YCbCr_420_888 still output stream (`id = STILL_STREAM`).
 #[derive(Clone, Copy, Debug)]
 pub struct StreamConfigSpec<'a> {
     pub width: i32,
@@ -357,6 +364,7 @@ pub struct StreamConfigSpec<'a> {
     pub dataspace: i32,
     pub session_params: &'a [u8],
     pub stream_config_counter: i32,
+    pub still: Option<(i32, i32)>,
 }
 
 /// One stream-configuration attempt in [`configure_stream_plan`].
@@ -367,18 +375,20 @@ pub struct ConfigureAttempt {
     pub use_session_params: bool,
 }
 
-/// Ordered `configureStreams*` attempts matching AOSP `AidlCamera3Device` / VTS `CameraAidlTest`:
+/// Ordered `configureStreams*` attempts:
 /// - On AIDL v3 with `SESSION_CONFIGURABLE`, tries `configureStreamsV2` first with `DATASPACE_UNKNOWN`
-///   and the preview template as `sessionParams` (exact AOSP VTS path), then retries with `DATASPACE_JFIF`
-///   or empty `sessionParams`, then falls back to `configureStreams` v1/v2.
-/// - On AIDL v1/v2 (or non-session-configurable cameras), calls `configureStreams` with `DATASPACE_UNKNOWN` +
-///   preview `sessionParams` first, falling back to `DATASPACE_JFIF` and empty `sessionParams`.
+///   and preview `sessionParams`, then `DATASPACE_JFIF` / empty `sessionParams`, before falling back to
+///   `configureStreams` v1.
+/// - On AIDL v1/v2 or non-session-configurable cameras (including Galaxy S24 Ultra `session v2, session_cfg=0`
+///   and S25 Ultra), starts with the phone-proven `(DATASPACE_JFIF, empty sessionParams)` configuration first
+///   so Samsung's vendor HAL never receives an unexpected 3 KB preview template in `sessionParams`, then falls back
+///   to `DATASPACE_UNKNOWN` / preview `sessionParams` if refused.
 pub fn configure_stream_plan(
     session_version: i32,
     session_configurable: bool,
     has_session_params: bool,
 ) -> Vec<ConfigureAttempt> {
-    let mut plan = Vec::with_capacity(5);
+    let mut plan = Vec::with_capacity(6);
     let mut push_unique = |a: ConfigureAttempt| {
         if !plan.contains(&a) {
             plan.push(a);
@@ -397,30 +407,34 @@ pub fn configure_stream_plan(
         });
         push_unique(ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: false });
     }
+    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
     push_unique(ConfigureAttempt {
         use_v2: false,
         dataspace: DATASPACE_UNKNOWN,
         use_session_params: has_session_params,
     });
     push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: has_session_params });
-    push_unique(ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
     plan
 }
 
-/// Writes an AIDL `StreamConfiguration` parcelable for one YCbCr_420_888 CPU-readable output stream.
-pub fn write_stream_configuration(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>) {
-    let config = put_begin(p); // StreamConfiguration
-    p.write_i32(1); //   streams: one
+fn put_yuv_output_stream(
+    p: &mut impl Parcel,
+    id: i32,
+    width: i32,
+    height: i32,
+    physical_camera_id: &str,
+    dataspace: i32,
+) {
     let stream = put_begin(p); //   Stream
-    p.write_i32(0); //     id
+    p.write_i32(id); //     id
     p.write_i32(0); //     streamType OUTPUT
-    p.write_i32(spec.width);
-    p.write_i32(spec.height);
+    p.write_i32(width);
+    p.write_i32(height);
     p.write_i32(FORMAT_YCBCR_420_888);
     p.write_i64(USAGE_CPU_READ_OFTEN); //     usage: the consumer's
-    p.write_i32(spec.dataspace);
+    p.write_i32(dataspace);
     p.write_i32(0); //     rotation 0
-    p.write_string(spec.physical_camera_id); //     physicalCameraId
+    p.write_string(physical_camera_id); //     physicalCameraId
     p.write_i32(0); //     bufferSize
     p.write_i32(-1); //     groupId: none
     p.write_i32_array(&[0]); //     sensorPixelModesUsed: DEFAULT
@@ -428,6 +442,17 @@ pub fn write_stream_configuration(p: &mut impl Parcel, spec: &StreamConfigSpec<'
     p.write_i64(0); //     useCase DEFAULT
     p.write_i32(-1); //     colorSpace: unspecified
     put_end(p, stream);
+}
+
+/// Writes an AIDL `StreamConfiguration` parcelable for one YCbCr_420_888 CPU-readable preview stream
+/// and an optional second YCbCr_420_888 still stream (`STILL_STREAM`).
+pub fn write_stream_configuration(p: &mut impl Parcel, spec: &StreamConfigSpec<'_>) {
+    let config = put_begin(p); // StreamConfiguration
+    p.write_i32(if spec.still.is_some() { 2 } else { 1 }); //   streams
+    put_yuv_output_stream(p, 0, spec.width, spec.height, spec.physical_camera_id, spec.dataspace);
+    if let Some((sw, sh)) = spec.still {
+        put_yuv_output_stream(p, STILL_STREAM, sw, sh, spec.physical_camera_id, spec.dataspace);
+    }
     p.write_i32(0); //   operationMode NORMAL_MODE
     put_metadata(p, spec.session_params); //   sessionParams
     p.write_i32(spec.stream_config_counter); //   streamConfigCounter
@@ -448,6 +473,7 @@ pub fn write_configuration_for(p: &mut impl Parcel, width: i32, height: i32, phy
             dataspace: DATASPACE_JFIF,
             session_params: &[],
             stream_config_counter: 0,
+            still: None,
         },
     );
 }
@@ -465,10 +491,7 @@ pub enum RequestBuffer<'a> {
     Ours { id: i64, handle: Option<&'a NativeHandle> },
 }
 
-/// processCaptureRequest's arguments: one CaptureRequest of `frame` with its settings (empty = as the request
-/// before) and one output buffer, and no caches to remove.
-pub fn write_request(p: &mut impl Parcel, frame: u32, settings: &[u8], buffer: RequestBuffer<'_>) {
-    p.write_i32(1); // requests: one
+fn write_request_outputs(p: &mut impl Parcel, frame: u32, settings: &[u8], outputs: &[(i32, RequestBuffer<'_>)]) {
     let s = put_begin(p); // CaptureRequest
     p.write_i32(frame as i32);
     p.write_i64(0); //   fmqSettingsSize: the settings are here
@@ -476,13 +499,35 @@ pub fn write_request(p: &mut impl Parcel, frame: u32, settings: &[u8], buffer: R
     put_stream_buffer(p, -1, 0, None); //   inputBuffer: none
     p.write_i32(0); //   inputWidth
     p.write_i32(0); //   inputHeight
-    p.write_i32(1); //   outputBuffers: one
-    match buffer {
-        RequestBuffer::HalAsks => put_stream_buffer(p, 0, 0, None), //   the HAL asks for it (requestStreamBuffers)
-        RequestBuffer::Ours { id, handle } => put_stream_buffer(p, 0, id, handle),
+    p.write_i32(outputs.len() as i32); //   outputBuffers
+    for &(stream, buffer) in outputs {
+        match buffer {
+            RequestBuffer::HalAsks => put_stream_buffer(p, stream, 0, None), //   the HAL asks for it (requestStreamBuffers)
+            RequestBuffer::Ours { id, handle } => put_stream_buffer(p, stream, id, handle),
+        }
     }
     p.write_i32(0); //   physicalCameraSettings: none
     put_end(p, s);
+}
+
+/// processCaptureRequest's arguments: one CaptureRequest of `frame` with its settings (empty = as the request
+/// before) and one output buffer, and no caches to remove.
+pub fn write_request(p: &mut impl Parcel, frame: u32, settings: &[u8], buffer: RequestBuffer<'_>) {
+    p.write_i32(1); // requests: one
+    write_request_outputs(p, frame, settings, &[(0, buffer)]);
+    p.write_i32(0); // cachesToRemove: none
+}
+
+/// processCaptureRequest's arguments for a request that targets both preview (`stream 0`) and still (`STILL_STREAM`).
+pub fn write_still_request(
+    p: &mut impl Parcel,
+    frame: u32,
+    settings: &[u8],
+    buffer: RequestBuffer<'_>,
+    still: RequestBuffer<'_>,
+) {
+    p.write_i32(1); // requests: one
+    write_request_outputs(p, frame, settings, &[(0, buffer), (STILL_STREAM, still)]);
     p.write_i32(0); // cachesToRemove: none
 }
 
@@ -578,14 +623,29 @@ pub fn read_notify(p: &mut impl Parcel) -> Vec<Notify> {
 
 /// processCaptureResult(CaptureResult[]): each result's output buffers, handed to `done` in order.
 pub fn read_results(p: &mut impl Parcel, done: &mut impl FnMut(Returned)) {
+    read_results_with_meta(p, false, &mut |_, _, _| {}, done);
+}
+
+/// processCaptureResult(CaptureResult[]) with optional inline metadata extraction (`on_meta(frame, fmq_size, bytes)`).
+pub fn read_results_with_meta(
+    p: &mut impl Parcel,
+    want_meta: bool,
+    on_meta: &mut impl FnMut(u32, i64, &[u8]),
+    done: &mut impl FnMut(Returned),
+) {
     let Some(count) = p.read_i32() else { return };
     for _ in 0..count.max(0) {
         let Some(end) = get_begin(p) else { return };
         // CaptureResult { frameNumber, fmqResultSize, result, outputBuffers, ... }
         let head = (|| {
             let frame = p.read_i32()?;
-            p.read_i64()?;
-            skip_parcelable(p).then_some(())?;
+            let fmq_size = p.read_i64()?;
+            if want_meta {
+                let meta = get_metadata(p)?;
+                on_meta(frame as u32, fmq_size, &meta);
+            } else {
+                skip_parcelable(p).then_some(())?;
+            }
             Some((frame, p.read_i32()?))
         })();
         let Some((frame, buffers)) = head else { return };
@@ -636,10 +696,12 @@ pub struct BufferState {
     pub held: bool,
     /// its handle went out once: from then on the HAL knows it by its id
     pub sent: bool,
+    /// which stream this buffer belongs to (`0` = preview, `STILL_STREAM` = still)
+    pub stream: i32,
 }
 
 /// requestStreamBuffers' answer (after the status header): BufferRequestStatus and StreamBufferRet[]. Every free
-/// buffer of ours may go out (marked held and sent); `handle(i)` is buffer i's handle.
+/// buffer of ours belonging to the requested stream may go out (marked held and sent); `handle(i)` is buffer i's handle.
 pub fn write_buffer_replies<'a>(
     out: &mut impl Parcel,
     requests: &[(i32, i32)],
@@ -655,10 +717,11 @@ pub fn write_buffer_replies<'a>(
         let ret = put_begin(out); // StreamBufferRet { streamId, val }
         out.write_i32(stream);
         out.write_i32(1); // StreamBuffersVal: not null
-        let have = buffers.iter().filter(|b| !b.held).count() as i32;
-        if !running || stream != 0 || have < wanted {
+        let known = buffers.iter().any(|b| b.stream == stream);
+        let have = buffers.iter().filter(|b| !b.held && b.stream == stream).count() as i32;
+        if !running || !known || have < wanted {
             out.write_i32(0); // tag error
-            out.write_i32(if !running || stream != 0 { 3 } else { 1 }); // STREAM_DISCONNECTED : NO_BUFFER_AVAILABLE
+            out.write_i32(if !running || !known { 3 } else { 1 }); // STREAM_DISCONNECTED : NO_BUFFER_AVAILABLE
             all = false;
         } else {
             out.write_i32(1); // tag buffers
@@ -668,10 +731,10 @@ pub fn write_buffer_replies<'a>(
                 if given >= wanted {
                     break;
                 }
-                if b.held {
+                if b.held || b.stream != stream {
                     continue;
                 }
-                put_stream_buffer(out, 0, i as i64 + 1, if b.sent { None } else { handle(i) });
+                put_stream_buffer(out, stream, i as i64 + 1, if b.sent { None } else { handle(i) });
                 (b.held, b.sent) = (true, true);
                 given += 1;
             }
@@ -694,15 +757,9 @@ pub struct HalStream {
     pub hal_buffers: bool,
 }
 
-/// configureStreams' answer: HalStream[] { id, overrideFormat, producerUsage, consumerUsage, maxBuffers,
-/// overrideDataSpace, physicalCameraId, supportOffline, enableHalBufferManager (version 2 on: read when the
-/// parcelable has it) }. None when it is not one stream or cannot be read.
-pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
-    if p.read_i32()? != 1 {
-        return None;
-    }
+fn read_one_hal_stream(p: &mut impl Parcel) -> Option<(i32, HalStream)> {
     let end = get_begin(p)?;
-    let _id = p.read_i32()?;
+    let id = p.read_i32()?;
     let mut s =
         HalStream { format: p.read_i32()?, producer: p.read_i64()?, consumer: p.read_i64()?, ..Default::default() };
     s.max_buffers = p.read_i32()?;
@@ -716,15 +773,45 @@ pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
         Some(())
     })();
     let _ = rest;
-    Some(s)
+    let _ = p.set_position(end);
+    Some((id, s))
 }
 
-/// configureStreamsV2's answer (AIDL v3+): `ConfigureStreamsRet { HalStream[] halStreams }`.
-pub fn read_configure_streams_ret(p: &mut impl Parcel) -> Option<HalStream> {
+/// configureStreams' answer for 1..=4 configured streams: `(stream_id, HalStream)` pairs.
+pub fn read_hal_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
+    let count = p.read_i32()?;
+    if !(1..=4).contains(&count) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        out.push(read_one_hal_stream(p)?);
+    }
+    Some(out)
+}
+
+/// configureStreams' answer for a single stream. None when it is not one stream or cannot be read.
+pub fn read_hal_stream(p: &mut impl Parcel) -> Option<HalStream> {
+    match read_hal_streams(p)?.as_slice() {
+        [(_, s)] => Some(*s),
+        _ => None,
+    }
+}
+
+/// configureStreamsV2's answer (AIDL v3+) for 1..=4 configured streams: `ConfigureStreamsRet { HalStream[] halStreams }`.
+pub fn read_configure_streams_ret_streams(p: &mut impl Parcel) -> Option<Vec<(i32, HalStream)>> {
     let end = get_begin(p)?;
-    let stream = read_hal_stream(p)?;
+    let streams = read_hal_streams(p)?;
     let _ = p.set_position(end);
-    Some(stream)
+    Some(streams)
+}
+
+/// configureStreamsV2's answer (AIDL v3+) for a single stream: `ConfigureStreamsRet { HalStream[] halStreams }`.
+pub fn read_configure_streams_ret(p: &mut impl Parcel) -> Option<HalStream> {
+    match read_configure_streams_ret_streams(p)?.as_slice() {
+        [(_, s)] => Some(*s),
+        _ => None,
+    }
 }
 
 /// A camera's id from its provider name: "device@1.1/internal/0" -> "0" (what follows the last slash).
@@ -897,8 +984,359 @@ pub fn discover_provider_instances(root: &str, env_override: Option<&str>) -> Ve
     out
 }
 
+// ---- Camera2 capture-request metadata tags (verified against Android NDK 28 NdkCameraMetadataTags.h) ------------
+pub const TAG_CONTROL_AE_EXPOSURE_COMPENSATION: u32 = 0x0001_0001; // int32
+pub const TAG_CONTROL_AE_LOCK: u32 = 0x0001_0002; // byte (0=OFF, 1=ON)
+pub const TAG_CONTROL_AE_MODE: u32 = 0x0001_0003; // byte (0=OFF, 1=ON, 2=ON_AUTO_FLASH, 3=ON_ALWAYS_FLASH)
+pub const TAG_CONTROL_AE_REGIONS: u32 = 0x0001_0004; // int32[5] ([x0, y0, x1, y1, weight])
+pub const TAG_CONTROL_AF_MODE: u32 = 0x0001_0007; // byte (0=OFF, 1=AUTO, 2=MACRO, 3=CONT_VIDEO, 4=CONT_PICTURE)
+pub const TAG_CONTROL_AF_REGIONS: u32 = 0x0001_0008; // int32[5] ([x0, y0, x1, y1, weight])
+pub const TAG_CONTROL_AF_TRIGGER: u32 = 0x0001_0009; // byte (0=IDLE, 1=START, 2=CANCEL)
+pub const TAG_CONTROL_ZOOM_RATIO: u32 = 0x0001_002f; // float
+pub const TAG_FLASH_MODE: u32 = 0x0004_0002; // byte (0=OFF, 1=SINGLE, 2=TORCH)
+pub const TAG_LENS_FOCUS_DISTANCE: u32 = 0x0008_0003; // float (diopters)
+pub const TAG_SENSOR_EXPOSURE_TIME: u32 = 0x000e_0000; // int64 (nanoseconds)
+pub const TAG_SENSOR_SENSITIVITY: u32 = 0x000e_0002; // int32 (ISO)
+
+const META_TYPE_SIZE: [usize; 6] = [1, 4, 4, 8, 8, 8];
+const META_FLAG_SORTED: u32 = 1;
+
+/// One typed entry to upsert into an Android `camera_metadata_t` capture-request buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaOverride {
+    pub tag: u32,
+    pub ty: u8,
+    pub count: u32,
+    pub data: Vec<u8>,
+}
+
+impl MetaOverride {
+    pub fn byte(tag: u32, value: u8) -> Self {
+        Self { tag, ty: crate::meta::CAM_META_BYTE, count: 1, data: vec![value] }
+    }
+
+    pub fn i32_val(tag: u32, value: i32) -> Self {
+        Self { tag, ty: crate::meta::CAM_META_INT32, count: 1, data: value.to_ne_bytes().to_vec() }
+    }
+
+    pub fn i32s(tag: u32, values: &[i32]) -> Self {
+        let mut data = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            data.extend_from_slice(&v.to_ne_bytes());
+        }
+        Self { tag, ty: crate::meta::CAM_META_INT32, count: values.len() as u32, data }
+    }
+
+    pub fn f32_val(tag: u32, value: f32) -> Self {
+        Self { tag, ty: crate::meta::CAM_META_FLOAT, count: 1, data: value.to_ne_bytes().to_vec() }
+    }
+
+    pub fn i64_val(tag: u32, value: i64) -> Self {
+        Self { tag, ty: crate::meta::CAM_META_INT64, count: 1, data: value.to_ne_bytes().to_vec() }
+    }
+}
+
+fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// Rebuilds an Android `camera_metadata_t` buffer from `base`, replacing or inserting every entry in `overrides`.
+/// Preserves the base buffer's `version` and `vendor_id` (required by Samsung/Qualcomm vendor HALs), aligns all
+/// out-of-line data blocks to 8 bytes, and sorts entries ascending by tag with `FLAG_SORTED` set.
+pub fn patch_camera_metadata(base: &[u8], overrides: &[MetaOverride]) -> Option<Vec<u8>> {
+    if base.len() < 48 {
+        return None;
+    }
+    let read_u32 = |off: usize| -> u32 { u32::from_ne_bytes(base[off..off + 4].try_into().unwrap()) };
+    let total = read_u32(0) as usize;
+    let version = read_u32(4);
+    let entry_count = read_u32(12) as usize;
+    let entries_start = read_u32(20) as usize;
+    let data_count = read_u32(24) as usize;
+    let data_start = read_u32(32) as usize;
+    let vendor_id = u64::from_ne_bytes(base[40..48].try_into().unwrap());
+    if total > base.len()
+        || entries_start > total
+        || entry_count.saturating_mul(16) > total - entries_start
+        || data_start > total
+        || data_count > total - data_start
+    {
+        return None;
+    }
+    if overrides.is_empty() {
+        return Some(base[..total].to_vec());
+    }
+
+    let mut entries: Vec<MetaOverride> = Vec::with_capacity(entry_count + overrides.len());
+    for i in 0..entry_count {
+        let at = entries_start + i * 16;
+        let tag = read_u32(at);
+        let count = read_u32(at + 4);
+        let ty = base[at + 12];
+        if ty > crate::meta::CAM_META_RATIONAL {
+            return None;
+        }
+        let elem_size = META_TYPE_SIZE[ty as usize];
+        let byte_len = (count as usize).checked_mul(elem_size)?;
+        let data = if byte_len <= 4 {
+            base[at + 8..at + 8 + byte_len].to_vec()
+        } else {
+            let offset = read_u32(at + 8) as usize;
+            if offset > data_count || byte_len > data_count - offset {
+                return None;
+            }
+            base[data_start + offset..data_start + offset + byte_len].to_vec()
+        };
+        entries.push(MetaOverride { tag, ty, count, data });
+    }
+
+    for ov in overrides {
+        if ov.ty > crate::meta::CAM_META_RATIONAL {
+            return None;
+        }
+        let expected_len = (ov.count as usize).checked_mul(META_TYPE_SIZE[ov.ty as usize])?;
+        if ov.data.len() != expected_len {
+            return None;
+        }
+        if let Some(existing) = entries.iter_mut().find(|e| e.tag == ov.tag) {
+            *existing = ov.clone();
+        } else {
+            entries.push(ov.clone());
+        }
+    }
+    entries.sort_by_key(|e| e.tag);
+
+    let new_entries_start = 48usize;
+    let new_entry_count = entries.len();
+    let new_data_start = align8(new_entries_start + new_entry_count * 16);
+    let mut new_data_count = 0usize;
+    for e in &entries {
+        if e.data.len() > 4 {
+            new_data_count = align8(new_data_count + e.data.len());
+        }
+    }
+    let new_total = align8(new_data_start + new_data_count);
+    let mut out = vec![0u8; new_total];
+    let write_u32 = |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+    write_u32(&mut out, 0, new_total as u32);
+    write_u32(&mut out, 4, version);
+    write_u32(&mut out, 8, META_FLAG_SORTED);
+    write_u32(&mut out, 12, new_entry_count as u32);
+    write_u32(&mut out, 16, new_entry_count as u32);
+    write_u32(&mut out, 20, new_entries_start as u32);
+    write_u32(&mut out, 24, new_data_count as u32);
+    write_u32(&mut out, 28, new_data_count as u32);
+    write_u32(&mut out, 32, new_data_start as u32);
+    write_u32(&mut out, 36, 0);
+    out[40..48].copy_from_slice(&vendor_id.to_ne_bytes());
+
+    let mut data_cursor = 0usize;
+    for (idx, e) in entries.iter().enumerate() {
+        let at = new_entries_start + idx * 16;
+        write_u32(&mut out, at, e.tag);
+        write_u32(&mut out, at + 4, e.count);
+        out[at + 12] = e.ty;
+        if e.data.len() <= 4 {
+            out[at + 8..at + 8 + e.data.len()].copy_from_slice(&e.data);
+        } else {
+            write_u32(&mut out, at + 8, data_cursor as u32);
+            let dst = new_data_start + data_cursor;
+            out[dst..dst + e.data.len()].copy_from_slice(&e.data);
+            data_cursor = align8(data_cursor + e.data.len());
+        }
+    }
+    Some(out)
+}
+
+/// Builds a capture-request metadata buffer from `base` (the preview template) with all active `ControlState` and
+/// `torch_level` overrides applied. When `force_af_trigger_idle` is true, explicitly emits `ANDROID_CONTROL_AF_TRIGGER = 0`
+/// so a prior one-shot trigger returns to `IDLE` on the next repeating request.
+pub fn build_control_settings(
+    base: &[u8],
+    controls: &crate::msg::ControlState,
+    torch_level: u32,
+    array_w: i32,
+    array_h: i32,
+    force_af_trigger_idle: bool,
+) -> Option<Vec<u8>> {
+    let mut overrides = Vec::with_capacity(12);
+    if let Some(af_mode) = controls.af_mode {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_MODE, af_mode));
+    }
+    if controls.af_trigger != 0 || force_af_trigger_idle {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_TRIGGER, controls.af_trigger));
+    }
+    if let Some(region) = controls.af_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
+        overrides.push(MetaOverride::i32s(TAG_CONTROL_AF_REGIONS, &region));
+    }
+    if let Some(dist) = controls.focus_distance {
+        overrides.push(MetaOverride::f32_val(TAG_LENS_FOCUS_DISTANCE, dist));
+    }
+    let (ae_mode, flash_mode) = controls.effective_ae_and_flash(torch_level);
+    if let Some(ae) = ae_mode {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AE_MODE, ae));
+    }
+    if let Some(locked) = controls.ae_lock {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AE_LOCK, u8::from(locked)));
+    }
+    if let Some(steps) = controls.ae_compensation_steps() {
+        overrides.push(MetaOverride::i32_val(TAG_CONTROL_AE_EXPOSURE_COMPENSATION, steps));
+    }
+    if let Some(region) = controls.ae_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
+        overrides.push(MetaOverride::i32s(TAG_CONTROL_AE_REGIONS, &region));
+    }
+    if let Some(iso) = controls.iso {
+        overrides.push(MetaOverride::i32_val(TAG_SENSOR_SENSITIVITY, iso));
+    }
+    if let Some(ns) = controls.exposure_duration_ns {
+        overrides.push(MetaOverride::i64_val(TAG_SENSOR_EXPOSURE_TIME, ns));
+    }
+    if let Some(zoom) = controls.zoom_ratio {
+        overrides.push(MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, zoom));
+    }
+    if let Some(flash) = flash_mode {
+        overrides.push(MetaOverride::byte(TAG_FLASH_MODE, flash));
+    }
+    patch_camera_metadata(base, &overrides)
+}
+
+/// Unbiased capture result AE / zoom telemetry read continuously from HAL `CaptureResult.result` metadata
+/// (so AE values never go stale after the first ~22 frames).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResultAe {
+    pub frame: u32,
+    pub exposure_ns: i64,
+    pub iso: i32,
+    pub zoom_ratio: f32,
+}
+
+impl ResultAe {
+    /// Updates any tags present in `meta` (partial results may carry only a subset of tags).
+    pub fn update_from_metadata(&mut self, frame: u32, meta: &[u8]) {
+        use crate::meta::{find, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64};
+        if meta.len() < 48 {
+            return;
+        }
+        if let Ok(e) = find(meta, TAG_SENSOR_EXPOSURE_TIME) {
+            if e.ty == CAM_META_INT64 && e.count >= 1 && e.data.len() >= 8 {
+                let ns = i64::from_ne_bytes(e.data[0..8].try_into().unwrap());
+                if ns > 0 {
+                    self.exposure_ns = ns;
+                    self.frame = frame;
+                }
+            }
+        }
+        if let Ok(e) = find(meta, TAG_SENSOR_SENSITIVITY) {
+            if e.ty == CAM_META_INT32 && e.count >= 1 {
+                let iso = e.i32_at(0);
+                if iso > 0 {
+                    self.iso = iso;
+                    self.frame = frame;
+                }
+            }
+        }
+        if let Ok(e) = find(meta, TAG_CONTROL_ZOOM_RATIO) {
+            if e.ty == CAM_META_FLOAT && e.count >= 1 {
+                let z = e.f32_at(0);
+                if z.is_finite() && z > 0.0 {
+                    self.zoom_ratio = z;
+                    self.frame = frame;
+                }
+            }
+        }
+    }
+}
+
+/// Tracks queued and in-flight still capture requests on `STILL_STREAM` (adapted from PR #291 `StillPlan`).
+#[derive(Debug, Default)]
+pub struct StillPlan {
+    asks: std::collections::VecDeque<(i32, u32)>,
+    armed: Option<(i32, u32)>,
+    inflight: Vec<(u32, i32, u32)>,
+}
+
+impl StillPlan {
+    pub const fn new() -> Self {
+        Self { asks: std::collections::VecDeque::new(), armed: None, inflight: Vec::new() }
+    }
+
+    /// Enqueues a still request `(bias_milli, tag)`, keeping at most [`STILL_ASKS_MAX`] pending asks.
+    pub fn ask(&mut self, bias_milli: i32, tag: u32) {
+        if self.asks.len() >= STILL_ASKS_MAX {
+            self.asks.pop_front();
+        }
+        self.asks.push_back((bias_milli, tag));
+    }
+
+    /// Arms the oldest queued still when none is armed and a still buffer is free.
+    pub fn arm(&mut self, buffer_free: bool) -> Option<(i32, u32)> {
+        if self.armed.is_some() || !buffer_free {
+            return None;
+        }
+        self.armed = self.asks.pop_front();
+        self.armed
+    }
+
+    /// Binds the armed still to capture request `frame` and returns `(bias_milli, tag)`.
+    pub fn attach(&mut self, frame: u32) -> Option<(i32, u32)> {
+        let (bias, tag) = self.armed.take()?;
+        self.inflight.retain(|&(f, _, _)| (frame.wrapping_sub(f) as i32) < 64);
+        self.inflight.push((frame, bias, tag));
+        Some((bias, tag))
+    }
+
+    /// Re-queues an in-flight still at the front if `processCaptureRequest` failed to send `frame`.
+    pub fn unsent(&mut self, frame: u32) {
+        if let Some(i) = self.inflight.iter().position(|&(f, _, _)| f == frame) {
+            let (_, bias, tag) = self.inflight.swap_remove(i);
+            self.asks.push_front((bias, tag));
+        }
+    }
+
+    /// Completes the still bound to `frame`, returning `(bias_milli, tag)`.
+    pub fn done(&mut self, frame: u32) -> Option<(i32, u32)> {
+        let i = self.inflight.iter().position(|&(f, _, _)| f == frame)?;
+        let (_, bias, tag) = self.inflight.swap_remove(i);
+        Some((bias, tag))
+    }
+
+    /// Number of in-flight still requests awaiting completion from the HAL.
+    pub fn inflight(&self) -> usize {
+        self.inflight.len()
+    }
+}
+
+/// Bounded exponential backoff on consecutive HAL start failures (250 ms .. 5 s; PR #291 `StartBackoff`).
+#[derive(Debug, Default)]
+pub struct StartBackoff {
+    failures: u32,
+    until: Option<std::time::Instant>,
+}
+
+impl StartBackoff {
+    pub fn check(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.until.and_then(|u| u.checked_duration_since(now))
+    }
+
+    pub fn fail(&mut self, now: std::time::Instant) -> (u32, std::time::Duration) {
+        self.failures = self.failures.saturating_add(1);
+        let shift = (self.failures - 1).min(5);
+        let wait = std::time::Duration::from_millis((250u64 << shift).min(5_000));
+        self.until = Some(now + wait);
+        (self.failures, wait)
+    }
+
+    pub fn reset(&mut self) {
+        self.failures = 0;
+        self.until = None;
+    }
+}
+
 #[cfg(target_os = "android")]
-pub use ffi::HalBackend;
+pub use ffi::{restore_cameraserver, HalBackend};
+
+#[cfg(not(target_os = "android"))]
+pub fn restore_cameraserver() {}
 
 #[cfg(target_os = "android")]
 mod ffi;
@@ -1158,8 +1596,11 @@ pub(crate) mod tests {
         let requests = read_buffer_requests(p.rewind());
         assert_eq!(requests, [(0, 2), (1, 1)]);
         let handle = NativeHandle { fds: vec![9], ints: vec![] };
-        let mut buffers =
-            [BufferState { held: true, sent: true }, BufferState::default(), BufferState { held: false, sent: true }];
+        let mut buffers = [
+            BufferState { held: true, sent: true, stream: 0 },
+            BufferState::default(),
+            BufferState { held: false, sent: true, stream: 0 },
+        ];
         let mut out = Fake::default();
         write_buffer_replies(&mut out, &requests, true, &mut buffers, |_| Some(&handle));
         assert!(buffers.iter().all(|b| b.held && b.sent));
@@ -1430,6 +1871,7 @@ pub(crate) mod tests {
                 dataspace: DATASPACE_UNKNOWN,
                 session_params: &params,
                 stream_config_counter: 7,
+                still: None,
             },
         );
         p.rewind();
@@ -1484,12 +1926,18 @@ pub(crate) mod tests {
         assert_eq!(v3[0], ConfigureAttempt { use_v2: true, dataspace: DATASPACE_UNKNOWN, use_session_params: true });
         assert!(v3.iter().any(|a| !a.use_v2 && a.dataspace == DATASPACE_JFIF && !a.use_session_params));
 
-        let v2 = configure_stream_plan(2, true, true);
+        // AIDL v2 (S24 Ultra: session v2, session_cfg=0) MUST try proven (DATASPACE_JFIF, empty sessionParams) first.
+        let v2 = configure_stream_plan(2, false, true);
         assert!(v2.iter().all(|a| !a.use_v2));
-        assert_eq!(v2[0], ConfigureAttempt { use_v2: false, dataspace: DATASPACE_UNKNOWN, use_session_params: true });
+        assert_eq!(v2[0], ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false });
+        assert!(v2.iter().any(|a| !a.use_v2 && a.dataspace == DATASPACE_UNKNOWN && a.use_session_params));
 
         let no_params = configure_stream_plan(3, false, false);
         assert!(no_params.iter().all(|a| !a.use_v2 && !a.use_session_params));
+        assert_eq!(
+            no_params[0],
+            ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false }
+        );
 
         assert!(configure_attempt_retryable(CallFailure::Transport, true));
         assert!(!configure_attempt_retryable(CallFailure::Transport, false));
@@ -1498,5 +1946,260 @@ pub(crate) mod tests {
         assert!(configure_attempt_retryable(CallFailure::Service { exception: -8, status: 6 }, false));
         assert!(!configure_attempt_retryable(CallFailure::Service { exception: -8, status: 2 }, true));
         assert!(!configure_attempt_retryable(CallFailure::Service { exception: -8, status: 5 }, true));
+    }
+
+    #[test]
+    fn still_stream_config_request_buffer_replies_and_plan() {
+        let mut p = Fake::default();
+        write_stream_configuration(
+            &mut p,
+            &StreamConfigSpec {
+                width: 1280,
+                height: 720,
+                physical_camera_id: "",
+                dataspace: DATASPACE_JFIF,
+                session_params: &[],
+                stream_config_counter: 0,
+                still: Some((1920, 1080)),
+            },
+        );
+        p.rewind();
+        let config_end = get_begin(&mut p).unwrap();
+        assert_eq!(p.read_i32(), Some(2)); // preview + still
+        let s0_end = get_begin(&mut p).unwrap();
+        assert_eq!((p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()), (Some(0), Some(0), Some(1280), Some(720)));
+        assert!(p.set_position(s0_end));
+        let s1_end = get_begin(&mut p).unwrap();
+        assert_eq!(
+            (p.read_i32(), p.read_i32(), p.read_i32(), p.read_i32()),
+            (Some(STILL_STREAM), Some(0), Some(1920), Some(1080))
+        );
+        assert!(p.set_position(s1_end));
+        assert_eq!(p.read_i32(), Some(0)); // NORMAL_MODE
+        assert_eq!(get_metadata(&mut p), Some(Vec::new()));
+        assert_eq!((p.read_i32(), p.read_bool(), p.read_i64()), (Some(0), Some(false), Some(0)));
+        assert_eq!(p.position(), config_end);
+
+        // Two-stream HalStream[] reply parsing.
+        let mut r = Fake::default();
+        r.write_i32(2);
+        for (id, max_b) in [(0, 6), (STILL_STREAM, 2)] {
+            let s = put_begin(&mut r);
+            r.write_i32(id);
+            r.write_i32(FORMAT_YCBCR_420_888);
+            r.write_i64(USAGE_CAMERA_OUTPUT as i64);
+            r.write_i64(USAGE_CPU_READ_OFTEN);
+            r.write_i32(max_b);
+            r.write_i32(DATASPACE_JFIF);
+            r.write_string("");
+            r.write_bool(false);
+            r.write_bool(true);
+            put_end(&mut r, s);
+        }
+        let streams = read_hal_streams(r.rewind()).expect("two HalStreams");
+        assert_eq!(streams.len(), 2);
+        assert_eq!((streams[0].0, streams[0].1.max_buffers), (0, 6));
+        assert_eq!((streams[1].0, streams[1].1.max_buffers), (STILL_STREAM, 2));
+
+        // write_still_request targets both stream 0 and STILL_STREAM.
+        let mut req = Fake::default();
+        write_still_request(
+            &mut req,
+            17,
+            &[],
+            RequestBuffer::Ours { id: 1, handle: None },
+            RequestBuffer::Ours { id: 5, handle: None },
+        );
+        req.rewind();
+        assert_eq!(req.read_i32(), Some(1));
+        let req_end = get_begin(&mut req).unwrap();
+        assert_eq!((req.read_i32(), req.read_i64()), (Some(17), Some(0)));
+        assert_eq!(get_metadata(&mut req), Some(Vec::new()));
+        assert!(skip_parcelable(&mut req));
+        assert_eq!((req.read_i32(), req.read_i32(), req.read_i32()), (Some(0), Some(0), Some(2)));
+        let b0_end = get_begin(&mut req).unwrap();
+        assert_eq!((req.read_i32(), req.read_i64()), (Some(0), Some(1)));
+        assert!(req.set_position(b0_end));
+        let b1_end = get_begin(&mut req).unwrap();
+        assert_eq!((req.read_i32(), req.read_i64()), (Some(STILL_STREAM), Some(5)));
+        assert!(req.set_position(b1_end));
+        assert!(req.set_position(req_end));
+
+        // write_buffer_replies hands out stream 1 buffers only for stream 1 requests.
+        let mut bufs = [
+            BufferState { held: false, sent: true, stream: 0 },
+            BufferState { held: false, sent: true, stream: STILL_STREAM },
+        ];
+        let mut out = Fake::default();
+        write_buffer_replies(&mut out, &[(STILL_STREAM, 1)], true, &mut bufs, |_| None);
+        assert!(!bufs[0].held);
+        assert!(bufs[1].held);
+
+        // StillPlan arm -> attach -> unsent -> re-arm -> attach -> done.
+        let mut plan = StillPlan::new();
+        plan.ask(-2000, 77);
+        assert_eq!(plan.arm(false), None);
+        assert_eq!(plan.arm(true), Some((-2000, 77)));
+        assert_eq!(plan.attach(10), Some((-2000, 77)));
+        assert_eq!(plan.inflight(), 1);
+        plan.unsent(10);
+        assert_eq!(plan.inflight(), 0);
+        assert_eq!(plan.arm(true), Some((-2000, 77)));
+        assert_eq!(plan.attach(11), Some((-2000, 77)));
+        assert_eq!(plan.done(11), Some((-2000, 77)));
+        assert_eq!(plan.inflight(), 0);
+    }
+
+    #[test]
+    fn result_ae_tracks_continuous_inline_metadata() {
+        use crate::meta::tests::Builder;
+        let meta = Builder::new().i32s(TAG_SENSOR_SENSITIVITY, &[400]).finish();
+        let meta = patch_camera_metadata(
+            &meta,
+            &[
+                MetaOverride::i64_val(TAG_SENSOR_EXPOSURE_TIME, 12_500_000),
+                MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, 2.0),
+            ],
+        )
+        .unwrap();
+        let mut p = Fake::default();
+        p.write_i32(1);
+        let s = put_begin(&mut p);
+        p.write_i32(35);
+        p.write_i64(0);
+        put_metadata(&mut p, &meta);
+        p.write_i32(1);
+        returned_buffer(&mut p, 1, 0);
+        put_end(&mut p, s);
+
+        let mut ae = ResultAe::default();
+        let mut got = Vec::new();
+        read_results_with_meta(
+            p.rewind(),
+            true,
+            &mut |frame, _fmq, bytes| ae.update_from_metadata(frame, bytes),
+            &mut |r| got.push(r),
+        );
+        assert_eq!(ae.frame, 35);
+        assert_eq!(ae.exposure_ns, 12_500_000);
+        assert_eq!(ae.iso, 400);
+        assert!((ae.zoom_ratio - 2.0).abs() < 1e-6);
+        assert_eq!(got, [Returned { id: 1, frame: 35, picture: true, result: true }]);
+    }
+
+    #[test]
+    fn patch_camera_metadata_replaces_inserts_sorts_and_preserves_vendor_id() {
+        use crate::meta::tests::Builder;
+        use crate::meta::{
+            find, CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64, CAM_TAG_AE_TARGET_FPS_RANGE,
+        };
+
+        let mut base =
+            Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[15, 30]).finish();
+        let vendor_id = 0x1122_3344_5566_7788u64;
+        base[40..48].copy_from_slice(&vendor_id.to_ne_bytes());
+
+        let overrides = [
+            MetaOverride::byte(TAG_CONTROL_AF_MODE, 1),
+            MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, 2.5),
+            MetaOverride::i32s(TAG_CONTROL_AF_REGIONS, &[100, 200, 500, 600, 1000]),
+            MetaOverride::i64_val(TAG_SENSOR_EXPOSURE_TIME, 16_666_666),
+        ];
+        let patched = patch_camera_metadata(&base, &overrides).expect("patched metadata");
+        assert_eq!(patched.len() % 8, 0);
+        assert_eq!(u32::from_ne_bytes(patched[8..12].try_into().unwrap()), META_FLAG_SORTED);
+        assert_eq!(u64::from_ne_bytes(patched[40..48].try_into().unwrap()), vendor_id);
+
+        // Verify entries are strictly sorted ascending by tag.
+        let count = u32::from_ne_bytes(patched[12..16].try_into().unwrap()) as usize;
+        let entries_start = u32::from_ne_bytes(patched[20..24].try_into().unwrap()) as usize;
+        assert_eq!(count, 5);
+        let tags: Vec<u32> = (0..count)
+            .map(|i| {
+                u32::from_ne_bytes(patched[entries_start + i * 16..entries_start + i * 16 + 4].try_into().unwrap())
+            })
+            .collect();
+        assert!(tags.windows(2).all(|w| w[0] < w[1]), "entries must be sorted ascending: {tags:x?}");
+
+        let fps = find(&patched, CAM_TAG_AE_TARGET_FPS_RANGE).unwrap();
+        assert_eq!((fps.ty, fps.count, fps.i32_at(0), fps.i32_at(1)), (CAM_META_INT32, 2, 15, 30));
+        let af = find(&patched, TAG_CONTROL_AF_MODE).unwrap();
+        assert_eq!((af.ty, af.count, af.data[0]), (CAM_META_BYTE, 1, 1));
+        let zoom = find(&patched, TAG_CONTROL_ZOOM_RATIO).unwrap();
+        assert_eq!((zoom.ty, zoom.count), (CAM_META_FLOAT, 1));
+        assert!((zoom.f32_at(0) - 2.5).abs() < 1e-6);
+        let reg = find(&patched, TAG_CONTROL_AF_REGIONS).unwrap();
+        assert_eq!(
+            (reg.ty, reg.count, reg.i32_at(0), reg.i32_at(1), reg.i32_at(2), reg.i32_at(3), reg.i32_at(4)),
+            (CAM_META_INT32, 5, 100, 200, 500, 600, 1000)
+        );
+        let exp = find(&patched, TAG_SENSOR_EXPOSURE_TIME).unwrap();
+        assert_eq!((exp.ty, exp.count), (CAM_META_INT64, 1));
+        assert_eq!(i64::from_ne_bytes(exp.data[0..8].try_into().unwrap()), 16_666_666);
+
+        // Corrupt / truncated inputs and mismatched override sizes are rejected cleanly.
+        assert!(patch_camera_metadata(&base[..12], &overrides).is_none());
+        assert!(patch_camera_metadata(
+            &base,
+            &[MetaOverride { tag: TAG_CONTROL_ZOOM_RATIO, ty: CAM_META_FLOAT, count: 1, data: vec![0, 1] }]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn build_control_settings_encodes_af_ae_zoom_flash_and_idle_reset() {
+        use crate::meta::find;
+        use crate::meta::tests::Builder;
+        use crate::msg::{CameraControl, ControlState, MeteringRegion};
+
+        let base = Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).bytes(TAG_CONTROL_AE_MODE, &[1]).finish();
+        let mut st = ControlState::default();
+        st.apply(CameraControl::AfMode(1));
+        st.apply(CameraControl::AfTrigger(1));
+        st.apply(CameraControl::AfRegion(MeteringRegion { x0: 4000, y0: 2000, x1: 6000, y1: 4000, weight: 900 }));
+        st.apply(CameraControl::AeBiasMilliEv(1500));
+        st.apply(CameraControl::AeLock(true));
+        st.apply(CameraControl::ZoomRatio(3.0));
+        st.apply(CameraControl::FlashMode(1));
+
+        let buf = build_control_settings(&base, &st, 0, 4000, 3000, false).expect("settings");
+        assert_eq!(find(&buf, TAG_CONTROL_AF_MODE).unwrap().data[0], 1);
+        assert_eq!(find(&buf, TAG_CONTROL_AF_TRIGGER).unwrap().data[0], 1);
+        let af_r = find(&buf, TAG_CONTROL_AF_REGIONS).unwrap();
+        assert_eq!(af_r.count, 5);
+        assert_eq!(
+            (af_r.i32_at(0), af_r.i32_at(1), af_r.i32_at(2), af_r.i32_at(3), af_r.i32_at(4)),
+            (1600, 600, 2400, 1200, 900)
+        );
+        assert_eq!(find(&buf, TAG_CONTROL_AE_LOCK).unwrap().data[0], 1);
+        assert_eq!(find(&buf, TAG_CONTROL_AE_EXPOSURE_COMPENSATION).unwrap().i32_at(0), 5); // +1.5 EV / (1/3 EV)
+        assert!((find(&buf, TAG_CONTROL_ZOOM_RATIO).unwrap().f32_at(0) - 3.0).abs() < 1e-6);
+        assert_eq!(find(&buf, TAG_CONTROL_AE_MODE).unwrap().data[0], 1); // AE_MODE_ON
+        assert_eq!(find(&buf, TAG_FLASH_MODE).unwrap().data[0], 1); // FLASH_MODE_SINGLE
+
+        // Flash AUTO (3) maps to AE_MODE_ON_AUTO_FLASH (2) + FLASH_MODE_OFF (0).
+        st.apply(CameraControl::FlashMode(3));
+        let auto_flash = build_control_settings(&base, &st, 0, 4000, 3000, false).expect("auto flash");
+        assert_eq!(find(&auto_flash, TAG_CONTROL_AE_MODE).unwrap().data[0], 2);
+        assert_eq!(find(&auto_flash, TAG_FLASH_MODE).unwrap().data[0], 0);
+
+        // Idle reset after one-shot AF trigger explicitly emits AF_TRIGGER = 0.
+        st.af_trigger = 0;
+        let idle = build_control_settings(&base, &st, 500, 4000, 3000, true).expect("idle settings");
+        assert_eq!(find(&idle, TAG_CONTROL_AF_TRIGGER).unwrap().data[0], 0);
+        // Active torch_level forces FLASH_MODE_TORCH (2).
+        assert_eq!(find(&idle, TAG_FLASH_MODE).unwrap().data[0], 2);
+
+        // Manual focus distance + manual ISO & exposure duration force AF_MODE=0 and AE_MODE=0.
+        st.apply(CameraControl::FocusDistance(2.25));
+        st.apply(CameraControl::Iso(800));
+        st.apply(CameraControl::ExposureDurationNs(10_000_000));
+        let manual = build_control_settings(&base, &st, 0, 4000, 3000, false).expect("manual settings");
+        assert_eq!(find(&manual, TAG_CONTROL_AF_MODE).unwrap().data[0], 0);
+        assert!((find(&manual, TAG_LENS_FOCUS_DISTANCE).unwrap().f32_at(0) - 2.25).abs() < 1e-6);
+        assert_eq!(find(&manual, TAG_CONTROL_AE_MODE).unwrap().data[0], 0);
+        assert_eq!(find(&manual, TAG_SENSOR_SENSITIVITY).unwrap().i32_at(0), 800);
+        let exp = find(&manual, TAG_SENSOR_EXPOSURE_TIME).unwrap();
+        assert_eq!(i64::from_ne_bytes(exp.data[0..8].try_into().unwrap()), 10_000_000);
     }
 }

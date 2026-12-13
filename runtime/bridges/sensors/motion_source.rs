@@ -66,6 +66,8 @@ mod tests {
             sensors: Mutex::default(),
             hz: 20,
             coalesce_motion: false,
+            batch_us: None,
+            timeout: crate::sensors::Options::default().timeout,
             wake: eventfd().unwrap(),
             active: AtomicBool::new(true),
             stop: AtomicBool::new(false),

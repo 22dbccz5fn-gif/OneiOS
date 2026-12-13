@@ -350,7 +350,7 @@ fn session_switches(text: &str) -> String {
                     "display-present" => matches!(value, "ahb" | "window"),
                     "display-post" => matches!(value, "serial" | "apart"),
                     "display-drm-gpu-blit"
-                    | "gpu-kgsl-ui-rb"
+                    | "display-strips"
                     | "gpu-frame-offload"
                     | "timer-coalesce"
                     | "frame-gap-probe"
@@ -359,6 +359,7 @@ fn session_switches(text: &str) -> String {
                     | "s25-case-cpu-cap" => {
                         matches!(value, "0" | "1")
                     }
+                    "gpu-kgsl-ui-rb" => matches!(value, "0" | "1" | "2"),
                     "gpu-level" => matches!(value, "deadline" | "hold" | "governor"),
                     "gpu-down" => matches!(value, "governor" | "bottom"),
                     "session-mode" => matches!(value, "hosted" | "takeover"),
@@ -1068,12 +1069,12 @@ mod tests {
             "[   0.001] xnuhost I xnuhost: session ABI 2\n\
              [   0.002] xnuhost I versions: runtime 0.1.82 (git unknown)\n\
              [   0.003] xnuhost I switches: display-hz=120 display-resolution=native (docs/switches.md); all at their defaults\n\
-             [   0.004] xnuhost I performance switches: display=drm display-drm-gpu-blit=0 gpu-level=hold\n",
+             [   0.004] xnuhost I performance switches: display=drm display-drm-gpu-blit=0 gpu-level=hold display-strips=1 gpu-kgsl-ui-rb=2\n",
         ).unwrap();
         std::fs::write(
             &archive.path,
             "[   0.001] xnuhost I versions: runtime 0.1.58 (git unknown)\n\
-             [   0.002] xnuhost I switches: display-hz=90 identity-serial=secret gpu-level=not-a-real-policy (docs/switches.md); all at their defaults\n\
+             [   0.002] xnuhost I switches: display-hz=90 identity-serial=secret display-strips=3 gpu-kgsl-ui-rb=9 gpu-level=not-a-real-policy (docs/switches.md); all at their defaults\n\
              [   0.003] guest switches: display-hz=60 (docs/switches.md)\n",
         ).unwrap();
         std::fs::write(
@@ -1092,11 +1093,15 @@ mod tests {
         let section = summary.split_once("== Recorded session settings").unwrap().1;
         assert!(section
             .contains("[xnuhost-session.log]\nruntime: 0.1.82\ndisplay=drm\ndisplay-drm-gpu-blit=0\ndisplay-hz=120"));
+        assert!(section.contains("display-strips=1\n"));
+        assert!(section.contains("gpu-kgsl-ui-rb=2\n"));
         assert!(section.contains("[xnuhost-1794000000.log]\nruntime: 0.1.58\ndisplay-hz=90\n"));
         assert!(
             section.contains("[xnuhost-1794100000.log]\nruntime: not recorded\nperformance switches: not recorded\n")
         );
-        for forbidden in ["display-hz=60", "identity-serial", "secret", "not-a-real-policy"] {
+        for forbidden in
+            ["display-hz=60", "identity-serial", "secret", "not-a-real-policy", "display-strips=3", "gpu-kgsl-ui-rb=9"]
+        {
             assert!(!section.contains(forbidden), "{forbidden}: {section}");
         }
     }

@@ -85,6 +85,9 @@ struct Knobs {
     media_index: i32,
     media_sets: u32,
     media_bad: u32,
+    /// The media range's maximum: -1 is a policy no AudioService initialized (fix-audio-silent-policy).
+    media_max: i32,
+    media_inits: u32,
     /// The next `media_refuse` sets of the media index are answered -EIO (an audioserver that is not ready yet:
     /// fix-audio-volume-restore's retry).
     media_refuse: u32,
@@ -119,6 +122,8 @@ impl Knobs {
             media_index: 7,
             media_sets: 0,
             media_bad: 0,
+            media_max: 15,
+            media_inits: 0,
             media_refuse: 0,
             last_out: None,
             last_in: None,
@@ -520,12 +525,19 @@ impl AAudio for FakeAAudio {
         Some(k.mmap_policy_rc)
     }
     fn volume_calls(&self) -> VolumeCalls {
-        VolumeCalls { get: true, max: true, set: false, set_muted: true } // the Android 16 form of the set, as on the phone
+        // the Android 16 form of the set, as on the phone; initStreamVolume in libaudiobase.so (the S25 Ultra's)
+        VolumeCalls { get: true, max: true, set: false, set_muted: true, init: true }
     }
     fn volume_index(&self) -> (i32, i32) {
         (0, self.0.k().media_index)
     }
     fn volume_max(&self) -> (i32, i32) {
+        (0, self.0.k().media_max)
+    }
+    fn init_volume(&self) -> (i32, i32) {
+        let mut k = self.0.k();
+        k.media_max = 15;
+        k.media_inits += 1;
         (0, 15)
     }
     fn set_volume_index(&self, index: i32) -> i32 {
@@ -535,7 +547,7 @@ impl AAudio for FakeAAudio {
             k.media_bad += 1;
             return -5;
         }
-        if !(0..=15).contains(&index) {
+        if k.media_max <= 0 || !(0..=k.media_max).contains(&index) {
             k.media_bad += 1;
             return -22;
         }
@@ -954,6 +966,17 @@ fn audio_helper() {
     k().media_index = 15;
     short_sound(&mut p, 0.2);
     assert!(k().media_index == 15 && k().media_sets == 2);
+    k().media_index = 7;
+    // fix-audio-silent-policy: an audio policy no AudioService initialized (audioserver restarted with system_server
+    // stopped: index 0, maximum -1): the helper gives STREAM_MUSIC its range, sets the maximum, and puts nothing back.
+    {
+        let mut kk = k();
+        (kk.media_index, kk.media_max) = (0, -1);
+    }
+    let sets = k().media_sets;
+    short_sound(&mut p, 0.2);
+    assert!(k().media_inits == 1 && k().media_max == 15 && k().media_index == 15 && k().media_sets == sets + 1);
+    assert_eq!(k().media_bad, 0);
     k().media_index = 7;
 
     // 2. Linger: a START soon after a STOP takes the open stream (no new open, no stall); the stream closes after the

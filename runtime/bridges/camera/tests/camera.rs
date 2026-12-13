@@ -19,10 +19,10 @@ fn nap(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
-/// The bridge's events, counted: frames, states, the last state's status.
+/// The bridge's events, counted: frames, states, the last state's status, and still tags seen.
 #[derive(Default)]
 struct Events {
-    seen: Mutex<(u32, u32, i32)>,
+    seen: Mutex<(u32, u32, i32, Vec<u32>)>,
     changed: Condvar,
 }
 
@@ -34,6 +34,7 @@ impl Events {
             let mut seen = e.seen.lock().unwrap();
             match event {
                 Event::Frame => seen.0 += 1,
+                Event::StillFrame(tag) => seen.3.push(tag),
                 Event::State(status) => {
                     seen.1 += 1;
                     seen.2 = status;
@@ -49,6 +50,12 @@ impl Events {
         let seen = self.seen.lock().unwrap();
         let (seen, _) = self.changed.wait_timeout_while(seen, Duration::from_secs(5), |s| s.1 < count).unwrap();
         (seen.1 >= count).then_some(seen.2)
+    }
+
+    fn wait_still_tag(&self, tag: u32) -> bool {
+        let seen = self.seen.lock().unwrap();
+        let (seen, _) = self.changed.wait_timeout_while(seen, Duration::from_secs(5), |s| !s.3.contains(&tag)).unwrap();
+        seen.3.contains(&tag)
     }
 
     fn frames(&self) -> u32 {
@@ -316,4 +323,98 @@ fn virtio_device() {
     nap(100);
     assert_eq!(camera.frame(&mut none, &mut picture), Err(ReadError::Again));
     camera.close(); // the device keeps its Arc; the helper goes with its socket
+}
+
+#[test]
+fn helper_camera_controls_and_multi_lens() {
+    use onecamera::msg::{CameraControl, MeteringRegion};
+
+    let mut picture = vec![0u8; OC_FRAME_BYTES_MAX as usize];
+    let mut f = OcFrame::default();
+    let camera = Camera::helper(HELPER, Some("test")).expect("the helper starts");
+    let events = Events::listen(&camera);
+    assert_eq!(camera.list(OC_MAX_CAMERAS as usize, Duration::from_secs(5)).len(), 5);
+
+    // Pre-start controls and live controls must succeed cleanly without stalling frame delivery.
+    assert_eq!(camera.set_control(CameraControl::AfMode(1)), Ok(()));
+    assert_eq!(camera.set_control(CameraControl::ZoomRatio(2.0)), Ok(()));
+    let mut state_n = 0u32;
+    for role in [OC_ROLE_ULTRAWIDE, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_FRONT, OC_ROLE_WIDE] {
+        assert_eq!(camera.start(role, 640, 480, 30), Ok(()));
+        state_n += 1;
+        assert_eq!(events.state(state_n), Some(0));
+        assert!(next_frame(&camera, &mut f, &mut picture));
+        assert_eq!(f.role, role);
+        assert!(is_test_picture(&f, &picture));
+    }
+
+    // Apply full control suite while streaming and verify frames continue arriving cleanly.
+    let controls = [
+        CameraControl::AfMode(4),
+        CameraControl::AfTrigger(1),
+        CameraControl::AfRegion(MeteringRegion { x0: 4000, y0: 4000, x1: 6000, y1: 6000, weight: 1000 }),
+        CameraControl::FocusDistance(1.5),
+        CameraControl::AeMode(1),
+        CameraControl::AeLock(true),
+        CameraControl::AeBiasMilliEv(-500),
+        CameraControl::AeRegion(MeteringRegion { x0: 2000, y0: 4000, x1: 4000, y1: 6000, weight: 800 }),
+        CameraControl::Iso(400),
+        CameraControl::ExposureDurationNs(8_333_333),
+        CameraControl::ZoomRatio(3.5),
+        CameraControl::FlashMode(2),
+        CameraControl::Reset,
+    ];
+    for ctrl in controls {
+        assert_eq!(camera.set_control(ctrl), Ok(()));
+    }
+    let prev_seq = f.sequence;
+    assert!(next_frame(&camera, &mut f, &mut picture));
+    assert!(f.sequence > prev_seq && f.role == OC_ROLE_WIDE);
+
+    let pid = camera.pid();
+    drop(camera);
+    // SAFETY: verify helper exited and was reaped cleanly on drop.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(xh_core::sys::errno(), libc::ESRCH);
+}
+
+#[test]
+fn helper_dedicated_still_lane_delivers_distinct_still_resolution_and_tag() {
+    let mut preview_buf = vec![0u8; OC_FRAME_BYTES_MAX as usize];
+    let mut still_buf = vec![0u8; OC_FRAME_BYTES_MAX as usize];
+    let mut pf = OcFrame::default();
+    let mut sf = OcFrame::default();
+
+    let camera = Camera::helper(HELPER, Some("test")).expect("the helper starts");
+    let events = Events::listen(&camera);
+    assert_eq!(camera.list(OC_MAX_CAMERAS as usize, Duration::from_secs(5)).len(), 5);
+
+    // Request 1280x720 preview with a distinct 1920x1080 dedicated still output stream.
+    assert_eq!(camera.start_with_still(OC_ROLE_WIDE, 1280, 720, 30, Some((1920, 1080))), Ok(()));
+    assert_eq!(events.state(1), Some(0));
+    assert_eq!(camera.active_mode(), (1280, 720, 30));
+    assert_eq!(camera.still_mode(), Some((1920, 1080)));
+    assert!(next_frame(&camera, &mut pf, &mut preview_buf));
+    assert_eq!((pf.width, pf.height, pf.role, pf.still_tag()), (1280, 720, OC_ROLE_WIDE, 0));
+
+    // Trigger a still capture with tag 42 and -1000 mEV bias; verify still lane carries 1920x1080 frame with tag & bias.
+    assert_eq!(camera.request_still(OC_ROLE_WIDE, -1000, 42), Ok(()));
+    assert!(events.wait_still_tag(42), "expected Event::StillFrame(42)");
+    assert_eq!(camera.still_frame_for_role(OC_ROLE_WIDE, &mut sf, &mut still_buf), Ok(()));
+    assert_eq!(
+        (sf.width, sf.height, sf.role, sf.still_tag(), sf.exposure_bias_milli()),
+        (1920, 1080, OC_ROLE_WIDE, 42, -1000)
+    );
+    assert_eq!(sf.bytes, 1920 * 1080 * 3 / 2);
+    assert!(is_test_picture(&sf, &still_buf));
+
+    // Preview frames continue arriving unaffected at 1280x720.
+    assert!(next_frame(&camera, &mut pf, &mut preview_buf));
+    assert_eq!((pf.width, pf.height, pf.still_tag()), (1280, 720, 0));
+
+    let pid = camera.pid();
+    drop(camera);
+    // SAFETY: verify helper exited and was reaped cleanly on drop.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(xh_core::sys::errno(), libc::ESRCH);
 }

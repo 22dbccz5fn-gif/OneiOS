@@ -209,6 +209,8 @@ fn hub() -> Hub {
         sensors: Mutex::new(Vec::new()),
         hz: 50,
         coalesce_motion: false,
+        batch_us: None,
+        timeout: Options::default().timeout,
         wake: eventfd().unwrap(),
         active: AtomicBool::new(true),
         stop: AtomicBool::new(false),
@@ -501,4 +503,21 @@ fn hub_strings_lose_their_nul_padding() {
     // A padded data type still matches the lookup's.
     let p = Writer::new().string(1, "accel\0").done();
     assert_eq!(sns::suid_event(&p).unwrap().0, "accel");
+}
+#[test]
+fn a_batched_stream_request_carries_its_period_before_the_config() {
+    let cfg = sns::sensor_config(30.0);
+    // without a period: the bytes of before (the recorded request)
+    assert_eq!(
+        sns::client_request_batched(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP, None),
+        sns::client_request(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP)
+    );
+    let req = sns::client_request_batched(&ACC, sns::MSG_SENSOR_CONFIG, &cfg, sns::DELIVERY_WAKEUP, Some(50_000));
+    let top = pb::fields(&req).unwrap();
+    let request = top.iter().find(|f| f.num == 4 && f.wire == pb::LEN).unwrap();
+    let inner = pb::fields(request.data).unwrap();
+    assert_eq!(inner.iter().map(|f| f.num).collect::<Vec<_>>(), [1, 2]);
+    let spec = pb::fields(inner[0].data).unwrap();
+    assert_eq!((spec.len(), spec[0].num, spec[0].wire, spec[0].v), (1, 1, pb::VARINT, 50_000));
+    assert_eq!(inner[1].data, &cfg[..]);
 }

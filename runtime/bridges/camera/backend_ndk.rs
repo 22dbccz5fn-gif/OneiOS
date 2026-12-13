@@ -257,10 +257,16 @@ pub use ffi::NdkBackend;
 #[cfg(target_os = "android")]
 mod ffi {
     use super::*;
+    use crate::backend_hal::{
+        TAG_CONTROL_AE_EXPOSURE_COMPENSATION, TAG_CONTROL_AE_LOCK, TAG_CONTROL_AE_MODE, TAG_CONTROL_AE_REGIONS,
+        TAG_CONTROL_AF_MODE, TAG_CONTROL_AF_REGIONS, TAG_CONTROL_AF_TRIGGER, TAG_CONTROL_ZOOM_RATIO, TAG_FLASH_MODE,
+        TAG_LENS_FOCUS_DISTANCE, TAG_SENSOR_EXPOSURE_TIME, TAG_SENSOR_SENSITIVITY,
+    };
     use crate::cam_log;
     use crate::convert::Yuv;
     use crate::core::{Backend, FrameSink};
     use crate::meta::{CamInfo, Characteristics, Entry};
+    use crate::msg::{CameraControl, ControlState};
     use crate::util::strerror;
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr::null_mut;
@@ -394,9 +400,18 @@ mod ffi {
         fn ACameraOutputTarget_create(w: *mut ANativeWindow, t: *mut *mut ACameraOutputTarget) -> i32;
         fn ACameraOutputTarget_free(t: *mut ACameraOutputTarget);
         fn ACaptureRequest_addTarget(r: *mut ACaptureRequest, t: *const ACameraOutputTarget) -> i32;
+        fn ACaptureRequest_setEntry_u8(r: *mut ACaptureRequest, tag: u32, n: u32, data: *const u8) -> i32;
         fn ACaptureRequest_setEntry_i32(r: *mut ACaptureRequest, tag: u32, n: u32, data: *const i32) -> i32;
+        fn ACaptureRequest_setEntry_i64(r: *mut ACaptureRequest, tag: u32, n: u32, data: *const i64) -> i32;
         fn ACaptureRequest_setEntry_float(r: *mut ACaptureRequest, tag: u32, n: u32, data: *const f32) -> i32;
         fn ACaptureRequest_free(r: *mut ACaptureRequest);
+        fn ACameraCaptureSession_capture(
+            s: *mut ACameraCaptureSession,
+            cb: *const CaptureCallbacks,
+            n: c_int,
+            requests: *mut *mut ACaptureRequest,
+            sequence: *mut c_int,
+        ) -> i32;
         fn ACameraCaptureSession_setRepeatingRequest(
             s: *mut ACameraCaptureSession,
             cb: *const CaptureCallbacks,
@@ -670,6 +685,10 @@ mod ffi {
         session: *mut ACameraCaptureSession,
         running: bool,
         torch_sysfs: Option<String>,
+        controls: ControlState,
+        array_w: i32,
+        array_h: i32,
+        fps_range: [i32; 2],
     }
 
     // SAFETY: the NDK's camera objects may be used from any thread; the back end is used by one thread at a time
@@ -689,6 +708,71 @@ mod ffi {
                 session: null_mut(),
                 running: false,
                 torch_sysfs: None,
+                controls: ControlState::default(),
+                array_w: 0,
+                array_h: 0,
+                fps_range: [15, 30],
+            }
+        }
+    }
+
+    static CAPTURE_CALLBACKS: CaptureCallbacks = CaptureCallbacks {
+        context: null_mut(),
+        on_capture_started,
+        on_capture_progressed: None,
+        on_capture_completed,
+        on_capture_failed,
+        on_capture_sequence_completed: on_sequence_completed,
+        on_capture_sequence_aborted: on_sequence_aborted,
+        on_capture_buffer_lost: on_buffer_lost,
+    };
+
+    unsafe fn apply_controls_to_request(
+        request: *mut ACaptureRequest,
+        controls: &ControlState,
+        array_w: i32,
+        array_h: i32,
+        force_af_idle: bool,
+    ) {
+        // SAFETY: caller passes a valid live `ACaptureRequest` handle owned by this backend.
+        unsafe {
+            if let Some(af_mode) = controls.af_mode {
+                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_MODE, 1, &af_mode);
+            }
+            if controls.af_trigger != 0 || force_af_idle {
+                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_TRIGGER, 1, &controls.af_trigger);
+            }
+            if let Some(region) = controls.af_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
+                let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AF_REGIONS, 5, region.as_ptr());
+            }
+            if let Some(dist) = controls.focus_distance {
+                let _ = ACaptureRequest_setEntry_float(request, TAG_LENS_FOCUS_DISTANCE, 1, &dist);
+            }
+            let (ae_mode, flash_mode) = controls.effective_ae_and_flash(0);
+            if let Some(ae) = ae_mode {
+                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AE_MODE, 1, &ae);
+            }
+            if let Some(locked) = controls.ae_lock {
+                let v = u8::from(locked);
+                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AE_LOCK, 1, &v);
+            }
+            if let Some(steps) = controls.ae_compensation_steps() {
+                let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AE_EXPOSURE_COMPENSATION, 1, &steps);
+            }
+            if let Some(region) = controls.ae_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
+                let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AE_REGIONS, 5, region.as_ptr());
+            }
+            if let Some(iso) = controls.iso {
+                let _ = ACaptureRequest_setEntry_i32(request, TAG_SENSOR_SENSITIVITY, 1, &iso);
+            }
+            if let Some(ns) = controls.exposure_duration_ns {
+                let _ = ACaptureRequest_setEntry_i64(request, TAG_SENSOR_EXPOSURE_TIME, 1, &ns);
+            }
+            if let Some(z) = controls.zoom_ratio {
+                let _ = ACaptureRequest_setEntry_float(request, TAG_CONTROL_ZOOM_RATIO, 1, &z);
+            }
+            if let Some(flash) = flash_mode {
+                let _ = ACaptureRequest_setEntry_u8(request, TAG_FLASH_MODE, 1, &flash);
             }
         }
     }
@@ -794,16 +878,9 @@ mod ffi {
                 on_ready: on_session_ready,
                 on_active: on_session_active,
             };
-            static CAPTURE: CaptureCallbacks = CaptureCallbacks {
-                context: null_mut(),
-                on_capture_started,
-                on_capture_progressed: None,
-                on_capture_completed,
-                on_capture_failed,
-                on_capture_sequence_completed: on_sequence_completed,
-                on_capture_sequence_aborted: on_sequence_aborted,
-                on_capture_buffer_lost: on_buffer_lost,
-            };
+            self.array_w = if camera.pixel_w > 0 { camera.pixel_w } else { width };
+            self.array_h = if camera.pixel_h > 0 { camera.pixel_h } else { height };
+            self.fps_range = range;
             let physical = !camera.parent.is_empty();
             // A physical camera behind a logical one: the logical camera is opened, the stream is the physical one's.
             let open_id = if physical { &camera.parent } else { &camera.id };
@@ -883,10 +960,11 @@ mod ffi {
                     );
                 }
                 let zoom = zoom();
-                if zoom > 0.0 {
+                if zoom > 0.0 && self.controls.zoom_ratio.is_none() {
                     let status = ACaptureRequest_setEntry_float(self.request, ACAMERA_CONTROL_ZOOM_RATIO, 1, &zoom);
                     cam_log!("ndk: zoom ratio {:.2} in the request: status {status} {}", zoom, status_name(status));
                 }
+                apply_controls_to_request(self.request, &self.controls, self.array_w, self.array_h, false);
                 *sink() = Some(stream); // running: from here frames and errors are handed on
                 check(
                     "createCaptureSession",
@@ -905,7 +983,7 @@ mod ffi {
                     step,
                     ACameraCaptureSession_setRepeatingRequest(
                         self.session,
-                        &CAPTURE,
+                        &CAPTURE_CALLBACKS,
                         1,
                         &mut self.request,
                         &mut sequence,
@@ -1056,6 +1134,7 @@ mod ffi {
                 return;
             }
             self.running = false;
+            self.controls = ControlState::default();
             *sink() = None; // from here no frame is handed on
             for line in summary(&counters().counts(), verbose()) {
                 cam_log!("{line}");
@@ -1079,6 +1158,57 @@ mod ffi {
                 return Ok(());
             }
             Err(libc::ENOSYS)
+        }
+
+        fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+            let armed_trigger = self.controls.apply(control);
+            if !self.running || self.session.is_null() || self.device.is_null() || self.request.is_null() {
+                return Ok(());
+            }
+            // SAFETY: active NDK session, device, target, and request owned by this backend.
+            unsafe {
+                if matches!(control, CameraControl::Reset) && !self.target.is_null() {
+                    let mut fresh = null_mut();
+                    if ACameraDevice_createCaptureRequest(self.device, TEMPLATE_PREVIEW, &mut fresh) == ACAMERA_OK
+                        && !fresh.is_null()
+                    {
+                        if ACaptureRequest_addTarget(fresh, self.target) == ACAMERA_OK {
+                            let _ = ACaptureRequest_setEntry_i32(
+                                fresh,
+                                crate::meta::CAM_TAG_AE_TARGET_FPS_RANGE,
+                                2,
+                                self.fps_range.as_ptr(),
+                            );
+                            ACaptureRequest_free(self.request);
+                            self.request = fresh;
+                        } else {
+                            ACaptureRequest_free(fresh);
+                        }
+                    }
+                }
+                let force_idle = matches!(control, CameraControl::AfTrigger(0) | CameraControl::Reset);
+                apply_controls_to_request(self.request, &self.controls, self.array_w, self.array_h, force_idle);
+                let mut seq = -1;
+                if armed_trigger {
+                    let _ =
+                        ACameraCaptureSession_capture(self.session, &CAPTURE_CALLBACKS, 1, &mut self.request, &mut seq);
+                    self.controls.af_trigger = 0;
+                    let idle: u8 = 0;
+                    let _ = ACaptureRequest_setEntry_u8(self.request, TAG_CONTROL_AF_TRIGGER, 1, &idle);
+                }
+                let status = ACameraCaptureSession_setRepeatingRequest(
+                    self.session,
+                    &CAPTURE_CALLBACKS,
+                    1,
+                    &mut self.request,
+                    &mut seq,
+                );
+                if status == ACAMERA_OK {
+                    Ok(())
+                } else {
+                    Err(error_of(status))
+                }
+            }
         }
     }
 

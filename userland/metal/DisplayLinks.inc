@@ -173,7 +173,7 @@ __attribute__((constructor)) static void oneiosDisplayLinks() {
     if (!strcmp(getprogname(), "backboardd")) return;   // the render server runs no UIKit animations
     const char *env = getenv("ONEIOS_DL_FULL");
     if (env && !strcmp(env, "0")) return;
-    char args[1024] = {};
+    char args[4096] = {};
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0) && strstr(args, "oneios-dl-full=0")) return;
     Class link = objc_getClass("CADisplayLink");

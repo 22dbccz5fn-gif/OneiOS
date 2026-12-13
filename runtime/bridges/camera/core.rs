@@ -4,9 +4,10 @@
 use crate::cam_log;
 use crate::convert::{yuv_to_nv12, Yuv};
 use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST};
+use crate::msg::{CameraControl, ControlState};
 use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_BYTES_MAX, OC_FRAME_MAGIC};
 use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
-use crate::ring::{RingWriter, CAM_RING_SLOTS};
+use crate::ring::{RingWriter, CAM_RING_SLOTS, CAM_RING_STILL_SLOTS};
 use crate::util::{monotonic_ns, sleep_until, strerror};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -18,6 +19,8 @@ use std::thread::JoinHandle;
 pub trait FrameSink: Send + Sync {
     /// One picture of the stream and the sensor's time for it (a back end's thread).
     fn frame(&self, picture: &Yuv<'_>, timestamp_ns: u64);
+    /// One full-resolution still capture picture from the dedicated still output stream, tagged with `tag`.
+    fn still(&self, _picture: &Yuv<'_>, _timestamp_ns: u64, _bias_milli: i32, _tag: u32) {}
     /// The stream ended by itself, with this errno. Called on a back end's thread: it must not call stop().
     fn error(&self, errno: i32);
 }
@@ -41,8 +44,22 @@ pub trait Backend: Send {
     ) -> Result<(), i32>;
     /// Closes the camera; returns when no frame callback runs any more.
     fn stop(&mut self);
+    /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
+    fn set_still(&mut self, _size: Option<(i32, i32)>) {}
+    /// Negotiated still output stream dimensions for the active stream (`None` when preview-only).
+    fn still_size(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// Triggers a still capture on the active stream's dedicated still output (`ENOSYS` when unsupported).
+    fn request_still(&mut self, _bias_milli: i32, _tag: u32) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
     /// Sets the camera's torch / flashlight level (`0` = off, `1..=1000` = brightness in milli-units).
     fn set_torch(&mut self, _camera: &CamInfo, _level_milli: u32) -> Result<(), i32> {
+        Err(libc::ENOSYS)
+    }
+    /// Applies a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash).
+    fn set_control(&mut self, _control: CameraControl) -> Result<(), i32> {
         Err(libc::ENOSYS)
     }
 }
@@ -198,12 +215,41 @@ impl Backend for FallbackBackend {
         }
     }
 
+    fn set_still(&mut self, size: Option<(i32, i32)>) {
+        self.primary.set_still(size);
+        self.secondary.set_still(size);
+    }
+
+    fn still_size(&self) -> Option<(i32, i32)> {
+        if self.use_secondary {
+            self.secondary.still_size()
+        } else {
+            self.primary.still_size()
+        }
+    }
+
+    fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        if self.use_secondary {
+            self.secondary.request_still(bias_milli, tag)
+        } else {
+            self.primary.request_still(bias_milli, tag)
+        }
+    }
+
     fn set_torch(&mut self, camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
         if self.use_secondary {
             let target = self.match_secondary(camera).unwrap_or_else(|| camera.clone());
             self.secondary.set_torch(&target, level_milli)
         } else {
             self.primary.set_torch(camera, level_milli)
+        }
+    }
+
+    fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        if self.use_secondary {
+            self.secondary.set_control(control)
+        } else {
+            self.primary.set_control(control)
         }
     }
 }
@@ -267,8 +313,10 @@ pub fn cameraserver_running() -> bool {
 }
 
 // ---- the stream --------------------------------------------------------------------------------------------------
-/// What the core tells its owner: a frame was committed (its sequence), the stream ended (an errno).
+/// What the core tells its owner: a frame was committed (its sequence), a still was committed (`sequence, tag`),
+/// or the stream ended (an errno).
 pub type FrameNote = Box<dyn Fn(u64) + Send + Sync>;
+pub type StillNote = Box<dyn Fn(u64, u32) + Send + Sync>;
 pub type ErrorNote = Box<dyn Fn(i32) + Send + Sync>;
 
 struct StreamState {
@@ -279,6 +327,8 @@ struct StreamState {
     fps: u32,
     /// of the newest frame; goes on over a stop and start
     sequence: u64,
+    /// of the newest still frame; goes on over a stop and start
+    still_sequence: u64,
     /// since the start
     frames: u64,
     /// sensor time of the first and the newest frame
@@ -290,6 +340,7 @@ struct Stream {
     backend: &'static str,
     state: Mutex<StreamState>,
     on_frame: Option<FrameNote>,
+    on_still: Mutex<Option<StillNote>>,
     on_error: Option<ErrorNote>,
 }
 
@@ -346,6 +397,51 @@ impl FrameSink for Stream {
         }
     }
 
+    fn still(&self, picture: &Yuv<'_>, timestamp_ns: u64, bias_milli: i32, tag: u32) {
+        let (sequence, w, h) = {
+            let mut s = self.lock();
+            let (w, h) = (picture.width, picture.height);
+            if !s.running || w == 0 || h == 0 || w & 1 != 0 || h & 1 != 0 {
+                return;
+            }
+            let bytes = w * h * 3 / 2;
+            if bytes > s.ring.slot_bytes() as usize {
+                return;
+            }
+            let Some(slot) = s.ring.begin_still() else {
+                return;
+            };
+            yuv_to_nv12(picture, s.ring.picture(slot), w);
+            s.still_sequence += 1;
+            let mut frame = OcFrame {
+                magic: OC_FRAME_MAGIC,
+                sequence: s.still_sequence,
+                timestamp_ns,
+                width: w as u32,
+                height: h as u32,
+                stride: w as u32,
+                format: OC_FMT_NV12,
+                bytes: bytes as u32,
+                role: s.role as u32,
+                orientation: s.orientation,
+                fps: s.fps,
+                ..Default::default()
+            };
+            frame.set_still_tag(tag);
+            frame.set_exposure_bias_milli(bias_milli);
+            s.ring.commit_still(slot, &frame);
+            (s.still_sequence, w, h)
+        };
+        if self.backend != "test" {
+            cam_log!("{}: still {w}x{h} (seq {sequence}, tag={tag}, bias={bias_milli}mEV)", self.backend);
+            let _ = io::Write::flush(&mut io::stderr());
+        }
+        let guard = self.on_still.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(note) = guard.as_ref() {
+            note(sequence, tag);
+        }
+    }
+
     fn error(&self, errno: i32) {
         cam_log!("{}: the stream ended: {}", self.backend, strerror(errno));
         if let Some(note) = &self.on_error {
@@ -366,6 +462,7 @@ pub struct Core {
     fps: i32,
     torch_level: u32,
     torch_camera: Option<usize>,
+    controls: ControlState,
 }
 
 /// What a stream has done since its start.
@@ -392,7 +489,8 @@ impl Core {
         on_frame: Option<FrameNote>,
         on_error: Option<ErrorNote>,
     ) -> Result<Core, i32> {
-        let ring = RingWriter::create(CAM_RING_SLOTS, OC_FRAME_BYTES_MAX).map_err(|e| errno_of(&e))?;
+        let ring = RingWriter::create_with_still(CAM_RING_SLOTS, CAM_RING_STILL_SLOTS, OC_FRAME_BYTES_MAX)
+            .map_err(|e| errno_of(&e))?;
         let state = StreamState {
             ring,
             running: false,
@@ -400,11 +498,18 @@ impl Core {
             orientation: 0,
             fps: 0,
             sequence: 0,
+            still_sequence: 0,
             frames: 0,
             first_ns: 0,
             last_ns: 0,
         };
-        let stream = Arc::new(Stream { backend: backend.name(), state: Mutex::new(state), on_frame, on_error });
+        let stream = Arc::new(Stream {
+            backend: backend.name(),
+            state: Mutex::new(state),
+            on_frame,
+            on_still: Mutex::new(None),
+            on_error,
+        });
         Ok(Core {
             backend,
             stream,
@@ -416,7 +521,13 @@ impl Core {
             fps: 0,
             torch_level: 0,
             torch_camera: None,
+            controls: ControlState::default(),
         })
+    }
+
+    /// Registers a notification callback invoked when a still capture frame is committed to the ring's still lane.
+    pub fn set_on_still(&self, note: Option<StillNote>) {
+        *self.stream.on_still.lock().unwrap_or_else(PoisonError::into_inner) = note;
     }
 
     /// Lists the cameras and gives them their roles. The count, or the back end's errno.
@@ -461,6 +572,20 @@ impl Core {
 
     /// Starts camera `index` at the size and rate nearest what is asked (`cam_core_start`); fps 0 is 30.
     pub fn start(&mut self, index: usize, width: i32, height: i32, fps: i32) -> Result<(), i32> {
+        self.start_with_still(index, width, height, fps, None)
+    }
+
+    /// Starts camera `index` with an optional dedicated still capture output stream (`still`: target `(w, h)`).
+    /// When the backend accepts a still stream, [`Core::still_size`] reports its negotiated dimensions; if the HAL
+    /// refuses the second stream, the backend falls back cleanly to preview-only (`still_size() == None`).
+    pub fn start_with_still(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+    ) -> Result<(), i32> {
         if self.running {
             self.stop();
         }
@@ -470,6 +595,9 @@ impl Core {
             cam_log!("camera {} has no picture size within {}x{}", camera.id, OC_MAX_WIDTH, OC_MAX_HEIGHT);
             return Err(libc::ENOENT);
         };
+        let still_picked =
+            still.and_then(|(sw, sh)| camera.pick_size_within(sw, sh, OC_MAX_WIDTH as i32, OC_MAX_HEIGHT as i32));
+        self.backend.set_still(still_picked);
         let (lo, hi) = camera.pick_fps(fps).unwrap_or((fps, fps));
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         {
@@ -499,9 +627,30 @@ impl Core {
             return Err(e);
         }
         (self.camera, self.width, self.height, self.fps) = (Some(index), w, h, hi);
-        cam_log!("{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps", camera.id, camera.role.name());
+        if let Some((sw, sh)) = self.backend.still_size() {
+            cam_log!(
+                "{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps (still {sw}x{sh})",
+                camera.id,
+                camera.role.name()
+            );
+        } else {
+            cam_log!("{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps", camera.id, camera.role.name());
+        }
         let _ = io::Write::flush(&mut io::stderr());
         Ok(())
+    }
+
+    /// Negotiated still output stream dimensions for the active stream (`None` when preview-only).
+    pub fn still_size(&self) -> Option<(i32, i32)> {
+        self.running.then(|| self.backend.still_size()).flatten()
+    }
+
+    /// Requests a still capture on the active stream's dedicated still output (`tag` identifies completion).
+    pub fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        if !self.running {
+            return Err(libc::EAGAIN);
+        }
+        self.backend.request_still(bias_milli, tag)
     }
 
     /// Closes the camera (`cam_core_stop`); harmless when none runs.
@@ -512,6 +661,7 @@ impl Core {
         self.backend.stop(); // returns when no frame callback runs any more
         self.stream.lock().running = false;
         self.running = false;
+        self.controls = ControlState::default();
     }
 
     /// End capture before clearing the torch: an OFF via capture metadata only queues a change
@@ -553,6 +703,16 @@ impl Core {
 
     pub fn torch_level(&self) -> u32 {
         self.torch_level
+    }
+
+    /// Applies a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash).
+    pub fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        self.controls.apply(control);
+        self.backend.set_control(control)
+    }
+
+    pub fn controls(&self) -> ControlState {
+        self.controls
     }
 
     pub fn running(&self) -> bool {
@@ -634,6 +794,10 @@ pub struct TestBackend {
     run: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     torch_level: u32,
+    controls: ControlState,
+    still_wanted: Option<(i32, i32)>,
+    still_active: Option<(i32, i32)>,
+    pending_stills: Arc<Mutex<std::collections::VecDeque<(i32, u32)>>>,
 }
 
 impl Backend for TestBackend {
@@ -687,11 +851,16 @@ impl Backend for TestBackend {
     ) -> Result<(), i32> {
         let (width, height) = (width as usize, height as usize);
         let fps = if fps_hi > 0 { fps_hi as u64 } else { 30 };
+        let still_dims = self.still_wanted.map(|(w, h)| (w as usize, h as usize));
+        self.still_active = self.still_wanted;
+        self.pending_stills.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.run.store(true, Ordering::Release);
         let run = Arc::clone(&self.run);
+        let pending_stills = Arc::clone(&self.pending_stills);
         let thread = std::thread::Builder::new().name("camera-test".into()).spawn(move || {
             let luma = width * height;
             let mut planes = vec![0u8; luma * 3 / 2];
+            let mut still_planes = still_dims.map(|(sw, sh)| vec![0u8; sw * sh * 3 / 2]);
             let mut next = monotonic_ns();
             let mut n = 0u64;
             while run.load(Ordering::Acquire) {
@@ -709,6 +878,26 @@ impl Backend for TestBackend {
                     height,
                 };
                 sink.frame(&picture, next);
+                if let (Some((sw, sh)), Some(sbuf)) = (still_dims, still_planes.as_mut()) {
+                    let req = pending_stills.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+                    if let Some((bias_milli, tag)) = req {
+                        let sluma = sw * sh;
+                        let (sy, schroma) = sbuf.split_at_mut(sluma);
+                        let (scb, scr) = schroma.split_at_mut(sluma / 4);
+                        test_picture(sy, scb, scr, sw, sh, n.wrapping_add(u64::from(tag)));
+                        let spicture = Yuv {
+                            y: &sbuf[..sluma],
+                            cb: &sbuf[sluma..sluma + sluma / 4],
+                            cr: &sbuf[sluma + sluma / 4..],
+                            y_stride: sw,
+                            c_stride: sw / 2,
+                            c_step: 1,
+                            width: sw,
+                            height: sh,
+                        };
+                        sink.still(&spicture, next, bias_milli, tag);
+                    }
+                }
                 next += 1_000_000_000 / fps;
                 sleep_until(next);
                 n += 1;
@@ -720,6 +909,7 @@ impl Backend for TestBackend {
                 Ok(())
             }
             Err(_) => {
+                self.still_active = None;
                 self.run.store(false, Ordering::Release);
                 Err(libc::EAGAIN)
             }
@@ -731,10 +921,33 @@ impl Backend for TestBackend {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.still_active = None;
+        self.pending_stills.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    fn set_still(&mut self, size: Option<(i32, i32)>) {
+        self.still_wanted = size;
+    }
+
+    fn still_size(&self) -> Option<(i32, i32)> {
+        self.still_active
+    }
+
+    fn request_still(&mut self, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        if self.still_active.is_none() {
+            return Err(libc::ENOSYS);
+        }
+        self.pending_stills.lock().unwrap_or_else(PoisonError::into_inner).push_back((bias_milli, tag));
+        Ok(())
     }
 
     fn set_torch(&mut self, _camera: &CamInfo, level_milli: u32) -> Result<(), i32> {
         self.torch_level = level_milli.min(1000);
+        Ok(())
+    }
+
+    fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
+        self.controls.apply(control);
         Ok(())
     }
 }

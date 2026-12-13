@@ -14,6 +14,8 @@
 
 mod clocks;
 mod load;
+mod procs;
+pub use procs::{Kind, Proc, Procs};
 mod session;
 #[cfg(test)]
 mod tests;

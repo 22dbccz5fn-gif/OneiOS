@@ -76,12 +76,14 @@ impl Ended {
 }
 
 fn send_state(channel: BorrowedFd<'_>, core: &Core, status: i32) {
+    let still_packed = core.still_size().map_or(0, |(w, h)| msg::pack_dims(w as u32, h as u32));
     let state = Msg {
         status: status as u32,
         a: u32::from(core.running()),
         b: core.width() as u32,
         c: core.height() as u32,
         d: core.fps() as u32,
+        seq: u64::from(still_packed),
         ..Msg::new(Kind::State)
     };
     let _ = msg::send(channel, &state, &[], None);
@@ -128,6 +130,11 @@ pub fn main() -> i32 {
             return 1;
         }
     };
+    core.set_on_still(Some(Box::new(move |sequence: u64, tag: u32| {
+        // SAFETY: as `channel` above.
+        let channel = unsafe { BorrowedFd::borrow_raw(fd) };
+        let _ = msg::send(channel, &Msg { a: tag, seq: sequence, ..Msg::new(Kind::StillFrame) }, &[], None);
+    })));
     match core.list() {
         Ok(n) => cam_log!("{}: {n} cameras", core.backend_name()),
         Err(e) => cam_log!("{}: no cameras: {}", core.backend_name(), strerror(e)),
@@ -188,8 +195,9 @@ pub fn main() -> i32 {
         }
         match Kind::from_wire(message.kind) {
             Some(Kind::Start) => {
+                let still = msg::unpack_dims(message.status).map(|(w, h)| (w as i32, h as i32));
                 let rc = match core.by_role(message.a) {
-                    Some(i) => core.start(i, message.b as i32, message.c as i32, message.d as i32),
+                    Some(i) => core.start_with_still(i, message.b as i32, message.c as i32, message.d as i32, still),
                     None => Err(libc::ENODEV),
                 };
                 send_state(channel, &core, rc.err().unwrap_or(0));
@@ -203,11 +211,24 @@ pub fn main() -> i32 {
                     cam_log!("torch role {} level {}: {}", message.a, message.b, strerror(e));
                 }
             }
+            Some(Kind::Control) => {
+                if let Some(ctrl) = crate::msg::CameraControl::from_msg(&message) {
+                    if let Err(e) = core.set_control(ctrl) {
+                        cam_log!("control {:?}: {}", ctrl, strerror(e));
+                    }
+                }
+            }
+            Some(Kind::Still) => {
+                if let Err(e) = core.request_still(message.b as i32, message.c) {
+                    cam_log!("still tag {} bias {}mEV: {}", message.c, message.b as i32, strerror(e));
+                }
+            }
             _ => {}
         }
     }
     if let Err(e) = core.shutdown() {
         cam_log!("torch off after stopping capture: {}", strerror(e));
     }
+    crate::backend_hal::restore_cameraserver();
     0
 }

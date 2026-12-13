@@ -143,6 +143,8 @@ pub struct VolumeCalls {
     pub max: bool,
     pub set: bool,
     pub set_muted: bool,
+    /// AudioSystem::initStreamVolume (a policy that no AudioService initialized: fix-audio-silent-policy).
+    pub init: bool,
 }
 
 /// AAudio and the process-wide calls next to it. Results are AAudio's (0 OK, negative errors).
@@ -158,6 +160,9 @@ pub trait AAudio: Send + Sync {
     fn volume_max(&self) -> (i32, i32);
     /// setVolumeIndexForAttributes(media, index, [muted false,] speaker): its status. The `muted` form when there is one.
     fn set_volume_index(&self, index: i32) -> i32;
+    /// initStreamVolume(STREAM_MUSIC, 0, steps), steps AudioService's (ro.config.media_vol_steps, else 15): (status,
+    /// steps). Only when [`VolumeCalls::init`].
+    fn init_volume(&self) -> (i32, i32);
 }
 
 /// One AAudio stream; every call may come from any thread (AAudio's own rules).
@@ -669,6 +674,7 @@ impl Dir {
 /// One UI's media volume on the speaker, as the helper found and changed it.
 #[derive(Clone, Copy, Debug, Default)]
 struct HostVolume {
+    initialized: bool,
     /// Settled for this run: pinned, already at the maximum, or deliberately left alone (ONEIOS_AUDIO_HOST_VOLUME=keep,
     /// system_server running, the AudioSystem calls missing). A pin the audio policy did not answer stays unsettled, so
     /// the next speaker open asks again (fix-audio-volume-restore, 2026-12-12).
@@ -1105,7 +1111,28 @@ impl Helper {
             );
             return;
         }
-        let ((rc_get, index), (rc_max, max)) = (self.aaudio.volume_index(), self.aaudio.volume_max());
+        let ((mut rc_get, mut index), (mut rc_max, mut max)) = (self.aaudio.volume_index(), self.aaudio.volume_max());
+        // fix-audio-silent-policy (2026-12-12): an audio policy no AudioService initialized. The switch restarts the
+        // audio HAL after zygote's stop (takeover-hal-restart, ac7a93a7: it spun at a core serving the gone
+        // system_server), init restarts audioserver with it, and the new audio policy has every volume group at index
+        // 0 with no range (maximum -1) until AudioService's initStreamVolume, which never comes in a session: the
+        // speaker's stream played at volume 0, no sound from zm137 on. The helper does what AudioService does at an
+        // audioserver start: STREAM_MUSIC's range, then (below) the media index at its maximum. One UI's own volume is
+        // not involved (the return starts audioserver again and AudioService sets every index).
+        if rc_get == 0 && rc_max == 0 && max <= 0 && calls.init {
+            let (rc, steps) = self.aaudio.init_volume();
+            let ((g, i), (m, x)) = (self.aaudio.volume_index(), self.aaudio.volume_max());
+            eprintln!(
+                "oneios-audio: host volume: the audio policy had no media volume range (index {index}, maximum {max}: \
+                 audioserver started with system_server stopped, as after the switch's HAL restart); \
+                 initStreamVolume(music, 0, {steps}): status {rc}; now index {i} status {g}, maximum {x} status {m}"
+            );
+            if rc != 0 {
+                return;
+            }
+            hv.initialized = true;
+            (rc_get, index, rc_max, max) = (g, i, m, x);
+        }
         if rc_get != 0 || rc_max != 0 || index < 0 || max <= 0 {
             eprintln!(
                 "oneios-audio: host volume: the audio policy did not say One UI's media volume (index {index} status \
@@ -1131,12 +1158,18 @@ impl Helper {
             );
             return;
         }
-        hv.changed = true;
+        // an index the helper initialized was nobody's: nothing to put back
+        hv.changed = !hv.initialized;
         hv.done = true;
         eprintln!(
             "oneios-audio: host volume: One UI's media volume on the speaker was index {index} of {max}; set to the \
              maximum for the session: the stream plays at full scale, iOS's volume is the one that counts (One UI's \
-             saved volume is not changed; the index is put back when the helper ends)"
+             saved volume is not changed; {})",
+            if hv.initialized {
+                "the index was the new audio policy's, not One UI's: not put back"
+            } else {
+                "the index is put back when the helper ends"
+            }
         );
     }
 

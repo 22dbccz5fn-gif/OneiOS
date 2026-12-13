@@ -19,6 +19,8 @@ use xh_core::{loge, logi};
 pub enum Event {
     /// A frame is ready.
     Frame,
+    /// A still frame is ready in the ring's still lane, carrying its request `tag`.
+    StillFrame(u32),
     /// The stream's state changed: 0 = running or stopped as asked, else the errno it ended with (EPIPE: the helper
     /// is gone).
     State(i32),
@@ -35,9 +37,13 @@ struct State {
     width: u32,
     height: u32,
     fps: u32,
+    still_width: u32,
+    still_height: u32,
     cameras: Vec<OcCamera>,
     /// the newest frame read
     last: u64,
+    /// the newest still frame read
+    last_still: u64,
     listener: Option<Listener>,
 }
 
@@ -116,23 +122,30 @@ impl Shared {
                 }
                 Some(Kind::State) => {
                     let is_running = message.status == 0 && message.a != 0;
+                    let still = is_running.then(|| msg::unpack_dims(message.seq as u32)).flatten();
                     {
                         let mut st = self.lock();
                         st.running = is_running;
                         if is_running {
                             (st.width, st.height, st.fps) = (message.b, message.c, message.d);
+                            (st.still_width, st.still_height) = still.unwrap_or((0, 0));
                         } else {
-                            (st.width, st.height, st.fps) = (0, 0, 0);
+                            (st.width, st.height, st.fps, st.still_width, st.still_height) = (0, 0, 0, 0, 0);
                         }
                     }
                     if message.status != 0 {
                         loge!("camera: the helper's stream ended: {}", strerror(message.status as i32));
                     } else if message.a != 0 {
-                        logi!("camera: on: {}x{} at {} fps", message.b, message.c, message.d);
+                        if let Some((sw, sh)) = still {
+                            logi!("camera: on: {}x{} at {} fps (still {}x{})", message.b, message.c, message.d, sw, sh);
+                        } else {
+                            logi!("camera: on: {}x{} at {} fps", message.b, message.c, message.d);
+                        }
                     }
                     self.event(Event::State(message.status as i32));
                 }
                 Some(Kind::Frame) => self.event(Event::Frame),
+                Some(Kind::StillFrame) => self.event(Event::StillFrame(message.a)),
                 _ => {}
             }
         }
@@ -194,8 +207,11 @@ impl Camera {
             width: 0,
             height: 0,
             fps: 0,
+            still_width: 0,
+            still_height: 0,
             cameras: Vec::new(),
             last: 0,
+            last_still: 0,
             listener: None,
         };
         let shared = Arc::new(Shared { socket: ours, state: Mutex::new(state), changed: Condvar::new() });
@@ -222,6 +238,12 @@ impl Camera {
     pub fn active_mode(&self) -> (u32, u32, u32) {
         let st = self.shared.lock();
         (st.width, st.height, st.fps)
+    }
+
+    /// Negotiated `(width, height)` of the active stream's dedicated still output, or `None` when preview-only.
+    pub fn still_mode(&self) -> Option<(u32, u32)> {
+        let st = self.shared.lock();
+        (st.running && st.still_width > 0 && st.still_height > 0).then_some((st.still_width, st.still_height))
     }
 
     /// True once the helper's control socket has ended (`EPIPE` / closed).
@@ -255,18 +277,37 @@ impl Camera {
 
     /// Asks the helper to open a camera (`br_camera_start`). It does not wait: the result is an [`Event::State`].
     pub fn start(&self, role: u32, width: u32, height: u32, fps: u32) -> Result<(), i32> {
+        self.start_with_still(role, width, height, fps, None)
+    }
+
+    /// Asks the helper to open a camera with an optional dedicated still capture output stream (`still`: target `(w, h)`).
+    pub fn start_with_still(
+        &self,
+        role: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        still: Option<(u32, u32)>,
+    ) -> Result<(), i32> {
         let gone = {
             let mut state = self.shared.lock();
             // What is in the ring now is from before this start.
-            if let Some(newest) = state.ring.as_ref().map(RingReader::newest) {
+            if let Some((newest, newest_still)) = state.ring.as_ref().map(|r| (r.newest(), r.newest_still())) {
                 state.last = newest;
+                state.last_still = newest_still;
             }
             state.gone
         };
         if gone {
             return Err(libc::EPIPE);
         }
-        self.shared.send(&Msg { a: role, b: width, c: height, d: fps, ..Msg::new(Kind::Start) })
+        let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
+        self.shared.send(&Msg { status: still_packed, a: role, b: width, c: height, d: fps, ..Msg::new(Kind::Start) })
+    }
+
+    /// Requests a still capture on the active stream's dedicated still output (`tag` identifies completion).
+    pub fn request_still(&self, role: u32, bias_milli: i32, tag: u32) -> Result<(), i32> {
+        self.shared.send(&Msg { a: role, b: bias_milli as u32, c: tag, ..Msg::new(Kind::Still) })
     }
 
     /// Asks the helper to close the camera (`br_camera_stop`); the result is an [`Event::State`].
@@ -277,6 +318,11 @@ impl Camera {
     /// Asks the helper to set the rear camera torch / flashlight level (`0` = off, `1..=1000` = on).
     pub fn set_torch(&self, role: u32, level_milli: u32) -> Result<(), i32> {
         self.shared.send(&Msg { a: role, b: level_milli.min(1000), ..Msg::new(Kind::Torch) })
+    }
+
+    /// Sends a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash) to the helper.
+    pub fn set_control(&self, control: crate::msg::CameraControl) -> Result<(), i32> {
+        self.shared.send(&control.to_msg())
     }
 
     /// True when the ring holds an unread frame matching `role` (discarding stale frames from a prior camera).
@@ -309,6 +355,16 @@ impl Camera {
             None => Err(ReadError::Again),
         }
     }
+
+    /// Copies the newest unread still frame from the ring's still lane whose role matches `role`.
+    pub fn still_frame_for_role(&self, role: u32, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        match &state.ring {
+            Some(ring) => ring.read_still_for_role(&mut state.last_still, Some(role), frame, dst),
+            None => Err(ReadError::Again),
+        }
+    }
 }
 
 impl Camera {
@@ -321,10 +377,10 @@ impl Camera {
         unsafe { libc::shutdown(self.shared.socket.as_raw_fd(), libc::SHUT_RDWR) };
         let _ = thread.join();
         self.shared.lock().ring = None;
-        // Wait briefly for a clean HAL close + torch-off exit, then escalate SIGTERM -> SIGKILL and reap
-        // so a wedged helper never leaks an open Android HAL camera session or zombie process.
+        // Wait up to 3 s for a clean HAL flush + close + torch-off exit (PR #291 cam9: killing mid-close wedges
+        // Samsung's vendor camera provider on the next open), then escalate SIGTERM -> SIGKILL and reap.
         if self.pid > 0 {
-            reap_graceful(self.pid, Duration::from_millis(800), Duration::from_millis(500));
+            reap_graceful(self.pid, Duration::from_secs(3), Duration::from_millis(500));
         }
     }
 }

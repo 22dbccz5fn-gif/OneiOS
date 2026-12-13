@@ -36,6 +36,11 @@ with SUID discovery but is interpreted only on the streaming sensor socket. See
 [Android's CHRE SEE decoder](https://android.googlesource.com/platform/system/chre/+/d020c8b148343e39140397e5a38e1431307fadd2/platform/slpi/see/see_helper.cc)
 for the physical-rate status behavior.
 
+Bridge callers can set `Options::batch_ms` to request motion reports in batches
+of up to 1000 ms. Zero (the default) keeps the original request. Each motion
+stream retries unbatched on refusal or timeout. Samples retain their SSC
+timestamps and follow the same delivery and coalescing paths.
+
 With coalescing selected by the host, one latest motion frame is kept for the guest.
 The explicit `motion-coalesce=1` opt-in selects this path on SM-S911B (base S23)
 and SM-S948B (S26 Ultra) only; `motion-coalesce=0` restores legacy delivery.

@@ -272,3 +272,16 @@ thermalctl top -i 10        # in a session: xnuhost's busiest threads and the bu
 "CPU% phone" is all eight cores (800 = all busy), "xnuhost" its own threads, "session" every process in xnuhost's mount
 namespace (iOS's processes). "battery mA" is the battery’s net current, not the phone’s draw on USB power. Like the periodic runtime log, it uses
 the battery bridge’s sticky µA detection or the `ONEIOS_BATTERY_CURRENT_UNIT=u|m` override.
+
+### S25 Ultra load accounting
+
+Environment-backed sessions on SM-S938 or pa3q read process CPU deltas at the existing load interval.
+SM8750 alone does not select this path. The `processes:` line separates xnuhost, descendants of the hosted
+task factory, helpers, kernel workers and other host programs. A native session without that factory cannot
+attribute guest CPU by hosted task PID. The `busy threads:` line samples threads of busy processes across
+intervals. PID and start time identify a process even when a worker changes its name.
+
+The clocks line adds `ceiling now N MHz` when a readable policy limit is below 95% of its maximum.
+This reports the combined cpufreq limit without attributing it to a specific governor or changing it.
+Sensor selection, dwell, throttling and listener APIs are unchanged. Host fixtures cover profile selection,
+process grouping, thread deltas, clock limits and missing files. Native phone validation is pending.

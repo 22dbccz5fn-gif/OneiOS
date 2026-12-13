@@ -342,10 +342,16 @@ impl CamInfo {
     /// The picture size to use for a request (`cam_pick_size`): the same size if the camera has it, else the
     /// largest with the same shape that is not larger, else the largest that fits the transport.
     pub fn pick_size(&self, width: i32, height: i32) -> Option<(i32, i32)> {
+        self.pick_size_within(width, height, OC_MAX_WIDTH as i32, OC_MAX_HEIGHT as i32)
+    }
+
+    /// Picks the best even advertised size matching `width` x `height` (exact match, else largest same-aspect <= asked,
+    /// else largest overall) within `max_w` x `max_h`.
+    pub fn pick_size_within(&self, width: i32, height: i32, max_w: i32, max_h: i32) -> Option<(i32, i32)> {
         let mut best: Option<(i32, i32)> = None;
         let mut fallback: Option<(i32, i32)> = None;
         for &(w, h) in &self.sizes {
-            if w <= 0 || h <= 0 || w > OC_MAX_WIDTH as i32 || h > OC_MAX_HEIGHT as i32 || w & 1 != 0 || h & 1 != 0 {
+            if w <= 0 || h <= 0 || w > max_w || h > max_h || w & 1 != 0 || h & 1 != 0 {
                 continue;
             }
             if w == width && h == height {

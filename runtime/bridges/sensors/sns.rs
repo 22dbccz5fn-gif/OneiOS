@@ -174,8 +174,26 @@ pub fn attr_req(register_updates: bool) -> Vec<u8> {
 
 /// sns_client_request_msg around `payload` (may be empty: the request field is sent even then).
 pub fn client_request(suid: &Suid, msg_id: u32, payload: &[u8], delivery: u64) -> Vec<u8> {
+    client_request_batched(suid, msg_id, payload, delivery, None)
+}
+
+/// sns_client_request_msg with sns_std_request.batching = batch_spec { 1 batch_period (us) } when `batch_us` is given:
+/// the hub then holds a stream's samples and sends them in one report a period (as the Android HAL's
+/// maxReportLatency), not one report a sample. The batch_spec's wire type is from libssc's sns_std.proto as the HAL
+/// fills it (uint32, varint) [I: not in a file here]; a hub that reads it otherwise refuses the request, and the
+/// caller then asks again without it.
+pub fn client_request_batched(
+    suid: &Suid,
+    msg_id: u32,
+    payload: &[u8],
+    delivery: u64,
+    batch_us: Option<u32>,
+) -> Vec<u8> {
     let suspend = Writer::new().varint(1, PROC_APSS).varint(2, delivery).done();
     let mut request = Writer::new();
+    if let Some(us) = batch_us {
+        request.bytes(1, &Writer::new().varint(1, u64::from(us)).done());
+    }
     if !payload.is_empty() {
         request.bytes(2, payload);
     }

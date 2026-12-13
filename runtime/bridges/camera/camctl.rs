@@ -354,6 +354,7 @@ fn helper_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
     let n = Arc::clone(&notes);
     camera.listen(Some(Arc::new(move |event| match event {
         Event::Frame => n.note(),
+        Event::StillFrame(_) => {}
         Event::State(status) if status != 0 => n.end(status),
         Event::State(_) => {}
     })));

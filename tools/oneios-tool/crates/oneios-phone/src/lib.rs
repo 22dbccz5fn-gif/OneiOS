@@ -490,6 +490,14 @@ pub enum InjectCommand {
         #[arg(long, default_value_t = 200)]
         ms: u32,
     },
+    /// Run a sequence of taps, swipes, power presses, and sleeps in one on-device script (from --file and/or inline args)
+    Seq {
+        /// Optional path to a `.seq` workload script (e.g. bench/extreme-home.seq)
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
+        /// Optional inline sequence steps (e.g. "tap 50 50" "sleep 300")
+        steps: Vec<String>,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -718,9 +726,12 @@ pub fn main(cli: Cli) -> i32 {
         Command::Inject { command: InjectCommand::Power } => {
             Adb::connect(serial).and_then(|adb| session::inject_power(&adb))
         }
+        Command::Inject { command: InjectCommand::Seq { file, steps } } => {
+            session::dispatch_seq(serial, file.as_deref(), steps)
+        }
         Command::Inject { command } => {
             let g = match command {
-                InjectCommand::Power => unreachable!("power is handled above"),
+                InjectCommand::Power | InjectCommand::Seq { .. } => unreachable!("handled above"),
                 InjectCommand::Tap { x, y } => session::Gesture::Tap { x, y },
                 InjectCommand::Swipe { x1, y1, x2, y2, steps, ms } => {
                     session::Gesture::Swipe { x1, y1, x2, y2, steps, ms }

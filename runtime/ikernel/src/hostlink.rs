@@ -107,6 +107,7 @@ pub mod input {
     pub const kWheel: Kind = 3;
     pub const kSensor: Kind = 4;
     pub const kDeviceMotion: Kind = 5;
+    pub const kPen: Kind = 6;
 }
 
 #[repr(C)]
@@ -163,6 +164,7 @@ const kNoPicturesMagic: u32 = 0x504e4449; // 'IDNP'
 const kSensorRateMagic: u32 = 0x52534449; // 'IDSR'
 const kSensorMagic: u32 = 0x4e534449; // 'IDSN'
 const kDeviceMotionMagic: u32 = 0x4d444449; // 'IDDM'
+const kPenMagic: u32 = 0x4e504449; // 'IDPN' (40 bytes: magic, flags, x, y, pressure, distance, tilt_x, tilt_y, 0, 0)
 const kBatteryMagic: u32 = 0x54424449; // 'IDBT'
 const kAudioMagic: u32 = 0x55414449; // 'IDAU'
 
@@ -309,6 +311,20 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 for i in 0..6 {
                     input.motion[4 + i] = f32::from_ne_bytes(rest[i * 4..i * 4 + 4].try_into().unwrap());
                 }
+                input.time_ns = at;
+            } else if magic == kPenMagic {
+                let mut rest = [0u8; 20];
+                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                    break;
+                }
+                input.kind = input::kPen;
+                input.a = w[0]; // flags: bit 0 in_range, bit 1 touch, bit 2 barrel, bit 3 eraser
+                input.x = f32::from_bits(w[1]);
+                input.y = f32::from_bits(w[2]);
+                input.motion[0] = f32::from_bits(w[3]); // pressure (0..1)
+                input.z = f32::from_ne_bytes(rest[0..4].try_into().unwrap()); // hover distance (0..1)
+                input.motion[1] = f32::from_ne_bytes(rest[4..8].try_into().unwrap()); // tilt_x (deg)
+                input.motion[2] = f32::from_ne_bytes(rest[8..12].try_into().unwrap()); // tilt_y (deg)
                 input.time_ns = at;
             } else if magic == kKeyMagic {
                 input.kind = input::kKey;

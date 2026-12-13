@@ -176,18 +176,18 @@ mod host_bridge {
         }
     }
 
-    #[cfg(not(any(test, codec_standalone_test)))]
+    #[cfg(not(test))]
     pub fn surface_row_alignment() -> u32 {
         crate::gpu::surface_row_alignment().max(64)
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn surface_row_alignment() -> u32 {
         // Matches `ikernel-gpuhost` / `reims-vgpu` 256-byte row alignment.
         256
     }
 
-    #[cfg(not(any(test, codec_standalone_test)))]
+    #[cfg(not(test))]
     pub fn map_guest_anon(size: u64) -> Option<u64> {
         let mut addr = 0u64;
         let rc =
@@ -195,7 +195,7 @@ mod host_bridge {
         (rc == 0 && addr != 0).then_some(addr)
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn map_guest_anon(size: u64) -> Option<u64> {
         // SAFETY: anonymous private RW mapping for unit tests.
         let p = unsafe {
@@ -215,14 +215,14 @@ mod host_bridge {
         }
     }
 
-    #[cfg(not(any(test, codec_standalone_test)))]
+    #[cfg(not(test))]
     pub fn unmap_guest(addr: u64, size: u64) {
         if addr != 0 && size != 0 {
             let _ = crate::vm::deallocate(addr, size);
         }
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn unmap_guest(addr: u64, size: u64) {
         if addr != 0 && size != 0 {
             // SAFETY: unmaps a mapping created by `map_guest_anon`.
@@ -232,7 +232,7 @@ mod host_bridge {
         }
     }
 
-    #[cfg(not(any(test, codec_standalone_test)))]
+    #[cfg(not(test))]
     pub fn notify_port(port: u32) {
         if port == 0 {
             return;
@@ -243,7 +243,7 @@ mod host_bridge {
         let _ = crate::ipc::kernel_send(port, 20, bytes, 0);
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn notify_port(port: u32) {
         if port == 0 {
             return;
@@ -254,13 +254,13 @@ mod host_bridge {
         state.1.notify_all();
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn test_notify_state() -> &'static (Mutex<u64>, Condvar) {
         static STATE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
         STATE.get_or_init(|| (Mutex::new(0), Condvar::new()))
     }
 
-    #[cfg(not(any(test, codec_standalone_test)))]
+    #[cfg(not(test))]
     pub fn spawn_host_thread(
         main: extern "C" fn(*mut c_void) -> *mut c_void,
         arg: *mut c_void,
@@ -273,7 +273,7 @@ mod host_bridge {
         }
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn spawn_host_thread(
         main: extern "C" fn(*mut c_void) -> *mut c_void,
         arg: *mut c_void,
@@ -296,7 +296,7 @@ mod host_bridge {
 
     /// Holds a guest `IOSurface` by ID, locks it for CPU write or read, runs `f(layout, ptr)`,
     /// unlocks it (bumping `kStSeed` and notifying `ikernel-gpuhost` on writable unlock), and unholds it.
-    #[cfg(not(any(test, codec_standalone_test)))]
+    #[cfg(not(test))]
     pub fn with_surface<R>(id: u32, read_only: bool, f: impl FnOnce(&SurfaceLayout, *mut u8) -> R) -> Option<R> {
         let mut props = crate::iosurface::Props::default();
         let mut base: *mut c_void = ptr::null_mut();
@@ -340,7 +340,7 @@ mod host_bridge {
         res
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub struct TestSurface {
         pub layout: SurfaceLayout,
         pub pixels: Vec<u8>,
@@ -349,13 +349,13 @@ mod host_bridge {
         pub unlocks: u32,
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn test_surfaces() -> &'static Mutex<HashMap<u32, TestSurface>> {
         static SURFACES: OnceLock<Mutex<HashMap<u32, TestSurface>>> = OnceLock::new();
         SURFACES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    #[cfg(any(test, codec_standalone_test))]
+    #[cfg(test)]
     pub fn with_surface<R>(id: u32, read_only: bool, f: impl FnOnce(&SurfaceLayout, *mut u8) -> R) -> Option<R> {
         let mut map = test_surfaces().lock().unwrap_or_else(PoisonError::into_inner);
         let surf = map.get_mut(&id)?;
@@ -3891,7 +3891,7 @@ pub fn external_method(handle: u64, req: &MethodRequest<'_>, resp: &mut MethodRe
 
 // ---- Unit Tests (runnable standalone via `--cfg codec_standalone_test` OR inside `cargo test`) -------------
 
-#[cfg(any(test, codec_standalone_test))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CString;

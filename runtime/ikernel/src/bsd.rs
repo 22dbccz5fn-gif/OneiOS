@@ -2629,7 +2629,16 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_bsdthread_terminate => threads::bsdthread_terminate(c, a),
         B_workq_open => Sys::ok(0),
         B_workq_kernreturn => threads::workq_kernreturn(c, a),
-        B_bsdthread_ctl => Sys::ok(0),
+        B_bsdthread_ctl => {
+            // BSDTHREAD_CTL_SET_SELF (0x100) / BSDTHREAD_CTL_SET_QOS (0x10): sync Linux nice tier to Darwin QoS.
+            let cmd = a[0];
+            if cmd == 0x100 {
+                threads::apply_qos_nice_for_priority(a[1]);
+            } else if cmd == 0x10 {
+                threads::apply_qos_nice_for_priority(a[2]);
+            }
+            Sys::ok(0)
+        }
         B___semwait_signal | B___semwait_signal_nocancel => {
             // (cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec): nanosleep and the
             // legacy condition variables.

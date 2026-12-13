@@ -87,6 +87,84 @@ impl Sample {
     }
 }
 
+pub(super) const PEN_FLAG_IN_RANGE: u32 = 1 << 0;
+pub(super) const PEN_FLAG_TOUCH: u32 = 1 << 1;
+pub(super) const PEN_FLAG_BARREL: u32 = 1 << 2;
+pub(super) const PEN_FLAG_ERASER: u32 = 1 << 3;
+
+/// Maximum tip pressure matching `AccurateMaxDigitizerPressureValue = 500` on the pencil digitizer service
+/// (UIKit computes `force = tip_pressure / 120.0`, yielding `0.0..4.17` like Apple Pencil).
+pub(super) const PEN_MAX_PRESSURE: f64 = 500.0;
+/// Minimum hover height Z (`1 / 255`): UIKit's `__UIEventHIDPencilMaximumPositionZForEvent` drops hover if Z == 0.0.
+pub(super) const PEN_MIN_HOVER_Z: f64 = 1.0 / 255.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct StylusSample {
+    pub in_range: bool,
+    pub touch: bool,
+    pub barrel: bool,
+    pub eraser: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub pressure: f64,
+    pub altitude: f64,
+    pub azimuth: f64,
+}
+
+impl StylusSample {
+    pub(super) fn decode(
+        flags: u32,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        distance: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+    ) -> Option<Self> {
+        if !x.is_finite() || !y.is_finite() || !pressure.is_finite() || !distance.is_finite() {
+            return None;
+        }
+        let in_range = (flags & PEN_FLAG_IN_RANGE) != 0;
+        let touch = in_range && (flags & PEN_FLAG_TOUCH) != 0;
+        let barrel = in_range && (flags & PEN_FLAG_BARREL) != 0;
+        let eraser = in_range && (flags & PEN_FLAG_ERASER) != 0;
+        let (altitude, azimuth) = if in_range { polar_from_tilt_deg(tilt_x, tilt_y) } else { (0.0, 0.0) };
+        let z = if in_range && !touch { f64::from(distance).clamp(PEN_MIN_HOVER_Z, 1.0) } else { 0.0 };
+        let tip_pressure = if touch { f64::from(pressure).clamp(0.0, 1.0) * PEN_MAX_PRESSURE } else { 0.0 };
+        Some(Self {
+            in_range,
+            touch,
+            barrel,
+            eraser,
+            x: f64::from(x).clamp(0.0, 1.0),
+            y: f64::from(y).clamp(0.0, 1.0),
+            z,
+            pressure: tip_pressure,
+            altitude,
+            azimuth,
+        })
+    }
+
+    pub(super) fn button_mask(self) -> u32 {
+        u32::from(self.touch) | (u32::from(self.barrel) << 1) | (u32::from(self.eraser) << 2)
+    }
+}
+
+/// Converts screen-space tilt in degrees (`-89..89`) into Apple Pencil polar `(altitude_rad, azimuth_rad)`,
+/// matching hosted `DroidVMVirtioInput.c:631-660` (`altitude` from normal, UIKit `altitudeAngle = pi/2 - altitude`;
+/// `azimuth` negated for UIKit y-up sense).
+pub(super) fn polar_from_tilt_deg(tilt_x_deg: f32, tilt_y_deg: f32) -> (f64, f64) {
+    let tx = if tilt_x_deg.is_finite() { f64::from(tilt_x_deg.clamp(-89.0, 89.0)) } else { 0.0 };
+    let ty = if tilt_y_deg.is_finite() { f64::from(tilt_y_deg.clamp(-89.0, 89.0)) } else { 0.0 };
+    let tan_x = tx.to_radians().tan();
+    let tan_y = ty.to_radians().tan();
+    let r = tan_x.hypot(tan_y);
+    let altitude = r.atan();
+    let azimuth = if r == 0.0 { 0.0 } else { -tan_y.atan2(tan_x) };
+    (altitude, azimuth)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +197,25 @@ mod tests {
         assert_eq!(Sample::decode(6, f32::NAN, 0.0, 0.0), None);
         assert_eq!(Sample::decode(7, 2.0, 0.0, 0.0), None);
         assert_eq!(Sample::decode(8, 0.0, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn stylus_sample_enforces_hover_z_floor_pressure_scale_and_polar_angles() {
+        let hover = StylusSample::decode(PEN_FLAG_IN_RANGE | PEN_FLAG_BARREL, 0.4, 0.6, 0.9, 0.0, 30.0, 0.0).unwrap();
+        assert!(hover.in_range && !hover.touch && hover.barrel && !hover.eraser);
+        assert_eq!(hover.pressure, 0.0);
+        assert!((hover.z - PEN_MIN_HOVER_Z).abs() < 1e-9);
+        assert!((hover.altitude - 30.0f64.to_radians()).abs() < 1e-6);
+        assert_eq!(hover.azimuth, 0.0);
+        assert_eq!(hover.button_mask(), 2);
+
+        let stroke = StylusSample::decode(PEN_FLAG_IN_RANGE | PEN_FLAG_TOUCH, 0.5, 0.5, 0.5, 0.3, 0.0, 30.0).unwrap();
+        assert!(stroke.in_range && stroke.touch);
+        assert_eq!(stroke.z, 0.0);
+        assert!((stroke.pressure - 250.0).abs() < 1e-6);
+        assert!((stroke.azimuth + core::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(stroke.button_mask(), 1);
+
+        assert!(StylusSample::decode(PEN_FLAG_IN_RANGE, f32::NAN, 0.5, 0.0, 0.5, 0.0, 0.0).is_none());
     }
 }

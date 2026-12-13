@@ -887,7 +887,7 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
         info.mask != u32::MAX,
         (info.addr != 0 && info.has_ipv6_ll).then_some((info.ipv6_ll, MASK_64)),
     );
-    if cell.addr != 0 {
+    if cell.addr != 0 || crate::baseband::is_available() {
         append_if(
             IFINDEX_CELL as u16,
             b"pdp_ip0",
@@ -895,7 +895,7 @@ fn net_rt_iflist(af: c_int, op: c_int, idx_filter: c_int, oldp: u64, oldlenp: u6
             cell.cell_flags(),
             cell.mtu,
             &[],
-            true,
+            cell.addr != 0,
             cell.addr,
             cell.mask,
             false,
@@ -1484,7 +1484,7 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
     let (lo, cell) = match name {
         b"lo0" => (true, false),
         b"en0" => (false, false),
-        b"pdp_ip0" if ifaces.cell.addr != 0 => (false, true),
+        b"pdp_ip0" if ifaces.cell.addr != 0 || crate::baseband::is_available() => (false, true),
         _ => {
             *out = Sys::fail(d::ENXIO_);
             return true;
@@ -1531,6 +1531,10 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             } else {
                 ifaces.cell.addr
             };
+            if cell && dst_ip == 0 {
+                *out = Sys::fail(d::EADDRNOTAVAIL_);
+                return true;
+            }
             let mut sa = [0u8; 16];
             put_sin(&mut sa, dst_ip);
             answer(out, arg, &sa)

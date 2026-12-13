@@ -124,7 +124,8 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
     let is_app_bundle = path.starts_with(b"/Applications/")
         || path.starts_with(b"/var/containers/Bundle/Application/")
         || path.starts_with(b"/private/var/containers/Bundle/Application/");
-    if is_app_bundle && !contains_bytes(path, b".appex/") {
+    let is_webkit_fg = base.starts_with(b"com.apple.WebKit.GPU") || base.starts_with(b"com.apple.WebKit.WebContent");
+    if (is_app_bundle && !contains_bytes(path, b".appex/")) || is_webkit_fg {
         return ProcessSchedTier::ForegroundApp;
     }
     ProcessSchedTier::Default

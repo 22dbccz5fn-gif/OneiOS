@@ -26,6 +26,7 @@ mod bsd_net;
 mod bsd_proc;
 mod bsd_sysctl;
 mod bt;
+mod codec;
 mod codesign;
 mod commpage;
 mod darwin;
@@ -274,6 +275,9 @@ mod main_cpp {
                 } else if eq(a, c"--baseband-socket") && has {
                     i += 1;
                     crate::baseband::set_socket(cstr(arg(i)));
+                } else if eq(a, c"--codec-socket") && has {
+                    i += 1;
+                    crate::codec::set_socket(cstr(arg(i)));
                 } else if eq(a, c"--refresh") && has {
                     // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation takes its
                     // display's beat from its default (60 a second) or from this variable of its render server's

@@ -153,6 +153,7 @@ struct ButtonReports {
     pending: [ButtonReport; 32],
 }
 static g_buttons: Global<*mut ButtonReports> = Global::new(core::ptr::null_mut());
+static g_pen_enabled: AtomicBool = AtomicBool::new(false);
 
 /// Allocates the shared input queue before guest processes fork.
 pub fn init_input() {
@@ -164,6 +165,8 @@ pub fn init_input() {
         // SAFETY: start-up, one thread, before the first guest fork. All fields accept their initial zero values.
         unsafe { *g_environment.get() = shm::make::<EnvironmentReadings>(1) };
     }
+    let pen_on = std::env::var("IDROID_PEN").is_ok_and(|v| v == "1");
+    g_pen_enabled.store(pen_on, Ordering::Relaxed);
 }
 
 /// Before the first fork: the latest device motion, which the process that takes the host's
@@ -171,6 +174,49 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe { *g_latest_motion.get() = shm::make::<LatestMotion>(1) };
+    invalidate_stale_front_camera_gestalt_cache();
+}
+
+/// If an existing staged `registry.bin` still carries `/product/front-cam-rotation-isp` (e.g.
+/// V54AP's 270 deg Charleston portrait-sensor flag), unlink the cached MobileGestalt plist once
+/// before `launchd` starts so `MobileGestaltHelper` refreshes `FrontCameraRotationForISP` to 0
+/// after `sanitize_camera_orientation()` strips the property from the in-memory registry.
+fn invalidate_stale_front_camera_gestalt_cache() {
+    let mut reg_hp = [0u8; path::kMax];
+    path::resolve(c"/System/Library/Caches/idroid/registry.bin", true, &mut reg_hp, None, None);
+    // SAFETY: NUL-terminated host path.
+    let fd = unsafe { libc::open(reg_hp.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 16384];
+    loop {
+        // SAFETY: reading into `tmp`.
+        let r = unsafe { libc::read(fd, tmp.as_mut_ptr().cast(), tmp.len()) };
+        if r <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..r as usize]);
+    }
+    // SAFETY: closing our descriptor.
+    unsafe { libc::close(fd) };
+    const NEEDLE: &[u8] = b"front-cam-rotation-isp";
+    if !buf.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+        return;
+    }
+    let mut cache_hp = [0u8; path::kMax];
+    path::resolve(
+        c"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        true,
+        &mut cache_hp,
+        None,
+        None,
+    );
+    // SAFETY: NUL-terminated host path inside the guest root.
+    if unsafe { libc::unlink(cache_hp.as_ptr().cast()) } == 0 {
+        logf!("ikernel: camera: cleared MobileGestalt cache for stripped /product/front-cam-rotation-isp");
+    }
 }
 
 // ---- the C++'s constants and helpers ----------------------------------------------------------
@@ -1402,15 +1448,49 @@ fn prune_unbacked_display_subsystems() {
 // at load time so existing staged Boot #19 registry.bin images heal immediately on runtime update.
 fn sanitize_display_services() {
     let mut stripped = 0usize;
+    let is_oled_phone = matches!(identity::get().machine().to_bytes(), b"iPhone18,2" | b"iPhone19,4");
     for n in g_nodes().iter_mut() {
         if conforms(n, b"IOMobileFramebuffer") || n.cls == b"IOMobileFramebufferShim" {
             if del_prop(&mut n.props, b"primary") {
                 stripped += 1;
             }
+            if is_oled_phone && n.props.get(b"SupportsAOTPowerSaving").is_none() {
+                set_prop(&mut n.props, b"SupportsAOTPowerSaving", vflag(true));
+            }
+        } else if is_oled_phone && n.planes & 2 != 0 {
+            if n.name == b"disp0" {
+                for key in [b"always-on-time".as_slice(), b"always-on-device", b"always-on-device-flipbook"] {
+                    if n.props.get(key).is_none() {
+                        set_prop(&mut n.props, key, vbytes(&1u32.to_le_bytes()));
+                    }
+                }
+            } else if n.name == b"defaults" && n.props.get(b"aod-max-mem").is_none() {
+                set_prop(&mut n.props, b"aod-max-mem", vbytes(&300u32.to_le_bytes()));
+            } else if n.name == b"product" {
+                del_prop(&mut n.props, b"aod-default-disable");
+            }
         }
     }
     if stripped != 0 {
         logf!("ikernel: display: stripped stale IOMobileFramebuffer 'primary' property from %zu node(s)", stripped);
+    }
+}
+
+// V54AP DeviceTrees set `/product/front-cam-rotation-isp = 270` for Apple's portrait-mounted
+// square Charleston front sensor, making MobileGestalt report `FrontCameraRotationForISP = 270`
+// and CMCapture/AVFCapture classify PortTypeFront as portrait-mounted (0 deg in portrait).
+// OneiOS's camera bridge (`camera_link.rs`) and `V54/AVCaptureSession.plist` deliver standard
+// landscape-mounted 180-deg-rotated front buffers (matching D27AP / iDroid), so strip this
+// property at load time so existing staged registry.bin images heal on runtime update.
+fn sanitize_camera_orientation() {
+    let mut stripped = 0usize;
+    for n in g_nodes().iter_mut() {
+        if n.name == b"product" && del_prop(&mut n.props, b"front-cam-rotation-isp") {
+            stripped += 1;
+        }
+    }
+    if stripped != 0 {
+        ilog!(kLoad, "camera: stripped /product/front-cam-rotation-isp from %zu node(s)", stripped);
     }
 }
 
@@ -1464,6 +1544,7 @@ fn load() {
         }
     }
     sanitize_display_services();
+    sanitize_camera_orientation();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     size_disk();
@@ -1480,9 +1561,11 @@ fn load() {
     add_haptics();
     add_bluetooth();
     add_environmental_sensors();
+    add_stylus();
     add_backlight();
     add_gnss();
     add_baseband();
+    add_codec();
     ilog!(kLoad, "IOKit registry: %zu nodes", g_nodes().len());
 }
 
@@ -1571,20 +1654,50 @@ fn add_baseband() {
     if specs.is_empty() {
         return;
     }
+    let defs = crate::baseband::dt_baseband_defaults();
+    let mut chipset_z = defs.chipset.as_bytes().to_vec();
+    chipset_z.push(0);
+    let mut compat_z = defs.compatible.as_bytes().to_vec();
+    compat_z.push(0);
+    let fw_ver_z = defs.firmware_version.as_ref().map(|v| {
+        let mut b = v.as_bytes().to_vec();
+        b.push(0);
+        b
+    });
     let dt_root = reg().g_dt_root;
     let resources = g_nodes().iter().position(|n| n.cls == b"IOResources").map(|i| i as c_int);
     let mut top = g_nodes().iter().map(|n| n.id).max().unwrap_or(0);
+    if let Some(product) = g_nodes().iter_mut().find(|n| n.name == b"product" && (n.planes & 2) != 0) {
+        if product.props.get(b"baseband-chipset").is_none() {
+            set_prop(&mut product.props, b"baseband-chipset", vbytes(&chipset_z));
+        }
+    }
     for spec in specs {
         if spec.is_devicetree_baseband {
             if dt_root < 0 {
                 continue;
             }
             if let Some(existing) = g_nodes().iter_mut().find(|n| n.name == b"baseband" && (n.planes & 2) != 0) {
-                set_prop(&mut existing.props, b"compatible", vbytes(b"baseband,n41\0"));
+                set_prop(&mut existing.props, b"compatible", vbytes(&compat_z));
                 set_prop(&mut existing.props, b"device_type", vbytes(b"baseband\0"));
-                set_prop(&mut existing.props, b"class", vbytes(&3u32.to_le_bytes()));
-                set_prop(&mut existing.props, b"imeisv", vbytes(&14u32.to_le_bytes()));
-                set_prop(&mut existing.props, b"baseband-chipset", vbytes(b"SDX75\0"));
+                set_prop(&mut existing.props, b"class", vbytes(&defs.class.to_le_bytes()));
+                set_prop(&mut existing.props, b"imeisv", vbytes(&defs.imeisv.to_le_bytes()));
+                set_prop(&mut existing.props, b"BasebandChipID", vbytes(&defs.chip_id.to_le_bytes()));
+                set_prop(&mut existing.props, b"baseband-chipset", vbytes(&chipset_z));
+                set_prop(
+                    &mut existing.props,
+                    b"smc-thermal-report-version",
+                    vbytes(&defs.smc_thermal_report_version.to_le_bytes()),
+                );
+                set_prop(
+                    &mut existing.props,
+                    b"backpowering-pin-count",
+                    vbytes(&defs.backpowering_pin_count.to_le_bytes()),
+                );
+                set_prop(&mut existing.props, b"default-options", vbytes(&defs.default_options.to_le_bytes()));
+                if let Some(ref fw) = fw_ver_z {
+                    set_prop(&mut existing.props, b"baseband-firmware-version", vbytes(fw));
+                }
                 continue;
             }
             top += 1;
@@ -1596,14 +1709,22 @@ fn add_baseband() {
             n.planes = 2;
             n.parent = dt_root;
             n.props.t = T::kDict;
-            n.props.dict = kvs(vec![
-                (b"name", vbytes(b"baseband\0")),
-                (b"compatible", vbytes(b"baseband,n41\0")),
+            let mut bb_props = vec![
+                (b"name".as_slice(), vbytes(b"baseband\0")),
+                (b"compatible", vbytes(&compat_z)),
                 (b"device_type", vbytes(b"baseband\0")),
-                (b"class", vbytes(&3u32.to_le_bytes())),
-                (b"imeisv", vbytes(&14u32.to_le_bytes())),
-                (b"baseband-chipset", vbytes(b"SDX75\0")),
-            ]);
+                (b"class", vbytes(&defs.class.to_le_bytes())),
+                (b"imeisv", vbytes(&defs.imeisv.to_le_bytes())),
+                (b"BasebandChipID", vbytes(&defs.chip_id.to_le_bytes())),
+                (b"baseband-chipset", vbytes(&chipset_z)),
+                (b"smc-thermal-report-version", vbytes(&defs.smc_thermal_report_version.to_le_bytes())),
+                (b"backpowering-pin-count", vbytes(&defs.backpowering_pin_count.to_le_bytes())),
+                (b"default-options", vbytes(&defs.default_options.to_le_bytes())),
+            ];
+            if let Some(ref fw) = fw_ver_z {
+                bb_props.push((b"baseband-firmware-version", vbytes(fw)));
+            }
+            n.props.dict = kvs(bb_props);
             let at = g_nodes().len() as c_int;
             g_nodes()[dt_root as usize].children.push(at);
             g_nodes().push(n);
@@ -1636,13 +1757,41 @@ fn add_baseband() {
             dict.push((b"bootstage", make_num(u64::from(crate::baseband::bootstage()), 32)));
         }
         if spec.class == "AppleBaseband" {
-            dict.push((b"baseband-chipset", vstr(b"SDX75")));
+            dict.push((b"baseband-chipset", vstr(defs.chipset.as_bytes())));
         }
         n.props.dict = kvs(dict);
         let at = g_nodes().len() as c_int;
         g_nodes()[parent as usize].children.push(at);
         g_nodes().push(n);
     }
+}
+
+fn add_codec() {
+    if !crate::codec::is_available() {
+        return;
+    }
+    let Some(parent) = g_nodes().iter().position(|n| n.cls == b"IOResources") else { return };
+    if g_nodes().iter().any(|n| n.cls == crate::codec::SERVICE_NAME) {
+        return;
+    }
+    let top = g_nodes().iter().map(|n| n.id).max().unwrap_or(0) + 1;
+    let mut n = Node::default();
+    n.name = crate::codec::SERVICE_NAME.to_vec();
+    n.cls = crate::codec::SERVICE_NAME.to_vec();
+    n.chain = chain(&[crate::codec::SERVICE_NAME, b"IOService", b"IORegistryEntry", b"OSObject"]);
+    n.id = top;
+    n.planes = 1;
+    n.parent = parent as c_int;
+    n.props.t = T::kDict;
+    n.props.dict = kvs(vec![
+        (b"IOClass", vstr(crate::codec::SERVICE_NAME)),
+        (b"IOProviderClass", vstr(b"IOResources")),
+        (b"IOUserClientClass", vstr(crate::codec::USER_CLIENT_CLASS)),
+        (b"NativeSandboxGrantProcess", vstr(crate::codec::SANDBOX_GRANT)),
+    ]);
+    let at = g_nodes().len() as c_int;
+    g_nodes()[parent].children.push(at);
+    g_nodes().push(n);
 }
 
 fn baseband_service_of_node(node: c_int) -> Option<crate::baseband::ServiceKind> {
@@ -1730,6 +1879,64 @@ fn add_environmental_sensors() {
         g_nodes()[parent].children.push(at);
         g_nodes().push(n);
     }
+}
+
+fn add_stylus() {
+    if !g_pen_enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    if g_nodes().iter().any(|n| {
+        n.props.get(b"PrimaryUsagePage").is_some_and(|v| v.num == u64::from(kUsagePageDigitizer))
+            && n.props.get(b"PrimaryUsage").is_some_and(|v| v.num == u64::from(kUsageStylus))
+    }) {
+        return;
+    }
+    let Some(parent) = g_nodes().iter().position(|n| n.cls == b"IOResources") else { return };
+    let top = g_nodes().iter().map(|n| n.id).max().unwrap_or(0);
+    let num = |v| make_num(v, 32);
+    let usage = Value {
+        t: T::kDict,
+        dict: kvs(vec![
+            (b"DeviceUsagePage", num(u64::from(kUsagePageDigitizer))),
+            (b"DeviceUsage", num(u64::from(kUsageStylus))),
+        ]),
+        ..Value::default()
+    };
+    let mut n = Node::default();
+    n.name = b"stylus".to_vec();
+    n.cls = b"IOHIDEventDriver".to_vec();
+    n.chain = chain(&[b"IOHIDEventDriver", b"IOHIDEventService", b"IOService", b"IORegistryEntry", b"OSObject"]);
+    n.id = top + 1;
+    n.planes = 1;
+    n.parent = parent as c_int;
+    n.props.t = T::kDict;
+    n.props.dict = kvs(vec![
+        (b"IOClass", vstr(b"IOHIDEventDriver")),
+        (b"IOProviderClass", vstr(b"IOHIDInterface")),
+        (b"IOUserClientClass", vstr(b"IOHIDEventServiceUserClient")),
+        (b"HIDServiceSupport", vflag(true)),
+        (b"Built-In", vflag(true)),
+        (b"DisplayIntegrated", vflag(true)),
+        (b"DigitizerCollectionDispatch", vflag(true)),
+        (b"Transport", vstr(b"SPI")),
+        (b"Product", vstr(b"OneiOS pen")),
+        (b"Manufacturer", vstr(b"Apple Inc.")),
+        (b"VendorID", num(0x05ac)),
+        (b"ProductID", num(0)),
+        (b"LocationID", num(0)),
+        (b"PrimaryUsagePage", num(u64::from(kUsagePageDigitizer))),
+        (b"PrimaryUsage", num(u64::from(kUsageStylus))),
+        (b"DeviceUsagePairs", Value { t: T::kArray, arr: vec![usage], ..Value::default() }),
+        (b"ReportInterval", num(8333)),
+        (b"MaxHoverHeight", num(1)),
+        (b"AccurateMaxDigitizerPressureValue", num(500)),
+    ]);
+    let at = g_nodes().len() as c_int;
+    g_nodes()[parent].children.push(at);
+    g_nodes().push(n);
+    logf!(
+        "ikernel: HID stylus: Digitizer/Stylus (0x0d/0x20) registered (MaxHoverHeight=1, AccurateMaxDigitizerPressureValue=500)"
+    );
 }
 
 fn add_bluetooth() {
@@ -2128,6 +2335,7 @@ struct Connection {
     fast_path: *mut u32,              // a FastPath client's mapping: u32 size, then the latest event
     notify: [u32; kIOMFBNotifyTypes], // io_connect_set_notification_port's ports by type (IOMobileFramebuffer)
     baseband_handle: u64,             // AppleBaseband* user-client handle (0 for non-baseband)
+    codec_handle: u64,                // AppleVideoToolboxParavirtualizationUserClient handle
 }
 impl Connection {
     fn new(node: c_int, type_: u32) -> Self {
@@ -2139,6 +2347,7 @@ impl Connection {
             fast_path: core::ptr::null_mut(),
             notify: [0; kIOMFBNotifyTypes],
             baseband_handle: 0,
+            codec_handle: 0,
         }
     }
 }
@@ -3390,6 +3599,7 @@ pub fn reset_after_fork() {
         core::ptr::write(g_vsync_changed.get(), Condvar::new());
     }
     crate::baseband::reset_after_fork();
+    crate::codec::reset_after_fork();
 }
 
 // ---- input: the touch sensor and the buttons -------------------------------------------------
@@ -3417,6 +3627,7 @@ const kUsagePointer: u32 = 0x02;
 const kUsageKeyboard: u32 = 0x06;
 const kUsageConsumerControl: u32 = 0x01;
 const kUsageTouchScreen: u32 = 0x04;
+const kUsageStylus: u32 = 0x20;
 // The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
 // of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
 // way up the phone is held, which the AOP works out itself, as locationd looks them up:
@@ -3478,10 +3689,22 @@ struct TouchesNote {
     longest: [u64; 2],
 }
 
+#[derive(Clone, Copy, Default)]
+struct StylusState {
+    in_range: bool,
+    touch: bool,
+    source: c_int,
+    x: f64,
+    y: f64,
+    z: f64,
+    logged_first: bool,
+}
+
 struct HidState {
     hid: Vec<HidService>, // the services with a client
     ringer_on: bool,      // the switch's position: at ring until the host says otherwise
     fingers: [FingerState; 5],
+    stylus: StylusState,
     trackpad: TrackpadState,
     touches: TouchesNote,
     motion_sequence: u32,
@@ -3498,6 +3721,7 @@ static g_hid_lock: Mutex<HidState> = Mutex::new(HidState {
     hid: Vec::new(),
     ringer_on: true,
     fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
+    stylus: StylusState { in_range: false, touch: false, source: 0, x: 0.0, y: 0.0, z: 0.0, logged_first: false },
     trackpad: TrackpadState {
         down: [false; 2],
         moved: false,
@@ -3714,6 +3938,11 @@ struct HidDigitizerEventData {
     pad2: u32,
 }
 const _: () = assert!(core::mem::size_of::<HidDigitizerEventData>() == 160);
+// Verified against 24B156 HID +[HIDEvent polarDigitizerEvent:...]:
+// orientation_type == 1 (Polar) at +0x58, followed at +0x60 by 6 f64s:
+// altitude (+0x60), azimuth (+0x68), quality (+0x70), density (+0x78), majorRadius (+0x80), minorRadius (+0x88).
+const _: () = assert!(core::mem::offset_of!(HidDigitizerEventData, orientation_type) == 0x58);
+const _: () = assert!(core::mem::offset_of!(HidDigitizerEventData, quality) == 0x60);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -3881,6 +4110,155 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     // SAFETY: q[0..n] is fully initialized packed plain data.
     let bytes = unsafe { core::slice::from_raw_parts(q.as_ptr().cast::<u8>(), byte_len) };
     hid_enqueue(&st.hid[hid_idx], bytes);
+}
+
+fn build_stylus_queue_entry(
+    ts: u64,
+    sender: u64,
+    sample: environment_hid::StylusSample,
+    event_mask: u32,
+) -> [u8; 2 * (core::mem::size_of::<HidEventHeader>() + core::mem::size_of::<HidDigitizerEventData>())] {
+    const kOptRange: u32 = 1 << 16;
+    const kOptTouch: u32 = 1 << 17;
+    const kOptInvert: u32 = 1 << 18;
+    const kOptDisplayIntegrated: u32 = 1 << 19;
+    const kDigitizer: u32 = 11;
+    const kStylus: u32 = 0;
+    const kHand: u32 = 3;
+    const kOrientationPolar: u32 = 1;
+
+    let base_opts = kHidOptAbsolute
+        | if sample.in_range { kOptRange } else { 0 }
+        | if sample.touch { kOptTouch } else { 0 }
+        | if sample.eraser { kOptInvert } else { 0 };
+    let buttons = sample.button_mask();
+
+    let parent_h = HidEventHeader { timestamp: ts, sender, options: base_opts, attribute_length: 0, event_count: 2 };
+    let parent = HidDigitizerEventData {
+        size: core::mem::size_of::<HidDigitizerEventData>() as u32,
+        type_: kDigitizer,
+        options: base_opts | kOptDisplayIntegrated,
+        x: sample.x,
+        y: sample.y,
+        transducer_type: kHand,
+        event_mask,
+        child_event_mask: event_mask,
+        button_mask: buttons,
+        ..Default::default()
+    };
+    let child_h = HidEventHeader { timestamp: ts, sender, options: base_opts, attribute_length: 0, event_count: 2 };
+    let child = HidDigitizerEventData {
+        size: core::mem::size_of::<HidDigitizerEventData>() as u32,
+        type_: kDigitizer,
+        options: base_opts,
+        depth: 1,
+        x: sample.x,
+        y: sample.y,
+        z: sample.z,
+        transducer_index: 1,
+        transducer_type: kStylus,
+        identity: 0,
+        event_mask,
+        button_mask: buttons,
+        tip_pressure: sample.pressure,
+        orientation_type: kOrientationPolar,
+        // Polar union slots (+0x60..+0x88) verified against 24B156 +[HIDEvent polarDigitizerEvent:]:
+        quality: sample.altitude, // +0x60: orientation.polar.altitude (rad from surface normal)
+        density: sample.azimuth,  // +0x68: orientation.polar.azimuth (rad, y-up)
+        irregularity: 1.0,        // +0x70: orientation.polar.quality
+        major_radius: 1.0,        // +0x78: orientation.polar.density
+        minor_radius: 3.0,        // +0x80: orientation.polar.majorRadius
+        accuracy: 3.0,            // +0x88: orientation.polar.minorRadius
+        ..Default::default()
+    };
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct Element {
+        h: HidEventHeader,
+        e: HidDigitizerEventData,
+    }
+    let pair = [Element { h: parent_h, e: parent }, Element { h: child_h, e: child }];
+    let mut out = [0u8; 2 * core::mem::size_of::<Element>()];
+    // SAFETY: pair is fully initialized packed plain data of identical byte length to out.
+    unsafe {
+        core::ptr::copy_nonoverlapping(pair.as_ptr().cast::<u8>(), out.as_mut_ptr(), out.len());
+    }
+    out
+}
+
+fn stylus_from_host(
+    st: &mut HidState,
+    hid_idx: usize,
+    mut sample: environment_hid::StylusSample,
+    cancel: bool,
+    time_ns: u64,
+) {
+    if !g_touch_thread_boosted.swap(true, Ordering::Relaxed) {
+        boost_interactive_thread();
+    }
+    const kRange: u32 = 1;
+    const kTouch: u32 = 2;
+    const kPosition: u32 = 4;
+    const kCancel: u32 = 1 << 7;
+
+    let prev = st.stylus;
+    // Match IOHIDEventDriver's multiple-untouch suppression: drop duplicate out-of-range frames.
+    if !sample.in_range && !prev.in_range {
+        return;
+    }
+    if !sample.in_range {
+        sample.x = prev.x;
+        sample.y = prev.y;
+        sample.z = 0.0;
+        sample.pressure = 0.0;
+        sample.touch = false;
+        sample.barrel = false;
+        sample.eraser = false;
+    }
+    let mut change = 0u32;
+    if sample.in_range != prev.in_range {
+        change |= kRange;
+    }
+    if sample.touch != prev.touch {
+        change |= kTouch;
+    }
+    if sample.in_range && (sample.x != prev.x || sample.y != prev.y || sample.z != prev.z) {
+        change |= kPosition;
+    }
+    if cancel {
+        change |= kCancel;
+    }
+    if sample.in_range && change == 0 {
+        // Pressure-, tilt-, or barrel-only update while stationary: still notify UIKit/PencilKit.
+        change |= kPosition;
+    }
+
+    st.stylus.in_range = sample.in_range;
+    st.stylus.touch = sample.touch;
+    st.stylus.x = sample.x;
+    st.stylus.y = sample.y;
+    st.stylus.z = sample.z;
+    if !st.stylus.logged_first && sample.in_range {
+        st.stylus.logged_first = true;
+        logf!(
+            "ikernel: HID stylus: first event (in_range=%u touch=%u x=%.3f y=%.3f z=%.3f pressure=%.1f alt=%.3f az=%.3f)",
+            u32::from(sample.in_range),
+            u32::from(sample.touch),
+            sample.x,
+            sample.y,
+            sample.z,
+            sample.pressure,
+            sample.altitude,
+            sample.azimuth
+        );
+    }
+
+    let d = &mut st.hid[hid_idx];
+    let ts = mach_time_of(&mut d.input_time, time_ns);
+    let sender = g_nodes()[d.node as usize].id;
+    let bytes = build_stylus_queue_entry(ts, sender, sample, change);
+    hid_enqueue(&st.hid[hid_idx], &bytes);
 }
 
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
@@ -4244,6 +4622,16 @@ fn input_from_host(in_: &hostlink::Input) {
         return;
     }
     let mut st = hid_lock();
+    if in_.kind == hostlink::input::kDisconnected {
+        if st.stylus.in_range && st.stylus.source == in_.source {
+            if let Some(s_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageStylus) {
+                stylus_from_host(&mut st, s_idx, environment_hid::StylusSample::default(), true, 0);
+            } else {
+                st.stylus.in_range = false;
+                st.stylus.touch = false;
+            }
+        }
+    }
     if in_.kind == hostlink::input::kTouch || in_.kind == hostlink::input::kDisconnected {
         if let Some(d_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageTouchScreen) {
             if in_.kind == hostlink::input::kDisconnected {
@@ -4434,6 +4822,30 @@ fn input_from_host(in_: &hostlink::Input) {
         if node >= 0 {
             device_motion_from_host(&mut st, node, &in_.motion, in_.time_ns);
         }
+    } else if in_.kind == hostlink::input::kPen {
+        let Some(sample) = environment_hid::StylusSample::decode(
+            in_.a,
+            in_.x,
+            in_.y,
+            in_.motion[0],
+            in_.z,
+            in_.motion[1],
+            in_.motion[2],
+        ) else {
+            return;
+        };
+        let Some(s_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageStylus) else {
+            return;
+        };
+        if sample.in_range {
+            if st.stylus.in_range && st.stylus.source != in_.source {
+                stylus_from_host(&mut st, s_idx, environment_hid::StylusSample::default(), true, in_.time_ns);
+            }
+            st.stylus.source = in_.source;
+        } else if st.stylus.in_range && st.stylus.source != in_.source {
+            return;
+        }
+        stylus_from_host(&mut st, s_idx, sample, false, in_.time_ns);
     }
 }
 
@@ -5130,23 +5542,52 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if !need_node(out) {
                 return true;
             }
+            let mut plane = Vec::new();
             let nm;
             let mut options: u32 = 0;
             if rq.id == 2805 {
                 nm = rd.cstr();
             } else {
-                let _plane = rd.cstr();
+                plane = rd.cstr();
                 nm = rd.cstr();
                 options = rd.u32();
             }
-            let mut v: Option<Value> = None;
-            let mut c = node;
-            while c >= 0 && v.is_none() {
+            let lookup_on = |c: c_int| -> Option<Value> {
                 let mut snapshot = Value::default();
-                if let Some(found) = node_properties(c, &mut snapshot).get(&nm) {
-                    v = Some(found.clone());
+                let props = node_properties(c, &mut snapshot);
+                if nm == b"IORegistryEntryPropertyKeys" {
+                    let keys = props
+                        .dict
+                        .iter()
+                        .map(|(k, _)| Value { t: T::kString, s: k.clone(), ..Default::default() })
+                        .collect();
+                    return Some(Value { t: T::kArray, arr: keys, ..Default::default() });
                 }
-                c = if (options & 2) != 0 { g_nodes()[c as usize].parent } else { -1 };
+                props.get(&nm).cloned()
+            };
+            let mut v: Option<Value> = None;
+            if (options & 2) != 0 {
+                // kIORegistryIterateParents: walk upward to root.
+                let mut c = node;
+                while c >= 0 && v.is_none() {
+                    v = lookup_on(c);
+                    c = g_nodes()[c as usize].parent;
+                }
+            } else if (options & 1) != 0 {
+                // kIORegistryIterateRecursively: BFS downward in the requested plane.
+                let bit = if plane.is_empty() { 3 } else { plane_bit(&plane) };
+                let mut queue = std::collections::VecDeque::from([node]);
+                while let Some(c) = queue.pop_front() {
+                    if let Some(found) = lookup_on(c) {
+                        v = Some(found);
+                        break;
+                    }
+                    for child in children_in(c, bit) {
+                        queue.push_back(child);
+                    }
+                }
+            } else {
+                v = lookup_on(node);
             }
             // Once a process for each: the compositor asks its display for two of them (underrun,
             // IdleState) every few frames.
@@ -5403,6 +5844,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = crate::baseband::register_notification_port(handle, type_, port);
                     return true;
                 }
+                if conns()[cidx].codec_handle != 0 {
+                    let handle = conns()[cidx].codec_handle;
+                    let type_ = rd.u32();
+                    let port = if rq.nports != 0 { rq.ports[0] } else { 0 };
+                    out.ret = crate::codec::register_notification_port(handle, type_, port);
+                    return true;
+                }
                 if g_nodes()[c_node as usize].cls == b"IOMobileFramebufferShim" {
                     // The port of each notification type (5: vsync) for selector 72's callbacks.
                     let type_ = rd.u32() as usize;
@@ -5469,6 +5917,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     conns()[cidx].baseband_handle = 0;
                     let _ = crate::baseband::close_user_client(handle);
                 }
+                if conns()[cidx].codec_handle != 0 {
+                    let handle = conns()[cidx].codec_handle;
+                    conns()[cidx].codec_handle = 0;
+                    let _ = crate::codec::close_user_client(handle);
+                }
                 release_fast_path(&mut conns()[cidx]);
             }
             if rq.id == 2828 || rq.id == 2821 {
@@ -5483,7 +5936,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     motion_properties(n, rq);
                 } else if n >= 0
                     && (conforms(&g_nodes()[n as usize], b"AppleARMBacklight")
-                        || g_nodes()[n as usize].cls == b"IOMobileFramebufferShim")
+                        || g_nodes()[n as usize].cls == b"IOMobileFramebufferShim"
+                        || g_nodes()[n as usize].name == b"disp0")
                 {
                     if (rq.bits & 0x80000000) != 0 && rq.size >= 24 + 4 + 16 {
                         // SAFETY: rq.size >= 44 guarantees one OOL descriptor header.
@@ -5556,6 +6010,22 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         conns().push(c);
                         out.ports.push(ipc::kobject_port(Kobj::kIoConnect, (conns().len() - 1) as u64));
                         out.u32(0); // result
+                        return true;
+                    }
+                    Err(err) => {
+                        out.ret = err;
+                        return true;
+                    }
+                }
+            }
+            if g_nodes()[node as usize].cls == crate::codec::SERVICE_NAME {
+                match crate::codec::open_user_client(type_) {
+                    Ok(handle) => {
+                        let mut c = Connection::new(node, type_);
+                        c.codec_handle = handle;
+                        conns().push(c);
+                        out.ports.push(ipc::kobject_port(Kobj::kIoConnect, (conns().len() - 1) as u64));
+                        out.u32(0);
                         return true;
                     }
                     Err(err) => {
@@ -5805,6 +6275,36 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.u64(ool_written);
                 return true;
             }
+            if cn.codec_handle != 0 {
+                let struct_out_cap =
+                    if ool_addr != 0 && ool_out != 0 { ool_out.min(64 * 1024) as usize } else { inband_out as usize };
+                let req = crate::codec::MethodRequest {
+                    selector,
+                    scalars: &scalars,
+                    struct_in: &inband,
+                    scalar_out_count: scalar_out as usize,
+                    struct_out_cap,
+                    async_port,
+                    async_ref,
+                    async_ref_count: if async_ { 8 } else { 0 },
+                };
+                let mut resp = crate::codec::MethodResponse::default();
+                let r = crate::codec::external_method(cn.codec_handle, &req, &mut resp);
+                if r != 0 {
+                    out.ret = r;
+                    return true;
+                }
+                let nsc = resp.scalars.len().min(oscal.len());
+                oscal[..nsc].copy_from_slice(&resp.scalars[..nsc]);
+                scalar_out = nsc as u32;
+                out.inband(&[]);
+                out.u32(scalar_out);
+                for &v in oscal.iter().take(scalar_out as usize) {
+                    out.u64(v);
+                }
+                out.u64(0);
+                return true;
+            }
             if cls == b"IOHIDResource" {
                 out.ret = if async_ {
                     kIOReturnUnsupported
@@ -5956,7 +6456,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     // SAFETY: g_panel_on is allocated in shared memory by init_panel_power().
                     unsafe { &**g_panel_on.get() }.store(on, Ordering::Release);
                     hostlink::power_mode(mode);
-                    crate::brightness::on_display_power(on);
+                    crate::brightness::on_display_power_mode(mode);
                     if !on {
                         swaps_blank();
                     }

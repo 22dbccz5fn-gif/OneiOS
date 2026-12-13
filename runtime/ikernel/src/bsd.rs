@@ -17,8 +17,8 @@ use crate::log::{log_on, Log};
 use crate::sys::{self, errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
-    bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, hostlink, ipc, kevent,
-    loader, log, memobj, path, proc, signals, threads, torch, vm,
+    bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, hostlink, iokit, ipc,
+    kevent, loader, log, memobj, path, proc, signals, threads, torch, vm,
 };
 
 fn gp<T>(addr: u64) -> *mut T {
@@ -76,18 +76,12 @@ fn fd_guest_path(fd: c_int, out: &mut [u8; path::kMax]) -> bool {
     true
 }
 
-fn iokit_disk_node(name: &CStr, raw: &mut bool, rdev: &mut u32) -> bool {
-    // TODO(integration): wire to iokit::disk_node once G6 exports it.
-    let _ = (name, raw, rdev);
-    todo!("iokit::disk_node")
-}
-
 fn disk_node(host_path: &CStr, raw: &mut bool, rdev: &mut u32, image: Option<&mut [u8; path::kMax]>) -> bool {
     if !host_path.to_bytes().starts_with(b"/dev/") {
         return false;
     }
     let name = unsafe { CStr::from_ptr(host_path.as_ptr().add(5)) };
-    if !iokit_disk_node(name, raw, rdev) {
+    if !iokit::disk_node(name, raw, rdev) {
         return false;
     }
     if let Some(image) = image {
@@ -117,7 +111,7 @@ fn host_path_is_disk(host: &CStr, rdev: Option<&mut u32>) -> bool {
     }
     let name = unsafe { CStr::from_ptr(host.as_ptr().add(prefix.len())) };
     let mut dev = 0;
-    iokit_disk_node(name, &mut false, &mut dev);
+    iokit::disk_node(name, &mut false, &mut dev);
     if let Some(rdev) = rdev {
         *rdev = dev;
     }

@@ -790,6 +790,7 @@ impl CodecServer {
         Self::start(CodecConfig { sim: true, ..cfg })
     }
 
+    #[cfg(test)]
     fn start_with(
         cfg: CodecConfig,
         pool: Arc<Pool>,

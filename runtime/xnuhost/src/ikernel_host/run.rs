@@ -193,6 +193,24 @@ pub fn ikernel_env(base_env: &[String], settings: &Settings, resolv_conf: Option
     if !settings.swap_release {
         set_env_var(&mut out, "IKERNEL_SWAP_RELEASE", "0");
     }
+    if settings.jailbreak {
+        set_env_var(&mut out, "ONEIOS_IKERNEL_JAILBREAK", "1");
+    } else if settings.was_set("ikernel-jailbreak") {
+        set_env_var(&mut out, "ONEIOS_IKERNEL_JAILBREAK", "0");
+    }
+    if settings.jailbreak && settings.tweaks {
+        set_env_var(&mut out, "ONEIOS_IKERNEL_TWEAKS", "1");
+    } else if settings.was_set("ikernel-tweaks") || !settings.jailbreak {
+        set_env_var(&mut out, "ONEIOS_IKERNEL_TWEAKS", "0");
+    }
+    if settings.carplay {
+        set_env_var(&mut out, "ONEIOS_IKERNEL_CARPLAY", "1");
+        set_env_var(&mut out, "ONEIOS_CARPLAY_SOCKET", &settings.carplay_socket());
+        set_env_var(&mut out, "ONEIOS_AVC_SOCKET", &settings.avc_socket());
+        if !settings.carplay_display_uuid.is_empty() {
+            set_env_var(&mut out, "ONEIOS_CARPLAY_DISPLAY_UUID", &settings.carplay_display_uuid);
+        }
+    }
     out
 }
 
@@ -334,6 +352,11 @@ pub fn main(config: &Config) -> i32 {
             && (config.native_cellular_request() == Some(true)
                 || std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1")),
         baseband_sim: std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1"),
+        codec_socket: s.codec_socket(),
+        carplay_enabled: s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1"),
+        carplay_socket: s.carplay_socket(),
+        avc_socket: s.avc_socket(),
+        carplay_encoder_sim: config.encoder == crate::config::Encoder::Sim,
         bt_sim: config.bluetooth == crate::config::Bluetooth::Sim,
         bt_disabled: config.bluetooth == crate::config::Bluetooth::Virtual,
         pen_enabled: config.pen == crate::config::Pen::Auto,
@@ -441,6 +464,9 @@ fn run_children(
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref());
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
+    if bridge.pen_stylus_active() {
+        set_env_var(&mut ik_env, "IDROID_PEN", "1");
+    }
     let ik = match supervisor::spawn(&argv, &ik_env, policy) {
         Ok(c) => c,
         Err(e) => {

@@ -10,10 +10,10 @@ pub mod bridge;
 pub mod brightness_link;
 pub mod bt_link;
 pub mod camera_link;
+pub mod carplay_link;
 mod cell_link;
 pub mod childlog;
-#[cfg(test)]
-mod codec_link;
+pub mod codec_link;
 pub mod control_link;
 pub mod devices;
 pub mod gnss_link;

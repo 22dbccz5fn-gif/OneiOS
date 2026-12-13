@@ -28,6 +28,7 @@ use crate::input::{Event, EventSink};
 use crate::pen::{self, Device, Sample, Source, DISTANCE_MAX, PRESSURE_MAX, XY_MAX};
 
 use super::panel::Panel;
+use super::touch::{self, StylusHoverStream};
 use super::wire::{self, Phase};
 
 /// Dedicated `IDTC` slot used in [`PenMode::TouchCompat`] (`ikernel` accepts fingers `0..5`; leaves `0..3` for touch).
@@ -44,10 +45,10 @@ pub const PEN_FLAG_ERASER: u32 = 1 << 3;
 /// How pen frames are encoded onto `ikernel`'s panel link.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PenMode {
-    /// Emit standard `IDTM` + `IDTC` records on slot [`PEN_TOUCH_SLOT`] (works without `ikernel` `IDPN` support).
-    #[default]
+    /// Emit standard `IDTM` + `IDTC` records on slot [`PEN_TOUCH_SLOT`] (rollback without `ikernel` `IDPN` support).
     TouchCompat,
     /// Emit `IDTM` + 40-byte `IDPN` stylus records (full hover, pressure, tilt, barrel, eraser).
+    #[default]
     StylusWire,
 }
 
@@ -150,6 +151,7 @@ struct PenBridgeInner {
     cur: Sample,
     touch_down: bool,
     last_xy: (f32, f32),
+    stylus: StylusHoverStream,
     time_ns: u64,
     out: Vec<u8>,
     saw_touch: bool,
@@ -165,6 +167,7 @@ impl PenBridgeSink {
                 cur: Sample::default(),
                 touch_down: false,
                 last_xy: (0.0, 0.0),
+                stylus: StylusHoverStream::new(),
                 time_ns: 0,
                 out: Vec::new(),
                 saw_touch: false,
@@ -196,10 +199,11 @@ impl PenBridgeSink {
                 }
             }
             PenMode::StylusWire => {
-                if st.cur.in_range || st.cur.touch {
-                    st.cur = Sample::default();
-                    bytes.extend_from_slice(&wire::time(now_ns));
-                    bytes.extend_from_slice(&PenWireRecord::default().encode());
+                st.cur = Sample::default();
+                st.pen_tool = false;
+                st.rubber_tool = false;
+                if let Some(frame) = st.stylus.release_on_stop(now_ns) {
+                    bytes.extend_from_slice(&frame);
                 }
             }
         }
@@ -257,11 +261,17 @@ impl EventSink for PenBridgeSink {
                         }
                     }
                     PenMode::StylusWire => {
-                        if st.cur.touch {
-                            st.saw_touch = true;
+                        let cur = st.cur;
+                        if cur.in_range {
+                            st.saw_touch = true; // wake 120 Hz KGSL floor for hover preview and strokes
                         }
-                        st.out.extend_from_slice(&wire::time(ts));
-                        st.out.extend_from_slice(&rec.encode());
+                        if let Some(frame) = st.stylus.encode_sample(ts, &cur) {
+                            st.out.extend_from_slice(&frame);
+                        }
+                        if !cur.in_range {
+                            // Clear latched axes after range-out so upright re-entry never inherits stale tilt/pos.
+                            st.cur = Sample::default();
+                        }
                     }
                 }
             }
@@ -287,7 +297,7 @@ pub struct PenConfig {
 
 impl Default for PenConfig {
     fn default() -> Self {
-        Self { rotate: None, mirror: false, panel_width: 1440, panel_height: 3120, mode: PenMode::TouchCompat }
+        Self { rotate: None, mirror: false, panel_width: 1440, panel_height: 3120, mode: PenMode::StylusWire }
     }
 }
 
@@ -295,6 +305,7 @@ impl Default for PenConfig {
 pub struct PenReader {
     device_name: String,
     device_path: String,
+    mode: PenMode,
     stop: OwnedFd,
     thread: Option<JoinHandle<()>>,
 }
@@ -350,13 +361,13 @@ impl PenReader {
         let device_name = device.name.clone();
         let device_path = device.path.clone();
         logi!(
-            "ikernel: pen: {} \"{}\": read only, not grabbed; {}; turned {} degrees ({}); mode {:?}",
+            "ikernel: pen: {} \"{}\": read only, not grabbed; {}; turned {} degrees ({}); mode {}",
             device_path,
             device_name,
             desc,
             rot,
             why_rot,
-            cfg.mode
+            touch::pen_mode_label(cfg.mode)
         );
 
         let thread = std::thread::Builder::new()
@@ -365,7 +376,11 @@ impl PenReader {
             .map_err(|e| loge!("ikernel: pen thread: {}", e))
             .ok()?;
 
-        Some(Self { device_name, device_path, stop, thread: Some(thread) })
+        Some(Self { device_name, device_path, mode: cfg.mode, stop, thread: Some(thread) })
+    }
+
+    pub fn mode(&self) -> PenMode {
+        self.mode
     }
 
     pub fn device_name(&self) -> &str {
@@ -413,6 +428,7 @@ fn read_main(
     panel: Arc<Panel>,
     on_touch: Box<dyn Fn() + Send + Sync>,
 ) {
+    touch::boost_input_thread();
     let raw_fd: RawFd = match device.fd.as_ref() {
         Some(f) => f.as_raw_fd(),
         None => return,
@@ -465,10 +481,10 @@ fn read_main(
 
         let (bytes, saw_touch) = sink.drain();
         if !bytes.is_empty() {
+            panel.send(&bytes);
             if saw_touch {
                 on_touch();
             }
-            panel.send(&bytes);
         }
     }
 
@@ -671,7 +687,7 @@ mod tests {
             10_000,
         );
         let (bytes, saw) = sink.drain();
-        assert!(!saw);
+        assert!(saw);
         assert_eq!(bytes.len(), 20 + 40);
         assert_eq!(wire::ClientMsg::decode(&bytes[..20]), Ok(Some((wire::ClientMsg::Time(10_000), 20))));
         let rec = PenWireRecord::decode(bytes[20..60].try_into().unwrap()).unwrap();

@@ -912,7 +912,7 @@ fn ui_uclamp_for_thread(policy: u32, nice: i32, proc_comm: &str, thread_comm: &s
         return None;
     }
     if nice <= UI_NICE
-        || matches!(proc_comm, "backboardd" | "SpringBoard" | "WindowServer")
+        || (matches!(proc_comm, "backboardd" | "SpringBoard" | "WindowServer") && nice < 0)
         || thread_comm.starts_with("reims-vgpu.wind")
         || thread_comm.starts_with("m2v-submit")
         || thread_comm.starts_with("m2v-complete")
@@ -1632,8 +1632,9 @@ mod tests {
     fn ui_uclamp_boosts_mercury_poster_gpuhost_metal_and_commcenter_strictly_sched_other() {
         let (ui, threads, sets) = mock_ui(
             vec![
-                tn(200, SCHED_OTHER, 0, 0, "backboardd", "backboardd"),
-                tn(201, SCHED_OTHER, 0, 0, "SpringBoard", "SpringBoard"),
+                tn(200, SCHED_OTHER, -8, 0, "backboardd", "backboardd"),
+                tn(201, SCHED_OTHER, -6, 0, "SpringBoard", "SpringBoard"),
+                tn(217, SCHED_OTHER, 0, 0, "SpringBoard", "sb-bg-worker"),
                 tn(202, SCHED_OTHER, 4, 0, "MercuryPosterEx", "MercuryPosterEx"),
                 tn(203, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "ikernel-gpuhost"),
                 tn(204, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "m2v-submit-0"),

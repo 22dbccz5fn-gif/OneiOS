@@ -614,7 +614,8 @@ fn read_main(
             while let Some(n) = evdev::read(raw, &mut events) {
                 for e in &events[..n] {
                     if e.kind == EV_KEY {
-                        let display_on = panel.is_on() && onebridges::brightness::display_on();
+                        let display_on =
+                            panel.is_on() && onebridges::brightness::display_on() && !onebridges::brightness::is_aod();
                         let now_ns = xh_core::time::monotonic_ns() as i64;
                         let action = handle_key_event(e, &mut d.wake, display_on, now_ns);
                         if action.wake_tsp {

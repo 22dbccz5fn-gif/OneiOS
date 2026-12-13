@@ -28,8 +28,10 @@ use super::baseband_link::BasebandServer;
 use super::brightness_link::BrightnessServer;
 use super::bt_link::BtServer;
 use super::camera_link::CameraServer;
+use super::carplay_link::{CarPlayConfig, CarPlayServer};
 use super::cell_link::CellLink;
 use super::childlog::Event;
+use super::codec_link::{CodecConfig, CodecServer};
 use super::control_link::{BridgeState, Bridges, ControlReporter};
 use super::devices::{self, Battery, Volume};
 use super::gnss_link::GnssServer;
@@ -72,6 +74,13 @@ pub struct Paths {
     pub baseband_enabled: bool,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
+    /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
+    pub codec_socket: String,
+    /// Opt-in experimental Wireless CarPlay bridge (`ikernel-carplay=1`)
+    pub carplay_enabled: bool,
+    pub carplay_socket: String,
+    pub avc_socket: String,
+    pub carplay_encoder_sim: bool,
     /// Use simulated Bluetooth controller (`bluetooth=sim`, host tests)
     pub bt_sim: bool,
     /// Disable Bluetooth bridge (`bluetooth=virtual`)
@@ -116,6 +125,11 @@ impl Default for Paths {
             baseband_socket: String::new(),
             baseband_enabled: false,
             baseband_sim: false,
+            codec_socket: String::new(),
+            carplay_enabled: false,
+            carplay_socket: String::new(),
+            avc_socket: String::new(),
+            carplay_encoder_sim: false,
             bt_sim: false,
             bt_disabled: false,
             pen_enabled: false,
@@ -155,6 +169,8 @@ pub struct Bridge {
     brightness_link: Mutex<Option<Arc<BrightnessServer>>>,
     gnss: Mutex<Option<GnssServer>>,
     baseband: Mutex<Option<BasebandServer>>,
+    codec: Mutex<Option<CodecServer>>,
+    carplay: Mutex<Option<CarPlayServer>>,
     thermal_als: Mutex<Option<ThermalAlsLink>>,
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
@@ -189,15 +205,11 @@ impl Bridge {
         let br = bright.clone();
         let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
         let kg = kgsl.clone();
-        let in_aod = Arc::new(AtomicBool::new(false));
-        let in_aod_cb = in_aod.clone();
         let control_power = control.clone();
         let panel = Panel::new(
             cpus,
             Box::new(move |s, us| Sensors::on_rate(&r, s, us)),
             Box::new(move |on, hz| {
-                const AOD_DIM_LEVEL: u32 = 4096;
-                const NORMAL_WAKE_LEVEL: u32 = 32768;
                 let mode = super::panel::classify_power(on, hz);
                 if let Some(c) = &control_power {
                     let is_aod = matches!(mode, super::panel::PowerMode::Aod);
@@ -211,34 +223,29 @@ impl Bridge {
                 }
                 match mode {
                     super::panel::PowerMode::Off => {
-                        in_aod_cb.store(false, Ordering::Release);
                         ssc::display(false);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display(false, Some("ikernel IDPW"));
+                            b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
                         }
                         if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             k.on_display_power(false);
                         }
                     }
                     super::panel::PowerMode::Aod => {
-                        in_aod_cb.store(true, Ordering::Release);
                         ssc::display(true);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display(true, Some("ikernel IDPW (AOD)"));
-                            b.set(AOD_DIM_LEVEL, false, 200);
+                            b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
                         }
                         if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             k.on_display_power(true);
                         }
                     }
                     super::panel::PowerMode::On => {
-                        let was_aod = in_aod_cb.swap(false, Ordering::AcqRel);
                         ssc::display(true);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            b.display(true, Some("ikernel IDPW"));
-                            if was_aod {
-                                b.set(NORMAL_WAKE_LEVEL, false, 150);
-                            }
+                            b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
+                            b.set_output_cap(None);
                         }
                         if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             k.on_display_power(true);
@@ -266,6 +273,8 @@ impl Bridge {
             brightness_link: Mutex::new(None),
             gnss: Mutex::new(None),
             baseband: Mutex::new(None),
+            codec: Mutex::new(None),
+            carplay: Mutex::new(None),
             thermal_als: Mutex::new(None),
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
@@ -285,6 +294,12 @@ impl Bridge {
 
     pub fn environmental_mask(&self) -> u8 {
         self.environmental_mask.load(Ordering::Relaxed)
+    }
+
+    /// True when the S Pen reader started in native `IDPN` stylus/hover mode (`StylusHover`).
+    /// Used by `run.rs` to set `IDROID_PEN=1` so `ikernel` publishes the `0x0D/0x20` pencil digitizer.
+    pub fn pen_stylus_active(&self) -> bool {
+        self.pen.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.mode() == PenMode::StylusWire)
     }
 
     /// The device readers (backlight/touch IC, touch and side keys never grabbed, motion sensors), the zero-copy
@@ -367,7 +382,7 @@ impl Bridge {
                 mirror: self.paths.pen_mirror,
                 panel_width: self.paths.panel_width.max(1),
                 panel_height: self.paths.panel_height.max(1),
-                mode: PenMode::TouchCompat,
+                mode: super::touch::pen_mode_from_env(),
             };
             *self.pen.lock().unwrap_or_else(|e| e.into_inner()) =
                 PenReader::start(self.panel.clone(), pcfg, on_pen_touch);
@@ -382,6 +397,27 @@ impl Bridge {
         if self.paths.baseband_enabled && !self.paths.baseband_socket.is_empty() {
             *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) =
                 BasebandServer::start(self.paths.baseband_socket.clone(), self.paths.baseband_sim);
+        }
+        if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {
+            let helper = format!("{}/oneios-encoder", self.paths.bin);
+            let sim =
+                std::env::var("ONEIOS_IKERNEL_CODEC_SIM").is_ok_and(|v| v == "1") || self.paths.carplay_encoder_sim;
+            *self.codec.lock().unwrap_or_else(|e| e.into_inner()) = CodecServer::start(CodecConfig {
+                socket: self.paths.codec_socket.clone(),
+                helper,
+                sim,
+                ..CodecConfig::default()
+            });
+        }
+        if self.paths.carplay_enabled && !self.paths.carplay_socket.is_empty() && !self.paths.avc_socket.is_empty() {
+            let helper = format!("{}/oneios-encoder", self.paths.bin);
+            *self.carplay.lock().unwrap_or_else(|e| e.into_inner()) = CarPlayServer::start(CarPlayConfig {
+                carplay_socket: self.paths.carplay_socket.clone(),
+                avc_socket: self.paths.avc_socket.clone(),
+                encoder_helper: helper,
+                encoder_sim: self.paths.carplay_encoder_sim,
+                ..CarPlayConfig::default()
+            });
         }
         let on_als = bright_srv.as_ref().map(|s| {
             let weak = Arc::downgrade(s);
@@ -595,6 +631,12 @@ impl Bridge {
         }
         if let Some(mut bb) = self.baseband.lock().unwrap_or_else(|e| e.into_inner()).take() {
             bb.stop();
+        }
+        if let Some(mut cp) = self.carplay.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            cp.stop();
+        }
+        if let Some(mut c) = self.codec.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            c.stop();
         }
         self.sensors.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut ta) = self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()).take() {

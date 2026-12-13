@@ -70,6 +70,14 @@ pub struct Settings {
     pub gpu_deadline_submit: bool,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
+    /// ikernel-jailbreak=0|1 (0): opt-in Procursus rootless /var/jb support (`ONEIOS_IKERNEL_JAILBREAK`)
+    pub jailbreak: bool,
+    /// ikernel-tweaks=0|1 (0): opt-in ElleKit tweak injection (`ONEIOS_IKERNEL_TWEAKS`; requires ikernel-jailbreak=1)
+    pub tweaks: bool,
+    /// ikernel-carplay=0|1 (0): experimental wireless CarPlay bridge (default OFF)
+    pub carplay: bool,
+    /// ikernel-carplay-display-uuid=UUID: 36-byte display UUID for external-touchscreen HID matching
+    pub carplay_display_uuid: String,
 }
 
 const KEYS: &[&str] = &[
@@ -88,6 +96,10 @@ const KEYS: &[&str] = &[
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
     "ikernel-scanout-ubwc",
+    "ikernel-jailbreak",
+    "ikernel-tweaks",
+    "ikernel-carplay",
+    "ikernel-carplay-display-uuid",
 ];
 
 impl Default for Settings {
@@ -109,6 +121,10 @@ impl Default for Settings {
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
             scanout_ubwc: true,
+            jailbreak: false,
+            tweaks: false,
+            carplay: false,
+            carplay_display_uuid: String::new(),
         }
     }
 }
@@ -183,10 +199,23 @@ impl Settings {
             }
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
+            "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
+            "ikernel-tweaks" => self.tweaks = parse_bool(value)?,
+            "ikernel-carplay" => self.carplay = parse_bool(value)?,
+            "ikernel-carplay-display-uuid" => {
+                if value.len() > 36 || value.contains('\n') {
+                    return Err(KeyError::Bad);
+                }
+                self.carplay_display_uuid = value.to_owned();
+            }
             _ => return Err(KeyError::Unknown),
         }
         self.given.insert(known);
         Ok(())
+    }
+
+    pub fn was_set(&self, key: &str) -> bool {
+        self.given.contains(key)
     }
 
     /// Takes each key `lower` gave that this one did not (the image set and the session config under the command
@@ -212,6 +241,10 @@ impl Settings {
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
+                "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
+                "ikernel-tweaks" => self.tweaks = lower.tweaks,
+                "ikernel-carplay" => self.carplay = lower.carplay,
+                "ikernel-carplay-display-uuid" => self.carplay_display_uuid.clone_from(&lower.carplay_display_uuid),
                 _ => continue,
             }
             self.given.insert(key);
@@ -297,6 +330,21 @@ impl Settings {
         format!("{}/baseband.sock", self.scratch)
     }
 
+    /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`).
+    pub fn codec_socket(&self) -> String {
+        format!("{}/codec.sock", self.scratch)
+    }
+
+    /// Host-served experimental CarPlay session/LAN relay socket (`<scratch>/carplay.sock`).
+    pub fn carplay_socket(&self) -> String {
+        format!("{}/carplay.sock", self.scratch)
+    }
+
+    /// Host-served experimental CarPlay hardware AVC encoder socket (`<scratch>/avc.sock`).
+    pub fn avc_socket(&self) -> String {
+        format!("{}/avc.sock", self.scratch)
+    }
+
     /// Host-updated thermal pressure level file (`<scratch>/thermal.level`).
     pub fn thermal_level_file(&self) -> String {
         format!("{}/thermal.level", self.scratch)
@@ -356,7 +404,21 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         s.gnss_socket(),
         "--baseband-socket".into(),
         s.baseband_socket(),
+        "--codec-socket".into(),
+        s.codec_socket(),
     ];
+    if s.carplay {
+        a.push("--carplay-socket".into());
+        a.push(s.carplay_socket());
+        a.push("--avc-socket".into());
+        a.push(s.avc_socket());
+    }
+    if s.jailbreak {
+        a.push("--jailbreak".into());
+        if s.tweaks {
+            a.push("--tweaks".into());
+        }
+    }
     if s.gpu_host().is_some() {
         a.push("--gpu".into());
         a.push(GPU_SOCKET.into());
@@ -509,6 +571,7 @@ mod tests {
              --torch-socket /data/ikernel-scratch/torch.sock --bt-socket /data/ikernel-scratch/bt.sock \
              --brightness-socket /data/ikernel-scratch/brightness.sock --gnss-socket /data/ikernel-scratch/gnss.sock \
              --baseband-socket /data/ikernel-scratch/baseband.sock \
+             --codec-socket /data/ikernel-scratch/codec.sock \
              --gpu @oneios-ikernel-gpu /sbin/launchd"
         );
         for cap in ["--ram", "--cpus", "--memory", "--gpu-level", "mlock", "taskset"] {

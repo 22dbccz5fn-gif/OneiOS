@@ -543,8 +543,10 @@ fn handle_frame(
             true
         }
         MSG_POWER => {
-            let on = frame[8] != 0;
-            bright.display(on, Some("ikernel brightness.sock"));
+            bright.display_power(
+                onebridges::brightness::DisplayPower::from_wire(frame[8]),
+                Some("ikernel brightness.sock"),
+            );
             true
         }
         _ => true,

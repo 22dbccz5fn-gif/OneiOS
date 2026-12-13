@@ -655,6 +655,7 @@ const GIVEN_KEYS: &[&str] = &[
     "sensors",
     "sensors-hz",
     "s24-motion-coalesce",
+    "motion-coalesce",
     "sensors-light",
     "product-id",
     "memory-class",
@@ -913,6 +914,8 @@ pub struct Config {
     pub sensors_hz: u32,
     /// Rollback for cadence-limited delivery on positively identified SM-S928B / SM-S928U.
     s24_motion_coalesce: bool,
+    /// Opt in to cadence-limited delivery on the captured S23 and S26 Ultra models.
+    motion_coalesce: bool,
     /// sensors-light=N: the hub's Nth ambient_light sensor; unset (auto): the first that does not say "rear"
     pub sensors_light: Option<u32>,
     /// product-id=auto|off (auto): /product product-id of an iOS 27 set without an identity tree: the iPhone18,2's
@@ -1118,6 +1121,7 @@ pub struct Config {
     confirmed_s24_ultra_b: bool,
     native_touch_wake_host: bool,
     s24_motion_coalesce_host: bool,
+    motion_coalesce_candidate_host: bool,
     s25_plus_gpsd_loop_host: bool,
     /// Non-fatal warnings collected while reading `xnuhost.conf` files (unknown keys, malformed lines): logged at start
     /// instead of refusing to boot the image.
@@ -1504,6 +1508,8 @@ impl Config {
             confirmed_s24_ultra_b: false,
             native_touch_wake_host: false,
             s24_motion_coalesce_host: false,
+            motion_coalesce_candidate_host: false,
+            motion_coalesce: false,
             s24_motion_coalesce: true,
             s25_plus_gpsd_loop_host: false,
             conf_warnings: Vec::new(),
@@ -1677,6 +1683,7 @@ impl Config {
             "sensors" => self.sensors = named(Sensors::parse(value))?,
             "sensors-hz" => self.sensors_hz = number(value, 5, 200)?,
             "s24-motion-coalesce" => self.s24_motion_coalesce = flag(value)?,
+            "motion-coalesce" => self.motion_coalesce = flag(value)?,
             "sensors-light" => {
                 self.sensors_light = if value == "auto" { None } else { Some(number(value, 0, 7)?) };
             }
@@ -2031,6 +2038,7 @@ impl Config {
         take!(self, image, "sensors", sensors);
         take!(self, image, "sensors-hz", sensors_hz);
         take!(self, image, "s24-motion-coalesce", s24_motion_coalesce);
+        take!(self, image, "motion-coalesce", motion_coalesce);
         take!(self, image, "sensors-light", sensors_light);
         take!(self, image, "product-id", product_id);
         take!(self, image, "memory-class", memory_class);
@@ -2745,6 +2753,7 @@ impl Config {
         self.confirmed_s24_ultra_b = false;
         self.native_touch_wake_host = false;
         self.s24_motion_coalesce_host = false;
+        self.motion_coalesce_candidate_host = false;
         self.s25_plus_gpsd_loop_host = false;
         let (entry, facts, why) =
             bhw::host_choose(&self.host_device, &self.host_props, &self.host_root).map_err(|why| {
@@ -2791,6 +2800,9 @@ impl Config {
         self.native_touch_wake_host = native_touch_wake_host(entry, &facts);
         self.s24_motion_coalesce_host = entry.name == "galaxy-s24-ultra"
             && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model));
+        self.motion_coalesce_candidate_host = (entry.name == "galaxy-s23"
+            && facts.model.eq_ignore_ascii_case("SM-S911B"))
+            || (entry.name == "galaxy-s26-ultra" && facts.model.eq_ignore_ascii_case("SM-S948B"));
         self.s25_plus_gpsd_loop_host = (entry.name == "galaxy-s25-plus"
             && facts.model.eq_ignore_ascii_case("SM-S936B"))
             || (entry.name == "galaxy-s24-ultra"
@@ -2895,8 +2907,9 @@ impl Config {
         self.confirmed_s24_ultra_b
     }
 
-    pub(crate) fn s24_motion_coalesce(&self) -> bool {
-        self.s24_motion_coalesce_host && self.s24_motion_coalesce
+    pub(crate) fn coalesce_motion(&self) -> bool {
+        (self.s24_motion_coalesce_host && self.s24_motion_coalesce)
+            || (self.motion_coalesce_candidate_host && self.motion_coalesce)
     }
 
     /// Suppress the GNSS daemon that repeatedly aborts without a guest GNSS SPI service on this S25+.

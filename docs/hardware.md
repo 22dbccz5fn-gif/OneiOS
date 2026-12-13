@@ -5601,6 +5601,15 @@ limits scaled to the host panel's 500 nits; a brightness default, so with an A/B
   no more. The S24 Ultra keeps 50. Not booted. Left: demand-driven reports (none while no client set a report
   interval), which needs a Report Interval feature in the motion devices' descriptors (`DroidVMMotionHid.inc`).
 
+**S23 and S26 Ultra motion cadence candidate.** [Issue #281](https://github.com/akshaynexus/OneiOS/issues/281) and
+[BlueOutside's S26 Ultra capture](https://github.com/BlueOutside/OneiOS/commit/7322048779af2e7d5482dea678d5cd62cea4d8fe)
+show more than 11,000 rejected guest motion deliveries per minute. This adapts the fork's pacing idea using the existing
+S24 cadence, but does not change the default on the two untested phones. Set `motion-coalesce=1` with
+`oneios-tool phone conf set motion-coalesce=1` on SM-S911B or SM-S948B; set `0` to restore legacy delivery. The hub
+requests, touch, and on-change sensors are unchanged. Host-tested only. With the same image, runtime options and workload,
+compare the `sensors: 60 s` frame/drop/coalesced counters and rotate the device before and after display sleep,
+then compare `frame:`, `touch:` and `thermal:` lines. The S23 boot or GPU issue is not established as fixed.
+
 ### iOS (`kernel/patches/oneios-hosted/hid`, `drivers/brightness`)
 
 - Motion (`oneios-motion=MASK`): UniXNU-droidvm's `AppleSPUHIDDevice`s (proven on iPadOS 27 24A446 there: locationd and

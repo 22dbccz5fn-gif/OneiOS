@@ -2261,8 +2261,8 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   light sensors). From the command line, else the image set's `xnuhost.conf` (`overlay/userland/xnuhost.conf` on the
   phone). With the bridges on and sensors not off, after the pen and before the GPU, the board opens the phone's sensor
   hub (`sensors::Hub::open`: QRTR's name server for QMI service 400, then each sensor's SUID and attributes, at most
-  1.5 s per answer; nothing streams yet). With an accelerometer, and a kernel collection that has no
-  `com.apple.driver.AppleSPU` member (`motion_allowed`, `session/board.rs`: with it in the collection v0.1.29 panicked
+  1.5 s per answer; discovery sockets close before the stream clients open). With an accelerometer and a kernel
+  collection that has no `com.apple.driver.AppleSPU` member (`motion_allowed`, `session/board.rs`: with it in the collection v0.1.29 panicked
   at kernel start, "class AppleSPUHIDDevice is a duplicate"; `prelink roots` leaves it out since 2026-11-25, and v0.1.30
   gave no motion device at all; the line `sensors: motion: the kernel's AppleSPUHIDDevice (...)` or `sensors: motion:
   not given to the guest: KERNEL has com.apple.driver.AppleSPU, ...` says which), the board gets a **virtio-input device after the touch

@@ -669,6 +669,17 @@ impl Hub {
                 }
             }
             let (suid, attrs) = cands.swap_remove(pick);
+            // Discovery requests can still produce indications after their first answer. Close
+            // their client before opening the client used for sensor configs and samples.
+            drop(s.socket);
+            s.socket = match Socket::open() {
+                Ok(socket) => socket,
+                Err(e) => {
+                    br_error!("sensors: {}: stream socket: {}", kind.name(), xh_core::sys::error_text(&e));
+                    continue;
+                }
+            };
+            s.txn = 1;
             s.suid = suid;
             s.on_change = matches!(kind, Kind::Light | Kind::Proximity)
                 || attrs.as_ref().is_some_and(|a| a.stream_type == Some(sns::STREAM_ON_CHANGE));
@@ -926,7 +937,17 @@ impl Hub {
                     }
                     let kind = s.kind;
                     let range = s.attrs.as_ref().and_then(|a| a.range);
-                    self.take(kind, range, &buf[..p.len], &mut m, &listeners, &mut cadence, on, raw_motion.as_ref());
+                    self.take(
+                        kind,
+                        s.suid,
+                        range,
+                        &buf[..p.len],
+                        &mut m,
+                        &listeners,
+                        &mut cadence,
+                        on,
+                        raw_motion.as_ref(),
+                    );
                 }
             }
             if let (Some(c), Some(f)) = (&mut cadence, &listeners.motion) {
@@ -967,6 +988,7 @@ impl Hub {
     fn take(
         &self,
         kind: Kind,
+        suid: Suid,
         range: Option<(f32, f32)>,
         d: &[u8],
         m: &mut Motion,
@@ -982,12 +1004,24 @@ impl Hub {
                 }
             }
             Some(Sns::Report { payload, .. }) => {
-                let Some((_, events)) = sns::events(payload) else { return };
+                let Some((from, events)) = sns::events(payload) else { return };
+                if from != suid {
+                    for e in events.iter().filter(|e| e.msg_id == sns::MSG_ERROR_EVENT) {
+                        if let Some(code) = sns::error_event(e.payload) {
+                            br_info!(
+                                "sensors: SSC error event {code} ({}) from SUID {from} on the {} client (stream SUID {suid})",
+                                sns::error_name(code),
+                                kind.name()
+                            );
+                        }
+                    }
+                    return;
+                }
                 for e in events {
                     if e.msg_id == sns::MSG_ERROR_EVENT {
                         match sns::error_event(e.payload) {
                             Some(code) => br_info!(
-                                "sensors: {}: the hub's error event {code} ({})",
+                                "sensors: {}: the hub's error event {code} ({}) from stream SUID {suid}",
                                 kind.name(),
                                 sns::error_name(code)
                             ),

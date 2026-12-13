@@ -5512,6 +5512,15 @@ The research behind it: `docs/ports-2026-11-25-hw.md` sections 1 and 2.
   Host-tested; not yet phone-booted.
   - Transient SEE error events `6` (`NOT_AVAILABLE`) and `4` (`INVALID_STATE`) are now logged with human-readable names.
 
+### Native iKernel Boot 21 sensor report attribution
+
+At `265066.227`, Boot 21 logged the same pair of unsolicited SSC error indications on all six clients, with sample
+counts continuing in the next minute. The nearby iOS DeviceMotion subscription only changed delivery over the panel
+link. The legacy bridge reused each discovery client for streaming and logged by receiving socket, so the capture
+does not identify the indication's SUID or the firmware trigger. The bridge now closes discovery clients before
+streaming, validates report SUIDs against the selected sensor, and includes the sender in SSC error logs.
+Host-tested. Boot 22 verification is pending.
+
 ### iOS did not use the motion sensors: no `/product product-id` (fix/storefront-service-startup, 2026-12-06; built, not booted)
 
 **The fault (S24 Ultra Boot 15e, 2026-12-06, `out/boot15e-live-ioslog.txt`; the session of 2026-12-06 23:19 had the

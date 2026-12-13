@@ -236,13 +236,13 @@ fn samples_reach_the_listeners_and_are_counted() {
     // a gyro sample first (kept, no frame), then two accel samples (two frames)
     let gyro =
         sns_report(&ACC, &[(1025, Writer::new().float(1, 0.5).float(1, 0.0).float(1, -0.5).varint(2, 3).done())]);
-    h.take(Kind::Gyro, None, &gyro, &mut m, &listeners, &mut None, true, None);
-    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Gyro, ACC, None, &gyro, &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true, None);
     let got = frames.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     assert!(got[0].have_gyro && got[0].gyro == [0.5, 0.0, -0.5] && (got[0].accel[1] - 9.80665).abs() < 1e-4);
     let light_msg = sns_report(&ACC, &[(1025, Writer::new().float(1, 312.5).done())]);
-    h.take(Kind::Light, None, &light_msg, &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Light, ACC, None, &light_msg, &mut m, &listeners, &mut None, true, None);
     assert_eq!(*lux.lock().unwrap(), [312_500]);
     let c = &h.counts;
     assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (2, 1, 1));
@@ -251,6 +251,7 @@ fn samples_reach_the_listeners_and_are_counted() {
     let empty = Listeners::default();
     h.take(
         Kind::Light,
+        ACC,
         None,
         &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]),
         &mut m,
@@ -332,9 +333,10 @@ fn barometer_and_proximity_decode_units_and_rates() {
     };
     let mut m = Motion::default();
     let p_msg = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 1013.25).varint(2, 3).done())]);
-    h.take(Kind::Pressure, None, &p_msg, &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Pressure, ACC, None, &p_msg, &mut m, &listeners, &mut None, true, None);
     h.take(
         Kind::Proximity,
+        ACC,
         None,
         &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]),
         &mut m,
@@ -345,6 +347,7 @@ fn barometer_and_proximity_decode_units_and_rates() {
     );
     h.take(
         Kind::Proximity,
+        ACC,
         Some((0.0, 5.0)),
         &sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 5.0).float(1, 18.0).done())]),
         &mut m,
@@ -383,6 +386,26 @@ fn sns_report(suid: &Suid, events: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
+fn only_the_configured_suid_can_supply_sensor_events() {
+    let h = hub();
+    let mut m = Motion::default();
+    let listeners = Listeners::default();
+    let sample = Writer::new().float(1, 1.0).done();
+    let error = Writer::new().varint(1, 6).done();
+    let foreign =
+        sns_report(&sns::SUID_LOOKUP, &[(sns::MSG_ERROR_EVENT, error), (sns::MSG_SENSOR_EVENT, sample.clone())]);
+    let own = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, sample)]);
+
+    let log = crate::log::Capture::start();
+    h.take(Kind::Accel, ACC, None, &foreign, &mut m, &listeners, &mut None, true, None);
+    assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 0);
+    assert!(log.texts().iter().any(|line| line.contains("SSC error event 6 (NOT_AVAILABLE) from SUID abababab")));
+    h.take(Kind::Accel, ACC, None, &own, &mut m, &listeners, &mut None, true, None);
+    assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 1);
+    assert_eq!(m.accel, [1.0, 0.0, 0.0]);
+}
+
+#[test]
 fn physical_sensor_config_is_not_a_sample() {
     let payload = Writer::new().float(1, 225.0).done();
     assert_eq!(sns::physical_sample_rate(&payload), Some(225.0));
@@ -391,7 +414,7 @@ fn physical_sensor_config_is_not_a_sample() {
     assert_eq!(sns::physical_sample_rate(&Writer::new().varint(1, 20).done()), None);
     let h = hub();
     let packet = sns_report(&ACC, &[(sns::MSG_PHYS_CONFIG_EVENT, payload)]);
-    h.take(Kind::Accel, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true, None);
+    h.take(Kind::Accel, ACC, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true, None);
     assert_eq!(h.counts.samples[0].load(Relaxed), 0);
     assert_eq!(f32::from_bits(h.counts.physical_rate[0].load(Relaxed) as u32), 225.0);
 }
@@ -440,7 +463,7 @@ fn encoded_motion_burst_does_not_reach_a_full_guest_on_each_sample() {
         motion: Some(Arc::new(|_| panic!("direct callback bypassed the cadence"))),
         ..Listeners::default()
     };
-    h.take(Kind::Accel, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
     assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 2);
     assert_eq!(h.counts.coalesced.load(Relaxed), 1);
     let cadence = cadence.as_mut().unwrap();
@@ -471,7 +494,7 @@ fn physical_motion_delivers_independent_channels_and_ssc_timestamps() {
     for (kind, packet, on) in
         [(Kind::Gyro, &gyro, false), (Kind::Gyro, &gyro, true), (Kind::Accel, &accel, true), (Kind::Mag, &mag, true)]
     {
-        h.take(kind, None, packet, &mut state, &listeners, &mut None, on, Some(&raw));
+        h.take(kind, ACC, None, packet, &mut state, &listeners, &mut None, on, Some(&raw));
     }
     let raw = pending.lock().unwrap();
     assert_eq!(raw.len(), 4);

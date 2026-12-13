@@ -111,17 +111,19 @@ Its cost is the FMQ and `EventFlag` code (`runtime/bridges/hal` has neither yet)
 
 1. A lookup of service 400 at the local node's name server (1.5 s at most). None: `Err`, and `sensors=auto` takes the
    old path.
-2. Per data type, one socket: a SUID lookup (`default_only` for the motion sensors; every SUID of `ambient_light`), then
+2. Per data type, a temporary discovery socket: a SUID lookup (`default_only` for the motion sensors; every SUID of `ambient_light`), then
    the attributes of each (name, vendor, stream type, rates). The light used is `sensors-light=N`, else the first whose
    name and vendor do not say "rear" (the S24's rear sensor is not on the hub [F 7a], so this is a guard). Each found
    sensor is logged.
-3. Nothing streams yet.
+3. Close the discovery socket and open a fresh client for the selected SUID. Nothing streams yet.
 
 `Hub::start` (with the bridges): the accelerometer and gyroscope at `sensors-hz` (default 50; 25 from the Xiaomi Mi A3's host
 table row since 2026-12-01, `docs/hardware.md` 7i: each frame is three HID reports backboardd takes), the magnetometer at
 min(hz, 25), the light on change; one thread blocks in `poll()` on the sockets and an eventfd. Each accelerometer sample
 makes one motion frame for the guest (with the last gyroscope and magnetometer values); each light reading goes to the
 brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 1 lux, or 2 s, then `OB_BRIGHT_ALS`).
+Samples and physical-rate reports are accepted only from the stream's selected SUID. An SSC error from a different
+SUID is reported with its source and the receiving client instead of being attributed to the selected sensor.
 
 - **Pause:** iOS's display off (the bridge device's `OB_BRIGHT_POWER`) stops every stream on the hub (`disable`), its
   display on asks for them again and re-sends the last light reading at once.

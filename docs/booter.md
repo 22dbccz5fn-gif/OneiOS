@@ -2804,7 +2804,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch|keys, not grabbed`.
 - Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
   what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
-  g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla.
+  g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from
+  gravity with iDroid's 60-degree hysteresis, whenever iOS asks for it (backboardd does at boot), DeviceMotion off or
+  not; DeviceMotion (`IDDM`) from a Mahony fusion of the accelerometer and gyroscope, at its interval.
 - Battery and torch (`devices.rs`, `unixlink.rs`): ikernel makes `battery.sock` and `torch.sock` in its scratch folder
   with no line. xnuhost watches the folder with inotify from before ikernel starts; when a socket appears it takes a
   shared `flock` on `PATH.lock` (the listener holds it exclusive from its bind to its `listen()`), then connects: no

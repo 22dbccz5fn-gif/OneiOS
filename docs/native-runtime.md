@@ -145,7 +145,10 @@ shipping default until phone validation passes.
   One UI's return readers). Multitouch protocol B (`IDTM` + `IDTC`, resynced via `EVIOCGMTSLOTS` after `SYN_DROPPED`)
   and volume/power buttons (`IDKY`, no autorepeat; power key wakes the touch IC).
 - **Motion sensors:** `onebridges::sensors` (SSC over QRTR), forwarding accelerometer, gyro, and magnetometer samples
-  (`IDTM` + `IDSN`) only at the intervals iOS requests with `IDSR`.
+  (`IDTM` + `IDSN`) only at the intervals iOS requests with `IDSR`. Orientation (`IDSN` sensor 5, UIDeviceOrientation
+  1..6) is computed from gravity as iDroid does (60-degree hysteresis) and sent on change whenever iOS asks for it, even
+  with DeviceMotion off, so rotation is immediate; DeviceMotion (`IDDM`) comes from a 6-DOF Mahony fusion of the
+  accelerometer and gyroscope.
 - **Battery and torch:** `inotify` on the scratch folder + shared `flock` on `PATH.lock` before `connect()`. Battery
   feeds `onebridges::battery` readings as `IDBT` immediately on connect and on change. Torch handles `IDTR` via
   `bin/oneios-camera`, answers `IDTS`, and turns the LED off on close.

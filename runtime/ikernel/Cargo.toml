@@ -14,7 +14,8 @@ build = "build.rs"
 libc = "0.2"
 
 [features]
-# main.cpp's main(): on once every module it calls is ported (docs/port-handoff/base.md).
+default = ["main"]
+# Compatibility feature kept so `--features main` stays valid now that main() is built by default.
 main = []
 
 [profile.dev]

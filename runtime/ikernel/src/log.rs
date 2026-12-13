@@ -141,6 +141,7 @@ macro_rules! logf {
     ($fmt:literal $(, $arg:expr)* $(,)?) => {
         $crate::log::vlogf(|buf, cap| {
             // SAFETY: a NUL-terminated format literal and C-typed arguments, as the C++ passes them.
+            #[allow(unused_unsafe)]
             unsafe { ::libc::snprintf(buf, cap, concat!($fmt, "\0").as_ptr().cast() $(, $arg)*) }
         })
     };

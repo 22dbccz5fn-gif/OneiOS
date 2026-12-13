@@ -421,9 +421,8 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
     }
 }
 
-// TODO(G6): iokit::serve (kernel/iokit.cpp) once G6 ports iokit.rs; this forwards to it then.
 fn iokit_serve(kind: Kobj, rq: &Request, sp: &mut ReplySpec) -> bool {
-    todo_port!("iokit.cpp: serve (G6)", kind, rq, sp)
+    crate::iokit::serve(kind, rq, sp)
 }
 
 /// Locates the inline data and the port descriptors of a request.

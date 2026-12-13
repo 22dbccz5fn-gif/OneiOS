@@ -2426,6 +2426,7 @@ mod tests {
 
     #[test]
     fn process_table_lifecycle() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         init_first(1);
 

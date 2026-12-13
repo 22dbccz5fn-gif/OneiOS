@@ -5,23 +5,11 @@
 //!   ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... /guest/path [args...]
 //!
 //! Rust port of iDroid's kernel/ (tiann/iDroid 2340844). See PORTING.md. One module per kernel/ file.
-//!
-//! main() is ported in full below; it is built with the `main` feature until every module it calls is ported
-//! (iokit, gpu, battery, torch, iosurface by G6; identity by its own part). Without the feature main is todo!, so the
-//! crate keeps compiling for the groups (docs/port-handoff/base.md).
+//! Every module is ported and main() is built by default.
 
-// The contract stage: most functions are not called until their callers are ported; C++ names are kept.
 #![allow(dead_code, non_upper_case_globals, non_camel_case_types, non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
 #![cfg_attr(not(test), no_main)]
-
-/// A contract function's body until its group ports it: uses the arguments, then todo!.
-macro_rules! todo_port {
-    ($what:literal $(, $arg:expr)* $(,)?) => {{
-        $(let _ = &$arg;)*
-        todo!(concat!("port kernel/", $what))
-    }};
-}
 
 #[macro_use]
 mod log;
@@ -67,16 +55,10 @@ mod vm;
 /// namespace idroid { char g_exe_path[1024]; }
 pub static g_exe_path: global::Global<[u8; 1024]> = global::Global::new([0; 1024]);
 
-#[cfg(all(not(test), not(feature = "main")))]
-#[no_mangle]
-pub extern "C" fn main(argc: core::ffi::c_int, argv: *mut *mut core::ffi::c_char) -> core::ffi::c_int {
-    todo_port!("main.cpp: main (build with --features main)", argc, argv)
-}
-
-#[cfg(all(not(test), feature = "main"))]
+#[cfg(not(test))]
 pub use main_cpp::main;
 
-#[cfg(feature = "main")]
+#[cfg(not(test))]
 mod main_cpp {
     use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
     use core::ptr::null;
@@ -167,7 +149,7 @@ mod main_cpp {
         unsafe {
             {
                 let mut sa: libc::sigaction = core::mem::zeroed();
-                sa.sa_sigaction = host_rejects_syscall as usize;
+                sa.sa_sigaction = host_rejects_syscall as *const () as usize;
                 sa.sa_flags = libc::SA_SIGINFO;
                 libc::sigaction(libc::SIGSYS, &sa, core::ptr::null_mut());
             }

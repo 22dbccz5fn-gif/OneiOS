@@ -8,41 +8,17 @@ Base drafts of the three (full ports, not committed; identity.rs has one line ma
 
 ## Done
 
-- `cargo check --target aarch64-linux-android` passes on the committed tree (build.rs `Vec<String>`; `sys.rs`
-  mcontext_t padding so `__reserved` sits at 288 like the C header's 16-byte alignment; raw-pointer autoref in path.rs).
-- `sys.rs` has what the libc crate does not export on Android: `dup3`, `FUTEX_WAIT_PRIVATE`, `FUTEX_WAKE_PRIVATE`,
-  `FUTEX_WAITERS`, `FUTEX_TID_MASK`, `SCHED_OTHER`. Groups: use `crate::sys::X` instead of `libc::X` for these.
-- Every module of kernel/ is declared in `main.rs`; empty files (GPL header only) for iokit, iosurface, gpu, battery,
-  torch (G6) and commpage, identity, isa_compat.
-- `entry.S` is kernel/entry.S verbatim (with `#define` offsets), assembled by build.rs with the NDK's
-  `aarch64-linux-android30-clang -c` and linked as `libidroid_entry.a` (whole-archive), aarch64-android only; the NDK
-  is found as runtime/ndk-cc finds it.
-- `main.rs`: main.cpp ported in full (`mod main_cpp`), built with `--features main`. Without the feature, main is
-  todo! so the crate compiles while modules are missing. `g_exe_path` is `crate::g_exe_path`.
-
-## The names main.rs calls that are not there yet (the contract for their owners)
-
-- G6 iokit: `g_panel_width`, `g_panel_height`, `g_panel_ppi: AtomicU32`; `g_touch_rotate: AtomicI32`;
-  `init_panel_power()`, `init()`, `init_input()`.
-- G6 gpu: `keep_from(&CStr)`, `use_host(&CStr) -> bool`, `use_record(&CStr) -> bool`.
-- G6 battery: `init()`, `wait_for_report() -> bool`. torch: `init()`. iosurface: `init()`.
-- identity: `configure_display(&CStr) -> bool`, `get() -> &'static Identity` (fields `panel_width`, `panel_height`,
-  `panel_ppi: u32`), `mac() -> bool`. commpage: `absolute_time()` (trap.rs calls it).
-
-- `cargo build --release --target aarch64-linux-android` of the committed tree links a static aarch64 ELF (Android 30,
-  NDK r28c). entry.S's symbols are dropped by --gc-sections while main is todo! (nothing calls them yet).
-  signals.rs no longer `global_asm!`s entry.S (it has `#define`s now and would define the symbols twice).
-- `g_exe_path` lives in main.rs (`crate::g_exe_path`); G6: drop gpu.rs's copy (its TODO(base)).
+- All 31 modules of `runtime/ikernel` are ported one-to-one from iDroid `2340844` with zero `todo!()` / `todo_port!()` remaining.
+- `main` is built by default (`default = ["main"]` in `Cargo.toml`, `mod main_cpp` compiled unconditionally for non-test builds), `entry.S` is assembled by `build.rs` and linked as `libidroid_entry.a`, and `mach.rs` / `mig.rs` forward directly to `iokit::user_client_trap` and `iokit::serve`.
+- `shm::TEST_LOCK` serializes the two host tests (`shm::tests::arena_alloc_free_reuse` and `proc::tests::process_table_lifecycle`) that re-map the global shared arena so parallel `cargo test` passes deterministically.
+- Verified on 2026-12-13 (host-tested and Android cross-compiled only; not phone-booted):
+  - `cargo fmt --all --check` — pass
+  - `cargo test --offline` — 73 passed, 0 failed
+  - `cargo build --release --offline --target aarch64-linux-android` — links static aarch64 Android 30 ELF (`target/aarch64-linux-android/release/ikernel`, 5.0M)
 
 ## Next
 
-1. Shared types from kernel/*.h that more than one group needs: none requested yet (no `TODO(base)` notes in the
-   tree as of 2026-12-13); check `grep -rn "TODO(base)" runtime/ikernel/src`.
-2. Reviewed against the C++ (2026-12-13): lock.rs, log.rs, macho.rs match. path.rs matched except publish_blob and
-   unlink_file, which wrote `links` directly while a raw pointer to it was still used for the xattr calls (undefined
-   behaviour; rustc warned the increment was never read): each call now reborrows `&raw mut links`.
-3. Integration: turn `main` on by default, `cargo build --release --target aarch64-linux-android` for the static
-   binary, fix cross-module compile errors.
+- Phone validation (`oneios-tool phone ikernel diff` against the C++ reference, then launchd / SpringBoard boot).
 
 ## Test
 

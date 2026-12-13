@@ -45,9 +45,8 @@ fn vm_allocate(addr_ptr: u64, size: u64, flags: u64, mask: u64, prot: c_int) -> 
     kr as u64
 }
 
-// TODO(G6): iokit::user_client_trap (kernel/iokit.cpp) once G6 ports iokit.rs; this forwards to it then.
 fn iokit_user_client_trap(a: &[u64]) -> u64 {
-    todo_port!("iokit.cpp: user_client_trap (G6)", a)
+    crate::iokit::user_client_trap(a)
 }
 
 fn mach_msg2(c: &mut Ctx, a: &[u64]) -> u64 {

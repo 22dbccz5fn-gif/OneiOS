@@ -418,6 +418,9 @@ pub fn make<T>(count: usize) -> *mut T {
 }
 
 #[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -432,6 +435,7 @@ mod tests {
 
     #[test]
     fn arena_alloc_free_reuse() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
         let a = alloc(10).cast::<u8>();
         // SAFETY: 10 bytes of fresh arena memory.

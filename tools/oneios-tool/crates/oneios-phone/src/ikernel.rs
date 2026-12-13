@@ -208,7 +208,7 @@ pub enum Command {
         #[arg(long)]
         ultra_island: Option<PathBuf>,
         /// Optional local OneiOS.app bundle directory (e.g. out/ikernel/guest/Applications/OneiOS.app)
-        /// to stage into ikernel-root/Applications/OneiOS.app and pin at the top of SpringBoard Page 1
+        /// to stage into ikernel-root/Applications/OneiOS.app and pin on SpringBoard Page 2
         #[arg(long)]
         oneios_app: Option<PathBuf>,
     },
@@ -1570,37 +1570,74 @@ pub fn sync_v54_oneios_app_post_script() -> &'static str {
      echo '@@ONEIOS_APP_STAGED'\n"
 }
 
-/// Prepends `bundle_id` to `iconLists[0][0]` in a SpringBoard `IconState.plist` or `DesiredIconState.plist`
-/// if it is not already present anywhere in `iconLists` (including nested folders) or `buttonBar`.
+/// Places `bundle_id` on SpringBoard Page 2 (`iconLists[1][0]`) in `IconState.plist` / `DesiredIconState.plist`.
+/// - If `bundle_id` is in `buttonBar` or inside any nested folder, leaves the plist unchanged.
+/// - If `bundle_id` is a top-level icon on Page 1 (`iconLists[0]`), removes it from Page 1 and moves it to Page 2
+///   (creating Page 2 if `iconLists.len() < 2`), unless it is already present on Page 2 or a later page.
+/// - If `bundle_id` is already on Page 2 or any later page (`iconLists[1..]`) and not on Page 1, returns unchanged.
 /// Idempotent and preserves binary vs XML plist encoding.
 pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>> {
     use oneios_fwprep::plistx::{marshal_binary, marshal_xml_indent, s, strs, unmarshal};
+
     let mut plist = unmarshal(bytes).map_err(|e| anyhow!("reading IconState.plist: {e}"))?;
-    {
+    let (in_page0_top, in_page2_or_later) = {
         let root = plist.as_dictionary().context("IconState.plist root must be a dictionary")?;
-        let mut stack = Vec::new();
-        if let Some(bb) = root.get("buttonBar") {
-            stack.push(bb);
+        macro_rules! contains_bundle {
+            ($start:expr) => {{
+                let mut stack = vec![$start];
+                let mut found = false;
+                while let Some(node) = stack.pop() {
+                    if node.as_string() == Some(bundle_id) {
+                        found = true;
+                        break;
+                    }
+                    if let Some(arr) = node.as_array() {
+                        stack.extend(arr.iter());
+                    } else if let Some(dict) = node.as_dictionary() {
+                        if let Some(nested) = dict.get("iconLists") {
+                            stack.push(nested);
+                        }
+                        if let Some(nested) = dict.get("buttonBar") {
+                            stack.push(nested);
+                        }
+                    }
+                }
+                found
+            }};
         }
+        if root.get("buttonBar").is_some_and(|bb| contains_bundle!(bb)) {
+            return Ok(bytes.to_vec());
+        }
+        let mut in_page0_top = false;
+        let mut in_page0_folder = false;
+        let mut in_page2_or_later = false;
         if let Some(lists) = root.get("iconLists") {
-            stack.push(lists);
-        }
-        while let Some(node) = stack.pop() {
-            if node.as_string() == Some(bundle_id) {
-                return Ok(bytes.to_vec());
-            }
-            if let Some(arr) = node.as_array() {
-                stack.extend(arr.iter());
-            } else if let Some(dict) = node.as_dictionary() {
-                if let Some(nested) = dict.get("iconLists") {
-                    stack.push(nested);
-                }
-                if let Some(nested) = dict.get("buttonBar") {
-                    stack.push(nested);
+            let pages = lists.as_array().context("IconState.plist iconLists must be an array")?;
+            if let Some(page0) = pages.first() {
+                let page0_items = page0.as_array().context("IconState.plist iconLists[0] must be an array")?;
+                for item in page0_items {
+                    if item.as_string() == Some(bundle_id) {
+                        in_page0_top = true;
+                    } else if contains_bundle!(item) {
+                        in_page0_folder = true;
+                    }
                 }
             }
+            for page in pages.iter().skip(1) {
+                if contains_bundle!(page) {
+                    in_page2_or_later = true;
+                    break;
+                }
+            }
         }
-    }
+        if in_page0_folder && !in_page0_top {
+            return Ok(bytes.to_vec());
+        }
+        if in_page2_or_later && !in_page0_top {
+            return Ok(bytes.to_vec());
+        }
+        (in_page0_top, in_page2_or_later)
+    };
 
     let root_mut = plist.as_dictionary_mut().context("IconState.plist root must be a dictionary")?;
     if !root_mut.contains_key("iconLists") {
@@ -1610,11 +1647,17 @@ pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>
         .get_mut("iconLists")
         .and_then(|v| v.as_array_mut())
         .context("IconState.plist iconLists must be an array")?;
-    if icon_lists.is_empty() {
-        icon_lists.push(strs(&[bundle_id]));
-    } else {
-        let page0 = icon_lists[0].as_array_mut().context("IconState.plist iconLists[0] must be an array")?;
-        page0.insert(0, s(bundle_id));
+    if in_page0_top {
+        if let Some(page0) = icon_lists.first_mut().and_then(|v| v.as_array_mut()) {
+            page0.retain(|item| item.as_string() != Some(bundle_id));
+        }
+    }
+    if !in_page2_or_later {
+        while icon_lists.len() < 2 {
+            icon_lists.push(strs(&[]));
+        }
+        let page1 = icon_lists[1].as_array_mut().context("IconState.plist iconLists[1] must be an array")?;
+        page1.insert(0, s(bundle_id));
     }
 
     if bytes.starts_with(b"bplist") {
@@ -2491,10 +2534,10 @@ identity-udid-version=2
     }
 
     #[test]
-    fn pin_bundle_in_icon_state_prepends_page1_is_idempotent_and_checks_folders() {
+    fn pin_bundle_in_icon_state_places_on_page2_migrates_from_page1_and_is_idempotent() {
         use oneios_fwprep::plistx::{dict, marshal_binary, marshal_xml_indent, s, strs, unmarshal};
 
-        // 1. Standard IconState (binary): prepends org.oneios.ControlCenter to iconLists[0][0].
+        // 1. Fresh install on 2-page IconState (binary): prepends org.oneios.ControlCenter to iconLists[1][0].
         let mut pages = strs(&[]);
         pages.as_array_mut().unwrap().push(strs(&["com.apple.MobileSMS", "com.apple.camera"]));
         pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
@@ -2504,15 +2547,57 @@ identity-udid-version=2
         let pinned = pin_bundle_in_icon_state(&bin, ONEIOS_APP_BUNDLE_ID).unwrap();
         assert!(pinned.starts_with(b"bplist"), "binary format should be preserved");
         let parsed = unmarshal(&pinned).unwrap();
-        let page0 = parsed.as_dictionary().unwrap()["iconLists"].as_array().unwrap()[0].as_array().unwrap();
-        assert_eq!(page0[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
-        assert_eq!(page0[1].as_string(), Some("com.apple.MobileSMS"));
-        assert_eq!(page0[2].as_string(), Some("com.apple.camera"));
+        let lists = parsed.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
+        let page0 = lists[0].as_array().unwrap();
+        let page1 = lists[1].as_array().unwrap();
+        assert_eq!(page0.len(), 2);
+        assert_eq!(page0[0].as_string(), Some("com.apple.MobileSMS"));
+        assert_eq!(page0[1].as_string(), Some("com.apple.camera"));
+        assert_eq!(page1[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
+        assert_eq!(page1[1].as_string(), Some("com.apple.Preferences"));
 
-        // 2. Idempotent: calling again returns identical bytes without duplicating.
+        // 2. Idempotent on Page 2: calling again returns identical bytes without duplicating.
         assert_eq!(pin_bundle_in_icon_state(&pinned, ONEIOS_APP_BUNDLE_ID).unwrap(), pinned);
 
-        // 3. Already present inside a nested folder -> unchanged.
+        // 3. Migrates from Page 1 -> Page 2 (existing Page 2).
+        let mut p1_pages = strs(&[]);
+        p1_pages.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID, "com.apple.MobileSMS", "com.apple.camera"]));
+        p1_pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
+        let p1_bin = marshal_binary(&dict([("iconLists", p1_pages)])).unwrap();
+        let migrated = pin_bundle_in_icon_state(&p1_bin, ONEIOS_APP_BUNDLE_ID).unwrap();
+        let parsed_mig = unmarshal(&migrated).unwrap();
+        let mig_lists = parsed_mig.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
+        let mig_p0 = mig_lists[0].as_array().unwrap();
+        let mig_p1 = mig_lists[1].as_array().unwrap();
+        assert_eq!(mig_p0.len(), 2);
+        assert!(!mig_p0.iter().any(|v| v.as_string() == Some(ONEIOS_APP_BUNDLE_ID)));
+        assert_eq!(mig_p1[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
+        assert_eq!(mig_p1[1].as_string(), Some("com.apple.Preferences"));
+        assert_eq!(pin_bundle_in_icon_state(&migrated, ONEIOS_APP_BUNDLE_ID).unwrap(), migrated);
+
+        // 4. Migrates from Page 1 -> newly created Page 2 when only Page 1 existed.
+        let mut single_page = strs(&[]);
+        single_page.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID, "com.apple.MobileSMS"]));
+        let single_xml = marshal_xml_indent(&dict([("iconLists", single_page)])).unwrap();
+        let moved_new_p2 = pin_bundle_in_icon_state(&single_xml, ONEIOS_APP_BUNDLE_ID).unwrap();
+        assert!(!moved_new_p2.starts_with(b"bplist"), "XML format should be preserved");
+        let parsed_new_p2 = unmarshal(&moved_new_p2).unwrap();
+        let new_lists = parsed_new_p2.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
+        assert_eq!(new_lists.len(), 2);
+        assert_eq!(new_lists[0].as_array().unwrap().len(), 1);
+        assert_eq!(new_lists[0].as_array().unwrap()[0].as_string(), Some("com.apple.MobileSMS"));
+        assert_eq!(new_lists[1].as_array().unwrap().len(), 1);
+        assert_eq!(new_lists[1].as_array().unwrap()[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
+
+        // 5. Already on Page 3 (iconLists[2]) -> idempotent/unchanged.
+        let mut three_pages = strs(&[]);
+        three_pages.as_array_mut().unwrap().push(strs(&["com.apple.MobileSMS"]));
+        three_pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
+        three_pages.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID]));
+        let p3_bin = marshal_binary(&dict([("iconLists", three_pages)])).unwrap();
+        assert_eq!(pin_bundle_in_icon_state(&p3_bin, ONEIOS_APP_BUNDLE_ID).unwrap(), p3_bin);
+
+        // 6. Already present inside a nested folder -> unchanged.
         let mut folder_pages = strs(&[]);
         folder_pages.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID, "com.apple.calculator"]));
         let folder = dict([("displayName", s("Tools")), ("iconLists", folder_pages)]);
@@ -2523,17 +2608,18 @@ identity-udid-version=2
         let xml_folder = marshal_xml_indent(&dict([("iconLists", lists_with_folder)])).unwrap();
         assert_eq!(pin_bundle_in_icon_state(&xml_folder, ONEIOS_APP_BUNDLE_ID).unwrap(), xml_folder);
 
-        // 4. Already present in buttonBar -> unchanged.
+        // 7. Already present in buttonBar -> unchanged.
         let bb_only = marshal_binary(&dict([("buttonBar", strs(&[ONEIOS_APP_BUNDLE_ID]))])).unwrap();
         assert_eq!(pin_bundle_in_icon_state(&bb_only, ONEIOS_APP_BUNDLE_ID).unwrap(), bb_only);
 
-        // 5. Missing iconLists key -> creates iconLists = [[org.oneios.ControlCenter]] (XML preserved).
+        // 8. Missing iconLists key -> creates iconLists = [[], [org.oneios.ControlCenter]] (XML preserved).
         let xml_empty = marshal_xml_indent(&dict([("buttonBar", strs(&["com.apple.mobilephone"]))])).unwrap();
         let created = pin_bundle_in_icon_state(&xml_empty, ONEIOS_APP_BUNDLE_ID).unwrap();
         assert!(!created.starts_with(b"bplist"), "XML format should be preserved");
         let parsed_created = unmarshal(&created).unwrap();
-        let p0 = parsed_created.as_dictionary().unwrap()["iconLists"].as_array().unwrap()[0].as_array().unwrap();
-        assert_eq!(p0.len(), 1);
-        assert_eq!(p0[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
+        let created_lists = parsed_created.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
+        assert_eq!(created_lists.len(), 2);
+        assert!(created_lists[0].as_array().unwrap().is_empty());
+        assert_eq!(created_lists[1].as_array().unwrap()[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
     }
 }

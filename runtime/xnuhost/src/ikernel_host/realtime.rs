@@ -66,6 +66,62 @@ pub fn uclamp_mirror_nice_reachable(policy: &Policy, nice: i32) -> bool {
     (-20..=19).contains(&nice) && i64::from(20 - nice) <= policy.nice_limit as i64
 }
 
+/// Linux `SCHED_OTHER` (normal CFS scheduling policy).
+pub const SCHED_OTHER: u32 = 0;
+/// Default unbounded `uclamp.max` ceiling.
+pub const UCLAMP_MAX_UNBOUNDED: u32 = 1024;
+/// Background-only `uclamp.max` ceilings applied under sustained thermal pressure (`thermal_link.rs`).
+/// Keeps background iOS daemons (`nice >= 0`, `util_min == 0`) off high-voltage Prime/Big OPP so Samsung's kernel
+/// thermal daemon has more headroom before throttling foreground `SpringBoard` / `backboardd`. Never touches
+/// foreground/UI/compositor/GPU/audio/realtime/boosted threads or GPU clocks.
+pub const BG_BACKOFF_MODERATE_UCLAMP_MAX: u32 = 512;
+pub const BG_BACKOFF_HEAVY_UCLAMP_MAX: u32 = 320;
+pub const BG_BACKOFF_TRAPPING_UCLAMP_MAX: u32 = 192;
+
+/// Process `comm` names (15-byte Linux task names) that always remain uncapped under background thermal backoff
+/// (including every process `kgsl_boost.rs`'s `UiClamp` may boost so `uclamp.max` never conflicts with `uclamp.min`).
+pub const THERMAL_BG_PROTECTED_COMMS: [&str; 14] = [
+    "backboardd",
+    "SpringBoard",
+    "WindowServer",
+    "ikernel-gpuhost",
+    "audiomxd",
+    "mediaserverd",
+    "launchd",
+    "xnuhost",
+    "UIKitSystem",
+    "runningboardd",
+    "CommCenter",
+    "PosterBoard",
+    "OneiOS",
+    "ikernel",
+];
+
+/// Background-only `uclamp.max` ceiling for an Apple `OSThermalNotification` pressure level (`0..=50`).
+/// Returns [`UCLAMP_MAX_UNBOUNDED`] (`1024`) for `NOMINAL` (`0`) and `LIGHT` (`10`).
+pub fn thermal_bg_uclamp_max(level: u32) -> u32 {
+    if level < 20 {
+        UCLAMP_MAX_UNBOUNDED
+    } else if level < 30 {
+        BG_BACKOFF_MODERATE_UCLAMP_MAX
+    } else if level < 40 {
+        BG_BACKOFF_HEAVY_UCLAMP_MAX
+    } else {
+        BG_BACKOFF_TRAPPING_UCLAMP_MAX
+    }
+}
+
+/// Whether a descendant thread may receive a background-only `uclamp.max` thermal ceiling.
+/// Strictly limited to unboosted `SCHED_OTHER` background daemon threads (`nice >= 0`, `util_min == 0`) outside the
+/// protected foreground/UI/compositor/GPU/audio/system process set.
+pub fn is_thermal_bg_backoff_eligible(policy: u32, nice: i32, util_min: u32, proc_comm: &str) -> bool {
+    policy == SCHED_OTHER
+        && nice >= 0
+        && util_min == 0
+        && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
+        && !proc_comm.contains("PosterEx")
+}
+
 // Android libc does not expose this resource ID. Match the NDK's asm-generic/resource.h.
 #[cfg(target_os = "android")]
 const RLIMIT_RTTIME: libc::c_int = 15;
@@ -396,5 +452,33 @@ mod tests {
         assert_eq!(cap_eff_has_sys_nice("Name:\txnuhost\nCapEff:\t000001ffffffffff\n"), Some(true));
         assert_eq!(cap_eff_has_sys_nice(""), None);
         assert_eq!(cap_eff_has_sys_nice("not-hex"), None);
+    }
+
+    #[test]
+    fn thermal_bg_backoff_policy_never_caps_foreground_ui_gpu_or_realtime() {
+        assert_eq!(thermal_bg_uclamp_max(0), UCLAMP_MAX_UNBOUNDED);
+        assert_eq!(thermal_bg_uclamp_max(10), UCLAMP_MAX_UNBOUNDED);
+        assert_eq!(thermal_bg_uclamp_max(20), BG_BACKOFF_MODERATE_UCLAMP_MAX);
+        assert_eq!(thermal_bg_uclamp_max(30), BG_BACKOFF_HEAVY_UCLAMP_MAX);
+        assert_eq!(thermal_bg_uclamp_max(40), BG_BACKOFF_TRAPPING_UCLAMP_MAX);
+        assert_eq!(thermal_bg_uclamp_max(50), BG_BACKOFF_TRAPPING_UCLAMP_MAX);
+
+        // Background daemons at nice >= 0 with no uclamp.min boost are eligible.
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, "searchd"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 10, 0, "cameracaptured"));
+        assert!(is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "biomed"));
+
+        // Realtime, negative nice (foreground apps -4 / compositor -8), boosted threads, and protected procs are never eligible.
+        assert!(!is_thermal_bg_backoff_eligible(libc::SCHED_FIFO as u32, 0, 0, "searchd"));
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, -4, 0, "MobileSafari"));
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, -8, 0, "backboardd"));
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 512, "searchd"));
+        for protected in THERMAL_BG_PROTECTED_COMMS {
+            assert!(
+                !is_thermal_bg_backoff_eligible(SCHED_OTHER, 0, 0, protected),
+                "{protected} must never be background-throttled"
+            );
+        }
+        assert!(!is_thermal_bg_backoff_eligible(SCHED_OTHER, 4, 0, "MercuryPosterEx"));
     }
 }

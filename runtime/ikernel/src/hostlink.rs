@@ -2014,4 +2014,57 @@ mod tests {
         s.shutdown();
         unsafe { libc::close(pair[1]) };
     }
+
+    #[test]
+    fn torch_session_delivers_rapid_on_level_off_without_blocking() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        torch::init();
+
+        let mut pair = [0 as c_int; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) },
+            0
+        );
+        let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(wake >= 0);
+
+        let mut s = TorchSession { wake, client: pair[0], ..TorchSession::default() };
+        let read_req = |fd: c_int| -> torch::Request {
+            let mut buf = [0u8; size_of::<torch::Request>()];
+            assert_eq!(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }, buf.len() as isize);
+            unsafe { buf.as_ptr().cast::<torch::Request>().read_unaligned() }
+        };
+
+        // Rapid ON(0.5) -> ON(1.0) -> OFF updates delivered promptly on wake without dropping OFF.
+        let one = 1u64;
+        for (on, level, expect_op, expect_level) in [
+            (true, 0.5f32, torch::kRequestOn, 0.5f32),
+            (true, 1.0f32, torch::kRequestOn, 1.0f32),
+            (false, 0.0f32, torch::kRequestOff, 0.0f32),
+        ] {
+            torch::request(on, level);
+            assert_eq!(unsafe { libc::write(wake, ptr::from_ref(&one).cast(), size_of::<u64>()) }, 8);
+            assert!(s.handle_poll(0, libc::POLLIN, 0, 0, s.client, -1, 0));
+            let req = read_req(pair[1]);
+            let (req_magic, req_on, req_level) = (req.magic, req.on, req.level);
+            assert_eq!(req_magic, torch::kRequestMagic);
+            assert_eq!(req_on, expect_op);
+            assert!((req_level - expect_level).abs() < 1e-6);
+        }
+
+        // Duplicate wake with no new command generation sends nothing.
+        assert_eq!(unsafe { libc::write(wake, ptr::from_ref(&one).cast(), size_of::<u64>()) }, 8);
+        assert!(s.handle_poll(0, libc::POLLIN, 0, 0, s.client, -1, 0));
+        let mut probe = [0u8; 1];
+        assert_eq!(unsafe { libc::recv(pair[1], probe.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT) }, -1);
+        let err = errno();
+        assert!(err == libc::EAGAIN || err == libc::EWOULDBLOCK);
+
+        s.shutdown();
+        unsafe {
+            libc::close(wake);
+            libc::close(pair[1]);
+        }
+    }
 }

@@ -2,9 +2,10 @@
 //! Guest status files and a one-shot, graceful return request for an ikernel session.
 //! Producers publish at their existing report cadence. A separate solver keeps graceful return responsive during tracker proofs.
 
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -14,12 +15,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use onebridges::battery::Units;
-use onebridges::thermal::{cpu_list, cpu_ticks};
+use onebridges::thermal::{
+    cpu_list, cpu_ticks, decide as thermal_decide, level_name as thermal_level_name, Limits as ThermalLimits,
+    Sensors as ThermalSensors, UNKNOWN as THERMAL_UNKNOWN,
+};
 use serde::Serialize;
 use serde_json::json;
 use xh_core::{loge, logi};
 
-const RUN_DIR: &str = "private/var/run/oneios";
+const RUN_DIR: &str = "private/var/oneios/run";
 const REQUEST: &str = "return.request";
 const ATTEST: &str = "attest.request";
 const ATTEST_REPLY: &str = "attest.response.json";
@@ -27,6 +31,8 @@ const WIFI: &str = "import_wifi.request";
 const WIFI_REPLY: &str = "import_wifi.response.json";
 const RECENT_LINES: usize = 128;
 const LINE_BYTES: usize = 512;
+const REFRESH_MS: i32 = 2000;
+const LOG_TAIL_CHUNK_BYTES: usize = 65536;
 
 #[derive(Clone, Default, Serialize)]
 pub struct Display {
@@ -138,6 +144,11 @@ struct HostSample {
     gpu: Gpu,
     memory: Memory,
     policies: Vec<Policy>,
+    thermal_sensors: Option<ThermalSensors>,
+    thermal_state: Option<&'static str>,
+    soc_c: Option<f64>,
+    case_c: Option<f64>,
+    battery_c: Option<f64>,
     battery_pct: Option<u32>,
     battery_ma: Option<i64>,
     battery_units: Units,
@@ -191,6 +202,8 @@ impl HostSample {
         }
         policies.sort_unstable_by_key(|policy| policy.cpus[0]);
         let gpu_max = number::<u64>(&root.join("sys/class/kgsl/kgsl-3d0/max_gpuclk")).map(|hz| hz / 1_000_000);
+        let thermal_root = if root == Path::new("/") { "" } else { root.to_str().unwrap_or("") };
+        let thermal_sensors = ThermalSensors::find(thermal_root);
         Self {
             last: None,
             ticks: Vec::new(),
@@ -199,6 +212,11 @@ impl HostSample {
             gpu: Gpu { max_mhz: gpu_max, ..Gpu::default() },
             memory: Memory::default(),
             policies,
+            thermal_sensors,
+            thermal_state: None,
+            soc_c: None,
+            case_c: None,
+            battery_c: None,
             battery_pct: None,
             battery_ma: None,
             battery_units: Units::for_current(Units::current_override()),
@@ -246,12 +264,134 @@ impl HostSample {
         let battery = root.join("sys/class/power_supply/battery");
         self.battery_pct = number::<u32>(&battery.join("capacity")).filter(|&pct| pct <= 100);
         self.battery_ma = number::<i64>(&battery.join("current_now")).map(|value| self.battery_units.current_ma(value));
+        if let Some(sensors) = &self.thermal_sensors {
+            let raw = sensors.read();
+            let temp = |v: i32| (v != THERMAL_UNKNOWN).then(|| f64::from(v) / 10.0);
+            self.soc_c = temp(raw.soc);
+            self.case_c = temp(raw.skin);
+            self.battery_c = temp(raw.battery);
+            self.thermal_state = (self.soc_c.is_some() || self.case_c.is_some() || self.battery_c.is_some())
+                .then(|| thermal_level_name(thermal_decide(&ThermalLimits::default(), &raw, None).level));
+        }
     }
+}
+
+fn sanitize_log_line(line: &str) -> String {
+    let mut end = line.len().min(LINE_BYTES);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].trim_end_matches(['\r', '\n']).replace(['\r', '\n'], " ")
+}
+
+fn is_sensitive_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("psk=") || lower.contains("password=") || lower.contains("secret=") || lower.contains("passphrase=")
+}
+
+struct LogTail {
+    path: Option<PathBuf>,
+    offset: u64,
+    partial: String,
+    lines: VecDeque<String>,
+}
+
+impl LogTail {
+    fn for_host_root(host_root: &Path) -> Self {
+        let path = if host_root == Path::new("/") { detect_xnuhost_log_path() } else { None };
+        Self::new(path)
+    }
+
+    fn new(path: Option<PathBuf>) -> Self {
+        Self { path, offset: 0, partial: String::new(), lines: VecDeque::with_capacity(RECENT_LINES) }
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(path) = &self.path else { return false };
+        let Ok(mut file) = File::open(path) else { return false };
+        let Ok(meta) = file.metadata() else { return false };
+        if !meta.is_file() {
+            return false;
+        }
+        let len = meta.len();
+        if len < self.offset {
+            self.offset = 0;
+            self.partial.clear();
+            self.lines.clear();
+        }
+        if len == self.offset {
+            return false;
+        }
+        // On initial attach to a large existing log, jump to the trailing chunk.
+        if self.offset == 0 && len > LOG_TAIL_CHUNK_BYTES as u64 {
+            self.offset = len - LOG_TAIL_CHUNK_BYTES as u64;
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return false;
+        }
+        let to_read = (len - self.offset).min(LOG_TAIL_CHUNK_BYTES as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        let Ok(n) = file.read(&mut buf) else { return false };
+        if n == 0 {
+            return false;
+        }
+        self.offset += n as u64;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let mut added = false;
+        for chunk in text.split_inclusive('\n') {
+            self.partial.push_str(chunk);
+            if chunk.ends_with('\n') {
+                let raw = std::mem::take(&mut self.partial);
+                let clean = sanitize_log_line(&raw);
+                if !clean.is_empty() && !is_sensitive_log_line(&clean) {
+                    if self.lines.len() == RECENT_LINES {
+                        self.lines.pop_front();
+                    }
+                    self.lines.push_back(clean);
+                    added = true;
+                }
+            } else if self.partial.len() > LINE_BYTES * 2 {
+                self.partial.truncate(LINE_BYTES);
+            }
+        }
+        added
+    }
+
+    fn has_lines(&self) -> bool {
+        !self.lines.is_empty()
+    }
+
+    fn format(&self) -> String {
+        let mut out = String::new();
+        for line in &self.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn detect_xnuhost_log_path() -> Option<PathBuf> {
+    let fd = xh_core::log::fd();
+    if fd < 0 {
+        return None;
+    }
+    let link = PathBuf::from(format!("/proc/self/fd/{fd}"));
+    let meta = fs::metadata(&link).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let target = fs::read_link(&link).ok()?;
+    let target_str = target.to_string_lossy();
+    if target_str.ends_with(" (deleted)") {
+        return None;
+    }
+    Some(target)
 }
 
 struct Pending {
     reports: Reports,
-    lines: std::collections::VecDeque<String>,
+    lines: VecDeque<String>,
     dirty: bool,
     log_dirty: bool,
     stopped: bool,
@@ -288,11 +428,7 @@ impl ControlReporter {
     /// Append an event summary, flushed on the next report or on stop. Pass only guest-visible diagnostics.
     pub fn record_line(&self, line: &str) {
         let Some(shared) = self.0.upgrade() else { return };
-        let mut end = line.len().min(LINE_BYTES);
-        while !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        let line = line[..end].trim_end_matches(['\r', '\n']).replace(['\r', '\n'], " ");
+        let line = sanitize_log_line(line);
         let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.stopped {
             return;
@@ -301,7 +437,9 @@ impl ControlReporter {
             pending.lines.pop_front();
         }
         pending.lines.push_back(line);
-        pending.log_dirty = true;
+        if !std::mem::replace(&mut pending.log_dirty, true) {
+            notify(&shared.wake);
+        }
     }
 }
 
@@ -320,31 +458,7 @@ impl ControlLink {
         initial: Reports,
         on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
     ) -> io::Result<Self> {
-        let dir = control_dir(guest_root)?;
-        // SAFETY: the directory descriptor stays open while this worker owns the session.
-        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Pin the directory for all path operations, including the watch. Renames of guest
-        // ancestors cannot redirect host writes.
-        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        for name in [REQUEST, ATTEST, ATTEST_REPLY, WIFI, WIFI_REPLY] {
-            remove_if_present(&path.join(name))?;
-        }
-        // SAFETY: pure descriptor creation with valid flags.
-        let events = owned_fd(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) })?;
-        let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
-        // SAFETY: both the descriptor and path remain valid across the call.
-        if unsafe {
-            libc::inotify_add_watch(
-                events.as_raw_fd(),
-                cpath.as_ptr(),
-                libc::IN_ONLYDIR | libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        let (dir, path, events) = open_and_watch_control_dir(guest_root, true)?;
         // SAFETY: pure descriptor creation with valid flags.
         let wake = owned_fd(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
         let shared = Arc::new(Shared {
@@ -358,10 +472,10 @@ impl ControlLink {
             wake,
         });
         let worker_state = shared.clone();
+        let guest_root = guest_root.to_owned();
         let host_root = host_root.to_owned();
         let worker = thread::Builder::new().name("xh-ik-control".into()).spawn(move || {
-            let _dir = dir;
-            if let Err(err) = monitor(&path, &host_root, &device, &events, &worker_state, on_return) {
+            if let Err(err) = monitor(&guest_root, dir, path, events, &host_root, &device, &worker_state, on_return) {
                 loge!("ikernel: control: worker stopped: {}", err);
             }
         })?;
@@ -417,8 +531,10 @@ fn control_dir(root: &Path) -> io::Result<File> {
         // SAFETY: descriptor and name are valid. O_NOFOLLOW prevents escapes through guest symlinks.
         let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
         dir = File::from(owned_fd(fd)?);
+        if part == "oneios" || part == "run" {
+            dir.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
     }
-    dir.set_permissions(fs::Permissions::from_mode(0o755))?;
     // ikernel emulates Darwin uid/gid with this xattr. Guest mobile owns the directory and can create the request.
     let owner = [501u32, 501u32];
     // SAFETY: a live directory descriptor and an 8-byte owner value.
@@ -426,6 +542,72 @@ fn control_dir(root: &Path) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(dir)
+}
+
+fn open_existing_control_dir(root: &Path) -> io::Result<File> {
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut dir = OpenOptions::new().read(true).custom_flags(flags).open(root)?;
+    for part in RUN_DIR.split('/') {
+        let name = CString::new(part).map_err(|_| ErrorKind::InvalidInput)?;
+        // SAFETY: descriptor and single path component are valid; O_NOFOLLOW blocks guest symlinks.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        dir = File::from(owned_fd(fd)?);
+    }
+    Ok(dir)
+}
+
+fn open_and_watch_control_dir(guest_root: &Path, clean_stale: bool) -> io::Result<(Arc<File>, PathBuf, OwnedFd)> {
+    let dir = control_dir(guest_root)?;
+    // SAFETY: the directory descriptor stays open while this worker owns the session.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Pin the directory for all path operations, including the watch. Renames of guest
+    // ancestors cannot redirect host writes.
+    let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    if clean_stale {
+        for name in [REQUEST, ATTEST, ATTEST_REPLY, WIFI, WIFI_REPLY] {
+            remove_if_present(&path.join(name))?;
+        }
+    }
+    // SAFETY: pure descriptor creation with valid flags.
+    let events = owned_fd(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) })?;
+    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
+    // SAFETY: both the descriptor and path remain valid across the call.
+    if unsafe {
+        libc::inotify_add_watch(
+            events.as_raw_fd(),
+            cpath.as_ptr(),
+            libc::IN_ONLYDIR | libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((Arc::new(dir), path, events))
+}
+
+/// Verifies `guest_root/RUN_DIR` still exists on the same inode as `dir`. If it was removed or replaced,
+/// recreates the directory with 0755 permissions, re-acquires the lock, and re-arms the inotify watch.
+fn ensure_control_dir(
+    guest_root: &Path,
+    dir: &mut Arc<File>,
+    path: &mut PathBuf,
+    events: &mut OwnedFd,
+) -> io::Result<bool> {
+    let pinned = dir.metadata()?;
+    let intact = open_existing_control_dir(guest_root)
+        .and_then(|live| live.metadata())
+        .is_ok_and(|live| (live.dev(), live.ino()) == (pinned.dev(), pinned.ino()));
+    if intact {
+        return Ok(false);
+    }
+    let (new_dir, new_path, new_events) = open_and_watch_control_dir(guest_root, false)?;
+    *dir = new_dir;
+    *path = new_path;
+    *events = new_events;
+    logi!("ikernel: control: recreated {} and re-armed inotify watch", RUN_DIR);
+    Ok(true)
 }
 
 fn owned_fd(raw: i32) -> io::Result<OwnedFd> {
@@ -495,6 +677,7 @@ struct Requests {
     returning: bool,
     attest: bool,
     wifi: bool,
+    watch_lost: bool,
 }
 
 fn read_request(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -626,6 +809,7 @@ struct Challenge {
 }
 
 struct Job {
+    dir: Arc<File>,
     bytes: Vec<u8>,
     metrics: String,
 }
@@ -641,8 +825,10 @@ impl Snapshot<'_> {
     }
 }
 
-fn attest(dir: &Path, device: &str, job: Job, shared: &Shared) -> io::Result<()> {
+fn attest(device: &str, job: Job, shared: &Shared) -> io::Result<()> {
     use std::fmt::Write;
+    let dir_path = PathBuf::from(format!("/proc/self/fd/{}", job.dir.as_raw_fd()));
+    let dir = dir_path.as_path();
     let refuse =
         |message: &str| atomic_write(dir, ATTEST_REPLY, json!({"ok":false,"message":message}).to_string().as_bytes());
     let Ok(ch) = serde_json::from_slice::<Challenge>(&job.bytes) else { return refuse("invalid attest request") };
@@ -693,8 +879,13 @@ fn request_events(events: &OwnedFd) -> io::Result<Requests> {
         // SAFETY: the remaining bytes cover an entire header, with no alignment guarantee.
         let event = unsafe { std::ptr::read_unaligned(records.as_ptr().cast::<libc::inotify_event>()) };
         let end = header + event.len as usize;
-        if end > records.len() || event.mask & libc::IN_IGNORED != 0 {
-            return Err(io::Error::other("control directory watch was lost"));
+        if end > records.len() {
+            return Err(io::Error::other("truncated inotify event"));
+        }
+        if event.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+            requested.watch_lost = true;
+            records = &records[end..];
+            continue;
         }
         let name = records[header..end].split(|&byte| byte == 0).next().unwrap_or_default();
         let overflow = event.mask & libc::IN_Q_OVERFLOW != 0;
@@ -722,18 +913,21 @@ fn take_request(path: &Path) -> io::Result<bool> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn monitor(
-    dir: &Path,
+    guest_root: &Path,
+    mut dir: Arc<File>,
+    mut path: PathBuf,
+    mut events: OwnedFd,
     host_root: &Path,
     device: &str,
-    events: &OwnedFd,
     shared: &Shared,
     on_return: Option<Box<dyn Fn() -> io::Result<()> + Send>>,
 ) -> io::Result<()> {
     let mut on_return = on_return;
-    let request = dir.join(REQUEST);
     let started = Instant::now();
     let mut host = HostSample::new(host_root);
+    let mut log_tail = LogTail::for_host_root(host_root);
     // SAFETY: _SC_PAGESIZE takes no additional arguments.
     let page_kib = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1024) as u64 / 1024;
     let mut first_snapshot = true;
@@ -741,7 +935,7 @@ fn monitor(
         let (jobs, queue) = std::sync::mpsc::sync_channel::<Job>(1);
         thread::Builder::new().name("xh-ik-attest".into()).spawn_scoped(scope, move || {
             while let Ok(job) = queue.recv() {
-                if let Err(err) = attest(dir, device, job, shared) {
+                if let Err(err) = attest(device, job, shared) {
                     loge!("ikernel: control: attestation: {}", err);
                 }
             }
@@ -752,17 +946,34 @@ fn monitor(
                 libc::pollfd { fd: shared.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: events.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
-            // SAFETY: two live descriptors. Infinite timeout: each wake is a producer event, directory event or shutdown.
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+            // SAFETY: two live descriptors. Bounded timeout refreshes host telemetry, tails logs, and guards the dir.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, REFRESH_MS) };
+            if ready < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(err);
             }
-            let requests = if fds[1].revents != 0 { request_events(events)? } else { Requests::default() };
+            let timed_out = ready == 0;
+            let requests = if fds[1].revents != 0 { request_events(&events)? } else { Requests::default() };
+            let recreated = match ensure_control_dir(guest_root, &mut dir, &mut path, &mut events) {
+                Ok(recreated) => recreated,
+                Err(err) => {
+                    loge!("ikernel: control: verify {}: {}", RUN_DIR, err);
+                    false
+                }
+            };
+            if requests.watch_lost && !recreated {
+                if let Ok((new_dir, new_path, new_events)) = open_and_watch_control_dir(guest_root, false) {
+                    dir = new_dir;
+                    path = new_path;
+                    events = new_events;
+                    logi!("ikernel: control: re-armed inotify watch on {}", RUN_DIR);
+                }
+            }
             let challenge = if requests.attest {
-                match read_request(&dir.join(ATTEST)) {
+                match read_request(&path.join(ATTEST)) {
                     Ok(bytes) => bytes,
                     Err(err) => {
                         loge!("ikernel: control: attest request: {}", err);
@@ -772,21 +983,28 @@ fn monitor(
             } else {
                 None
             };
-            if fds[0].revents != 0 || challenge.is_some() {
+            if fds[0].revents != 0 || challenge.is_some() || timed_out || recreated {
                 if fds[0].revents != 0 {
                     read_fd(&shared.wake, &mut [0u8; 8])?;
                 }
+                let tail_grew = log_tail.poll();
                 let (reports, log, stopped) = {
                     let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    let reports =
-                        (std::mem::take(&mut pending.dirty) || challenge.is_some()).then(|| pending.reports.clone());
-                    let log = std::mem::take(&mut pending.log_dirty).then(|| {
-                        let mut log = String::new();
-                        for line in &pending.lines {
-                            log.push_str(line);
-                            log.push('\n');
+                    let want_snapshot =
+                        std::mem::take(&mut pending.dirty) || challenge.is_some() || timed_out || recreated;
+                    let reports = want_snapshot.then(|| pending.reports.clone());
+                    let want_log = std::mem::take(&mut pending.log_dirty) || tail_grew || recreated;
+                    let log = want_log.then(|| {
+                        if log_tail.has_lines() {
+                            log_tail.format()
+                        } else {
+                            let mut log = String::new();
+                            for line in &pending.lines {
+                                log.push_str(line);
+                                log.push('\n');
+                            }
+                            log
                         }
-                        log
                     });
                     (reports, log, pending.stopped)
                 };
@@ -802,9 +1020,12 @@ fn monitor(
                         engine: "ikernel",
                         display: &reports.display,
                         thermal: Thermal {
+                            state: reports.thermal.state.or(host.thermal_state),
+                            soc_c: host.soc_c.or(reports.thermal.soc_c),
+                            case_c: host.case_c.or(reports.thermal.case_c),
+                            battery_c: host.battery_c.or(reports.thermal.battery_c),
                             battery_pct: reports.thermal.battery_pct.or(host.battery_pct),
                             battery_ma: reports.thermal.battery_ma.or(host.battery_ma),
-                            ..reports.thermal
                         },
                         cpu: &host.cpu,
                         gpu: &host.gpu,
@@ -812,24 +1033,26 @@ fn monitor(
                         bridges: &reports.bridges,
                     };
                     if let Some(bytes) = challenge {
-                        if !stopped && jobs.try_send(Job { bytes, metrics: snapshot.metrics() }).is_err() {
+                        if !stopped
+                            && jobs.try_send(Job { dir: dir.clone(), bytes, metrics: snapshot.metrics() }).is_err()
+                        {
                             let busy = br#"{"ok":false,"message":"tracker challenge queue full"}"#;
-                            if let Err(err) = atomic_write(dir, ATTEST_REPLY, busy) {
+                            if let Err(err) = atomic_write(&path, ATTEST_REPLY, busy) {
                                 loge!("ikernel: control: tracker refusal: {}", err);
                             }
                         }
                     }
                     let result = serde_json::to_vec(&snapshot)
                         .map_err(io::Error::other)
-                        .and_then(|bytes| atomic_write(dir, "telemetry.json", &bytes));
+                        .and_then(|bytes| atomic_write(&path, "telemetry.json", &bytes));
                     if let Err(err) = result {
                         loge!("ikernel: control: telemetry.json: {}", err);
                     } else if std::mem::take(&mut first_snapshot) {
-                        logi!("ikernel: control: telemetry.json v1 published");
+                        logi!("ikernel: control: telemetry.json v1 published at {}", RUN_DIR);
                     }
                 }
                 if let Some(log) = log {
-                    if let Err(err) = atomic_write(dir, "recent.log", log.as_bytes()) {
+                    if let Err(err) = atomic_write(&path, "recent.log", log.as_bytes()) {
                         loge!("ikernel: control: recent.log: {}", err);
                     }
                 }
@@ -838,11 +1061,12 @@ fn monitor(
                 }
             }
             if requests.wifi {
-                if let Err(err) = wifi_request(dir) {
+                if let Err(err) = wifi_request(&path) {
                     loge!("ikernel: control: import_wifi request: {}", err);
                 }
             }
             if requests.returning {
+                let request = path.join(REQUEST);
                 match take_request(&request) {
                     Ok(true) => {
                         if let Some(callback) = &on_return {
@@ -1201,5 +1425,94 @@ mod tests {
         assert_eq!(host.gpu.busy_pct, Some(24.0));
         assert_eq!(host.battery_pct, Some(92));
         assert_eq!(host.battery_ma, Some(-420));
+    }
+
+    #[test]
+    fn persistent_dir_permissions_and_recreation_after_removal() {
+        assert_eq!(RUN_DIR, "private/var/oneios/run");
+        let fixture = Fixture::new();
+        let (sent, received) = mpsc::channel();
+        let mut link = fixture.start(Some(Box::new(move || {
+            sent.send(()).unwrap();
+            Ok(())
+        })));
+        let run_dir = fixture.run_dir();
+        let parent_dir = fixture.0.join("private/var/oneios");
+        assert_eq!(parent_dir.metadata().unwrap().mode() & 0o777, 0o755);
+        assert_eq!(run_dir.metadata().unwrap().mode() & 0o777, 0o755);
+
+        // Simulate external directory wipe while the control worker is live.
+        // SAFETY: pure descriptor creation with valid flags.
+        let parent_events = owned_fd(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }).unwrap();
+        let parent_cpath = CString::new(parent_dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid inotify fd and live NUL-terminated path.
+        assert!(
+            unsafe { libc::inotify_add_watch(parent_events.as_raw_fd(), parent_cpath.as_ptr(), libc::IN_CREATE) } >= 0
+        );
+
+        fs::remove_dir_all(&run_dir).unwrap();
+        assert!(!run_dir.exists());
+
+        // Trigger a report; worker must recreate the directory, republish files with 0644, and re-arm inotify.
+        link.reporter().report(|r| r.display.fps = Some(120.0));
+        link.reporter().record_line("recovered after wipe");
+        let mut pfd = libc::pollfd { fd: parent_events.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: single live inotify descriptor, bounded wait for recreation event.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 3000) }, 1);
+
+        let reply = exchange(&run_dir, WIFI, WIFI_REPLY, br#"{"action":"import_wifi"}"#);
+        assert_eq!(reply["version"], 1);
+        assert_eq!(run_dir.metadata().unwrap().mode() & 0o777, 0o755);
+        assert_eq!(run_dir.join("telemetry.json").metadata().unwrap().mode() & 0o777, 0o644);
+        assert_eq!(run_dir.join("recent.log").metadata().unwrap().mode() & 0o777, 0o644);
+        let saved: Value = serde_json::from_str(&fs::read_to_string(run_dir.join("telemetry.json")).unwrap()).unwrap();
+        assert_eq!(saved["display"]["fps"], 120.0);
+
+        // Verify re-armed inotify also delivers return.request.
+        atomic_write(&run_dir, REQUEST, b"return\n").unwrap();
+        received.recv_timeout(Duration::from_secs(3)).unwrap();
+        link.stop();
+    }
+
+    #[test]
+    fn host_sample_reads_sm8650_thermals_and_log_tail_bounds_lines() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let tz0 = root.join("sys/class/thermal/thermal_zone0");
+        let tz1 = root.join("sys/class/thermal/thermal_zone1");
+        let bat = root.join("sys/class/power_supply/battery");
+        for dir in [&tz0, &tz1, &bat] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(tz0.join("type"), "cpu-1-0\n").unwrap();
+        fs::write(tz0.join("temp"), "54200\n").unwrap();
+        fs::write(tz1.join("type"), "gpuss-0\n").unwrap();
+        fs::write(tz1.join("temp"), "51800\n").unwrap();
+        fs::write(bat.join("temp"), "345\n").unwrap();
+        fs::write(bat.join("lrp"), "392\n").unwrap();
+
+        let mut host = HostSample::new(root);
+        host.refresh(root, Instant::now(), 4);
+        assert_eq!(host.soc_c, Some(54.2));
+        assert_eq!(host.case_c, Some(39.2));
+        assert_eq!(host.battery_c, Some(34.5));
+        assert_eq!(host.thermal_state, Some("light"));
+
+        let log_path = root.join("xnuhost.log");
+        let mut tail = LogTail::new(Some(log_path.clone()));
+        assert!(!tail.poll());
+        let mut content = String::new();
+        for i in 0..RECENT_LINES + 10 {
+            content.push_str(&format!("[  10.000] xnuhost I ikernel: gpu line {i}\n"));
+        }
+        content.push_str("[  11.000] xnuhost I wifi psk=supersecret\n");
+        content.push_str("[  12.000] xnuhost I ikernel: camera ready\n");
+        fs::write(&log_path, content).unwrap();
+        assert!(tail.poll());
+        let formatted = tail.format();
+        let lines: Vec<_> = formatted.lines().collect();
+        assert_eq!(lines.len(), RECENT_LINES);
+        assert!(!formatted.contains("supersecret"));
+        assert_eq!(lines.last().copied(), Some("[  12.000] xnuhost I ikernel: camera ready"));
     }
 }

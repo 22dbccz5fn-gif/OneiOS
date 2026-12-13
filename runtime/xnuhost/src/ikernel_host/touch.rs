@@ -16,6 +16,9 @@ use xh_core::evdev::{self, codes::*, InputEvent};
 use xh_core::{loge, logi};
 
 use super::panel::{self, Panel};
+use super::pen_link::{
+    PenMode, PenWireRecord, IDPN, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_IN_RANGE, PEN_FLAG_TOUCH,
+};
 use super::wire::{self, Phase};
 
 pub const SLOTS: usize = 16;
@@ -372,9 +375,188 @@ impl Drop for Reader {
     }
 }
 
-/// Favors `xh-ik-input` under normal CFS (`SCHED_OTHER`, `nice -5`, `uclamp.min = 512`, never realtime: AGENTS.md)
-/// so touchscreen and side-key reads wake immediately on big/medium cores instead of stalling on idle E-cores.
-fn boost_input_thread() {
+/// Environment override for `ikernel` S Pen wire mode (`stylus`/`hover`/`auto` = full `IDPN` stylus + hover;
+/// `touch`/`touchcompat`/`compat`/`0` = legacy slot-4 finger touch rollback).
+pub const PEN_MODE_ENV: &str = "ONEIOS_IKERNEL_PEN_MODE";
+
+/// Minimum normalized hover Z (`1 / 255`) emitted while the pen is hovering (`in_range && !touch`).
+/// 24B156 UIKitCore's `__UIEventHIDPencilMaximumPositionZForEvent` suppresses hover generation whenever Z == 0.0.
+pub const MIN_HOVER_DISTANCE: f32 = 1.0 / crate::pen::DISTANCE_MAX as f32;
+
+/// Pure parser for [`PEN_MODE_ENV`]. Defaults to [`PenMode::StylusWire`] (full Stylus + Hover over `IDPN`) so
+/// S Pen hover, pressure, tilt, and side button ship enabled on update while preserving an explicit `TouchCompat`
+/// rollback (in addition to `pen=off` in `xnuhost.conf`).
+pub fn parse_pen_mode(raw: Option<&str>) -> PenMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("touch" | "touchcompat" | "touch_compat" | "touch-compat" | "compat" | "0") => PenMode::TouchCompat,
+        _ => PenMode::StylusWire,
+    }
+}
+
+/// Resolves the `ikernel` S Pen wire mode from [`PEN_MODE_ENV`] (default: [`PenMode::StylusWire`]).
+pub fn pen_mode_from_env() -> PenMode {
+    parse_pen_mode(std::env::var(PEN_MODE_ENV).ok().as_deref())
+}
+
+/// Human-readable mode label logged on `ikernel: pen:` startup.
+pub const fn pen_mode_label(mode: PenMode) -> &'static str {
+    match mode {
+        PenMode::StylusWire => "StylusHover",
+        PenMode::TouchCompat => "TouchCompat",
+    }
+}
+
+/// Computes Apple Pencil polar orientation `(altitude_rad, azimuth_rad)` from screen-space tilt in degrees
+/// (`-89.0..=89.0`), matching hosted `DroidVMVirtioInput.c:631-660` and 24B156 UIKitCore (`altitudeAngle = pi/2 -
+/// altitude`, `azimuth = -atan2(tan(ty), tan(tx))` for UIKit's y-up convention). Upright `(0, 0)` yields `(0.0, 0.0)`.
+pub fn stylus_polar_from_tilt_deg(tilt_x_deg: f32, tilt_y_deg: f32) -> (f64, f64) {
+    let tx = if tilt_x_deg.is_finite() { f64::from(tilt_x_deg.clamp(-89.0, 89.0)) } else { 0.0 };
+    let ty = if tilt_y_deg.is_finite() { f64::from(tilt_y_deg.clamp(-89.0, 89.0)) } else { 0.0 };
+    let tan_x = tx.to_radians().tan();
+    let tan_y = ty.to_radians().tan();
+    let r = tan_x.hypot(tan_y);
+    let altitude = r.atan();
+    let azimuth = if r == 0.0 { 0.0 } else { -tan_y.atan2(tan_x) };
+    (altitude, azimuth)
+}
+
+/// Builds a normalized 40-byte `IDPN` [`PenWireRecord`] from a [`crate::pen::Sample`], preserving `fallback_xy` on
+/// range-out and enforcing UIKit's hover invariants (`distance >= MIN_HOVER_DISTANCE` and `pressure == 0.0` while
+/// hovering; `distance == 0.0` while touching or out of range).
+pub fn stylus_wire_record(sample: &crate::pen::Sample, fallback_xy: (f32, f32)) -> PenWireRecord {
+    if !sample.in_range {
+        return PenWireRecord {
+            flags: 0,
+            x: fallback_xy.0.clamp(0.0, 1.0),
+            y: fallback_xy.1.clamp(0.0, 1.0),
+            pressure: 0.0,
+            distance: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        };
+    }
+    let mut flags = PEN_FLAG_IN_RANGE;
+    if sample.touch {
+        flags |= PEN_FLAG_TOUCH;
+    }
+    if sample.barrel {
+        flags |= PEN_FLAG_BARREL;
+    }
+    if sample.eraser {
+        flags |= PEN_FLAG_ERASER;
+    }
+    let x = (sample.x as f32 / crate::pen::XY_MAX as f32).clamp(0.0, 1.0);
+    let y = (sample.y as f32 / crate::pen::XY_MAX as f32).clamp(0.0, 1.0);
+    let pressure =
+        if sample.touch { (sample.pressure as f32 / crate::pen::PRESSURE_MAX as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let distance = if sample.touch {
+        0.0
+    } else {
+        (sample.distance.max(1) as f32 / crate::pen::DISTANCE_MAX as f32).clamp(MIN_HOVER_DISTANCE, 1.0)
+    };
+    PenWireRecord {
+        flags,
+        x,
+        y,
+        pressure,
+        distance,
+        tilt_x: (sample.tilt_x as f32).clamp(-89.0, 89.0),
+        tilt_y: (sample.tilt_y as f32).clamp(-89.0, 89.0),
+    }
+}
+
+/// Stateful `IDTM` (20 B) + `IDPN` (40 B) wire framer for `ikernel`'s panel link.
+/// Suppresses duplicate out-of-range frames (zero traffic while garaged or away from screen), preserves the last known
+/// `(x, y)` on range-out/stop, and never leaks stale tilt or pressure across proximity sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StylusHoverStream {
+    in_range: bool,
+    touch: bool,
+    last_xy: (f32, f32),
+}
+
+impl StylusHoverStream {
+    pub const fn new() -> Self {
+        Self { in_range: false, touch: false, last_xy: (0.0, 0.0) }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.in_range || self.touch
+    }
+
+    /// Encodes one pen sample as `IDTM` (20 B) + `IDPN` (40 B), or `None` when already out of range.
+    pub fn encode_sample(&mut self, ts_ns: u64, sample: &crate::pen::Sample) -> Option<[u8; 60]> {
+        if !sample.in_range && !self.in_range {
+            return None;
+        }
+        let rec = stylus_wire_record(sample, self.last_xy);
+        if sample.in_range {
+            self.last_xy = (rec.x, rec.y);
+        }
+        self.in_range = sample.in_range;
+        self.touch = sample.in_range && sample.touch;
+        Some(pack_stylus_frame(ts_ns, &rec))
+    }
+
+    /// Emits a clean out-of-range `IDTM` + `IDPN(flags = 0)` at the last known position if the pen was active on stop.
+    pub fn release_on_stop(&mut self, now_ns: u64) -> Option<[u8; 60]> {
+        if !self.is_active() {
+            return None;
+        }
+        self.in_range = false;
+        self.touch = false;
+        let rec = stylus_wire_record(&crate::pen::Sample::default(), self.last_xy);
+        Some(pack_stylus_frame(now_ns, &rec))
+    }
+}
+
+fn pack_stylus_frame(ts_ns: u64, rec: &PenWireRecord) -> [u8; 60] {
+    let mut out = [0u8; 60];
+    out[..20].copy_from_slice(&wire::time(ts_ns));
+    out[20..60].copy_from_slice(&rec.encode());
+    out
+}
+
+/// Decoded panel-link client record including 40-byte `IDPN` stylus/hover frames alongside standard `wire::ClientMsg`
+/// records (`IDTM`, `IDTC`, `IDKY`, `IDSN`, `IDDM`, `IDNP`, `IDCR`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanelInputRecord {
+    Client(wire::ClientMsg),
+    Stylus(PenWireRecord),
+}
+
+/// Decodes a mixed stream of panel-link client records (backwards compatible with finger `IDTC`, side keys `IDKY`,
+/// timestamps `IDTM`, and 40-byte stylus/hover `IDPN`).
+pub fn decode_panel_input_stream(bytes: &[u8]) -> Result<Vec<PanelInputRecord>, wire::WireError> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rem = &bytes[i..];
+        if rem.len() < 20 {
+            break;
+        }
+        let magic = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+        if magic == IDPN {
+            if rem.len() < 40 {
+                break;
+            }
+            let raw: &[u8; 40] = rem[..40].try_into().unwrap();
+            let rec = PenWireRecord::decode(raw).ok_or(wire::WireError::UnknownTag(magic))?;
+            out.push(PanelInputRecord::Stylus(rec));
+            i += 40;
+            continue;
+        }
+        let Some((msg, n)) = wire::ClientMsg::decode(rem)? else { break };
+        out.push(PanelInputRecord::Client(msg));
+        i += n;
+    }
+    Ok(out)
+}
+
+/// Favors `xh-ik-input` (and `xh-ik-pen`) under normal CFS (`SCHED_OTHER`, `nice -5`, `uclamp.min = 512`, never
+/// realtime: AGENTS.md) so touchscreen, stylus, and side-key reads wake immediately on big/medium cores instead of
+/// stalling on idle E-cores.
+pub(crate) fn boost_input_thread() {
     // SAFETY: gettid and setpriority of this thread only (stays SCHED_OTHER).
     unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -5) };
     // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
@@ -653,5 +835,204 @@ mod tests {
             code.contains("evdev::grab") || code.contains("EVIOCGRAB")
         });
         assert!(!has_grab, "ikernel touch/key reader must never grab side-key or touchscreen evdev devices");
+    }
+
+    #[test]
+    fn pen_mode_defaults_to_stylus_hover_with_touch_compat_rollback() {
+        assert_eq!(parse_pen_mode(None), PenMode::StylusWire);
+        assert_eq!(parse_pen_mode(Some("")), PenMode::StylusWire);
+        assert_eq!(parse_pen_mode(Some("auto")), PenMode::StylusWire);
+        assert_eq!(parse_pen_mode(Some("stylus")), PenMode::StylusWire);
+        assert_eq!(parse_pen_mode(Some("StylusHover")), PenMode::StylusWire);
+        assert_eq!(parse_pen_mode(Some("hover")), PenMode::StylusWire);
+        assert_eq!(pen_mode_label(PenMode::StylusWire), "StylusHover");
+
+        for rollback in ["touch", "TouchCompat", "touch_compat", "touch-compat", "compat", "0"] {
+            assert_eq!(parse_pen_mode(Some(rollback)), PenMode::TouchCompat, "rollback {rollback}");
+        }
+        assert_eq!(pen_mode_label(PenMode::TouchCompat), "TouchCompat");
+    }
+
+    #[test]
+    fn stylus_hover_stream_roundtrips_hover_touch_barrel_eraser_leave_and_stop() {
+        let mut stream = StylusHoverStream::new();
+        assert!(!stream.is_active());
+        // Out of range / garaged: zero bytes emitted.
+        assert!(stream.encode_sample(1_000, &crate::pen::Sample::default()).is_none());
+        assert!(stream.release_on_stop(1_500).is_none());
+
+        // 1. Hover enters with tilt + barrel button.
+        let hover = crate::pen::Sample {
+            in_range: true,
+            eraser: false,
+            touch: false,
+            barrel: true,
+            x: crate::pen::XY_MAX / 2,
+            y: crate::pen::XY_MAX / 4,
+            pressure: 999, // spurious device pressure while hovering must be zeroed
+            distance: 101,
+            tilt_x: 19,
+            tilt_y: -12,
+        };
+        let b1 = stream.encode_sample(2_000, &hover).unwrap();
+        assert!(stream.is_active());
+        let recs = decode_panel_input_stream(&b1).unwrap();
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0], PanelInputRecord::Client(wire::ClientMsg::Time(2_000)));
+        let PanelInputRecord::Stylus(r1) = recs[1] else { panic!("expected stylus record") };
+        assert_eq!(r1.flags, PEN_FLAG_IN_RANGE | PEN_FLAG_BARREL);
+        assert!((r1.x - 0.5).abs() < 0.001 && (r1.y - 0.25).abs() < 0.001);
+        assert_eq!(r1.pressure, 0.0, "hover must always report zero tip pressure");
+        assert!((r1.distance - (101.0 / 255.0)).abs() < 0.001);
+        assert_eq!((r1.tilt_x, r1.tilt_y), (19.0, -12.0));
+
+        // 2. Hover with distance == 0 still clamps Z >= MIN_HOVER_DISTANCE (UIKit requires Z > 0).
+        let zero_dist_hover = crate::pen::Sample { distance: 0, ..hover };
+        let b2 = stream.encode_sample(3_000, &zero_dist_hover).unwrap();
+        let PanelInputRecord::Stylus(r2) = decode_panel_input_stream(&b2).unwrap()[1] else { panic!() };
+        assert!(r2.distance >= MIN_HOVER_DISTANCE && r2.distance > 0.0);
+        assert_eq!(r2.pressure, 0.0);
+
+        // 3. Tip touches down with pressure (distance must drop to 0.0).
+        let stroke = crate::pen::Sample {
+            in_range: true,
+            eraser: false,
+            touch: true,
+            barrel: false,
+            x: crate::pen::XY_MAX * 3 / 4,
+            y: crate::pen::XY_MAX / 2,
+            pressure: 2048,
+            distance: 12,
+            tilt_x: 25,
+            tilt_y: 14,
+        };
+        let b3 = stream.encode_sample(4_000, &stroke).unwrap();
+        let PanelInputRecord::Stylus(r3) = decode_panel_input_stream(&b3).unwrap()[1] else { panic!() };
+        assert_eq!(r3.flags, PEN_FLAG_IN_RANGE | PEN_FLAG_TOUCH);
+        assert!((r3.x - 0.75).abs() < 0.001 && (r3.y - 0.5).abs() < 0.001);
+        assert!((r3.pressure - (2048.0 / 4095.0)).abs() < 0.001);
+        assert_eq!(r3.distance, 0.0);
+
+        // 4. Pen leaves hover range: preserves last (x, y), clears flags/pressure/distance/tilt.
+        let b4 = stream.encode_sample(5_000, &crate::pen::Sample::default()).unwrap();
+        assert!(!stream.is_active());
+        let PanelInputRecord::Stylus(r4) = decode_panel_input_stream(&b4).unwrap()[1] else { panic!() };
+        assert_eq!(r4.flags, 0);
+        assert!((r4.x - 0.75).abs() < 0.001 && (r4.y - 0.5).abs() < 0.001);
+        assert_eq!((r4.pressure, r4.distance, r4.tilt_x, r4.tilt_y), (0.0, 0.0, 0.0, 0.0));
+
+        // 5. Duplicate out-of-range sample emits nothing.
+        assert!(stream.encode_sample(6_000, &crate::pen::Sample::default()).is_none());
+
+        // 6. Eraser active followed by stop -> release_on_stop emits clean range-out at last (x, y).
+        let eraser = crate::pen::Sample {
+            in_range: true,
+            eraser: true,
+            x: crate::pen::XY_MAX,
+            y: 0,
+            distance: 50,
+            ..Default::default()
+        };
+        let b5 = stream.encode_sample(7_000, &eraser).unwrap();
+        let PanelInputRecord::Stylus(r5) = decode_panel_input_stream(&b5).unwrap()[1] else { panic!() };
+        assert_eq!(r5.flags, PEN_FLAG_IN_RANGE | PEN_FLAG_ERASER);
+        let stop = stream.release_on_stop(8_000).unwrap();
+        assert!(!stream.is_active());
+        let PanelInputRecord::Stylus(r6) = decode_panel_input_stream(&stop).unwrap()[1] else { panic!() };
+        assert_eq!(r6.flags, 0);
+        assert!((r6.x - 1.0).abs() < 0.001 && r6.y.abs() < 0.001);
+        assert!(stream.release_on_stop(9_000).is_none());
+    }
+
+    #[test]
+    fn stylus_idpn_interleaves_cleanly_with_finger_idtc_and_side_keys() {
+        let mut t = Touch::new(Axis { min: 0, max: 1000 }, Axis { min: 0, max: 2000 });
+        let mut none = || None;
+        t.event(&ev(EV_ABS, ABS_MT_SLOT, 0), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 11), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 1000), &mut none);
+        let finger_down = t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none);
+
+        let mut stylus = StylusHoverStream::new();
+        let pen_hover = stylus
+            .encode_sample(
+                2_000_000,
+                &crate::pen::Sample {
+                    in_range: true,
+                    x: crate::pen::XY_MAX / 2,
+                    y: crate::pen::XY_MAX / 2,
+                    distance: 64,
+                    tilt_x: 10,
+                    tilt_y: -5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let vol_key = key_record(&ev(EV_KEY, KEY_VOLUMEUP, 1)).unwrap();
+
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&finger_down);
+        combined.extend_from_slice(&pen_hover);
+        combined.extend_from_slice(&vol_key);
+
+        let decoded = decode_panel_input_stream(&combined).unwrap();
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0], PanelInputRecord::Client(wire::ClientMsg::Time(1_000_500_000)));
+        assert_eq!(
+            decoded[1],
+            PanelInputRecord::Client(wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 0.25, y: 0.5 })
+        );
+        assert_eq!(decoded[2], PanelInputRecord::Client(wire::ClientMsg::Time(2_000_000)));
+        assert!(
+            matches!(decoded[3], PanelInputRecord::Stylus(r) if r.flags == PEN_FLAG_IN_RANGE && r.distance > 0.2 && r.pressure == 0.0)
+        );
+        assert_eq!(decoded[4], PanelInputRecord::Client(wire::ClientMsg::Key { page: 0x0c, usage: 0xe9, down: true }));
+    }
+
+    #[test]
+    fn stylus_polar_angles_match_hosted_droidvm_quadrants() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+        // Upright: altitude = 0 (UIKit altitudeAngle = pi/2 - 0 = pi/2), azimuth = 0.
+        assert_eq!(stylus_polar_from_tilt_deg(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(stylus_polar_from_tilt_deg(f32::NAN, f32::INFINITY), (0.0, 0.0));
+
+        // +X tilt (30 deg): altitude = 30 deg in rad, azimuth = 0.
+        let (alt, az) = stylus_polar_from_tilt_deg(30.0, 0.0);
+        assert!((alt - 30.0f64.to_radians()).abs() < 1e-6);
+        assert!(az.abs() < 1e-6);
+
+        // +Y tilt (30 deg): altitude = 30 deg, azimuth = -pi/2 (negated for UIKit y-up).
+        let (alt, az) = stylus_polar_from_tilt_deg(0.0, 30.0);
+        assert!((alt - 30.0f64.to_radians()).abs() < 1e-6);
+        assert!((az + FRAC_PI_2).abs() < 1e-6);
+
+        // All four diagonal quadrants match DroidVMVirtioInput.c:646-659 signs.
+        let (_, az_pp) = stylus_polar_from_tilt_deg(30.0, 30.0);
+        let (_, az_np) = stylus_polar_from_tilt_deg(-30.0, 30.0);
+        let (_, az_nn) = stylus_polar_from_tilt_deg(-30.0, -30.0);
+        let (_, az_pn) = stylus_polar_from_tilt_deg(30.0, -30.0);
+        assert!((az_pp - (-FRAC_PI_4)).abs() < 1e-6);
+        assert!((az_np - (-3.0 * FRAC_PI_4)).abs() < 1e-6);
+        assert!((az_nn - (3.0 * FRAC_PI_4)).abs() < 1e-6);
+        assert!((az_pn - FRAC_PI_4).abs() < 1e-6);
+        assert!(stylus_polar_from_tilt_deg(89.0, 89.0).0 < FRAC_PI_2);
+        assert!(az_np.abs() <= PI);
+    }
+
+    #[test]
+    fn touch_reader_never_claims_sec_e_pen_as_touch_or_side_key() {
+        // S24 Ultra sec_e-pen has ABS_X/ABS_Y (no ABS_MT_POSITION_X/Y), no INPUT_PROP_DIRECT,
+        // and AOP screen-off keys KEY_HOMEPAGE (172) + KEY_WAKEUP_UNLOCK (0x2bf) — never side keys.
+        let mut keys = [0u8; 96];
+        for code in [BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOUCH, BTN_STYLUS, 172u16, 0x2bfu16] {
+            keys[usize::from(code) / 8] |= 1 << (code % 8);
+        }
+        let has_side_keys = [KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER].iter().any(|&k| evdev::bit(&keys, k as usize));
+        assert!(!has_side_keys, "sec_e-pen must never match side-key reader");
+        assert!(!accept_touch_device("sec_e-pen", false, false, true));
+        assert!(!accept_touch_device("sec_e-pen", false, false, false));
+        assert!(!native_wake_source(true, false, "sec_e-pen", &keys));
     }
 }

@@ -79,6 +79,18 @@ fn next_frame(camera: &Camera, f: &mut OcFrame, picture: &mut [u8]) -> bool {
     false
 }
 
+/// Reads frames until a frame for `role` arrives (discarding any stale in-flight frame from a prior role).
+fn next_frame_for_role(camera: &Camera, role: u32, f: &mut OcFrame, picture: &mut [u8]) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if camera.frame_for_role(role, f, picture).is_ok() {
+            return true;
+        }
+        nap(1);
+    }
+    false
+}
+
 #[test]
 fn helper_process() {
     let mut picture = vec![0u8; OC_FRAME_BYTES_MAX as usize];
@@ -343,7 +355,7 @@ fn helper_camera_controls_and_multi_lens() {
         assert_eq!(camera.start(role, 640, 480, 30), Ok(()));
         state_n += 1;
         assert_eq!(events.state(state_n), Some(0));
-        assert!(next_frame(&camera, &mut f, &mut picture));
+        assert!(next_frame_for_role(&camera, role, &mut f, &mut picture));
         assert_eq!(f.role, role);
         assert!(is_test_picture(&f, &picture));
     }

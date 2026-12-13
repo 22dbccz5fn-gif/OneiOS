@@ -95,9 +95,13 @@ pub const IOC_SCAN_REQ_MULTIPLE: i32 = 86;
 pub const IOC_SCANCACHE_CLEAR: i32 = 90;
 pub const IOC_VIRTUAL_IF_CREATE: i32 = 94;
 pub const IOC_VIRTUAL_IF_DELETE: i32 = 95;
+pub const IOC_VIRTUAL_IF_ROLE: i32 = 96;
+pub const IOC_VIRTUAL_IF_PARENT: i32 = 97;
 pub const IOC_CURRENT_NETWORK: i32 = 103;
 pub const IOC_RSSI_BOUNDS: i32 = 106;
+pub const IOC_AWDL_SYNC_ENABLED: i32 = 117;
 pub const IOC_CHANNELS_INFO: i32 = 207;
+pub const IOC_AWDL_OPER_MODE: i32 = 217;
 pub const IOC_HW_SUPPORTED_CHANNELS: i32 = 254;
 pub const IOC_VIRTUAL_IF_STATE: i32 = 503;
 
@@ -638,8 +642,13 @@ pub fn answer_get(ty: i32, st: &WifiState) -> Answer {
         IOC_ASSOCIATE_RESULT => Answer::Value(u32::from(st.assoc_result)),
         IOC_SUPPORTED_CHANNELS | IOC_HW_SUPPORTED_CHANNELS => Answer::Out(supported_channels()),
         IOC_CHANNELS_INFO => Answer::Out(channels_info()),
-        // No wake-on-wireless in a session beside One UI.
-        IOC_WOW_PARAMETERS => Answer::Err(d::EOPNOTSUPP_),
+        // No wake-on-wireless in a session beside One UI; no virtual/AWDL interface on infrastructure en0
+        // (AirPlay discovers and streams over infrastructure Wi-Fi Bonjour/mDNS without advertising a dead awdl0).
+        IOC_WOW_PARAMETERS
+        | IOC_VIRTUAL_IF_ROLE
+        | IOC_VIRTUAL_IF_PARENT
+        | IOC_AWDL_SYNC_ENABLED
+        | IOC_AWDL_OPER_MODE => Answer::Err(d::EOPNOTSUPP_),
         _ => Answer::Err(d::EOPNOTSUPP_),
     }
 }
@@ -678,6 +687,10 @@ fn known_get(ty: i32) -> bool {
             | IOC_HW_SUPPORTED_CHANNELS
             | IOC_CHANNELS_INFO
             | IOC_WOW_PARAMETERS
+            | IOC_VIRTUAL_IF_ROLE
+            | IOC_VIRTUAL_IF_PARENT
+            | IOC_AWDL_SYNC_ENABLED
+            | IOC_AWDL_OPER_MODE
             | IOC_SCAN_RESULT
             | IOC_CURRENT_NETWORK
     )
@@ -1574,8 +1587,17 @@ mod tests {
         // The hosted kRefusedSets: HOST_AP_MODE (25) and the virtual interfaces refused; AUTH_TYPE, POWER,
         // ASSOCIATE and FILTER_MONITOR_EVENTS (564, Droid-VM: refusing it makes wifid give the device up) accepted.
         assert!(refused_set(25) && refused_set(IOC_VIRTUAL_IF_CREATE) && refused_set(IOC_VIRTUAL_IF_STATE));
+        assert!(refused_set(IOC_AWDL_SYNC_ENABLED) && refused_set(IOC_AWDL_OPER_MODE));
         assert!(!refused_set(IOC_AUTH_TYPE) && !refused_set(IOC_POWER) && !refused_set(IOC_ASSOCIATE));
         assert!(!refused_set(564) && !refused_set(-1) && !refused_set(5000));
+        // Infrastructure en0 must NOT set AWDL capability bit 32 without a real Wonder AWDL engine, and virtual/AWDL
+        // gets must be known and cleanly refused with EOPNOTSUPP so AirPlay uses infrastructure Bonjour/mDNS.
+        assert_eq!(card_caps()[4] & 1, 0, "AWDL capability bit 32 must stay clear on infrastructure-only en0");
+        let st = WifiState::decode(&state_bytes()).unwrap();
+        for req in [IOC_VIRTUAL_IF_ROLE, IOC_VIRTUAL_IF_PARENT, IOC_AWDL_SYNC_ENABLED, IOC_AWDL_OPER_MODE] {
+            assert!(known_get(req), "expected AWDL/virtual get req {req} to be known");
+            assert_eq!(answer_get(req, &st), Answer::Err(d::EOPNOTSUPP_));
+        }
         assert_eq!(vendor_code(b"com.apple"), KEV_VENDOR_APPLE);
         assert!(vendor_code(b"com.example") >= 1000);
         assert_eq!(filter_payload([1, 6, 1]), [1, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0]);

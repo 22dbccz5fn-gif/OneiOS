@@ -4,9 +4,16 @@
 #import <notify.h>
 #import <objc/runtime.h>
 
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "ultra_island_geometry.h"
+
+static NSString *const kOneiOSIslandPrefsPath = @"/private/var/mobile/Library/Preferences/com.oneios.island.plist";
+static const char *const kOneiOSIslandPrefsDir = "/private/var/mobile/Library/Preferences";
+static const char *const kOneiOSIslandNotifyName = "org.oneios.island.changed";
 
 typedef void (*RectSetter)(UIView *, SEL, CGRect);
 typedef void (*AlphaSetter)(UIView *, SEL, CGFloat);
@@ -38,6 +45,12 @@ static Class containerClass;
 static BOOL reportedCompact;
 static ultra_island_preferences preferences;
 static char stateKey;
+static int notifyToken = NOTIFY_TOKEN_INVALID;
+static dispatch_source_t prefsDirSource;
+static struct timespec lastPlistMtime;
+static ino_t lastPlistIno;
+static off_t lastPlistSize;
+static BOOL hasLastPlistStat;
 
 static OneiOSIslandState *stateFor(UIView *view)
 {
@@ -98,13 +111,22 @@ static void apply(UIView *view, OneiOSIslandState *state)
     CGRect frame = layoutFrame(layout);
     BOOL compact = !CGRectEqualToRect(frame, state.stockFrame);
     BOOL hidden = layout.alpha != state.stockAlpha;
+    BOOL changed = NO;
     state.settingFrame++;
-    if ((compact || state.compactFrame) && !CGRectEqualToRect(view.frame, frame))
+    if ((compact || state.compactFrame) && !CGRectEqualToRect(view.frame, frame)) {
         originalFrame(view, @selector(setFrame:), frame);
-    if ((hidden || state.hiddenAlpha) && view.alpha != layout.alpha)
+        changed = YES;
+    }
+    if ((hidden || state.hiddenAlpha) && view.alpha != layout.alpha) {
         originalAlpha(view, @selector(setAlpha:), layout.alpha);
+        changed = YES;
+    }
     state.compactFrame = compact;
     state.hiddenAlpha = hidden;
+    if (changed) {
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+    }
     reportFrame(view, state);
     state.settingFrame--;
 }
@@ -195,10 +217,37 @@ static void willLayout(id controller, SEL cmd)
     apply(view, state);
 }
 
-static void reloadPreferences(void)
+static BOOL recordPlistStat(void)
 {
-    NSURL *url = [NSURL fileURLWithPath:@"/private/var/mobile/Library/Preferences/com.oneios.island.plist"];
-    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:url error:NULL];
+    struct stat st;
+    if (stat(kOneiOSIslandPrefsPath.fileSystemRepresentation, &st) != 0) {
+        BOOL changed = hasLastPlistStat;
+        hasLastPlistStat = NO;
+        return changed;
+    }
+    BOOL changed = !hasLastPlistStat ||
+        st.st_ino != lastPlistIno ||
+        st.st_size != lastPlistSize ||
+        st.st_mtimespec.tv_sec != lastPlistMtime.tv_sec ||
+        st.st_mtimespec.tv_nsec != lastPlistMtime.tv_nsec;
+    lastPlistIno = st.st_ino;
+    lastPlistSize = st.st_size;
+    lastPlistMtime = st.st_mtimespec;
+    hasLastPlistStat = YES;
+    return changed;
+}
+
+static void reloadPreferences(NSString *source)
+{
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ reloadPreferences(source); });
+        return;
+    }
+
+    (void)recordPlistStat();
+    NSURL *url = [NSURL fileURLWithPath:kOneiOSIslandPrefsPath];
+    NSError *readErr = nil;
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:url error:&readErr];
     preferences = (ultra_island_preferences){
         ULTRA_ISLAND_PUNCH_DOT, ULTRA_ISLAND_DEFAULT_OFFSET, ULTRA_ISLAND_DEFAULT_SCALE, false,
     };
@@ -217,13 +266,44 @@ static void reloadPreferences(void)
     if ([hideActive isKindOfClass:[NSNumber class]])
         preferences.hide_active = hideActive.boolValue;
 
-    for (UIView *view in primaryViews)
+    reportedCompact = NO;
+    NSArray<UIView *> *views = primaryViews.allObjects;
+    for (UIView *view in views) {
         apply(view, stateFor(view));
+        [view.superview setNeedsLayout];
+    }
 
-    NSLog(@"oneios-island: preferences mode=%@ offset=%.2f scale=%.2f hideActive=%d",
+    NSLog(@"oneios-island: preferences reloaded (%@) mode=%@ offset=%.2f scale=%.2f hideActive=%d views=%lu plist=%@",
+        source ?: @"unknown",
         preferences.mode == ULTRA_ISLAND_STANDARD ? @"standard" :
             (preferences.mode == ULTRA_ISLAND_OFF ? @"off" : @"punch_dot"),
-        preferences.top_offset_pt, preferences.compact_scale, preferences.hide_active);
+        preferences.top_offset_pt, preferences.compact_scale, preferences.hide_active,
+        (unsigned long)views.count,
+        plist ? @"ok" : (readErr ? readErr.localizedDescription : @"defaults"));
+}
+
+static void installPrefsWatcher(void)
+{
+    int fd = open(kOneiOSIslandPrefsDir, O_EVTONLY | O_CLOEXEC);
+    if (fd < 0)
+        fd = open(kOneiOSIslandPrefsDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_ATTRIB,
+        dispatch_get_main_queue());
+    if (!src) {
+        close(fd);
+        return;
+    }
+    dispatch_source_set_event_handler(src, ^{
+        if (recordPlistStat())
+            reloadPreferences(@"vnode");
+    });
+    dispatch_source_set_cancel_handler(src, ^{ close(fd); });
+    prefsDirSource = src;
+    dispatch_resume(src);
 }
 
 static Method checkedMethod(Class cls, SEL selector, const char *result, const char *argument)
@@ -271,7 +351,10 @@ static void installHooks(void)
     Method current = checkedMethod(container, @selector(elementViewController), @encode(id), NULL);
     Method outgoing = checkedMethod(container, @selector(outgoingElementViewController), @encode(id), NULL);
     if (!primary || !layout || !frame || !bounds || !alpha || !element || !current || !outgoing) {
-        NSLog(@"oneios-island: SpringBoard aperture ABI unavailable");
+        NSLog(@"oneios-island: SpringBoard aperture ABI unavailable (container=%d controller=%d "
+              @"primary=%d layout=%d frame=%d bounds=%d alpha=%d element=%d current=%d outgoing=%d)",
+            container != Nil, controller != Nil, primary != NULL, layout != NULL, frame != NULL,
+            bounds != NULL, alpha != NULL, element != NULL, current != NULL, outgoing != NULL);
         return;
     }
 
@@ -291,23 +374,30 @@ static void installHooks(void)
     installMethod(container, alphaSelector, alpha, (IMP)setAlpha);
     installMethod(container, elementSelector, element, (IMP)setElement);
 
-    int token;
-    uint32_t status = notify_register_dispatch("org.oneios.island.changed", &token,
+    uint32_t status = notify_register_dispatch(kOneiOSIslandNotifyName, &notifyToken,
         dispatch_get_main_queue(), ^(int unused) {
             (void)unused;
-            reloadPreferences();
+            reloadPreferences(@"notify");
         });
-    reloadPreferences();
-    NSLog(@"oneios-island: SpringBoard aperture installed (notify=%u)", status);
+    installPrefsWatcher();
+    reloadPreferences(@"init");
+    NSLog(@"oneios-island: SpringBoard aperture installed (notify=%u vnode=%d)", status, prefsDirSource != nil);
 }
 
 __attribute__((constructor))
 static void initialize(void)
 {
     @autoreleasepool {
-        if (![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"] ||
-            !ultra_island_supported_model(getenv("ONEIOS_ULTRA_MODEL")))
+        NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
+        if (!bundleId || [bundleId caseInsensitiveCompare:@"com.apple.springboard"] != NSOrderedSame)
             return;
+        const char *model = getenv("ONEIOS_ULTRA_MODEL");
+        if (!ultra_island_supported_model(model)) {
+            NSLog(@"oneios-island: skipped in %@ (unsupported ONEIOS_ULTRA_MODEL=%s)",
+                bundleId, model ? model : "(unset)");
+            return;
+        }
+        NSLog(@"oneios-island: loaded in %@ (model=%s)", bundleId, model);
         dispatch_async(dispatch_get_main_queue(), ^{ installHooks(); });
     }
 }

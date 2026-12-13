@@ -4,13 +4,22 @@
 //! for the battery and torch sockets (unixlink.rs), and every link line of the children's logs (childlog.rs) connects
 //! its link then, no timer. At the end the bridge stops before the children are killed.
 
+use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use onebridges::audio::{AudioBackend, AudioHelper};
 use onebridges::brightness::{self as bright, Bright};
 use onebridges::sensors::{self as ssc, Kind as SensorKind};
+use onecamera::backend_hal::{
+    sysfs_torch_brightness, SYSFS_SAMSUNG_REAR_FLASH, SYSFS_TORCH_LEDS, SYSFS_TORCH_SWITCHES,
+};
+use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
 use crate::config::GpuLevel;
@@ -34,6 +43,7 @@ use super::sensors::{Rates, Sensors};
 use super::thermal_link::{Environment, ThermalAlsLink, ThermalConfig};
 use super::touch::Reader;
 use super::unixlink::{self, Watch};
+use super::wire::{self, TorchRequest, TorchStatus};
 
 /// Where the bridge finds its helpers and ikernel's sockets.
 #[derive(Clone, Debug)]
@@ -74,6 +84,8 @@ pub struct Paths {
     pub panel_height: u32,
     /// Host-written thermal pressure level file (`<scratch>/thermal.level`, empty to disable)
     pub thermal_level_file: String,
+    /// Guest-visible mirror of Apple's thermal pressure level (`<ikernel-root>/private/var/oneios/run/thermal.level`)
+    pub guest_thermal_level_file: String,
     pub thermal_cap_dwell_ms: u32,
     pub sensor_hub: Option<ssc::Options>,
     pub require_ssc_light: bool,
@@ -112,6 +124,7 @@ impl Default for Paths {
             panel_width: 0,
             panel_height: 0,
             thermal_level_file: String::new(),
+            guest_thermal_level_file: String::new(),
             thermal_cap_dwell_ms: 0,
             sensor_hub: None,
             require_ssc_light: false,
@@ -149,6 +162,8 @@ pub struct Bridge {
     haptic: Mutex<Option<HapticServer>>,
     camera: Mutex<Option<CameraServer>>,
     scanout: Mutex<Option<ScanoutReceiver>>,
+    torch: Arc<Mutex<Option<TorchHandle>>>,
+    stopped: Arc<AtomicBool>,
     watch_stop: Mutex<Option<OwnedFd>>,
 }
 
@@ -258,6 +273,8 @@ impl Bridge {
             haptic: Mutex::new(None),
             camera: Mutex::new(None),
             scanout: Mutex::new(None),
+            torch: Arc::new(Mutex::new(None)),
+            stopped: Arc::new(AtomicBool::new(false)),
             watch_stop: Mutex::new(None),
         })
     }
@@ -376,9 +393,12 @@ impl Bridge {
         });
         let tcfg = ThermalConfig {
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
+            guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
+                .then(|| self.paths.guest_thermal_level_file.clone()),
             emit_als_wire: true,
             auto_brightness: false,
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
+            bg_backoff: true,
             control: self.control.clone(),
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -470,11 +490,15 @@ impl Bridge {
         let stop = unsafe { OwnedFd::from_raw_fd(efd) };
         let Ok(stop2) = stop.try_clone() else { return };
         *self.watch_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
-        let (paths, battery) = (self.paths.clone(), self.battery.clone());
+        let (paths, battery, torch, stopped) =
+            (self.paths.clone(), self.battery.clone(), self.torch.clone(), self.stopped.clone());
         let spawned = std::thread::Builder::new().name("xh-ik-links".into()).spawn(move || {
             let names = [base(&paths.battery_socket).to_owned(), base(&paths.torch_socket).to_owned()];
             let names: [&str; 2] = [&names[0], &names[1]];
             while let Some(i) = watch.next(&names, Some(&stop2)) {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 let path = if i == 0 { &paths.battery_socket } else { &paths.torch_socket };
                 let sock = match unixlink::connect_listening(path) {
                     Ok(s) => s,
@@ -486,13 +510,18 @@ impl Bridge {
                 if i == 0 {
                     battery.lock().unwrap_or_else(|e| e.into_inner()).connected(sock);
                 } else {
-                    let helper = format!("{}/oneios-camera", paths.bin);
-                    let t = std::thread::Builder::new()
-                        .name("xh-ik-torch".into())
-                        .spawn(move || devices::torch_main(sock, helper));
-                    if let Err(e) = t {
-                        loge!("ikernel: torch thread: {}", e);
+                    if let Some(mut prev) = torch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        prev.stop();
                     }
+                    let helper = format!("{}/oneios-camera", paths.bin);
+                    let handle = TorchHandle::start(sock, helper, "");
+                    if stopped.load(Ordering::Acquire) {
+                        if let Some(mut h) = handle {
+                            h.stop();
+                        }
+                        break;
+                    }
+                    *torch.lock().unwrap_or_else(|e| e.into_inner()) = handle;
                 }
             }
         });
@@ -537,6 +566,7 @@ impl Bridge {
 
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         if let Some(mut cell) = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             cell.stop();
         }
@@ -547,6 +577,9 @@ impl Bridge {
             let one: u64 = 1;
             // SAFETY: writes 8 bytes to our eventfd (the watch thread then ends; the descriptor closes here).
             unsafe { libc::write(stop.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        }
+        if let Some(mut torch) = self.torch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            torch.stop();
         }
         if let Some(mut r) = self.input.lock().unwrap_or_else(|e| e.into_inner()).take() {
             r.stop();
@@ -595,14 +628,662 @@ impl Bridge {
     }
 }
 
+// ---- fast torch controller (direct sysfs LED + pre-warmed helper fallback) ------------------------------------------
+
+/// Maximum torch strength advertised to iOS (`ikernel/src/torch.rs::kMaxStrengthBound`).
+const TORCH_MAX_STRENGTH_BOUND: u32 = 1024;
+/// Wire size of one `IDTR` torch request record.
+const TORCH_REQ_BYTES: usize = 12;
+
+fn join_sysfs(root: &str, path: &str) -> String {
+    if root.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{root}{path}")
+    }
+}
+
+fn is_writable_file(path: &str) -> bool {
+    Path::new(path).is_file() && std::fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+fn read_sysfs_u32(path: &str) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+}
+
+/// Direct kernel LED-class / Samsung flash sysfs driver (< 1 ms toggle, zero subprocess / Binder latency).
+///
+/// Preserves One UI's issue #121 invariant on Qualcomm flash LED drivers (`led:switch_N` + `led:torch_N`):
+/// - `led:torch_N/brightness` holds the torch current One UI's camera HAL expects; OFF clears ONLY
+///   `led:switch_N/brightness` and never writes `0` to `led:torch_N/brightness`.
+/// - On session exit (`shutdown` / `Drop`), `led:switch_N/brightness` is set to `0` and any modified
+///   `led:torch_N/brightness` is restored to One UI's saved non-zero value.
+#[derive(Debug)]
+enum SysfsTorch {
+    QualcommSwitch {
+        torch_path: String,
+        switch_path: String,
+        max_brightness: u32,
+        saved_current: Option<u32>,
+        last_written_current: Option<u32>,
+        modified_current: bool,
+        active: bool,
+    },
+    DirectLed {
+        torch_path: String,
+        max_brightness: u32,
+        last_written: Option<u32>,
+        active: bool,
+    },
+    RearFlash {
+        path: String,
+        active: bool,
+    },
+}
+
+impl SysfsTorch {
+    fn probe(root: &str) -> Option<Self> {
+        let has_switch_file =
+            SYSFS_TORCH_SWITCHES.iter().any(|dir| Path::new(&join_sysfs(root, &format!("{dir}/brightness"))).is_file());
+        if has_switch_file {
+            let switch_path = SYSFS_TORCH_SWITCHES
+                .iter()
+                .map(|dir| join_sysfs(root, &format!("{dir}/brightness")))
+                .find(|p| is_writable_file(p));
+            if let Some(switch_path) = switch_path {
+                for dir in SYSFS_TORCH_LEDS {
+                    let torch_path = join_sysfs(root, &format!("{dir}/brightness"));
+                    if !is_writable_file(&torch_path) {
+                        continue;
+                    }
+                    let max_path = join_sysfs(root, &format!("{dir}/max_brightness"));
+                    let max_brightness = read_sysfs_u32(&max_path).filter(|&m| m > 0).unwrap_or(100);
+                    let saved_current = read_sysfs_u32(&torch_path).filter(|&v| v > 0);
+                    return Some(Self::QualcommSwitch {
+                        torch_path,
+                        switch_path,
+                        max_brightness,
+                        saved_current,
+                        last_written_current: None,
+                        modified_current: false,
+                        active: false,
+                    });
+                }
+            }
+        } else {
+            for dir in SYSFS_TORCH_LEDS {
+                let torch_path = join_sysfs(root, &format!("{dir}/brightness"));
+                if !is_writable_file(&torch_path) {
+                    continue;
+                }
+                let max_path = join_sysfs(root, &format!("{dir}/max_brightness"));
+                let max_brightness = read_sysfs_u32(&max_path).filter(|&m| m > 0).unwrap_or(100);
+                return Some(Self::DirectLed { torch_path, max_brightness, last_written: None, active: false });
+            }
+        }
+        let rear_flash = join_sysfs(root, SYSFS_SAMSUNG_REAR_FLASH);
+        if is_writable_file(&rear_flash) {
+            return Some(Self::RearFlash { path: rear_flash, active: false });
+        }
+        None
+    }
+
+    fn backend_name(&self) -> &'static str {
+        match self {
+            Self::QualcommSwitch { .. } => "sysfs-qcom-switch",
+            Self::DirectLed { .. } => "sysfs-led",
+            Self::RearFlash { .. } => "sysfs-rear-flash",
+        }
+    }
+
+    fn max_strength(&self) -> u32 {
+        match self {
+            Self::QualcommSwitch { max_brightness, .. } | Self::DirectLed { max_brightness, .. } => {
+                (*max_brightness).clamp(1, TORCH_MAX_STRENGTH_BOUND)
+            }
+            Self::RearFlash { .. } => 1,
+        }
+    }
+
+    fn set(&mut self, level_milli: u32) -> std::io::Result<()> {
+        match self {
+            Self::QualcommSwitch {
+                torch_path,
+                switch_path,
+                max_brightness,
+                last_written_current,
+                modified_current,
+                active,
+                ..
+            } => {
+                if level_milli > 0 {
+                    let val = sysfs_torch_brightness(level_milli, *max_brightness);
+                    if *last_written_current != Some(val) {
+                        std::fs::write(&*torch_path, format!("{val}\n"))?;
+                        *last_written_current = Some(val);
+                        *modified_current = true;
+                    }
+                    std::fs::write(&*switch_path, "1\n")?;
+                    *active = true;
+                } else {
+                    // Never write 0 to led:torch_N/brightness (issue #121): clear only the switch node.
+                    std::fs::write(&*switch_path, "0\n")?;
+                    *active = false;
+                }
+                Ok(())
+            }
+            Self::DirectLed { torch_path, max_brightness, last_written, active } => {
+                if level_milli > 0 {
+                    let val = sysfs_torch_brightness(level_milli, *max_brightness);
+                    if *last_written != Some(val) {
+                        std::fs::write(&*torch_path, format!("{val}\n"))?;
+                        *last_written = Some(val);
+                    }
+                    *active = true;
+                } else {
+                    std::fs::write(&*torch_path, "0\n")?;
+                    *last_written = Some(0);
+                    *active = false;
+                }
+                Ok(())
+            }
+            Self::RearFlash { path, active } => {
+                if level_milli > 0 {
+                    std::fs::write(&*path, "1\n")?;
+                    *active = true;
+                } else {
+                    std::fs::write(&*path, "0\n")?;
+                    *active = false;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::QualcommSwitch { torch_path, switch_path, saved_current, modified_current, active, .. } => {
+                if *active {
+                    let _ = std::fs::write(&*switch_path, "0\n");
+                    *active = false;
+                }
+                if *modified_current {
+                    if let Some(orig) = *saved_current {
+                        let _ = std::fs::write(&*torch_path, format!("{orig}\n"));
+                    }
+                    *modified_current = false;
+                }
+            }
+            Self::DirectLed { torch_path, last_written, active, .. } => {
+                if *active {
+                    let _ = std::fs::write(&*torch_path, "0\n");
+                    *last_written = Some(0);
+                    *active = false;
+                }
+            }
+            Self::RearFlash { path, active } => {
+                if *active {
+                    let _ = std::fs::write(&*path, "0\n");
+                    *active = false;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SysfsTorch {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct TorchController {
+    sysfs: Option<SysfsTorch>,
+    helper: Option<Camera>,
+    helper_path: String,
+    on: bool,
+    level: f32,
+}
+
+impl TorchController {
+    fn open(helper_path: String, sysfs_root: &str, force_helper: bool) -> Self {
+        let sysfs = if force_helper { None } else { SysfsTorch::probe(sysfs_root) };
+        let helper = if sysfs.is_none() && Path::new(&helper_path).is_file() {
+            // Pre-warm the helper on connect so the first flashlight tap pays zero cold-spawn latency.
+            Camera::helper(&helper_path, None)
+        } else {
+            None
+        };
+        Self { sysfs, helper, helper_path, on: false, level: 0.0 }
+    }
+
+    fn backend_name(&self) -> &'static str {
+        if let Some(s) = &self.sysfs {
+            s.backend_name()
+        } else if self.helper.is_some() {
+            "camera-helper"
+        } else {
+            "none"
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.sysfs.is_some() || self.helper.is_some()
+    }
+
+    fn max_strength(&self) -> u32 {
+        if let Some(s) = &self.sysfs {
+            s.max_strength()
+        } else if self.helper.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn status(&self) -> TorchStatus {
+        let available = self.available();
+        let mut flags = wire::TORCH_BRIDGE_ENABLED | wire::TORCH_CAPABILITY;
+        if available {
+            flags |= wire::TORCH_AVAILABLE | wire::TORCH_HAS_FLASH;
+        }
+        let on = self.on && available;
+        if on {
+            flags |= wire::TORCH_ON;
+        }
+        TorchStatus { flags, max_strength: self.max_strength(), level: if on { self.level } else { 0.0 } }
+    }
+
+    fn apply(&mut self, req: TorchRequest) {
+        if matches!(req, TorchRequest::Release) && !self.on {
+            return;
+        }
+        let milli = devices::torch_level(req);
+        let want_on = milli > 0;
+        let max_s = self.max_strength();
+        let target_level = if want_on {
+            if max_s > 1 {
+                (milli as f32 / 1000.0).clamp(0.001, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            0.0
+        };
+        if let Some(sysfs) = self.sysfs.as_mut() {
+            match sysfs.set(milli) {
+                Ok(()) => {
+                    self.on = want_on;
+                    self.level = target_level;
+                    return;
+                }
+                Err(e) => {
+                    loge!("ikernel: torch: {} write failed ({}); trying camera helper", sysfs.backend_name(), e);
+                    if self.helper.is_none() && Path::new(&self.helper_path).is_file() {
+                        self.helper = Camera::helper(&self.helper_path, None);
+                    }
+                }
+            }
+        }
+        if let Some(cam) = &self.helper {
+            match cam.set_torch(0, milli) {
+                Ok(()) => {
+                    self.on = want_on;
+                    self.level = if want_on { 1.0 } else { 0.0 };
+                }
+                Err(e) => loge!("ikernel: torch: the LED did not change (errno {})", e),
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(sysfs) = self.sysfs.as_mut() {
+            sysfs.shutdown();
+        }
+        if let Some(cam) = self.helper.take() {
+            if self.on {
+                let _ = cam.set_torch(0, 0);
+            }
+            cam.close();
+        }
+        self.on = false;
+        self.level = 0.0;
+    }
+}
+
+impl Drop for TorchController {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct TorchHandle {
+    stop: Arc<AtomicBool>,
+    sock: Option<UnixStream>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TorchHandle {
+    fn start(sock: UnixStream, helper_path: String, sysfs_root: &str) -> Option<Self> {
+        let force_helper = std::env::var("ONEIOS_TORCH_BACKEND").ok().is_some_and(|v| v.eq_ignore_ascii_case("helper"));
+        Self::start_with_mode(sock, helper_path, sysfs_root, force_helper)
+    }
+
+    fn start_with_mode(sock: UnixStream, helper_path: String, sysfs_root: &str, force_helper: bool) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let sock_wake = sock.try_clone().ok();
+        let root = sysfs_root.to_owned();
+        match std::thread::Builder::new()
+            .name("xh-ik-torch".into())
+            .spawn(move || torch_link_main(sock, helper_path, &root, force_helper, &stop_t))
+        {
+            Ok(thread) => Some(Self { stop, sock: sock_wake, thread: Some(thread) }),
+            Err(e) => {
+                loge!("ikernel: torch thread: {}", e);
+                None
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(sock) = self.sock.take() {
+            let _ = sock.shutdown(Shutdown::Both);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for TorchHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Nonblocking drain of any additional queued 12-byte `TorchRequest` records after reading the first one,
+/// preserving any trailing partial bytes in `carry[..carry_len]`.
+fn drain_coalesced_requests(
+    sock: &UnixStream,
+    latest: &mut TorchRequest,
+    carry: &mut [u8; TORCH_REQ_BYTES],
+    carry_len: &mut usize,
+) -> (u32, bool, bool) {
+    let mut coalesced = 0u32;
+    let mut eof_after = false;
+    let mut proto_err = false;
+    let mut scratch = [0u8; TORCH_REQ_BYTES * 16];
+    let mut pending = Vec::new();
+    loop {
+        // SAFETY: `scratch` is a valid mutable byte buffer and `sock` is an open Unix stream descriptor.
+        let n = unsafe { libc::recv(sock.as_raw_fd(), scratch.as_mut_ptr().cast(), scratch.len(), libc::MSG_DONTWAIT) };
+        if n > 0 {
+            pending.extend_from_slice(&scratch[..n as usize]);
+            continue;
+        }
+        if n == 0 {
+            eof_after = true;
+            break;
+        }
+        let err = xh_core::sys::errno();
+        if err == libc::EINTR {
+            continue;
+        }
+        if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
+            eof_after = true;
+        }
+        break;
+    }
+    let mut offset = 0usize;
+    while pending.len().saturating_sub(offset) >= TORCH_REQ_BYTES {
+        let mut frame = [0u8; TORCH_REQ_BYTES];
+        frame.copy_from_slice(&pending[offset..offset + TORCH_REQ_BYTES]);
+        offset += TORCH_REQ_BYTES;
+        match TorchRequest::decode(&frame) {
+            Ok(req) => {
+                *latest = req;
+                coalesced += 1;
+            }
+            Err(e) => {
+                loge!("ikernel: torch link: {}: closed", e);
+                proto_err = true;
+                break;
+            }
+        }
+    }
+    let rem = pending.len().saturating_sub(offset);
+    if !proto_err && rem > 0 {
+        carry[..rem].copy_from_slice(&pending[offset..]);
+        *carry_len = rem;
+    }
+    (coalesced, eof_after, proto_err)
+}
+
+/// Serves `torch.sock` with direct kernel sysfs (< 1 ms toggle) or a pre-warmed `oneios-camera` fallback.
+/// Coalesces rapid bursts and guarantees LED OFF + One UI current restoration on EOF or `Bridge::stop()`.
+fn torch_link_main(mut sock: UnixStream, helper_path: String, sysfs_root: &str, force_helper: bool, stop: &AtomicBool) {
+    let mut controller = TorchController::open(helper_path, sysfs_root, force_helper);
+    let _ = sock.write_all(&controller.status().encode());
+    logi!(
+        "ikernel: torch link: connected (backend {}, max_strength {})",
+        controller.backend_name(),
+        controller.max_strength()
+    );
+
+    let mut carry = [0u8; TORCH_REQ_BYTES];
+    let mut carry_len = 0usize;
+    while !stop.load(Ordering::Acquire) {
+        while carry_len < TORCH_REQ_BYTES {
+            match sock.read(&mut carry[carry_len..]) {
+                Ok(0) => {
+                    carry_len = 0;
+                    break;
+                }
+                Ok(n) => carry_len += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    if stop.load(Ordering::Acquire) {
+                        carry_len = 0;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    carry_len = 0;
+                    break;
+                }
+            }
+        }
+        if carry_len < TORCH_REQ_BYTES || stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut req = match TorchRequest::decode(&carry) {
+            Ok(r) => r,
+            Err(e) => {
+                loge!("ikernel: torch link: {}: closed", e);
+                break;
+            }
+        };
+        carry_len = 0;
+
+        let (coalesced, eof_after, proto_err) = drain_coalesced_requests(&sock, &mut req, &mut carry, &mut carry_len);
+        if proto_err {
+            break;
+        }
+
+        let t0 = xh_core::time::monotonic_ns();
+        controller.apply(req);
+        let elapsed_us = xh_core::time::monotonic_ns().saturating_sub(t0) / 1000;
+        let status = controller.status();
+        if coalesced > 0 {
+            logi!(
+                "ikernel: torch {:?}: {} (level {:.2}, backend {}, {} us, coalesced {})",
+                req,
+                if controller.on { "on" } else { "off" },
+                status.level,
+                controller.backend_name(),
+                elapsed_us,
+                coalesced
+            );
+        } else {
+            logi!(
+                "ikernel: torch {:?}: {} (level {:.2}, backend {}, {} us)",
+                req,
+                if controller.on { "on" } else { "off" },
+                status.level,
+                controller.backend_name(),
+                elapsed_us
+            );
+        }
+        if eof_after {
+            break;
+        }
+        if sock.write_all(&status.encode()).is_err() {
+            break;
+        }
+    }
+    let backend = controller.backend_name();
+    controller.shutdown();
+    logi!("ikernel: torch link ended (backend {})", backend);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    fn decode_status(buf: &[u8; 16]) -> TorchStatus {
+        assert_eq!(&buf[..4], b"IDTS");
+        TorchStatus {
+            flags: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+            max_strength: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            level: f32::from_bits(u32::from_le_bytes(buf[12..16].try_into().unwrap())),
+        }
+    }
 
     #[test]
     fn guest_sensor_mask_only_advertises_discovered_environmental_sensors() {
         assert_eq!(environmental_sensor_mask(|kind| kind == SensorKind::Accel), 0);
         assert_eq!(environmental_sensor_mask(|kind| kind == SensorKind::Proximity), 0b010);
         assert_eq!(environmental_sensor_mask(|kind| kind != SensorKind::Proximity), 0b101);
+    }
+
+    #[test]
+    fn sysfs_torch_qualcomm_switch_toggles_and_restores_oneui_current() {
+        let dir = std::env::temp_dir().join(format!("oneios-torch-qcom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let torch_dir = dir.join("sys/class/leds/led:torch_0");
+        let switch_dir = dir.join("sys/class/leds/led:switch_0");
+        std::fs::create_dir_all(&torch_dir).unwrap();
+        std::fs::create_dir_all(&switch_dir).unwrap();
+        std::fs::write(torch_dir.join("max_brightness"), "500\n").unwrap();
+        std::fs::write(torch_dir.join("brightness"), "10\n").unwrap();
+        std::fs::write(switch_dir.join("brightness"), "0\n").unwrap();
+
+        let root = dir.to_str().unwrap();
+        let mut torch = SysfsTorch::probe(root).expect("qualcomm switch torch detected");
+        assert_eq!(torch.backend_name(), "sysfs-qcom-switch");
+        assert_eq!(torch.max_strength(), 500);
+
+        torch.set(500).unwrap();
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "250");
+        assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "1");
+
+        // OFF clears only the switch and never zeroes led:torch_0/brightness (issue #121).
+        torch.set(0).unwrap();
+        assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "250");
+
+        // Shutdown restores One UI's original saved torch current (10) and leaves switch 0.
+        torch.set(1000).unwrap();
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "500");
+        assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "1");
+        torch.shutdown();
+        assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "10");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sysfs_torch_direct_led_and_rear_flash_fallback() {
+        let dir = std::env::temp_dir().join(format!("oneios-torch-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let torch_dir = dir.join("sys/class/leds/led:torch_0");
+        std::fs::create_dir_all(&torch_dir).unwrap();
+        std::fs::write(torch_dir.join("max_brightness"), "2000\n").unwrap();
+        std::fs::write(torch_dir.join("brightness"), "0\n").unwrap();
+
+        let root = dir.to_str().unwrap();
+        let mut direct = SysfsTorch::probe(root).expect("direct led detected");
+        assert_eq!(direct.backend_name(), "sysfs-led");
+        assert_eq!(direct.max_strength(), TORCH_MAX_STRENGTH_BOUND);
+        direct.set(500).unwrap();
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "1000");
+        direct.shutdown();
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let flash_dir = dir.join("sys/class/camera/flash");
+        std::fs::create_dir_all(&flash_dir).unwrap();
+        std::fs::write(flash_dir.join("rear_flash"), "0\n").unwrap();
+
+        let mut rear = SysfsTorch::probe(root).expect("rear_flash detected");
+        assert_eq!(rear.backend_name(), "sysfs-rear-flash");
+        assert_eq!(rear.max_strength(), 1);
+        rear.set(750).unwrap();
+        assert_eq!(std::fs::read_to_string(flash_dir.join("rear_flash")).unwrap().trim(), "1");
+        drop(rear);
+        assert_eq!(std::fs::read_to_string(flash_dir.join("rear_flash")).unwrap().trim(), "0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torch_link_coalesces_queued_requests_and_turns_off_on_stop() {
+        let dir = std::env::temp_dir().join(format!("oneios-torch-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let torch_dir = dir.join("sys/class/leds/led:torch_0");
+        let switch_dir = dir.join("sys/class/leds/led:switch_0");
+        std::fs::create_dir_all(&torch_dir).unwrap();
+        std::fs::create_dir_all(&switch_dir).unwrap();
+        std::fs::write(torch_dir.join("max_brightness"), "200\n").unwrap();
+        std::fs::write(torch_dir.join("brightness"), "10\n").unwrap();
+        std::fs::write(switch_dir.join("brightness"), "0\n").unwrap();
+
+        let (mut peer, host) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut handle = TorchHandle::start_with_mode(host, String::new(), dir.to_str().unwrap(), false).unwrap();
+
+        let mut init_buf = [0u8; 16];
+        peer.read_exact(&mut init_buf).unwrap();
+        let init = decode_status(&init_buf);
+        assert_eq!(init.max_strength, 200);
+        assert_ne!(init.flags & wire::TORCH_AVAILABLE, 0);
+        assert_eq!(init.flags & wire::TORCH_ON, 0);
+
+        // Send a rapid multi-step slider burst in one write; controller coalesces to the latest request.
+        let t0 = Instant::now();
+        let mut burst = Vec::with_capacity(TORCH_REQ_BYTES * 3);
+        burst.extend_from_slice(&TorchRequest::On(0.25).encode());
+        burst.extend_from_slice(&TorchRequest::On(0.50).encode());
+        burst.extend_from_slice(&TorchRequest::On(0.80).encode());
+        peer.write_all(&burst).unwrap();
+
+        let mut reply_buf = [0u8; 16];
+        peer.read_exact(&mut reply_buf).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        let st = decode_status(&reply_buf);
+        assert_ne!(st.flags & wire::TORCH_ON, 0);
+        assert!((st.level - 0.80).abs() < 0.01);
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "160");
+        assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "1");
+
+        // Stopping the handle (session exit / return to One UI) always turns the LED off and restores One UI's 10.
+        handle.stop();
+        assert_eq!(std::fs::read_to_string(switch_dir.join("brightness")).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "10");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

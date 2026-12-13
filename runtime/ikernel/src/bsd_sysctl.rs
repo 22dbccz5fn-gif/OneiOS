@@ -6,7 +6,7 @@
 //! with host counts for CPUs and memory, and the device and system of the root (identity.h).
 
 use core::ffi::{c_int, c_void, CStr};
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use crate::bsd_if::net_mib;
 use crate::bsd_net::resolve4;
@@ -68,10 +68,44 @@ struct timeval32x {
     pad: i32,
 }
 static g_boottime: AtomicI64 = AtomicI64::new(0);
+static g_vmm_logged: AtomicBool = AtomicBool::new(false);
 static kZeroTimeval: timeval32x = timeval32x { sec: 0, usec: 0, pad: 0 };
 
 fn id() -> &'static identity::Identity {
     identity::get()
+}
+
+/// Per-process `kern.hv_vmm_present` policy for `ikernel` mode.
+///
+/// Matches hosted OneiOS's hide-VMM behavior while keeping ONLY `bluetoothd` on `APPLE_VIRTUAL`:
+/// - `bluetoothd` crashes with SIGSEGV at 0x350 outside VM mode on iOS 27, so it reads `1` when Bluetooth is available.
+/// - `airplayd`, `AirPlayXPCHelper`, `mediaremoted`, `mediaplaybackd`, `audiomxd`, `cameracaptured`, `wifip2pd`,
+///   `sharingd`, `rapportd`, `fairplayd.H2`, `MobileGestaltHelper`, `AppStore`, `Weather`, and all other iOS processes
+///   read `0` (real hardware), keeping AirPlay discovery/routing, camera back streams, and store/media checks enabled.
+pub(crate) fn hv_vmm_present_for(exe: &CStr, bt_available: bool) -> i32 {
+    i32::from(crate::bt::is_bluetoothd(exe) && bt_available)
+}
+
+fn should_log_vmm_query(exe: &CStr) -> bool {
+    let base = exe.to_bytes().rsplit(|&c| c == b'/').next().unwrap_or(b"");
+    matches!(
+        base,
+        b"bluetoothd"
+            | b"airplayd"
+            | b"AirPlayXPCHelper"
+            | b"mediaremoted"
+            | b"cameracaptured"
+            | b"wifip2pd"
+            | b"fairplayd.H2"
+            | b"MobileGestaltHelper"
+    )
+}
+
+fn trim_trailing_nul(mut s: &[u8]) -> &[u8] {
+    while let Some(&0) = s.last() {
+        s = &s[..s.len() - 1];
+    }
+    s
 }
 
 macro_rules! e {
@@ -123,9 +157,17 @@ static kEntries: &[Entry] = &[
     e!("kern.secure_kernel", [0], || i32(1)),
     e!("kern.hv_vmm_present", [0], || {
         // iOS 27 bluetoothd crashes with SIGSEGV at 0x350 outside VM mode; put only bluetoothd on APPLE_VIRTUAL.
+        // Every other daemon (airplayd, mediaremoted, cameracaptured, fairplayd.H2, AppStore, Weather, ...) reads 0.
         let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
-        i32(i64::from(crate::bt::is_bluetoothd(exe) && crate::bt::is_available()))
+        let v = hv_vmm_present_for(exe, crate::bt::is_available());
+        if should_log_vmm_query(exe) && !g_vmm_logged.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: sysctl: kern.hv_vmm_present -> %d (%s)", v, exe.as_ptr());
+        }
+        i32(i64::from(v))
     }),
+    e!("kern.hv_support", [0], || i32(i64::from(loader::is_macos()))),
+    e!("kern.safeboot", [0], || i32(0)),
+    e!("kern.singleuser", [0], || i32(0)),
     e!("kern.willshutdown", [0], || i32(0)),
     e!("kern.development", [0], || i32(0)),
     e!("kern.num_tasks", [0], || i32(4096)),
@@ -213,6 +255,9 @@ static kEntries: &[Entry] = &[
     e!("vm.malloc_ranges", [0], || str(c"0x400000000:0x500000000 0x780000000:0xfc0000000")),
     e!("machdep.wake_abstime", [0], || i64(0)),
     e!("machdep.wake_conttime", [0], || i64(0)),
+    e!("machdep.cpu.brand_string", [0], || { str(if loader::is_macos() { c"Apple M1" } else { c"Apple A15 Bionic" }) }),
+    e!("machdep.cpu.core_count", [0], || i32(ncpu() as i64)),
+    e!("machdep.cpu.thread_count", [0], || i32(ncpu() as i64)),
     e!("security.mac.amfi.developer_mode_status", [0], || i32(1)),
     e!("security.mac.sandbox.sentinel", [0], || str(c".sb-00000000")),
 ];
@@ -591,7 +636,8 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
     init_boottime();
     let nmp = a[0] as usize as *const u8;
     // SAFETY: as the C++: the guest's name of namelen bytes.
-    let nm: &[u8] = if a[1] == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, a[1] as usize) } };
+    let nm_all: &[u8] = if a[1] == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, a[1] as usize) } };
+    let nm = trim_trailing_nul(nm_all);
     if nm == kIfCountName {
         return net_mib(&kIfCountOid, a[2], a[3]);
     }
@@ -630,4 +676,83 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
         return Sys::ok(0);
     }
     read_value(&kEntries[e], a[2], a[3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hv_vmm_present_hides_vmm_from_airplay_and_normal_daemons_keeping_bluetoothd_only() {
+        // bluetoothd requires APPLE_VIRTUAL (1) when Bluetooth is available, and 0 if unavailable.
+        assert_eq!(hv_vmm_present_for(c"/usr/sbin/bluetoothd", true), 1);
+        assert_eq!(hv_vmm_present_for(c"bluetoothd", true), 1);
+        assert_eq!(hv_vmm_present_for(c"/usr/sbin/bluetoothd", false), 0);
+
+        // AirPlay, MediaRemote, FairPlay, Camera, AWDL, Sharing, Audio, and apps must see real hardware (0).
+        for exe in [
+            c"/usr/libexec/airplayd",
+            c"/usr/libexec/AirPlayXPCHelper",
+            c"/System/Library/PrivateFrameworks/MediaRemote.framework/Support/mediaremoted",
+            c"/usr/libexec/mediaplaybackd",
+            c"/usr/libexec/audiomxd",
+            c"/usr/libexec/cameracaptured",
+            c"/usr/libexec/wifip2pd",
+            c"/usr/libexec/sharingd",
+            c"/usr/libexec/rapportd",
+            c"/usr/sbin/fairplayd.H2",
+            c"/usr/libexec/MobileGestaltHelper",
+            c"/Applications/AppStore.app/AppStore",
+            c"/Applications/Weather.app/Weather",
+            c"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+            c"",
+        ] {
+            assert_eq!(hv_vmm_present_for(exe, true), 0, "expected VMM hidden for {:?}", exe);
+            assert_eq!(hv_vmm_present_for(exe, false), 0, "expected VMM hidden for {:?}", exe);
+        }
+    }
+
+    #[test]
+    fn virtualization_and_hardware_sysctls_report_real_iphone_identity() {
+        let get_i32 = |name: &[u8]| -> i64 {
+            let idx = by_name(name).expect("sysctl present");
+            match (kEntries[idx].get)() {
+                Value::I32(v) | Value::I64(v) => v,
+                _ => panic!("expected integer sysctl"),
+            }
+        };
+        let get_str = |name: &[u8]| -> &'static str {
+            let idx = by_name(name).expect("sysctl present");
+            match (kEntries[idx].get)() {
+                Value::Str(s) => s.to_str().unwrap(),
+                _ => panic!("expected string sysctl"),
+            }
+        };
+
+        assert_eq!(get_i32(b"kern.hv_support"), 0);
+        assert_eq!(get_i32(b"kern.development"), 0);
+        assert_eq!(get_i32(b"kern.secure_kernel"), 1);
+        assert_eq!(get_i32(b"kern.safeboot"), 0);
+        assert_eq!(get_i32(b"kern.singleuser"), 0);
+        assert_eq!(get_i32(b"hw.ephemeral_storage"), 0);
+        assert_eq!(get_i32(b"hw.features.allows_security_research"), 0);
+        assert!(get_i32(b"machdep.cpu.core_count") >= 1);
+        assert!(get_i32(b"machdep.cpu.thread_count") >= 1);
+
+        assert_eq!(get_str(b"kern.bootargs"), "");
+        assert_eq!(get_str(b"kern.osreleasetype"), "User");
+        assert_eq!(get_str(b"kern.osbuildconfig"), "user");
+        assert_eq!(get_str(b"hw.osenvironment"), "");
+        assert_eq!(get_str(b"hw.machine"), "iPhone14,7");
+        assert_eq!(get_str(b"hw.model"), "D27AP");
+        assert_eq!(get_str(b"hw.target"), "D27AP");
+        assert_eq!(get_str(b"machdep.cpu.brand_string"), "Apple A15 Bionic");
+
+        assert_eq!(trim_trailing_nul(b"kern.hv_vmm_present\0\0"), b"kern.hv_vmm_present");
+        assert_eq!(trim_trailing_nul(b"kern.hv_vmm_present"), b"kern.hv_vmm_present");
+        assert!(by_name(trim_trailing_nul(b"kern.hv_vmm_present\0")).is_some());
+        assert!(should_log_vmm_query(c"/usr/libexec/airplayd"));
+        assert!(should_log_vmm_query(c"/usr/sbin/bluetoothd"));
+        assert!(!should_log_vmm_query(c"/Applications/Weather.app/Weather"));
+    }
 }

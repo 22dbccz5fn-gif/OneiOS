@@ -447,3 +447,116 @@ fn rotation_and_the_scripts_pen() {
         assert_eq!(input_script::load(demo), Ok(true));
     }
 }
+
+#[test]
+fn s24_ultra_boot21_hover_stroke_garage_cycle() {
+    // Exact S24 Ultra Boot #21 sec_e-pen geometry (out/session-logs/ikernel-boot21-user/xnuhost.log line 58):
+    // x 0..7229, y 0..15662, pressure 0..4095, distance 0..255, tilt x/y -63..63, SW_PEN_INSERT 0 (in garage).
+    let mut d = device([(0, 7229, 0), (0, 15662, 0), (0, 4095, 0), (0, 255, 0), (-63, 63, 0), (-63, 63, 0)]);
+    d.path = "/dev/input/event10".into();
+    d.name = "sec_e-pen".into();
+    (d.rubber, d.garage, d.pen_out) = (true, true, false);
+    assert_eq!(rotation(None, &d, 1440, 3120).0, 0);
+
+    let cap = Capture::default();
+    let mut src = Source::new(&cap, d, 0, false);
+    let ms = 1_000_000i64;
+    let t0 = 50_000_000_000i64;
+
+    // 1. Taken out of garage before entering hover range: Source emits at most one initial out-of-range baseline
+    // (BTN_TOOL_PEN=0, BTN_TOUCH=0) and zero hover/touch events; due() stays 0 (zero-CPU poll(-1) sleep).
+    src.feed(&[ev(t0, EV_SW, SW_PEN_INSERTED, 1), ev(t0, EV_SYN, SYN_REPORT, 0)], t0);
+    let init = cap.take();
+    assert_eq!(value(&init, EV_KEY, BTN_TOOL_PEN), Some(0));
+    assert_eq!(value(&init, EV_KEY, BTN_TOUCH), Some(0));
+    assert_eq!(value(&init, EV_ABS, ABS_PRESSURE), Some(0));
+    assert_eq!(value(&init, EV_ABS, ABS_DISTANCE), Some(0));
+    assert_eq!(src.due(), 0);
+    // Repeated garage/sync while still out of range emits nothing at all.
+    src.feed(&[ev(t0 + ms, EV_SW, SW_PEN_INSERTED, 1), ev(t0 + ms, EV_SYN, SYN_REPORT, 0)], t0 + ms);
+    assert!(cap.take().is_empty());
+    assert_eq!(src.due(), 0);
+
+    // 2. Hover-only entry (Boot #21 line 1646: height 1..101/255, tilt x 13..19 y 6..20, pressure 0).
+    let t1 = t0 + 100 * ms;
+    src.feed(
+        &[
+            ev(t1, EV_ABS, ABS_X, 3614),
+            ev(t1, EV_ABS, ABS_Y, 7831),
+            ev(t1, EV_ABS, ABS_PRESSURE, 0),
+            ev(t1, EV_ABS, ABS_DISTANCE, 101),
+            ev(t1, EV_ABS, ABS_TILT_X, 19),
+            ev(t1, EV_ABS, ABS_TILT_Y, 15),
+            ev(t1, EV_KEY, BTN_TOOL_PEN, 1),
+            ev(t1, EV_SYN, SYN_REPORT, 0),
+        ],
+        t1,
+    );
+    let got = cap.take();
+    assert_eq!(value(&got, EV_KEY, BTN_TOOL_PEN), Some(1));
+    assert_eq!(value(&got, EV_KEY, BTN_TOUCH), None, "unchanged 0 while hovering");
+    assert_eq!(value(&got, EV_ABS, ABS_DISTANCE), Some(101));
+    assert_eq!(value(&got, EV_ABS, ABS_PRESSURE), None, "unchanged 0 while hovering");
+    assert_eq!(value(&got, EV_ABS, ABS_TILT_X), Some(19));
+    assert_eq!(value(&got, EV_ABS, ABS_TILT_Y), Some(15));
+    assert!(src.sent.in_range && !src.sent.touch && src.sent.pressure == 0 && src.sent.distance == 101);
+    assert_eq!(src.due(), 0);
+
+    // 3. Stroke touch-down (Boot #21 line 1607: pressure 631/4095, distance becomes 0 while touching).
+    let t2 = t1 + 10 * ms;
+    src.feed(
+        &[
+            ev(t2, EV_ABS, ABS_PRESSURE, 631),
+            ev(t2, EV_ABS, ABS_DISTANCE, 8),
+            ev(t2, EV_KEY, BTN_TOUCH, 1),
+            ev(t2, EV_SYN, SYN_REPORT, 0),
+        ],
+        t2,
+    );
+    let got = cap.take();
+    assert_eq!(value(&got, EV_KEY, BTN_TOUCH), Some(1));
+    assert_eq!(value(&got, EV_ABS, ABS_PRESSURE), Some(631));
+    assert_eq!(value(&got, EV_ABS, ABS_DISTANCE), Some(0));
+
+    // 4. Tip lifts back into hover, then pen leaves range and returns to garage: due() returns to 0.
+    let t3 = t2 + 10 * ms;
+    src.feed(
+        &[
+            ev(t3, EV_ABS, ABS_PRESSURE, 0),
+            ev(t3, EV_ABS, ABS_DISTANCE, 48),
+            ev(t3, EV_KEY, BTN_TOUCH, 0),
+            ev(t3, EV_SYN, SYN_REPORT, 0),
+        ],
+        t3,
+    );
+    let got = cap.take();
+    assert_eq!(value(&got, EV_KEY, BTN_TOUCH), Some(0));
+    assert_eq!(value(&got, EV_ABS, ABS_DISTANCE), Some(48));
+
+    let t4 = t3 + 10 * ms;
+    src.feed(
+        &[
+            ev(t4, EV_ABS, ABS_DISTANCE, 0),
+            ev(t4, EV_KEY, BTN_TOOL_PEN, 0),
+            ev(t4, EV_SYN, SYN_REPORT, 0),
+            ev(t4 + ms, EV_SW, SW_PEN_INSERTED, 0),
+            ev(t4 + ms, EV_SYN, SYN_REPORT, 0),
+        ],
+        t4 + ms,
+    );
+    let got = cap.take();
+    assert_eq!(syns(&got), 1, "only range-out emitted; subsequent SW_PEN_INSERT 0 emits nothing");
+    assert_eq!(value(&got, EV_KEY, BTN_TOOL_PEN), Some(0));
+    assert_eq!(src.due(), 0, "garaged/out-of-range pen must sleep indefinitely in poll(-1)");
+}
+
+#[test]
+fn pen_module_never_grabs_evdev_devices() {
+    let src = include_str!("../pen.rs");
+    let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+    let has_grab = prod.lines().any(|line| {
+        let code = line.split("//").next().unwrap_or("");
+        code.contains("evdev::grab") || code.contains("EVIOCGRAB")
+    });
+    assert!(!has_grab, "pen reader must stay read-only and never call EVIOCGRAB");
+}

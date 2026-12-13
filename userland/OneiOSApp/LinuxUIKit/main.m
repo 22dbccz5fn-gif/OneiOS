@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * OneiOS Companion App (org.oneios.ControlCenter)
- * Native arm64e iOS 27 UIKit + Liquid Glass system app compiled cleanly on Linux
- * against standard iOS frameworks only (UIKit, Foundation, CoreFoundation,
- * CoreGraphics, QuartzCore). Zero Apple private headers.
+ * Native arm64e iOS 27 UIKit system app following Apple iOS 27 Human Interface Guidelines.
+ * Compiled on Linux against standard iOS frameworks only (UIKit, Foundation,
+ * CoreFoundation, CoreGraphics, QuartzCore). Zero Apple private headers.
  */
 
 #import <CoreFoundation/CoreFoundation.h>
@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -32,16 +33,19 @@
 /* Canonical OneiOS host IPC & Ultra Island preference paths                  */
 /* -------------------------------------------------------------------------- */
 
-static NSString *const kOneiOSRunDir = @"/private/var/run/oneios";
-static NSString *const kOneiOSTelemetryPath = @"/private/var/run/oneios/telemetry.json";
-static NSString *const kOneiOSControlSockPath = @"/private/var/run/oneios/control.sock";
-static NSString *const kOneiOSReturnReqPath = @"/private/var/run/oneios/return.request";
-static NSString *const kOneiOSImportWifiReqPath = @"/private/var/run/oneios/import_wifi.request";
-static NSString *const kOneiOSImportWifiRespPath = @"/private/var/run/oneios/import_wifi.response.json";
-static NSString *const kOneiOSRecentLogPath = @"/private/var/run/oneios/recent.log";
+static NSString *const kOneiOSPrimaryRunDir = @"/private/var/oneios/run";
+static NSString *const kOneiOSFallbackRunDir = @"/private/var/run/oneios";
 
-/* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
+static NSString *const kOneiOSTelemetryFile = @"telemetry.json";
+static NSString *const kOneiOSControlSockFile = @"control.sock";
+static NSString *const kOneiOSReturnReqFile = @"return.request";
+static NSString *const kOneiOSImportWifiReqFile = @"import_wifi.request";
+static NSString *const kOneiOSImportWifiRespFile = @"import_wifi.response.json";
+static NSString *const kOneiOSRecentLogFile = @"recent.log";
+
+/* Exact path, domain, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
 static NSString *const kOneiOSIslandPlistPath = @"/private/var/mobile/Library/Preferences/com.oneios.island.plist";
+static CFStringRef const kOneiOSIslandPrefDomain = CFSTR("com.oneios.island");
 static const char *const kOneiOSIslandNotifyName = "org.oneios.island.changed";
 static NSString *const kOneiOSTelemetryUpdatedNotification = @"org.oneios.TelemetryUpdated";
 
@@ -50,7 +54,7 @@ static const double kUltraDefaultCompactScale = 0.50;
 static const NSUInteger kSparklineMaxSamples = 120;
 
 /* -------------------------------------------------------------------------- */
-/* Safe JSON accessors & Liquid Glass helpers                                 */
+/* Safe JSON accessors & HIG typography / Liquid Glass helpers                */
 /* -------------------------------------------------------------------------- */
 
 static NSDictionary *as_dict(id obj) {
@@ -85,6 +89,26 @@ static BOOL get_bool(NSDictionary *dict, NSString *key, BOOL *outVal) {
     return YES;
 }
 
+static UIFont *oneios_font(UIFontTextStyle style) {
+    return [UIFont preferredFontForTextStyle:style];
+}
+
+static UIFont *oneios_mono_digit_font(UIFontTextStyle style, CGFloat baseSize, UIFontWeight weight) {
+    UIFont *base = [UIFont monospacedDigitSystemFontOfSize:baseSize weight:weight];
+    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:base];
+}
+
+static UIFont *oneios_mono_code_font(CGFloat baseSize) {
+    UIFont *base = [UIFont monospacedSystemFontOfSize:baseSize weight:UIFontWeightRegular];
+    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1] scaledFontForFont:base];
+}
+
+static UIImage *oneios_symbol(NSString *name, UIImageSymbolScale scale) {
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithScale:scale];
+    UIImage *img = [UIImage systemImageNamed:name withConfiguration:cfg];
+    return img ?: [UIImage systemImageNamed:name];
+}
+
 static UIVisualEffect *oneios_make_glass_effect(NSInteger glassStyle, UIColor *tint, BOOL interactive) {
     Class glassCls = NSClassFromString(@"UIGlassEffect");
     SEL factorySel = @selector(effectWithStyle:);
@@ -106,106 +130,96 @@ static UIVisualEffect *oneios_make_glass_effect(NSInteger glassStyle, UIColor *t
             return fx;
         }
     }
-    /* Graceful fallback: UIBlurEffectStyleSystemChromeMaterialDark (19) */
-    return [UIBlurEffect effectWithStyle:(UIBlurEffectStyle)19];
+    return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
 }
 
-static UIVisualEffectView *oneios_glass_card(UIColor *tint, BOOL interactive) {
+static UIVisualEffectView *oneios_glass_surface(UIColor *tint, BOOL interactive, CGFloat cornerRadius) {
     UIVisualEffect *fx = oneios_make_glass_effect(0, tint, interactive);
     UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:fx];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.layer.cornerRadius = 18.0;
+    card.layer.cornerRadius = cornerRadius;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
     card.layer.masksToBounds = YES;
-    card.layer.borderWidth = 0.75;
-    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
     return card;
-}
-
-static UILabel *oneios_label(NSString *text, CGFloat size, UIFontWeight weight, UIColor *color) {
-    UILabel *l = [[UILabel alloc] init];
-    l.translatesAutoresizingMaskIntoConstraints = NO;
-    l.text = text;
-    l.font = [UIFont systemFontOfSize:size weight:weight];
-    l.textColor = color ?: UIColor.whiteColor;
-    l.numberOfLines = 0;
-    return l;
-}
-
-static UILabel *oneios_mono_label(NSString *text, CGFloat size, UIFontWeight weight, UIColor *color) {
-    UILabel *l = [[UILabel alloc] init];
-    l.translatesAutoresizingMaskIntoConstraints = NO;
-    l.text = text;
-    l.font = [UIFont monospacedDigitSystemFontOfSize:size weight:weight];
-    l.textColor = color ?: UIColor.whiteColor;
-    l.numberOfLines = 1;
-    return l;
-}
-
-static UIView *oneios_card_stack_in(UIVisualEffectView *card, UIStackView **outStack) {
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 10.0;
-    [card.contentView addSubview:stack];
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:card.contentView.topAnchor constant:16.0],
-        [stack.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor constant:-16.0],
-        [stack.leadingAnchor constraintEqualToAnchor:card.contentView.leadingAnchor constant:16.0],
-        [stack.trailingAnchor constraintEqualToAnchor:card.contentView.trailingAnchor constant:-16.0],
-    ]];
-    if (outStack) *outStack = stack;
-    return card;
-}
-
-static UIColor *oneios_color_accent(void) {
-    return [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:1.0];
-}
-
-static UIColor *oneios_color_indigo(void) {
-    return [UIColor colorWithRed:0.39 green:0.40 blue:0.95 alpha:1.0];
-}
-
-static UIColor *oneios_color_secondary(void) {
-    return [UIColor colorWithWhite:0.74 alpha:1.0];
 }
 
 static UIColor *oneios_color_for_thermal_state(NSString *state) {
     NSString *s = state.lowercaseString;
-    if ([s isEqualToString:@"critical"] || [s isEqualToString:@"emergency"]) {
-        return [UIColor colorWithRed:0.96 green:0.26 blue:0.24 alpha:1.0];
+    if ([s isEqualToString:@"critical"] || [s isEqualToString:@"emergency"] ||
+        [s isEqualToString:@"trapping"] || [s isEqualToString:@"sleeping"]) {
+        return UIColor.systemRedColor;
     }
-    if ([s isEqualToString:@"serious"] || [s isEqualToString:@"hot"] || [s isEqualToString:@"severe"]) {
-        return [UIColor colorWithRed:0.98 green:0.57 blue:0.15 alpha:1.0];
+    if ([s isEqualToString:@"serious"] || [s isEqualToString:@"heavy"] ||
+        [s isEqualToString:@"hot"] || [s isEqualToString:@"severe"]) {
+        return UIColor.systemOrangeColor;
     }
-    if ([s isEqualToString:@"fair"] || [s isEqualToString:@"warm"]) {
-        return [UIColor colorWithRed:0.96 green:0.78 blue:0.18 alpha:1.0];
+    if ([s isEqualToString:@"fair"] || [s isEqualToString:@"moderate"] ||
+        [s isEqualToString:@"light"] || [s isEqualToString:@"warm"]) {
+        return UIColor.systemYellowColor;
     }
     if ([s isEqualToString:@"nominal"] || [s isEqualToString:@"cool"] || [s isEqualToString:@"normal"]) {
-        return [UIColor colorWithRed:0.20 green:0.84 blue:0.48 alpha:1.0];
+        return UIColor.systemGreenColor;
     }
-    return [UIColor colorWithWhite:0.55 alpha:1.0];
+    return UIColor.secondaryLabelColor;
 }
 
 static UIColor *oneios_color_for_bridge_state(NSString *state) {
     NSString *s = state.lowercaseString;
     if ([s isEqualToString:@"ready"] || [s isEqualToString:@"online"]) {
-        return [UIColor colorWithRed:0.20 green:0.84 blue:0.48 alpha:1.0];
+        return UIColor.systemGreenColor;
     }
     if ([s isEqualToString:@"idle"] || [s isEqualToString:@"standby"]) {
-        return [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:1.0];
+        return UIColor.systemBlueColor;
     }
     if ([s isEqualToString:@"disabled"]) {
-        return [UIColor colorWithWhite:0.50 alpha:1.0];
+        return UIColor.secondaryLabelColor;
     }
     if ([s isEqualToString:@"unavailable"] || [s isEqualToString:@"degraded"]) {
-        return [UIColor colorWithRed:0.98 green:0.57 blue:0.15 alpha:1.0];
+        return UIColor.systemOrangeColor;
     }
-    return [UIColor colorWithWhite:0.42 alpha:1.0];
+    return UIColor.tertiaryLabelColor;
+}
+
+static NSString *oneios_pretty_state(NSString *raw) {
+    if (!raw.length) return @"Unknown";
+    return raw.capitalizedString;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Host Control IPC: atomic file writes + AF_UNIX control.sock                */
+/* Host Control IPC: /private/var/oneios/run (fallback /private/var/run/oneios) */
 /* -------------------------------------------------------------------------- */
+
+static NSString *oneios_active_run_dir(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if ([fm fileExistsAtPath:[kOneiOSPrimaryRunDir stringByAppendingPathComponent:kOneiOSTelemetryFile]]) {
+        return kOneiOSPrimaryRunDir;
+    }
+    if ([fm fileExistsAtPath:kOneiOSPrimaryRunDir isDirectory:&isDir] && isDir) {
+        return kOneiOSPrimaryRunDir;
+    }
+    isDir = NO;
+    if ([fm fileExistsAtPath:[kOneiOSFallbackRunDir stringByAppendingPathComponent:kOneiOSTelemetryFile]]) {
+        return kOneiOSFallbackRunDir;
+    }
+    if ([fm fileExistsAtPath:kOneiOSFallbackRunDir isDirectory:&isDir] && isDir) {
+        return kOneiOSFallbackRunDir;
+    }
+    return kOneiOSPrimaryRunDir;
+}
+
+static NSString *oneios_resolve_read_path(NSString *fileName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *primary = [kOneiOSPrimaryRunDir stringByAppendingPathComponent:fileName];
+    if ([fm isReadableFileAtPath:primary]) {
+        return primary;
+    }
+    NSString *fallback = [kOneiOSFallbackRunDir stringByAppendingPathComponent:fileName];
+    if ([fm isReadableFileAtPath:fallback]) {
+        return fallback;
+    }
+    return primary;
+}
 
 static BOOL oneios_atomic_write_data(NSString *path, NSData *data, NSString **errorOut) {
     if (!path.length || !data) {
@@ -247,6 +261,8 @@ static BOOL oneios_atomic_write_data(NSString *path, NSData *data, NSString **er
         offset += (size_t)n;
         remaining -= (size_t)n;
     }
+    (void)fchmod(fd, 0644);
+    (void)fsync(fd);
     close(fd);
     if (rename(cTmp, cDst) != 0) {
         int saved = errno;
@@ -258,7 +274,8 @@ static BOOL oneios_atomic_write_data(NSString *path, NSData *data, NSString **er
 }
 
 static BOOL oneios_send_control_socket(NSData *jsonLine, NSString **replyOut) {
-    if (![[NSFileManager defaultManager] fileExistsAtPath:kOneiOSControlSockPath]) {
+    NSString *sockNSPath = oneios_resolve_read_path(kOneiOSControlSockFile);
+    if (![[NSFileManager defaultManager] fileExistsAtPath:sockNSPath]) {
         return NO;
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -275,7 +292,7 @@ static BOOL oneios_send_control_socket(NSData *jsonLine, NSString **replyOut) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    const char *sockPath = kOneiOSControlSockPath.fileSystemRepresentation;
+    const char *sockPath = sockNSPath.fileSystemRepresentation;
     if (strlen(sockPath) >= sizeof(addr.sun_path)) {
         close(fd);
         return NO;
@@ -319,17 +336,18 @@ static NSString *oneios_trigger_return_to_oneui(void) {
     NSString *sockReply = nil;
     BOOL sentSock = oneios_send_control_socket([json dataUsingEncoding:NSUTF8StringEncoding], &sockReply);
 
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSReturnReqFile];
     NSString *marker = [NSString stringWithFormat:@"app: org.oneios.ControlCenter user requested return at %.0f\n",
                                                   [[NSDate date] timeIntervalSince1970]];
     NSString *fileErr = nil;
-    BOOL wroteFile = oneios_atomic_write_data(kOneiOSReturnReqPath,
+    BOOL wroteFile = oneios_atomic_write_data(reqPath,
                                               [marker dataUsingEncoding:NSUTF8StringEncoding],
                                               &fileErr);
     if (sentSock && wroteFile) {
         return @"Return signal sent over control.sock and return.request.";
     }
     if (wroteFile) {
-        return @"Wrote /private/var/run/oneios/return.request. Returning to One UI.";
+        return [NSString stringWithFormat:@"Wrote %@. Returning to One UI.", reqPath];
     }
     if (sentSock) {
         return sockReply.length ? sockReply : @"Return request accepted by control.sock.";
@@ -345,21 +363,23 @@ static NSString *oneios_trigger_import_wifi(void) {
     if (oneios_send_control_socket(payload, &sockReply)) {
         return sockReply.length ? sockReply : @"Wi-Fi import request sent over control.sock.";
     }
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSImportWifiReqFile];
     NSString *fileErr = nil;
-    if (oneios_atomic_write_data(kOneiOSImportWifiReqPath, payload, &fileErr)) {
-        return @"Wrote /private/var/run/oneios/import_wifi.request (opt-in queued).";
+    if (oneios_atomic_write_data(reqPath, payload, &fileErr)) {
+        return [NSString stringWithFormat:@"Queued opt-in Wi-Fi import at %@.", reqPath];
     }
     return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
                                       fileErr ?: @"no active OneiOS session"];
 }
 
 /* -------------------------------------------------------------------------- */
-/* Telemetry Store (1s NSTimer polling /private/var/run/oneios/telemetry.json)*/
+/* Telemetry Store (1s NSTimer polling /private/var/oneios/run/telemetry.json)*/
 /* -------------------------------------------------------------------------- */
 
 @interface OneiOSTelemetryStore : NSObject
 @property(nonatomic, strong, readonly) NSDictionary *snapshot;
 @property(nonatomic, assign, readonly) BOOL hostConnected;
+@property(nonatomic, copy, readonly) NSString *telemetryPath;
 @property(nonatomic, strong, readonly) NSArray<NSNumber *> *socHistory;
 @property(nonatomic, strong, readonly) NSArray<NSNumber *> *caseHistory;
 @property(nonatomic, strong, readonly) NSArray<NSNumber *> *batteryHistory;
@@ -373,6 +393,7 @@ static NSString *oneios_trigger_import_wifi(void) {
     NSTimer *_timer;
     NSDictionary *_snapshot;
     BOOL _hostConnected;
+    NSString *_telemetryPath;
     NSMutableArray<NSNumber *> *_socHist;
     NSMutableArray<NSNumber *> *_caseHist;
     NSMutableArray<NSNumber *> *_battHist;
@@ -391,6 +412,7 @@ static NSString *oneios_trigger_import_wifi(void) {
     self = [super init];
     if (self) {
         _ioQueue = dispatch_queue_create("org.oneios.telemetry.io", DISPATCH_QUEUE_SERIAL);
+        _telemetryPath = [kOneiOSPrimaryRunDir stringByAppendingPathComponent:kOneiOSTelemetryFile];
         _socHist = [NSMutableArray arrayWithCapacity:kSparklineMaxSamples];
         _caseHist = [NSMutableArray arrayWithCapacity:kSparklineMaxSamples];
         _battHist = [NSMutableArray arrayWithCapacity:kSparklineMaxSamples];
@@ -404,6 +426,10 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (BOOL)hostConnected {
     return _hostConnected;
+}
+
+- (NSString *)telemetryPath {
+    return _telemetryPath;
 }
 
 - (NSArray<NSNumber *> *)socHistory {
@@ -437,13 +463,15 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 - (void)refreshNow {
     dispatch_async(_ioQueue, ^{
-        NSData *data = [NSData dataWithContentsOfFile:kOneiOSTelemetryPath];
+        NSString *resolved = oneios_resolve_read_path(kOneiOSTelemetryFile);
+        NSData *data = [NSData dataWithContentsOfFile:resolved];
         NSDictionary *parsed = nil;
         if (data.length > 0) {
             id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             parsed = as_dict(obj);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            self->_telemetryPath = resolved;
             if (parsed) {
                 self->_snapshot = parsed;
                 self->_hostConnected = YES;
@@ -470,338 +498,526 @@ static NSString *oneios_trigger_import_wifi(void) {
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Base Scrollable Glass View Controller                                      */
+/* Table View Subclass for Smooth Sliders inside InsetGrouped Tables          */
 /* -------------------------------------------------------------------------- */
 
-@interface OneiOSBaseTabViewController : UIViewController
-@property(nonatomic, strong) UIScrollView *scrollView;
-@property(nonatomic, strong) UIStackView *contentStack;
-@property(nonatomic, strong) CAGradientLayer *bgGradient;
+@interface OneiOSControlTableView : UITableView
 @end
 
-@implementation OneiOSBaseTabViewController
+@implementation OneiOSControlTableView
+
+- (BOOL)touchesShouldCancelInContentView:(UIView *)view {
+    if ([view isKindOfClass:[UISlider class]] ||
+        [view isKindOfClass:[UISwitch class]] ||
+        [view isKindOfClass:[UISegmentedControl class]]) {
+        return NO;
+    }
+    return [super touchesShouldCancelInContentView:view];
+}
+
+@end
+
+/* -------------------------------------------------------------------------- */
+/* Tab 1: Overview (iOS 27 HIG InsetGrouped + Floating Liquid Glass Summary)  */
+/* -------------------------------------------------------------------------- */
+
+@interface OneiOSOverviewViewController : UITableViewController
+@end
+
+@implementation OneiOSOverviewViewController {
+    UIView *_heroHeaderWrapper;
+    UILabel *_heroDeviceLabel;
+    UILabel *_heroSubtitleLabel;
+    UILabel *_heroStatePill;
+    UILabel *_heroSocValue;
+    UILabel *_heroCaseValue;
+    UILabel *_heroBattValue;
+    UILabel *_heroFpsValue;
+    NSArray<NSArray<NSString *> *> *_bridgeDefs;
+    NSString *_actionStatusText;
+}
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        self.title = @"OneiOS";
+        _actionStatusText = @"Saved Wi-Fi import is strictly opt-in.";
+        _bridgeDefs = @[
+            @[ @"wifi", @"Wi-Fi", @"wifi" ],
+            @[ @"bt", @"Bluetooth", @"antenna.radiowaves.left.and.right" ],
+            @[ @"camera", @"Camera", @"camera.fill" ],
+            @[ @"audio", @"Audio", @"speaker.wave.2.fill" ],
+            @[ @"gnss", @"GNSS / GPS", @"location.fill" ],
+            @[ @"baseband", @"Baseband", @"antenna.radiowaves.left.and.right.circle" ],
+            @[ @"brightness", @"Brightness", @"sun.max.fill" ],
+            @[ @"haptics", @"Haptics", @"waveform" ],
+        ];
+    }
+    return self;
+}
+
+- (UILabel *)makeHeroMetricColumnIn:(UIStackView *)row title:(NSString *)title color:(UIColor *)color {
+    UIStackView *col = [[UIStackView alloc] init];
+    col.axis = UILayoutConstraintAxisVertical;
+    col.alignment = UIStackViewAlignmentLeading;
+    col.spacing = 2.0;
+
+    UILabel *k = [[UILabel alloc] init];
+    k.text = title;
+    k.font = oneios_font(UIFontTextStyleCaption1);
+    k.textColor = UIColor.secondaryLabelColor;
+    k.adjustsFontForContentSizeCategory = YES;
+
+    UILabel *v = [[UILabel alloc] init];
+    v.text = @"--";
+    v.font = oneios_mono_digit_font(UIFontTextStyleHeadline, 17.0, UIFontWeightSemibold);
+    v.textColor = color;
+    v.adjustsFontForContentSizeCategory = YES;
+    v.adjustsFontSizeToFitWidth = YES;
+    v.minimumScaleFactor = 0.75;
+
+    [col addArrangedSubview:k];
+    [col addArrangedSubview:v];
+    [row addArrangedSubview:col];
+    return v;
+}
+
+- (UIView *)buildHeroHeaderView {
+    UIView *wrapper = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 390.0, 146.0)];
+    wrapper.backgroundColor = UIColor.clearColor;
+
+    UIVisualEffectView *glass = oneios_glass_surface(nil, NO, 20.0);
+    [wrapper addSubview:glass];
+
+    UIStackView *vStack = [[UIStackView alloc] init];
+    vStack.translatesAutoresizingMaskIntoConstraints = NO;
+    vStack.axis = UILayoutConstraintAxisVertical;
+    vStack.spacing = 12.0;
+    [glass.contentView addSubview:vStack];
+
+    /* Top row: device info + thermal state capsule */
+    UIStackView *topRow = [[UIStackView alloc] init];
+    topRow.axis = UILayoutConstraintAxisHorizontal;
+    topRow.alignment = UIStackViewAlignmentCenter;
+    topRow.spacing = 8.0;
+
+    UIStackView *idStack = [[UIStackView alloc] init];
+    idStack.axis = UILayoutConstraintAxisVertical;
+    idStack.spacing = 2.0;
+
+    _heroDeviceLabel = [[UILabel alloc] init];
+    _heroDeviceLabel.text = @"OneiOS Session";
+    _heroDeviceLabel.font = oneios_font(UIFontTextStyleHeadline);
+    _heroDeviceLabel.textColor = UIColor.labelColor;
+    _heroDeviceLabel.adjustsFontForContentSizeCategory = YES;
+
+    _heroSubtitleLabel = [[UILabel alloc] init];
+    _heroSubtitleLabel.text = @"Waiting for host telemetry...";
+    _heroSubtitleLabel.font = oneios_font(UIFontTextStyleFootnote);
+    _heroSubtitleLabel.textColor = UIColor.secondaryLabelColor;
+    _heroSubtitleLabel.adjustsFontForContentSizeCategory = YES;
+
+    [idStack addArrangedSubview:_heroDeviceLabel];
+    [idStack addArrangedSubview:_heroSubtitleLabel];
+
+    _heroStatePill = [[UILabel alloc] init];
+    _heroStatePill.text = @"  WAITING  ";
+    _heroStatePill.font = oneios_mono_digit_font(UIFontTextStyleCaption2, 11.0, UIFontWeightBold);
+    _heroStatePill.textColor = UIColor.secondaryLabelColor;
+    _heroStatePill.backgroundColor = [UIColor.secondaryLabelColor colorWithAlphaComponent:0.14];
+    _heroStatePill.layer.cornerRadius = 10.0;
+    _heroStatePill.layer.masksToBounds = YES;
+    _heroStatePill.textAlignment = NSTextAlignmentCenter;
+    [_heroStatePill setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_heroStatePill setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_heroStatePill.heightAnchor constraintGreaterThanOrEqualToConstant:22.0].active = YES;
+
+    [topRow addArrangedSubview:idStack];
+    [topRow addArrangedSubview:_heroStatePill];
+    [vStack addArrangedSubview:topRow];
+
+    /* Hairline divider */
+    UIView *divider = [[UIView alloc] init];
+    divider.backgroundColor = UIColor.separatorColor;
+    [divider.heightAnchor constraintEqualToConstant:0.5].active = YES;
+    [vStack addArrangedSubview:divider];
+
+    /* 4-column live KPI strip */
+    UIStackView *kpiRow = [[UIStackView alloc] init];
+    kpiRow.axis = UILayoutConstraintAxisHorizontal;
+    kpiRow.distribution = UIStackViewDistributionFillEqually;
+    kpiRow.spacing = 8.0;
+    _heroSocValue = [self makeHeroMetricColumnIn:kpiRow title:@"SoC" color:UIColor.systemBlueColor];
+    _heroCaseValue = [self makeHeroMetricColumnIn:kpiRow title:@"Case" color:UIColor.systemOrangeColor];
+    _heroBattValue = [self makeHeroMetricColumnIn:kpiRow title:@"Battery" color:UIColor.systemGreenColor];
+    _heroFpsValue = [self makeHeroMetricColumnIn:kpiRow title:@"Display" color:UIColor.labelColor];
+    [vStack addArrangedSubview:kpiRow];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.topAnchor constraintEqualToAnchor:wrapper.topAnchor constant:8.0],
+        [glass.bottomAnchor constraintEqualToAnchor:wrapper.bottomAnchor constant:-8.0],
+        [glass.leadingAnchor constraintEqualToAnchor:wrapper.leadingAnchor constant:20.0],
+        [glass.trailingAnchor constraintEqualToAnchor:wrapper.trailingAnchor constant:-20.0],
+
+        [vStack.topAnchor constraintEqualToAnchor:glass.contentView.topAnchor constant:14.0],
+        [vStack.bottomAnchor constraintEqualToAnchor:glass.contentView.bottomAnchor constant:-14.0],
+        [vStack.leadingAnchor constraintEqualToAnchor:glass.contentView.leadingAnchor constant:16.0],
+        [vStack.trailingAnchor constraintEqualToAnchor:glass.contentView.trailingAnchor constant:-16.0],
+    ]];
+    return wrapper;
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.11 alpha:1.0];
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 48.0;
 
-    CAGradientLayer *grad = [CAGradientLayer layer];
-    grad.colors = @[
-        (id)[UIColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:1.0].CGColor,
-        (id)[UIColor colorWithRed:0.04 green:0.07 blue:0.14 alpha:1.0].CGColor,
-        (id)[UIColor colorWithRed:0.03 green:0.04 blue:0.08 alpha:1.0].CGColor,
-    ];
-    grad.locations = @[ @0.0, @0.5, @1.0 ];
-    grad.startPoint = CGPointMake(0.1, 0.0);
-    grad.endPoint = CGPointMake(0.9, 1.0);
-    grad.frame = self.view.bounds;
-    [self.view.layer insertSublayer:grad atIndex:0];
-    self.bgGradient = grad;
+    _heroHeaderWrapper = [self buildHeroHeaderView];
+    self.tableView.tableHeaderView = _heroHeaderWrapper;
 
-    UIScrollView *scroll = [[UIScrollView alloc] init];
-    scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    scroll.alwaysBounceVertical = YES;
-    scroll.showsVerticalScrollIndicator = YES;
-    [self.view addSubview:scroll];
-    self.scrollView = scroll;
+    UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+    [rc addTarget:self action:@selector(onPullToRefresh:) forControlEvents:UIControlEventValueChanged];
+    self.refreshControl = rc;
 
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 14.0;
-    [scroll addSubview:stack];
-    self.contentStack = stack;
-
-    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-
-        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16.0],
-        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-20.0],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:16.0],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-16.0],
-    ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onTelemetryUpdated)
+                                                 name:kOneiOSTelemetryUpdatedNotification
+                                               object:nil];
+    [self updateHeaderMetrics];
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    self.bgGradient.frame = self.view.bounds;
-}
-
-- (UIStatusBarStyle)preferredStatusBarStyle {
-    return UIStatusBarStyleLightContent;
-}
-
-@end
-
-/* -------------------------------------------------------------------------- */
-/* Tab 1: Overview                                                            */
-/* -------------------------------------------------------------------------- */
-
-@interface OneiOSOverviewViewController : OneiOSBaseTabViewController
-@end
-
-@implementation OneiOSOverviewViewController {
-    UILabel *_subtitleLabel;
-    UILabel *_fpsValueLabel;
-    UILabel *_displayDetailLabel;
-    UILabel *_displayFlagsLabel;
-    UILabel *_thermalBadgeLabel;
-    UILabel *_thermalDetailLabel;
-    UILabel *_computeDetailLabel;
-    UILabel *_memoryDetailLabel;
-    NSMutableDictionary<NSString *, UILabel *> *_bridgeLabels;
-    NSMutableDictionary<NSString *, UIView *> *_bridgeDots;
-    UILabel *_actionStatusLabel;
-}
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    _bridgeLabels = [NSMutableDictionary dictionary];
-    _bridgeDots = [NSMutableDictionary dictionary];
-
-    /* Header */
-    UILabel *title = oneios_label(@"OneiOS", 30.0, UIFontWeightBold, UIColor.whiteColor);
-    _subtitleLabel = oneios_label(@"Connecting to /private/var/run/oneios/telemetry.json...",
-                                  13.0, UIFontWeightMedium, oneios_color_secondary());
-    [self.contentStack addArrangedSubview:title];
-    [self.contentStack addArrangedSubview:_subtitleLabel];
-
-    /* Display & FPS Card */
-    UIStackView *dispStack = nil;
-    UIVisualEffectView *dispCard = oneios_glass_card([oneios_color_accent() colorWithAlphaComponent:0.08], NO);
-    oneios_card_stack_in(dispCard, &dispStack);
-    [dispStack addArrangedSubview:oneios_label(@"DISPLAY & SCANOUT", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-    _fpsValueLabel = oneios_mono_label(@"-- FPS", 32.0, UIFontWeightBold, UIColor.whiteColor);
-    _displayDetailLabel = oneios_mono_label(@"Resolution: --   Target: -- Hz", 13.0, UIFontWeightMedium, oneios_color_secondary());
-    _displayFlagsLabel = oneios_label(@"VRR: --   AOD: --   DT2W: --", 13.0, UIFontWeightMedium, oneios_color_secondary());
-    [dispStack addArrangedSubview:_fpsValueLabel];
-    [dispStack addArrangedSubview:_displayDetailLabel];
-    [dispStack addArrangedSubview:_displayFlagsLabel];
-    [self.contentStack addArrangedSubview:dispCard];
-
-    /* Thermal & Compute Card */
-    UIStackView *sysStack = nil;
-    UIVisualEffectView *sysCard = oneios_glass_card(nil, NO);
-    oneios_card_stack_in(sysCard, &sysStack);
-    UIStackView *thHead = [[UIStackView alloc] init];
-    thHead.axis = UILayoutConstraintAxisHorizontal;
-    thHead.distribution = UIStackViewDistributionEqualSpacing;
-    [thHead addArrangedSubview:oneios_label(@"THERMAL, COMPUTE & MEMORY", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-    _thermalBadgeLabel = oneios_label(@"UNKNOWN", 11.0, UIFontWeightBold, UIColor.whiteColor);
-    _thermalBadgeLabel.textAlignment = NSTextAlignmentCenter;
-    [thHead addArrangedSubview:_thermalBadgeLabel];
-    [sysStack addArrangedSubview:thHead];
-
-    _thermalDetailLabel = oneios_mono_label(@"SoC -- C   Case -- C   Batt -- C (--%)", 13.5, UIFontWeightSemibold, UIColor.whiteColor);
-    _thermalDetailLabel.numberOfLines = 0;
-    _computeDetailLabel = oneios_mono_label(@"CPU --%   GPU -- MHz (--%)", 13.0, UIFontWeightMedium, oneios_color_secondary());
-    _computeDetailLabel.numberOfLines = 0;
-    _memoryDetailLabel = oneios_mono_label(@"RAM -- / -- MiB   Swap Out: 0 KiB/s", 13.0, UIFontWeightMedium, oneios_color_secondary());
-    _memoryDetailLabel.numberOfLines = 0;
-    [sysStack addArrangedSubview:_thermalDetailLabel];
-    [sysStack addArrangedSubview:_computeDetailLabel];
-    [sysStack addArrangedSubview:_memoryDetailLabel];
-    [self.contentStack addArrangedSubview:sysCard];
-
-    /* Hardware Bridges Card */
-    UIStackView *brStack = nil;
-    UIVisualEffectView *brCard = oneios_glass_card(nil, NO);
-    oneios_card_stack_in(brCard, &brStack);
-    [brStack addArrangedSubview:oneios_label(@"HARDWARE BRIDGES", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-
-    NSArray<NSArray<NSString *> *> *bridgeDefs = @[
-        @[ @"wifi", @"Wi-Fi" ],
-        @[ @"bt", @"Bluetooth" ],
-        @[ @"camera", @"Camera" ],
-        @[ @"audio", @"Audio" ],
-        @[ @"gnss", @"GNSS / GPS" ],
-        @[ @"baseband", @"Baseband" ],
-        @[ @"brightness", @"Brightness" ],
-        @[ @"haptics", @"Haptics" ],
-    ];
-    for (NSUInteger i = 0; i < bridgeDefs.count; i += 2) {
-        UIStackView *row = [[UIStackView alloc] init];
-        row.axis = UILayoutConstraintAxisHorizontal;
-        row.distribution = UIStackViewDistributionFillEqually;
-        row.spacing = 10.0;
-        for (NSUInteger j = 0; j < 2 && (i + j) < bridgeDefs.count; j++) {
-            NSString *key = bridgeDefs[i + j][0];
-            NSString *labelText = bridgeDefs[i + j][1];
-            UIView *pill = [[UIView alloc] init];
-            pill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
-            pill.layer.cornerRadius = 10.0;
-
-            UIView *dot = [[UIView alloc] init];
-            dot.translatesAutoresizingMaskIntoConstraints = NO;
-            dot.layer.cornerRadius = 4.5;
-            dot.backgroundColor = oneios_color_for_bridge_state(@"unknown");
-            _bridgeDots[key] = dot;
-
-            UILabel *nameL = oneios_label(labelText, 12.5, UIFontWeightSemibold, UIColor.whiteColor);
-            UILabel *stateL = oneios_label(@"unknown", 11.5, UIFontWeightMedium, oneios_color_secondary());
-            stateL.textAlignment = NSTextAlignmentRight;
-            _bridgeLabels[key] = stateL;
-
-            [pill addSubview:dot];
-            [pill addSubview:nameL];
-            [pill addSubview:stateL];
-            [NSLayoutConstraint activateConstraints:@[
-                [dot.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:10.0],
-                [dot.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
-                [dot.widthAnchor constraintEqualToConstant:9.0],
-                [dot.heightAnchor constraintEqualToConstant:9.0],
-
-                [nameL.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:7.0],
-                [nameL.topAnchor constraintEqualToAnchor:pill.topAnchor constant:8.0],
-                [nameL.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-8.0],
-
-                [stateL.leadingAnchor constraintGreaterThanOrEqualToAnchor:nameL.trailingAnchor constant:4.0],
-                [stateL.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-10.0],
-                [stateL.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
-            ]];
-            [row addArrangedSubview:pill];
+    if (_heroHeaderWrapper && self.tableView.bounds.size.width > 0.0) {
+        CGFloat width = self.tableView.bounds.size.width;
+        if (fabs(_heroHeaderWrapper.frame.size.width - width) > 0.5) {
+            CGRect f = _heroHeaderWrapper.frame;
+            f.size.width = width;
+            _heroHeaderWrapper.frame = f;
+            self.tableView.tableHeaderView = _heroHeaderWrapper;
         }
-        [brStack addArrangedSubview:row];
     }
-    [self.contentStack addArrangedSubview:brCard];
-
-    /* Actions Card */
-    UIStackView *actStack = nil;
-    UIVisualEffectView *actCard = oneios_glass_card(nil, YES);
-    oneios_card_stack_in(actCard, &actStack);
-    [actStack addArrangedSubview:oneios_label(@"SESSION ACTIONS", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-
-    UIButton *returnBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    returnBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [returnBtn setTitle:@"Return to One UI" forState:UIControlStateNormal];
-    [returnBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    returnBtn.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
-    returnBtn.backgroundColor = [UIColor colorWithRed:0.86 green:0.18 blue:0.20 alpha:0.92];
-    returnBtn.layer.cornerRadius = 13.0;
-    [returnBtn.heightAnchor constraintEqualToConstant:48.0].active = YES;
-    [returnBtn addTarget:self action:@selector(onReturnTapped) forControlEvents:UIControlEventTouchUpInside];
-    [actStack addArrangedSubview:returnBtn];
-
-    UIButton *wifiBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    wifiBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [wifiBtn setTitle:@"Import Saved Wi-Fi (Opt-In)" forState:UIControlStateNormal];
-    [wifiBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    wifiBtn.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-    wifiBtn.backgroundColor = [oneios_color_indigo() colorWithAlphaComponent:0.82];
-    wifiBtn.layer.cornerRadius = 13.0;
-    [wifiBtn.heightAnchor constraintEqualToConstant:44.0].active = YES;
-    [wifiBtn addTarget:self action:@selector(onImportWifiTapped) forControlEvents:UIControlEventTouchUpInside];
-    [actStack addArrangedSubview:wifiBtn];
-
-    _actionStatusLabel = oneios_label(@"Ready. Saved Wi-Fi import is strictly opt-in.",
-                                      12.0, UIFontWeightRegular, oneios_color_secondary());
-    [actStack addArrangedSubview:_actionStatusLabel];
-    [self.contentStack addArrangedSubview:actCard];
-
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(updateUI)
-                                                 name:kOneiOSTelemetryUpdatedNotification
-                                               object:nil];
-    [self updateUI];
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (void)updateUI {
+- (void)onPullToRefresh:(UIRefreshControl *)sender {
+    [[OneiOSTelemetryStore sharedStore] refreshNow];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       [sender endRefreshing];
+                   });
+}
+
+- (void)updateHeaderMetrics {
     OneiOSTelemetryStore *store = [OneiOSTelemetryStore sharedStore];
     NSDictionary *snap = store.snapshot;
     if (!store.hostConnected || !snap) {
-        _subtitleLabel.text = @"Standalone mode (waiting for /private/var/run/oneios/telemetry.json)";
+        _heroDeviceLabel.text = @"OneiOS";
+        _heroSubtitleLabel.text = [NSString stringWithFormat:@"Waiting for %@", store.telemetryPath];
+        _heroStatePill.text = @"  OFFLINE  ";
+        _heroStatePill.textColor = UIColor.secondaryLabelColor;
+        _heroStatePill.backgroundColor = [UIColor.secondaryLabelColor colorWithAlphaComponent:0.14];
+        _heroSocValue.text = @"--";
+        _heroCaseValue.text = @"--";
+        _heroBattValue.text = @"--";
+        _heroFpsValue.text = @"--";
         return;
     }
 
-    NSString *device = as_string(snap[@"device"]) ?: @"SM-S928";
+    NSString *device = as_string(snap[@"device"]) ?: @"Galaxy Ultra";
     NSString *engine = as_string(snap[@"engine"]) ?: @"ikernel";
     double uptime = 0.0;
     get_double(snap, @"uptime_s", &uptime);
     unsigned long up = (unsigned long)llround(uptime);
-    _subtitleLabel.text = [NSString stringWithFormat:@"%@  |  %@  |  up %lum %02lus",
-                                                     device, engine, up / 60, up % 60];
-
-    NSDictionary *disp = as_dict(snap[@"display"]);
-    double fps = 0.0, targetHz = 0.0, width = 0.0, height = 0.0;
-    BOOL hasFps = get_double(disp, @"fps", &fps);
-    BOOL hasHz = get_double(disp, @"target_hz", &targetHz);
-    BOOL hasW = get_double(disp, @"width", &width);
-    BOOL hasH = get_double(disp, @"height", &height);
-    BOOL vrr = NO, aod = NO, dt2w = NO;
-    BOOL hasVrr = get_bool(disp, @"vrr", &vrr);
-    BOOL hasAod = get_bool(disp, @"aod", &aod);
-    BOOL hasDt2w = get_bool(disp, @"dt2w", &dt2w);
-
-    _fpsValueLabel.text = hasFps ? [NSString stringWithFormat:@"%.1f FPS", fps] : @"-- FPS";
-    _displayDetailLabel.text = [NSString stringWithFormat:@"Resolution: %@   Target: %@",
-                                                          (hasW && hasH) ? [NSString stringWithFormat:@"%.0fx%.0f", width, height] : @"--",
-                                                          hasHz ? [NSString stringWithFormat:@"%.0f Hz", targetHz] : @"--"];
-    _displayFlagsLabel.text = [NSString stringWithFormat:@"VRR: %@   AOD: %@   DT2W: %@",
-                                                         hasVrr ? (vrr ? @"On" : @"Off") : @"--",
-                                                         hasAod ? (aod ? @"On" : @"Off") : @"--",
-                                                         hasDt2w ? (dt2w ? @"On" : @"Off") : @"--"];
+    _heroDeviceLabel.text = device;
+    _heroSubtitleLabel.text = [NSString stringWithFormat:@"%@  ·  up %lum %02lus", engine, up / 60, up % 60];
 
     NSDictionary *th = as_dict(snap[@"thermal"]);
     NSString *thState = as_string(th[@"state"]) ?: @"unknown";
-    _thermalBadgeLabel.text = thState.uppercaseString;
-    _thermalBadgeLabel.textColor = oneios_color_for_thermal_state(thState);
+    UIColor *thColor = oneios_color_for_thermal_state(thState);
+    _heroStatePill.text = [NSString stringWithFormat:@"  %@  ", thState.uppercaseString];
+    _heroStatePill.textColor = thColor;
+    _heroStatePill.backgroundColor = [thColor colorWithAlphaComponent:0.16];
 
-    double socC = 0.0, caseC = 0.0, battC = 0.0, battPct = 0.0, battMa = 0.0;
-    BOOL hasSoc = get_double(th, @"soc_c", &socC);
-    BOOL hasCase = get_double(th, @"case_c", &caseC);
-    BOOL hasBatt = get_double(th, @"battery_c", &battC);
+    double soc = 0.0, kase = 0.0, battPct = 0.0, battC = 0.0, fps = 0.0;
+    BOOL hasSoc = get_double(th, @"soc_c", &soc);
+    BOOL hasCase = get_double(th, @"case_c", &kase);
     BOOL hasPct = get_double(th, @"battery_pct", &battPct);
-    BOOL hasMa = get_double(th, @"battery_ma", &battMa);
-    _thermalDetailLabel.text = [NSString stringWithFormat:@"SoC %@   Case %@   Batt %@ (%@%@)",
-                                                          hasSoc ? [NSString stringWithFormat:@"%.1f C", socC] : @"--",
-                                                          hasCase ? [NSString stringWithFormat:@"%.1f C", caseC] : @"--",
-                                                          hasBatt ? [NSString stringWithFormat:@"%.1f C", battC] : @"--",
-                                                          hasPct ? [NSString stringWithFormat:@"%.0f%%", battPct] : @"--",
-                                                          hasMa ? [NSString stringWithFormat:@", %.0f mA", battMa] : @""];
+    BOOL hasBattC = get_double(th, @"battery_c", &battC);
+    NSDictionary *disp = as_dict(snap[@"display"]);
+    BOOL hasFps = get_double(disp, @"fps", &fps);
 
-    NSDictionary *cpu = as_dict(snap[@"cpu"]);
-    NSDictionary *gpu = as_dict(snap[@"gpu"]);
-    double cpuPct = 0.0, gpuMhz = 0.0, gpuMax = 0.0, gpuPct = 0.0;
-    BOOL hasCpu = get_double(cpu, @"total_pct", &cpuPct);
-    BOOL hasGpuMhz = get_double(gpu, @"freq_mhz", &gpuMhz);
-    BOOL hasGpuMax = get_double(gpu, @"max_mhz", &gpuMax);
-    BOOL hasGpuPct = get_double(gpu, @"busy_pct", &gpuPct);
-    _computeDetailLabel.text = [NSString stringWithFormat:@"CPU %@   GPU %@%@ (%@)",
-                                                          hasCpu ? [NSString stringWithFormat:@"%.1f%%", cpuPct] : @"--",
-                                                          hasGpuMhz ? [NSString stringWithFormat:@"%.0f", gpuMhz] : @"--",
-                                                          hasGpuMax ? [NSString stringWithFormat:@"/%.0f MHz", gpuMax] : @" MHz",
-                                                          hasGpuPct ? [NSString stringWithFormat:@"%.0f%%", gpuPct] : @"--"];
+    _heroSocValue.text = hasSoc ? [NSString stringWithFormat:@"%.1f°C", soc] : @"--";
+    _heroCaseValue.text = hasCase ? [NSString stringWithFormat:@"%.1f°C", kase] : @"--";
+    if (hasPct) {
+        _heroBattValue.text = [NSString stringWithFormat:@"%.0f%%", battPct];
+    } else if (hasBattC) {
+        _heroBattValue.text = [NSString stringWithFormat:@"%.1f°C", battC];
+    } else {
+        _heroBattValue.text = @"--";
+    }
+    _heroFpsValue.text = hasFps ? [NSString stringWithFormat:@"%.0f FPS", fps] : @"--";
+}
 
-    NSDictionary *mem = as_dict(snap[@"memory"]);
-    double usedMib = 0.0, totalMib = 0.0, swapKib = 0.0;
-    BOOL hasUsed = get_double(mem, @"used_mib", &usedMib);
-    BOOL hasTotal = get_double(mem, @"total_mib", &totalMib);
-    BOOL hasSwap = get_double(mem, @"swap_out_kib_s", &swapKib);
-    _memoryDetailLabel.text = [NSString stringWithFormat:@"RAM %@ / %@ MiB   Swap Out: %@ KiB/s",
-                                                         hasUsed ? [NSString stringWithFormat:@"%.0f", usedMib] : @"--",
-                                                         hasTotal ? [NSString stringWithFormat:@"%.0f", totalMib] : @"--",
-                                                         hasSwap ? [NSString stringWithFormat:@"%.0f", swapKib] : @"0"];
-
-    NSDictionary *bridges = as_dict(snap[@"bridges"]);
-    for (NSString *key in _bridgeLabels) {
-        NSString *st = as_string(bridges[key]) ?: @"unknown";
-        _bridgeLabels[key].text = st;
-        _bridgeDots[key].backgroundColor = oneios_color_for_bridge_state(st);
+- (void)onTelemetryUpdated {
+    [self updateHeaderMetrics];
+    if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
+        [self.tableView reloadData];
     }
 }
 
-- (void)onReturnTapped {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Return to One UI"
-                                                                   message:@"End the active iOS display takeover and return cleanly to Android (One UI)?"
-                                                            preferredStyle:UIAlertControllerStyleAlert];
+#pragma mark - UITableViewDataSource
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return 3;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    switch (section) {
+        case 0: return 7; /* Live Telemetry */
+        case 1: return (NSInteger)_bridgeDefs.count; /* Hardware Bridges */
+        case 2: return 2; /* Session Actions */
+        default: return 0;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    switch (section) {
+        case 0: return @"Live Telemetry";
+        case 1: return @"Hardware Bridges";
+        case 2: return @"Session Actions";
+        default: return nil;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    (void)tableView;
+    if (section == 2) {
+        return _actionStatusText;
+    }
+    return nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
+    BOOL connected = [OneiOSTelemetryStore sharedStore].hostConnected && snap != nil;
+
+    if (indexPath.section == 0) {
+        static NSString *const kMetricId = @"MetricCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kMetricId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kMetricId];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.font = oneios_mono_digit_font(UIFontTextStyleSubheadline, 15.0, UIFontWeightRegular);
+            cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+        }
+        NSDictionary *th = as_dict(snap[@"thermal"]);
+        NSDictionary *disp = as_dict(snap[@"display"]);
+        NSDictionary *cpu = as_dict(snap[@"cpu"]);
+        NSDictionary *gpu = as_dict(snap[@"gpu"]);
+        NSDictionary *mem = as_dict(snap[@"memory"]);
+
+        NSString *title = @"";
+        NSString *value = @"--";
+        NSString *sym = @"circle";
+        UIColor *tint = UIColor.systemBlueColor;
+
+        switch (indexPath.row) {
+            case 0: {
+                title = @"SoC Temperature";
+                sym = @"flame.fill";
+                tint = UIColor.systemOrangeColor;
+                double v = 0.0;
+                if (connected && get_double(th, @"soc_c", &v)) {
+                    value = [NSString stringWithFormat:@"%.1f °C", v];
+                    if (v >= 85.0) tint = UIColor.systemRedColor;
+                }
+                break;
+            }
+            case 1: {
+                title = @"Case Temperature";
+                sym = @"thermometer.medium";
+                tint = UIColor.systemBlueColor;
+                double v = 0.0;
+                if (connected && get_double(th, @"case_c", &v)) {
+                    value = [NSString stringWithFormat:@"%.1f °C", v];
+                    if (v >= 46.0) tint = UIColor.systemRedColor;
+                    else if (v >= 42.0) tint = UIColor.systemOrangeColor;
+                }
+                break;
+            }
+            case 2: {
+                title = @"Battery";
+                sym = @"battery.100percent";
+                tint = UIColor.systemGreenColor;
+                double c = 0.0, pct = 0.0, ma = 0.0;
+                BOOL hasC = connected && get_double(th, @"battery_c", &c);
+                BOOL hasP = connected && get_double(th, @"battery_pct", &pct);
+                BOOL hasM = connected && get_double(th, @"battery_ma", &ma);
+                NSMutableArray<NSString *> *parts = [NSMutableArray array];
+                if (hasP) [parts addObject:[NSString stringWithFormat:@"%.0f%%", pct]];
+                if (hasC) [parts addObject:[NSString stringWithFormat:@"%.1f °C", c]];
+                if (hasM) [parts addObject:[NSString stringWithFormat:@"%.0f mA", ma]];
+                if (parts.count > 0) value = [parts componentsJoinedByString:@" · "];
+                break;
+            }
+            case 3: {
+                title = @"Display";
+                sym = @"display";
+                tint = UIColor.systemIndigoColor;
+                double fps = 0.0, hz = 0.0, w = 0.0, h = 0.0;
+                BOOL hasFps = connected && get_double(disp, @"fps", &fps);
+                BOOL hasHz = connected && get_double(disp, @"target_hz", &hz);
+                BOOL hasRes = connected && get_double(disp, @"width", &w) && get_double(disp, @"height", &h);
+                if (hasFps && hasHz) {
+                    value = [NSString stringWithFormat:@"%.1f FPS / %.0f Hz", fps, hz];
+                } else if (hasRes && hasHz) {
+                    value = [NSString stringWithFormat:@"%.0f×%.0f @ %.0f Hz", w, h, hz];
+                } else if (hasHz) {
+                    value = [NSString stringWithFormat:@"%.0f Hz", hz];
+                }
+                break;
+            }
+            case 4: {
+                title = @"CPU Load";
+                sym = @"cpu";
+                tint = UIColor.systemBlueColor;
+                double pct = 0.0;
+                if (connected && get_double(cpu, @"total_pct", &pct)) {
+                    value = [NSString stringWithFormat:@"%.1f%%", pct];
+                }
+                break;
+            }
+            case 5: {
+                title = @"GPU";
+                sym = @"square.3.layers.3d";
+                tint = UIColor.systemTealColor;
+                double freq = 0.0, maxF = 0.0, busy = 0.0;
+                BOOL hasF = connected && get_double(gpu, @"freq_mhz", &freq);
+                BOOL hasM = connected && get_double(gpu, @"max_mhz", &maxF);
+                BOOL hasB = connected && get_double(gpu, @"busy_pct", &busy);
+                if (hasF) {
+                    NSString *clk = hasM
+                        ? [NSString stringWithFormat:@"%.0f/%.0f MHz", freq, maxF]
+                        : [NSString stringWithFormat:@"%.0f MHz", freq];
+                    value = hasB ? [NSString stringWithFormat:@"%@ · %.0f%%", clk, busy] : clk;
+                }
+                break;
+            }
+            case 6: {
+                title = @"Memory & Swap";
+                sym = @"memorychip";
+                tint = UIColor.systemGreenColor;
+                double used = 0.0, total = 0.0, swap = 0.0;
+                BOOL hasU = connected && get_double(mem, @"used_mib", &used);
+                BOOL hasT = connected && get_double(mem, @"total_mib", &total);
+                BOOL hasS = connected && get_double(mem, @"swap_out_kib_s", &swap);
+                if (hasU && hasT) {
+                    double sw = hasS ? swap : 0.0;
+                    value = [NSString stringWithFormat:@"%.0f/%.0f MiB · %.0f KiB/s", used, total, sw];
+                    if (sw > 0.1) tint = UIColor.systemOrangeColor;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        cell.textLabel.text = title;
+        cell.detailTextLabel.text = value;
+        cell.imageView.image = oneios_symbol(sym, UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = tint;
+        return cell;
+    }
+
+    if (indexPath.section == 1) {
+        static NSString *const kBridgeId = @"BridgeCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kBridgeId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kBridgeId];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.font = oneios_font(UIFontTextStyleSubheadline);
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+        }
+        NSArray<NSString *> *def = _bridgeDefs[(NSUInteger)indexPath.row];
+        NSString *key = def[0];
+        NSString *name = def[1];
+        NSString *sym = def[2];
+        NSDictionary *bridges = as_dict(snap[@"bridges"]);
+        NSString *state = connected ? (as_string(bridges[key]) ?: @"unknown") : @"unknown";
+        UIColor *stColor = oneios_color_for_bridge_state(state);
+
+        cell.textLabel.text = name;
+        cell.detailTextLabel.text = oneios_pretty_state(state);
+        cell.detailTextLabel.textColor = stColor;
+        cell.imageView.image = oneios_symbol(sym, UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = stColor;
+        return cell;
+    }
+
+    /* Section 2: Session Actions */
+    static NSString *const kActionId = @"ActionCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kActionId];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kActionId];
+        cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    }
+    if (indexPath.row == 0) {
+        cell.textLabel.text = @"Return to One UI";
+        cell.textLabel.textColor = UIColor.systemRedColor;
+        cell.imageView.image = oneios_symbol(@"arrow.uturn.backward.circle.fill", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemRedColor;
+    } else {
+        cell.textLabel.text = @"Import Saved Wi-Fi (Opt-In)";
+        cell.textLabel.textColor = UIColor.systemBlueColor;
+        cell.imageView.image = oneios_symbol(@"wifi", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemBlueColor;
+    }
+    return cell;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    if (indexPath.section == 2) return 50.0;
+    return UITableViewAutomaticDimension;
+}
+
+#pragma mark - UITableViewDelegate
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 2) return;
+    if (indexPath.row == 0) {
+        [self promptReturnToOneUI];
+    } else if (indexPath.row == 1) {
+        [self promptImportWifi];
+    }
+}
+
+- (void)updateActionFooter:(NSString *)msg {
+    _actionStatusText = msg ?: @"";
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                  withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)promptReturnToOneUI {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Return to One UI"
+                         message:@"End the active iOS display takeover and return cleanly to Android (One UI)?"
+                  preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"Return to One UI"
@@ -811,20 +1027,18 @@ static NSString *oneios_trigger_import_wifi(void) {
                                                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                                                     NSString *msg = oneios_trigger_return_to_oneui();
                                                     dispatch_async(dispatch_get_main_queue(), ^{
-                                                        __strong typeof(weakSelf) strongSelf = weakSelf;
-                                                        if (strongSelf) {
-                                                            strongSelf->_actionStatusLabel.text = msg;
-                                                        }
+                                                        [weakSelf updateActionFooter:msg];
                                                     });
                                                 });
                                             }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)onImportWifiTapped {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Import Saved Wi-Fi (Opt-In)"
-                                                                   message:@"Request the OneiOS host bridge to import saved Android Wi-Fi networks into iOS? This is optional and only runs when you confirm."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
+- (void)promptImportWifi {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Import Saved Wi-Fi"
+                         message:@"Request the OneiOS host bridge to import saved Android Wi-Fi networks into iOS? This is strictly opt-in."
+                  preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"Import"
@@ -834,24 +1048,18 @@ static NSString *oneios_trigger_import_wifi(void) {
                                                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                                                     NSString *msg = oneios_trigger_import_wifi();
                                                     dispatch_async(dispatch_get_main_queue(), ^{
-                                                        __strong typeof(weakSelf) strongSelf = weakSelf;
-                                                        if (strongSelf) {
-                                                            strongSelf->_actionStatusLabel.text = msg;
-                                                        }
+                                                        [weakSelf updateActionFooter:msg];
                                                     });
-                                                    /* Check host response file once shortly after if written. */
-                                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)),
+                                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
                                                                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                                                                       NSData *resp = [NSData dataWithContentsOfFile:kOneiOSImportWifiRespPath];
+                                                                       NSString *respPath = oneios_resolve_read_path(kOneiOSImportWifiRespFile);
+                                                                       NSData *resp = [NSData dataWithContentsOfFile:respPath];
                                                                        if (resp.length > 0) {
                                                                            NSDictionary *d = as_dict([NSJSONSerialization JSONObjectWithData:resp options:0 error:nil]);
                                                                            NSString *hostMsg = as_string(d[@"message"]);
                                                                            if (hostMsg.length > 0) {
                                                                                dispatch_async(dispatch_get_main_queue(), ^{
-                                                                                   __strong typeof(weakSelf) strongSelf2 = weakSelf;
-                                                                                   if (strongSelf2) {
-                                                                                       strongSelf2->_actionStatusLabel.text = hostMsg;
-                                                                                   }
+                                                                                   [weakSelf updateActionFooter:hostMsg];
                                                                                });
                                                                            }
                                                                        }
@@ -864,7 +1072,7 @@ static NSString *oneios_trigger_import_wifi(void) {
 @end
 
 /* -------------------------------------------------------------------------- */
-/* CoreGraphics Sparkline View (Thermals Tab)                                 */
+/* CoreGraphics Sparkline View (Thermals Tab, Semantic Adaptive Colors)       */
 /* -------------------------------------------------------------------------- */
 
 @interface OneiOSSparklineView : UIView
@@ -878,9 +1086,11 @@ static NSString *oneios_trigger_import_wifi(void) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.22];
+        self.backgroundColor = UIColor.tertiarySystemFillColor;
         self.layer.cornerRadius = 12.0;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
         self.layer.masksToBounds = YES;
+        self.contentMode = UIViewContentModeRedraw;
     }
     return self;
 }
@@ -894,7 +1104,7 @@ static NSString *oneios_trigger_import_wifi(void) {
     if (samples.count < 2) return;
     CGContextSaveGState(ctx);
     CGContextSetStrokeColorWithColor(ctx, color.CGColor);
-    CGContextSetLineWidth(ctx, 2.0);
+    CGContextSetLineWidth(ctx, 2.25);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
     CGContextSetLineCap(ctx, kCGLineCapRound);
 
@@ -919,7 +1129,7 @@ static NSString *oneios_trigger_import_wifi(void) {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
-    CGRect plot = CGRectInset(rect, 10.0, 14.0);
+    CGRect plot = CGRectInset(rect, 12.0, 14.0);
     if (plot.size.width <= 4.0 || plot.size.height <= 4.0) return;
 
     double minV = 25.0;
@@ -939,12 +1149,12 @@ static NSString *oneios_trigger_import_wifi(void) {
         }
     }
 
-    /* Dashed thermal guide lines (43 C Warm, 46 C Hot, 49 C Critical) */
+    /* Dashed thermal threshold guides (43 C Warm, 46 C Hot, 49 C Critical) */
     const double guides[3] = { 43.0, 46.0, 49.0 };
     UIColor *guideColors[3] = {
-        [UIColor colorWithRed:0.96 green:0.78 blue:0.18 alpha:0.35],
-        [UIColor colorWithRed:0.98 green:0.57 blue:0.15 alpha:0.40],
-        [UIColor colorWithRed:0.96 green:0.26 blue:0.24 alpha:0.45],
+        [UIColor.systemYellowColor colorWithAlphaComponent:0.55],
+        [UIColor.systemOrangeColor colorWithAlphaComponent:0.60],
+        [UIColor.systemRedColor colorWithAlphaComponent:0.65],
     };
     double span = fmax(maxV - minV, 1.0);
     CGFloat dash[2] = { 4.0, 4.0 };
@@ -967,249 +1177,444 @@ static NSString *oneios_trigger_import_wifi(void) {
                 rect:plot
                 minV:minV
                 maxV:maxV
-               color:oneios_color_accent()];
+               color:UIColor.systemBlueColor];
     [self drawSeries:self.caseSamples
            inContext:ctx
                 rect:plot
                 minV:minV
                 maxV:maxV
-               color:[UIColor colorWithRed:0.98 green:0.57 blue:0.15 alpha:1.0]];
+               color:UIColor.systemOrangeColor];
     [self drawSeries:self.batterySamples
            inContext:ctx
                 rect:plot
                 minV:minV
                 maxV:maxV
-               color:[UIColor colorWithRed:0.20 green:0.84 blue:0.48 alpha:1.0]];
+               color:UIColor.systemGreenColor];
 }
 
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Tab 2: Thermals                                                            */
+/* Progress Meter Cell (Thermals Tab: CPU Clusters, GPU, RAM)                 */
 /* -------------------------------------------------------------------------- */
 
-@interface OneiOSThermalsViewController : OneiOSBaseTabViewController
+@interface OneiOSMeterCell : UITableViewCell
+@property(nonatomic, strong, readonly) UILabel *titleLabel;
+@property(nonatomic, strong, readonly) UILabel *valueLabel;
+@property(nonatomic, strong, readonly) UIProgressView *progressView;
+@end
+
+@implementation OneiOSMeterCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _titleLabel.font = oneios_font(UIFontTextStyleBody);
+        _titleLabel.textColor = UIColor.labelColor;
+        _titleLabel.adjustsFontForContentSizeCategory = YES;
+
+        _valueLabel = [[UILabel alloc] init];
+        _valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _valueLabel.font = oneios_mono_digit_font(UIFontTextStyleSubheadline, 14.0, UIFontWeightMedium);
+        _valueLabel.textColor = UIColor.secondaryLabelColor;
+        _valueLabel.textAlignment = NSTextAlignmentRight;
+        _valueLabel.adjustsFontForContentSizeCategory = YES;
+
+        _progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+        _progressView.translatesAutoresizingMaskIntoConstraints = NO;
+        _progressView.trackTintColor = UIColor.quaternarySystemFillColor;
+
+        [self.contentView addSubview:_titleLabel];
+        [self.contentView addSubview:_valueLabel];
+        [self.contentView addSubview:_progressView];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:10.0],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+
+            [_valueLabel.centerYAnchor constraintEqualToAnchor:_titleLabel.centerYAnchor],
+            [_valueLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor constant:8.0],
+            [_valueLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+
+            [_progressView.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:8.0],
+            [_progressView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+            [_progressView.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+            [_progressView.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12.0],
+        ]];
+    }
+    return self;
+}
+
+@end
+
+/* -------------------------------------------------------------------------- */
+/* Tab 2: Thermals (iOS 27 HIG InsetGrouped)                                  */
+/* -------------------------------------------------------------------------- */
+
+@interface OneiOSThermalsViewController : UITableViewController
 @end
 
 @implementation OneiOSThermalsViewController {
-    UILabel *_stateLabel;
-    UILabel *_socLabel;
-    UILabel *_caseLabel;
-    UILabel *_battLabel;
     OneiOSSparklineView *_sparkline;
-    UILabel *_cpuTotalLabel;
-    UIStackView *_clustersStack;
-    UILabel *_gpuLabel;
-    UIProgressView *_gpuBar;
-    UILabel *_ramLabel;
-    UIProgressView *_ramBar;
-    UILabel *_swapLabel;
+}
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        self.title = @"Thermals";
+    }
+    return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    [self.contentStack addArrangedSubview:oneios_label(@"Thermals & Compute", 28.0, UIFontWeightBold, UIColor.whiteColor)];
-
-    /* Temperature & Sparkline Card */
-    UIStackView *tempStack = nil;
-    UIVisualEffectView *tempCard = oneios_glass_card(nil, NO);
-    oneios_card_stack_in(tempCard, &tempStack);
-
-    UIStackView *head = [[UIStackView alloc] init];
-    head.axis = UILayoutConstraintAxisHorizontal;
-    head.distribution = UIStackViewDistributionEqualSpacing;
-    [head addArrangedSubview:oneios_label(@"TEMPERATURE SENSORS", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-    _stateLabel = oneios_label(@"UNKNOWN", 11.0, UIFontWeightBold, UIColor.whiteColor);
-    [head addArrangedSubview:_stateLabel];
-    [tempStack addArrangedSubview:head];
-
-    UIStackView *trio = [[UIStackView alloc] init];
-    trio.axis = UILayoutConstraintAxisHorizontal;
-    trio.distribution = UIStackViewDistributionFillEqually;
-    trio.spacing = 8.0;
-    _socLabel = oneios_mono_label(@"SoC\n-- C", 14.0, UIFontWeightBold, oneios_color_accent());
-    _socLabel.numberOfLines = 2;
-    _caseLabel = oneios_mono_label(@"Case\n-- C", 14.0, UIFontWeightBold, [UIColor colorWithRed:0.98 green:0.57 blue:0.15 alpha:1.0]);
-    _caseLabel.numberOfLines = 2;
-    _battLabel = oneios_mono_label(@"Battery\n-- C", 14.0, UIFontWeightBold, [UIColor colorWithRed:0.20 green:0.84 blue:0.48 alpha:1.0]);
-    _battLabel.numberOfLines = 2;
-    [trio addArrangedSubview:_socLabel];
-    [trio addArrangedSubview:_caseLabel];
-    [trio addArrangedSubview:_battLabel];
-    [tempStack addArrangedSubview:trio];
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52.0;
 
     _sparkline = [[OneiOSSparklineView alloc] initWithFrame:CGRectZero];
     _sparkline.translatesAutoresizingMaskIntoConstraints = NO;
-    [_sparkline.heightAnchor constraintEqualToConstant:130.0].active = YES;
-    [tempStack addArrangedSubview:_sparkline];
-    [tempStack addArrangedSubview:oneios_label(@"Cyan: SoC   Orange: Case   Green: Battery   Guides: 43 / 46 / 49 C",
-                                               11.0, UIFontWeightRegular, oneios_color_secondary())];
-    [self.contentStack addArrangedSubview:tempCard];
-
-    /* CPU Per-Cluster Card */
-    UIStackView *cpuCardStack = nil;
-    UIVisualEffectView *cpuCard = oneios_glass_card(nil, NO);
-    oneios_card_stack_in(cpuCard, &cpuCardStack);
-    UIStackView *cpuHead = [[UIStackView alloc] init];
-    cpuHead.axis = UILayoutConstraintAxisHorizontal;
-    cpuHead.distribution = UIStackViewDistributionEqualSpacing;
-    [cpuHead addArrangedSubview:oneios_label(@"CPU CLUSTERS", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-    _cpuTotalLabel = oneios_mono_label(@"Total --%", 12.0, UIFontWeightBold, UIColor.whiteColor);
-    [cpuHead addArrangedSubview:_cpuTotalLabel];
-    [cpuCardStack addArrangedSubview:cpuHead];
-
-    _clustersStack = [[UIStackView alloc] init];
-    _clustersStack.axis = UILayoutConstraintAxisVertical;
-    _clustersStack.spacing = 8.0;
-    [cpuCardStack addArrangedSubview:_clustersStack];
-    [self.contentStack addArrangedSubview:cpuCard];
-
-    /* GPU & Memory Card */
-    UIStackView *gmStack = nil;
-    UIVisualEffectView *gmCard = oneios_glass_card(nil, NO);
-    oneios_card_stack_in(gmCard, &gmStack);
-    [gmStack addArrangedSubview:oneios_label(@"GPU & MEMORY (ZERO SWAP)", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-
-    _gpuLabel = oneios_mono_label(@"GPU: -- / -- MHz  (--%)", 13.0, UIFontWeightSemibold, UIColor.whiteColor);
-    _gpuBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-    _gpuBar.tintColor = oneios_color_indigo();
-    _gpuBar.trackTintColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-
-    _ramLabel = oneios_mono_label(@"RAM: -- / -- MiB", 13.0, UIFontWeightSemibold, UIColor.whiteColor);
-    _ramBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-    _ramBar.tintColor = oneios_color_accent();
-    _ramBar.trackTintColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-
-    _swapLabel = oneios_mono_label(@"Swap Out: 0 KiB/s (locked RAM)", 12.5, UIFontWeightMedium,
-                                   [UIColor colorWithRed:0.20 green:0.84 blue:0.48 alpha:1.0]);
-
-    [gmStack addArrangedSubview:_gpuLabel];
-    [gmStack addArrangedSubview:_gpuBar];
-    [gmStack addArrangedSubview:_ramLabel];
-    [gmStack addArrangedSubview:_ramBar];
-    [gmStack addArrangedSubview:_swapLabel];
-    [self.contentStack addArrangedSubview:gmCard];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(updateUI)
+                                             selector:@selector(onTelemetryUpdated)
                                                  name:kOneiOSTelemetryUpdatedNotification
                                                object:nil];
-    [self updateUI];
+    [self onTelemetryUpdated];
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (void)updateUI {
+- (void)onTelemetryUpdated {
     OneiOSTelemetryStore *store = [OneiOSTelemetryStore sharedStore];
     _sparkline.socSamples = store.socHistory;
     _sparkline.caseSamples = store.caseHistory;
     _sparkline.batterySamples = store.batteryHistory;
     [_sparkline setNeedsDisplay];
+    if (!self.tableView.isDragging && !self.tableView.isDecelerating) {
+        [self.tableView reloadData];
+    }
+}
 
-    NSDictionary *snap = store.snapshot;
-    if (!store.hostConnected || !snap) return;
-
-    NSDictionary *th = as_dict(snap[@"thermal"]);
-    NSString *st = as_string(th[@"state"]) ?: @"unknown";
-    _stateLabel.text = st.uppercaseString;
-    _stateLabel.textColor = oneios_color_for_thermal_state(st);
-
-    double soc = 0.0, kase = 0.0, batt = 0.0, battPct = 0.0, battMa = 0.0;
-    BOOL hasSoc = get_double(th, @"soc_c", &soc);
-    BOOL hasCase = get_double(th, @"case_c", &kase);
-    BOOL hasBatt = get_double(th, @"battery_c", &batt);
-    BOOL hasPct = get_double(th, @"battery_pct", &battPct);
-    BOOL hasMa = get_double(th, @"battery_ma", &battMa);
-    _socLabel.text = [NSString stringWithFormat:@"SoC\n%@", hasSoc ? [NSString stringWithFormat:@"%.1f C", soc] : @"-- C"];
-    _caseLabel.text = [NSString stringWithFormat:@"Case\n%@", hasCase ? [NSString stringWithFormat:@"%.1f C", kase] : @"-- C"];
-    _battLabel.text = [NSString stringWithFormat:@"Battery%@\n%@%@",
-                                                 hasPct ? [NSString stringWithFormat:@" %.0f%%", battPct] : @"",
-                                                 hasBatt ? [NSString stringWithFormat:@"%.1f C", batt] : @"-- C",
-                                                 hasMa ? [NSString stringWithFormat:@" (%.0fmA)", battMa] : @""];
-
+- (NSArray *)currentClusters {
+    NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
     NSDictionary *cpu = as_dict(snap[@"cpu"]);
-    double cpuTotal = 0.0;
-    if (get_double(cpu, @"total_pct", &cpuTotal)) {
-        _cpuTotalLabel.text = [NSString stringWithFormat:@"Total %.1f%%", cpuTotal];
-    }
+    return as_array(cpu[@"clusters"]) ?: @[];
+}
 
-    for (UIView *sub in [_clustersStack.arrangedSubviews copy]) {
-        [_clustersStack removeArrangedSubview:sub];
-        [sub removeFromSuperview];
-    }
-    NSArray *clusters = as_array(cpu[@"clusters"]);
-    if (clusters.count == 0) {
-        [_clustersStack addArrangedSubview:oneios_label(@"No per-cluster data reported yet.", 12.0,
-                                                        UIFontWeightRegular, oneios_color_secondary())];
-    } else {
-        for (id raw in clusters) {
-            NSDictionary *c = as_dict(raw);
-            if (!c) continue;
-            NSString *cname = as_string(c[@"name"]) ?: @"cpu";
-            double busy = 0.0, freq = 0.0, maxF = 0.0;
-            BOOL hasBusy = get_double(c, @"busy_pct", &busy);
-            BOOL hasFreq = get_double(c, @"freq_mhz", &freq);
-            BOOL hasMax = get_double(c, @"max_mhz", &maxF);
+#pragma mark - UITableViewDataSource
 
-            UIStackView *row = [[UIStackView alloc] init];
-            row.axis = UILayoutConstraintAxisVertical;
-            row.spacing = 4.0;
-            NSString *line = [NSString stringWithFormat:@"%@   %@   %@%@",
-                                                        cname,
-                                                        hasBusy ? [NSString stringWithFormat:@"%.1f%%", busy] : @"--%",
-                                                        hasFreq ? [NSString stringWithFormat:@"%.0f", freq] : @"--",
-                                                        hasMax ? [NSString stringWithFormat:@"/%.0f MHz", maxF] : @" MHz"];
-            [row addArrangedSubview:oneios_mono_label(line, 12.5, UIFontWeightMedium, UIColor.whiteColor)];
-            UIProgressView *bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-            bar.progress = hasBusy ? (float)fmin(fmax(busy / 100.0, 0.0), 1.0) : 0.0f;
-            bar.tintColor = oneios_color_accent();
-            bar.trackTintColor = [UIColor colorWithWhite:1.0 alpha:0.12];
-            [row addArrangedSubview:bar];
-            [_clustersStack addArrangedSubview:row];
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return 3;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    switch (section) {
+        case 0: return 5; /* State, SoC, Case, Battery, Sparkline */
+        case 1: return 1 + (NSInteger)MAX((NSUInteger)1, [self currentClusters].count); /* Total + clusters */
+        case 2: return 3; /* GPU, RAM, Swap */
+        default: return 0;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    switch (section) {
+        case 0: return @"Temperature Sensors";
+        case 1: return @"CPU Clusters";
+        case 2: return @"GPU & Memory";
+        default: return nil;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    (void)tableView;
+    if (section == 0) {
+        return @"Sparkline: Blue = SoC, Orange = Case, Green = Battery. Guides at 43, 46, and 49 °C.";
+    }
+    if (section == 2) {
+        return @"iOS RAM is pinned in host memory with zero swap-out.";
+    }
+    return nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    OneiOSTelemetryStore *store = [OneiOSTelemetryStore sharedStore];
+    NSDictionary *snap = store.snapshot;
+    BOOL connected = store.hostConnected && snap != nil;
+
+    if (indexPath.section == 0) {
+        if (indexPath.row == 4) {
+            static NSString *const kSparkId = @"SparklineCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kSparkId];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kSparkId];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+            if (_sparkline.superview != cell.contentView) {
+                [_sparkline removeFromSuperview];
+                [cell.contentView addSubview:_sparkline];
+                [NSLayoutConstraint activateConstraints:@[
+                    [_sparkline.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12.0],
+                    [_sparkline.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12.0],
+                    [_sparkline.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
+                    [_sparkline.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+                    [_sparkline.heightAnchor constraintEqualToConstant:136.0],
+                ]];
+            }
+            return cell;
         }
+
+        static NSString *const kThId = @"ThermalRowCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kThId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kThId];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+            cell.detailTextLabel.font = oneios_mono_digit_font(UIFontTextStyleSubheadline, 15.0, UIFontWeightMedium);
+            cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+        }
+        NSDictionary *th = as_dict(snap[@"thermal"]);
+        double v = 0.0;
+        switch (indexPath.row) {
+            case 0: {
+                NSString *st = connected ? (as_string(th[@"state"]) ?: @"unknown") : @"unknown";
+                UIColor *col = oneios_color_for_thermal_state(st);
+                cell.textLabel.text = @"Thermal Pressure";
+                cell.detailTextLabel.text = oneios_pretty_state(st);
+                cell.detailTextLabel.textColor = col;
+                cell.imageView.image = oneios_symbol(@"thermometer.medium", UIImageSymbolScaleMedium);
+                cell.imageView.tintColor = col;
+                break;
+            }
+            case 1: {
+                cell.textLabel.text = @"SoC Junction";
+                cell.detailTextLabel.text = (connected && get_double(th, @"soc_c", &v))
+                    ? [NSString stringWithFormat:@"%.1f °C", v] : @"-- °C";
+                cell.detailTextLabel.textColor = UIColor.systemBlueColor;
+                cell.imageView.image = oneios_symbol(@"flame.fill", UIImageSymbolScaleMedium);
+                cell.imageView.tintColor = UIColor.systemBlueColor;
+                break;
+            }
+            case 2: {
+                cell.textLabel.text = @"Case / Skin";
+                cell.detailTextLabel.text = (connected && get_double(th, @"case_c", &v))
+                    ? [NSString stringWithFormat:@"%.1f °C", v] : @"-- °C";
+                cell.detailTextLabel.textColor = UIColor.systemOrangeColor;
+                cell.imageView.image = oneios_symbol(@"iphone.gen3", UIImageSymbolScaleMedium);
+                cell.imageView.tintColor = UIColor.systemOrangeColor;
+                break;
+            }
+            case 3: {
+                double pct = 0.0, ma = 0.0;
+                BOOL hasC = connected && get_double(th, @"battery_c", &v);
+                BOOL hasP = connected && get_double(th, @"battery_pct", &pct);
+                BOOL hasM = connected && get_double(th, @"battery_ma", &ma);
+                NSMutableArray<NSString *> *parts = [NSMutableArray array];
+                if (hasC) [parts addObject:[NSString stringWithFormat:@"%.1f °C", v]];
+                if (hasP) [parts addObject:[NSString stringWithFormat:@"%.0f%%", pct]];
+                if (hasM) [parts addObject:[NSString stringWithFormat:@"%.0f mA", ma]];
+                cell.textLabel.text = @"Battery";
+                cell.detailTextLabel.text = parts.count ? [parts componentsJoinedByString:@" · "] : @"-- °C";
+                cell.detailTextLabel.textColor = UIColor.systemGreenColor;
+                cell.imageView.image = oneios_symbol(@"battery.100percent", UIImageSymbolScaleMedium);
+                cell.imageView.tintColor = UIColor.systemGreenColor;
+                break;
+            }
+            default:
+                break;
+        }
+        return cell;
     }
 
-    NSDictionary *gpu = as_dict(snap[@"gpu"]);
-    double gFreq = 0.0, gMax = 0.0, gBusy = 0.0;
-    BOOL hasGF = get_double(gpu, @"freq_mhz", &gFreq);
-    BOOL hasGM = get_double(gpu, @"max_mhz", &gMax);
-    BOOL hasGB = get_double(gpu, @"busy_pct", &gBusy);
-    _gpuLabel.text = [NSString stringWithFormat:@"GPU: %@%@  (%@)",
-                                                hasGF ? [NSString stringWithFormat:@"%.0f", gFreq] : @"--",
-                                                hasGM ? [NSString stringWithFormat:@" / %.0f MHz", gMax] : @" MHz",
-                                                hasGB ? [NSString stringWithFormat:@"%.0f%%", gBusy] : @"--%"];
-    _gpuBar.progress = hasGB ? (float)fmin(fmax(gBusy / 100.0, 0.0), 1.0) : 0.0f;
+    if (indexPath.section == 1) {
+        NSDictionary *cpu = as_dict(snap[@"cpu"]);
+        if (indexPath.row == 0) {
+            static NSString *const kCpuTotId = @"CpuTotalCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kCpuTotId];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kCpuTotId];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+                cell.textLabel.adjustsFontForContentSizeCategory = YES;
+                cell.detailTextLabel.font = oneios_mono_digit_font(UIFontTextStyleSubheadline, 15.0, UIFontWeightSemibold);
+                cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+            }
+            double total = 0.0;
+            cell.textLabel.text = @"Total CPU Utilization";
+            cell.detailTextLabel.text = (connected && get_double(cpu, @"total_pct", &total))
+                ? [NSString stringWithFormat:@"%.1f%%", total] : @"--%";
+            cell.detailTextLabel.textColor = UIColor.labelColor;
+            cell.imageView.image = oneios_symbol(@"cpu", UIImageSymbolScaleMedium);
+            cell.imageView.tintColor = UIColor.systemBlueColor;
+            return cell;
+        }
 
+        NSArray *clusters = [self currentClusters];
+        if (clusters.count == 0) {
+            static NSString *const kEmptyId = @"EmptyClusterCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kEmptyId];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kEmptyId];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.textLabel.font = oneios_font(UIFontTextStyleSubheadline);
+                cell.textLabel.textColor = UIColor.secondaryLabelColor;
+            }
+            cell.textLabel.text = @"Waiting for per-cluster CPU telemetry...";
+            return cell;
+        }
+
+        static NSString *const kClusterId = @"ClusterMeterCell";
+        OneiOSMeterCell *cell = (OneiOSMeterCell *)[tableView dequeueReusableCellWithIdentifier:kClusterId];
+        if (!cell) {
+            cell = [[OneiOSMeterCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kClusterId];
+        }
+        NSDictionary *c = as_dict(clusters[(NSUInteger)(indexPath.row - 1)]);
+        NSString *cname = as_string(c[@"name"]) ?: @"cpu";
+        double busy = 0.0, freq = 0.0, maxF = 0.0;
+        BOOL hasBusy = get_double(c, @"busy_pct", &busy);
+        BOOL hasFreq = get_double(c, @"freq_mhz", &freq);
+        BOOL hasMax = get_double(c, @"max_mhz", &maxF);
+        cell.titleLabel.text = cname;
+        cell.valueLabel.text = [NSString stringWithFormat:@"%@ · %@%@",
+                                                          hasBusy ? [NSString stringWithFormat:@"%.1f%%", busy] : @"--%",
+                                                          hasFreq ? [NSString stringWithFormat:@"%.0f", freq] : @"--",
+                                                          hasMax ? [NSString stringWithFormat:@"/%.0f MHz", maxF] : @" MHz"];
+        cell.progressView.tintColor = UIColor.systemBlueColor;
+        cell.progressView.progress = hasBusy ? (float)fmin(fmax(busy / 100.0, 0.0), 1.0) : 0.0f;
+        return cell;
+    }
+
+    /* Section 2: GPU & Memory */
+    if (indexPath.row == 0 || indexPath.row == 1) {
+        static NSString *const kGmMeterId = @"GpuMemMeterCell";
+        OneiOSMeterCell *cell = (OneiOSMeterCell *)[tableView dequeueReusableCellWithIdentifier:kGmMeterId];
+        if (!cell) {
+            cell = [[OneiOSMeterCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kGmMeterId];
+        }
+        if (indexPath.row == 0) {
+            NSDictionary *gpu = as_dict(snap[@"gpu"]);
+            double gFreq = 0.0, gMax = 0.0, gBusy = 0.0;
+            BOOL hasF = connected && get_double(gpu, @"freq_mhz", &gFreq);
+            BOOL hasM = connected && get_double(gpu, @"max_mhz", &gMax);
+            BOOL hasB = connected && get_double(gpu, @"busy_pct", &gBusy);
+            cell.titleLabel.text = @"Adreno GPU";
+            cell.valueLabel.text = [NSString stringWithFormat:@"%@%@ (%@)",
+                                                              hasF ? [NSString stringWithFormat:@"%.0f", gFreq] : @"--",
+                                                              hasM ? [NSString stringWithFormat:@"/%.0f MHz", gMax] : @" MHz",
+                                                              hasB ? [NSString stringWithFormat:@"%.0f%%", gBusy] : @"--%"];
+            cell.progressView.tintColor = UIColor.systemIndigoColor;
+            cell.progressView.progress = hasB ? (float)fmin(fmax(gBusy / 100.0, 0.0), 1.0) : 0.0f;
+        } else {
+            NSDictionary *mem = as_dict(snap[@"memory"]);
+            double used = 0.0, total = 0.0;
+            BOOL hasU = connected && get_double(mem, @"used_mib", &used);
+            BOOL hasT = connected && get_double(mem, @"total_mib", &total);
+            cell.titleLabel.text = @"System RAM";
+            cell.valueLabel.text = [NSString stringWithFormat:@"%@ / %@ MiB",
+                                                              hasU ? [NSString stringWithFormat:@"%.0f", used] : @"--",
+                                                              hasT ? [NSString stringWithFormat:@"%.0f", total] : @"--"];
+            cell.progressView.tintColor = UIColor.systemBlueColor;
+            cell.progressView.progress = (hasU && hasT && total > 0.0)
+                ? (float)fmin(fmax(used / total, 0.0), 1.0) : 0.0f;
+        }
+        return cell;
+    }
+
+    static NSString *const kSwapId = @"SwapCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kSwapId];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:kSwapId];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        cell.detailTextLabel.font = oneios_mono_digit_font(UIFontTextStyleSubheadline, 14.0, UIFontWeightMedium);
+        cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+    }
     NSDictionary *mem = as_dict(snap[@"memory"]);
-    double used = 0.0, total = 0.0, swap = 0.0;
-    BOOL hasU = get_double(mem, @"used_mib", &used);
-    BOOL hasT = get_double(mem, @"total_mib", &total);
-    BOOL hasS = get_double(mem, @"swap_out_kib_s", &swap);
-    _ramLabel.text = [NSString stringWithFormat:@"RAM: %@ / %@ MiB",
-                                                hasU ? [NSString stringWithFormat:@"%.0f", used] : @"--",
-                                                hasT ? [NSString stringWithFormat:@"%.0f", total] : @"--"];
-    _ramBar.progress = (hasU && hasT && total > 0.0) ? (float)fmin(fmax(used / total, 0.0), 1.0) : 0.0f;
-    double swapVal = hasS ? swap : 0.0;
-    _swapLabel.text = [NSString stringWithFormat:@"Swap Out: %.0f KiB/s%@",
-                                                 swapVal,
-                                                 swapVal <= 0.1 ? @" (zero swap)" : @" (swap active)"];
-    _swapLabel.textColor = swapVal <= 0.1
-        ? [UIColor colorWithRed:0.20 green:0.84 blue:0.48 alpha:1.0]
-        : [UIColor colorWithRed:0.98 green:0.57 blue:0.15 alpha:1.0];
+    double swap = 0.0;
+    BOOL hasS = connected && get_double(mem, @"swap_out_kib_s", &swap);
+    double swVal = hasS ? swap : 0.0;
+    cell.textLabel.text = @"Swap Out";
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%.0f KiB/s%@",
+                                                           swVal, swVal <= 0.1 ? @" (Locked)" : @" (Active)"];
+    cell.detailTextLabel.textColor = swVal <= 0.1 ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
+    cell.imageView.image = oneios_symbol(@"lock.fill", UIImageSymbolScaleMedium);
+    cell.imageView.tintColor = swVal <= 0.1 ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
+    return cell;
 }
 
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Ultra Island Geometry Preview View (Island Tab)                            */
+/* Ultra Island Geometry Math + Live Bezel Preview View (Island Tab)          */
 /* -------------------------------------------------------------------------- */
+
+typedef struct {
+    double width;
+    double height;
+    double top;
+    BOOL visible;
+} OneiOSIslandPreviewMetrics;
+
+static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
+                                                                double topOffsetPt,
+                                                                double compactScale,
+                                                                BOOL hideActive,
+                                                                BOOL previewActive) {
+    /* Exact S24 Ultra 480x1040 pt geometry matching userland/ultra-island/ultra_island_geometry.c */
+    const double stockW = 126.0;
+    const double stockH = 37.0;
+    const double stockY = 11.0;
+    const double activeW = 216.0;
+    const double activeH = 37.0;
+    const double lensY = 6.7;
+    const double lensD = 23.0;
+
+    if ([mode isEqualToString:@"standard"]) {
+        return (OneiOSIslandPreviewMetrics){
+            previewActive ? activeW : stockW,
+            previewActive ? activeH : stockH,
+            stockY,
+            YES,
+        };
+    }
+    if ([mode isEqualToString:@"off"]) {
+        BOOL visible = previewActive && !hideActive;
+        return (OneiOSIslandPreviewMetrics){
+            previewActive ? activeW : stockW,
+            previewActive ? activeH : stockH,
+            stockY,
+            visible,
+        };
+    }
+    /* punch_dot */
+    if (previewActive) {
+        return (OneiOSIslandPreviewMetrics){ activeW, activeH, stockY, YES };
+    }
+    double scale = fmin(fmax(compactScale, 0.30), 1.0);
+    double h = fmin(fmax(stockH * scale, 24.0), 1040.0);
+    double w = fmin(fmax(stockW * scale, h), 480.0);
+    double minTop = fmax(0.0, lensY + lensD - h);
+    double top = fmin(fmax(stockY + topOffsetPt, minTop), lensY);
+    return (OneiOSIslandPreviewMetrics){ w, h, top, YES };
+}
 
 @interface OneiOSIslandPreviewView : UIView
 @property(nonatomic, copy) NSString *mode;
 @property(nonatomic, assign) double topOffsetPt;
 @property(nonatomic, assign) double compactScale;
+@property(nonatomic, assign) BOOL hideActive;
+@property(nonatomic, assign) BOOL previewActive;
 @end
 
 @implementation OneiOSIslandPreviewView
@@ -1217,14 +1622,14 @@ static NSString *oneios_trigger_import_wifi(void) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.24 alpha:1.0];
-        self.layer.cornerRadius = 14.0;
-        self.layer.masksToBounds = YES;
-        self.layer.borderWidth = 1.0;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        self.opaque = NO;
+        self.backgroundColor = UIColor.clearColor;
+        self.contentMode = UIViewContentModeRedraw;
         _mode = @"punch_dot";
         _topOffsetPt = kUltraDefaultTopOffset;
         _compactScale = kUltraDefaultCompactScale;
+        _hideActive = NO;
+        _previewActive = NO;
     }
     return self;
 }
@@ -1233,176 +1638,310 @@ static NSString *oneios_trigger_import_wifi(void) {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
-    CGFloat cx = CGRectGetMidX(rect);
-    /* Reference S24 Ultra physical camera punch-hole ring */
-    CGFloat holeDia = 23.0;
-    CGFloat holeTop = 6.7;
-    CGRect holeRect = CGRectMake(cx - holeDia * 0.5, holeTop + 10.0, holeDia, holeDia);
+    /* Draw realistic Galaxy S24 Ultra top screen bezel */
+    CGRect bezel = CGRectInset(rect, 6.0, 4.0);
+    if (bezel.size.width < 120.0 || bezel.size.height < 64.0) return;
 
-    /* Compute island pill matching ultra_island_geometry.c */
-    double w = 126.0;
-    double h = 37.0;
-    double top = 11.0;
-    BOOL visible = ![self.mode isEqualToString:@"off"];
-    if ([self.mode isEqualToString:@"punch_dot"]) {
-        double scale = fmin(fmax(self.compactScale, 0.30), 1.0);
-        h = fmin(fmax(h * scale, 24.0), 1040.0);
-        w = fmin(fmax(w * scale, h), 480.0);
-        double minTop = fmax(0.0, 6.7 + 23.0 - h);
-        top = fmin(fmax(top + self.topOffsetPt, minTop), 6.7);
-    }
+    CGFloat outerRadius = 26.0;
+    UIBezierPath *bezelPath = [UIBezierPath bezierPathWithRoundedRect:bezel
+                                                    byRoundingCorners:(UIRectCornerTopLeft | UIRectCornerTopRight)
+                                                          cornerRadii:CGSizeMake(outerRadius, outerRadius)];
 
-    if (visible) {
-        CGRect pill = CGRectMake(cx - (CGFloat)w * 0.5, (CGFloat)top + 10.0, (CGFloat)w, (CGFloat)h);
-        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:pill cornerRadius:(CGFloat)(h * 0.5)];
+    CGContextSaveGState(ctx);
+    [bezelPath addClip];
+
+    /* Soft wallpaper gradient inside simulated S24 Ultra top screen */
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat locs[3] = { 0.0, 0.55, 1.0 };
+    NSArray *colors = @[
+        (id)[UIColor colorWithRed:0.12 green:0.24 blue:0.46 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.17 green:0.35 blue:0.60 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.25 green:0.46 blue:0.68 alpha:1.0].CGColor,
+    ];
+    CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)colors, locs);
+    CGContextDrawLinearGradient(ctx, grad, CGPointMake(CGRectGetMidX(bezel), CGRectGetMinY(bezel)),
+                                CGPointMake(CGRectGetMidX(bezel), CGRectGetMaxY(bezel)), 0);
+    CGGradientRelease(grad);
+    CGColorSpaceRelease(cs);
+
+    /* Scale S24 Ultra 480 pt width cleanly into bezel width */
+    CGFloat screenScale = bezel.size.width / 390.0;
+    CGFloat cx = CGRectGetMidX(bezel);
+    CGFloat topOrigin = CGRectGetMinY(bezel) + 8.0;
+
+    /* Status bar time "9:41" on left and indicators on right */
+    NSDictionary *sbAttrs = @{
+        NSFontAttributeName : [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName : [UIColor colorWithWhite:1.0 alpha:0.92],
+    };
+    [@"9:41" drawAtPoint:CGPointMake(CGRectGetMinX(bezel) + 22.0, topOrigin + 10.0) withAttributes:sbAttrs];
+    [@"5G  100%" drawAtPoint:CGPointMake(CGRectGetMaxX(bezel) - 74.0, topOrigin + 10.0) withAttributes:sbAttrs];
+
+    /* Compute real island geometry */
+    OneiOSIslandPreviewMetrics m = oneios_compute_island_preview(self.mode,
+                                                                 self.topOffsetPt,
+                                                                 self.compactScale,
+                                                                 self.hideActive,
+                                                                 self.previewActive);
+
+    /* Draw Dynamic Island pill */
+    if (m.visible) {
+        CGFloat pw = (CGFloat)(m.width * screenScale);
+        CGFloat ph = (CGFloat)(m.height * screenScale);
+        CGFloat py = topOrigin + (CGFloat)(m.top * screenScale);
+        CGRect pillRect = CGRectMake(cx - pw * 0.5, py, pw, ph);
+        UIBezierPath *pill = [UIBezierPath bezierPathWithRoundedRect:pillRect cornerRadius:ph * 0.5];
         [[UIColor blackColor] setFill];
-        [path fill];
-        [[UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.65] setStroke];
-        path.lineWidth = 1.25;
-        [path stroke];
+        [pill fill];
+
+        /* Subtle specular rim */
+        [[UIColor colorWithWhite:1.0 alpha:0.18] setStroke];
+        pill.lineWidth = 0.75;
+        [pill stroke];
+
+        /* Active Live Activity preview indicators inside expanded pill */
+        if (self.previewActive) {
+            CGRect dotL = CGRectMake(CGRectGetMinX(pillRect) + 10.0, CGRectGetMidY(pillRect) - 5.0, 10.0, 10.0);
+            [UIColor.systemGreenColor setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:dotL] fill];
+
+            CGRect barR = CGRectMake(CGRectGetMaxX(pillRect) - 34.0, CGRectGetMidY(pillRect) - 3.0, 22.0, 6.0);
+            [[UIColor.systemBlueColor colorWithAlphaComponent:0.9] setFill];
+            [[UIBezierPath bezierPathWithRoundedRect:barR cornerRadius:3.0] fill];
+        }
     }
 
-    /* Draw punch-hole reference outline */
-    UIBezierPath *hole = [UIBezierPath bezierPathWithOvalInRect:holeRect];
-    [[UIColor colorWithWhite:1.0 alpha:0.45] setStroke];
-    hole.lineWidth = 1.0;
+    /* Reference S24 Ultra physical camera punch-hole lens ring (23 pt @ y = 6.7 pt) */
+    CGFloat holeDia = (CGFloat)(23.0 * screenScale);
+    CGFloat holeTop = topOrigin + (CGFloat)(6.7 * screenScale);
+    CGRect holeRect = CGRectMake(cx - holeDia * 0.5, holeTop, holeDia, holeDia);
+
+    /* Subtle dark optical lens center */
+    [[UIColor colorWithWhite:0.06 alpha:0.65] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectInset(holeRect, 2.0, 2.0)] fill];
+
+    /* Dashed reference cutout ring */
+    UIBezierPath *holeRing = [UIBezierPath bezierPathWithOvalInRect:holeRect];
+    [[UIColor colorWithWhite:1.0 alpha:0.62] setStroke];
+    holeRing.lineWidth = 1.0;
     CGFloat dash[2] = { 3.0, 2.0 };
-    [hole setLineDash:dash count:2 phase:0.0];
-    [hole stroke];
+    [holeRing setLineDash:dash count:2 phase:0.0];
+    [holeRing stroke];
+
+    /* Small lens reflection highlight */
+    CGRect glint = CGRectMake(cx - 2.5, holeTop + holeDia * 0.30, 3.0, 3.0);
+    [[UIColor colorWithRed:0.45 green:0.72 blue:1.0 alpha:0.55] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:glint] fill];
+
+    CGContextRestoreGState(ctx);
+
+    /* Outer titanium bezel stroke */
+    [[UIColor colorWithWhite:0.55 alpha:0.45] setStroke];
+    bezelPath.lineWidth = 1.5;
+    [bezelPath stroke];
 }
 
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Tab 3: Island (Ultra Punch-Hole Dynamic Island)                            */
+/* Slider Cell (Island Tab: Top Offset & Compact Scale)                       */
 /* -------------------------------------------------------------------------- */
 
-@interface OneiOSIslandViewController : OneiOSBaseTabViewController
+@interface OneiOSSliderCell : UITableViewCell
+@property(nonatomic, strong, readonly) UILabel *titleLabel;
+@property(nonatomic, strong, readonly) UILabel *valueLabel;
+@property(nonatomic, strong, readonly) UISlider *slider;
+@end
+
+@implementation OneiOSSliderCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _titleLabel.font = oneios_font(UIFontTextStyleBody);
+        _titleLabel.textColor = UIColor.labelColor;
+        _titleLabel.adjustsFontForContentSizeCategory = YES;
+
+        _valueLabel = [[UILabel alloc] init];
+        _valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _valueLabel.font = oneios_mono_digit_font(UIFontTextStyleSubheadline, 14.0, UIFontWeightSemibold);
+        _valueLabel.textColor = UIColor.systemBlueColor;
+        _valueLabel.textAlignment = NSTextAlignmentRight;
+        _valueLabel.adjustsFontForContentSizeCategory = YES;
+
+        _slider = [[UISlider alloc] init];
+        _slider.translatesAutoresizingMaskIntoConstraints = NO;
+        _slider.continuous = YES;
+
+        [self.contentView addSubview:_titleLabel];
+        [self.contentView addSubview:_valueLabel];
+        [self.contentView addSubview:_slider];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:12.0],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+
+            [_valueLabel.centerYAnchor constraintEqualToAnchor:_titleLabel.centerYAnchor],
+            [_valueLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor constant:8.0],
+            [_valueLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+
+            [_slider.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:8.0],
+            [_slider.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+            [_slider.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+            [_slider.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12.0],
+            [_slider.heightAnchor constraintGreaterThanOrEqualToConstant:34.0],
+        ]];
+    }
+    return self;
+}
+
+@end
+
+/* -------------------------------------------------------------------------- */
+/* Tab 3: Dynamic Island (iOS 27 HIG InsetGrouped + Live Glass Preview)       */
+/* -------------------------------------------------------------------------- */
+
+@interface OneiOSIslandViewController : UITableViewController
 @end
 
 @implementation OneiOSIslandViewController {
+    UIView *_previewHeaderWrapper;
     OneiOSIslandPreviewView *_preview;
+    UILabel *_geometryReadoutLabel;
     UISegmentedControl *_modeControl;
     UISwitch *_expandSwitch;
-    UISlider *_offsetSlider;
-    UILabel *_offsetValueLabel;
-    UISlider *_scaleSlider;
-    UILabel *_scaleValueLabel;
-    UILabel *_statusLabel;
+    UISwitch *_previewActiveSwitch;
+    OneiOSSliderCell *_offsetCell;
+    OneiOSSliderCell *_scaleCell;
+    NSTimer *_debounceSaveTimer;
+    NSString *_statusText;
+}
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        self.title = @"Dynamic Island";
+        _statusText = @"Preferences sync live to SpringBoard.";
+    }
+    return self;
+}
+
+- (void)loadView {
+    OneiOSControlTableView *tv = [[OneiOSControlTableView alloc] initWithFrame:CGRectZero
+                                                                         style:UITableViewStyleInsetGrouped];
+    tv.delaysContentTouches = NO;
+    tv.dataSource = self;
+    tv.delegate = self;
+    self.tableView = tv;
+}
+
+- (UIView *)buildPreviewHeaderView {
+    UIView *wrapper = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 390.0, 178.0)];
+    wrapper.backgroundColor = UIColor.clearColor;
+
+    UIVisualEffectView *glass = oneios_glass_surface(nil, NO, 20.0);
+    [wrapper addSubview:glass];
+
+    UIStackView *vStack = [[UIStackView alloc] init];
+    vStack.translatesAutoresizingMaskIntoConstraints = NO;
+    vStack.axis = UILayoutConstraintAxisVertical;
+    vStack.spacing = 10.0;
+    [glass.contentView addSubview:vStack];
+
+    _preview = [[OneiOSIslandPreviewView alloc] initWithFrame:CGRectZero];
+    _preview.translatesAutoresizingMaskIntoConstraints = NO;
+    [_preview.heightAnchor constraintEqualToConstant:104.0].active = YES;
+    [vStack addArrangedSubview:_preview];
+
+    _geometryReadoutLabel = [[UILabel alloc] init];
+    _geometryReadoutLabel.font = oneios_mono_digit_font(UIFontTextStyleFootnote, 13.0, UIFontWeightMedium);
+    _geometryReadoutLabel.textColor = UIColor.secondaryLabelColor;
+    _geometryReadoutLabel.textAlignment = NSTextAlignmentCenter;
+    _geometryReadoutLabel.adjustsFontForContentSizeCategory = YES;
+    _geometryReadoutLabel.numberOfLines = 1;
+    _geometryReadoutLabel.text = @"Punch Dot · 63 × 24 pt · y 6.5 pt";
+    [vStack addArrangedSubview:_geometryReadoutLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.topAnchor constraintEqualToAnchor:wrapper.topAnchor constant:8.0],
+        [glass.bottomAnchor constraintEqualToAnchor:wrapper.bottomAnchor constant:-8.0],
+        [glass.leadingAnchor constraintEqualToAnchor:wrapper.leadingAnchor constant:20.0],
+        [glass.trailingAnchor constraintEqualToAnchor:wrapper.trailingAnchor constant:-20.0],
+
+        [vStack.topAnchor constraintEqualToAnchor:glass.contentView.topAnchor constant:12.0],
+        [vStack.bottomAnchor constraintEqualToAnchor:glass.contentView.bottomAnchor constant:-12.0],
+        [vStack.leadingAnchor constraintEqualToAnchor:glass.contentView.leadingAnchor constant:12.0],
+        [vStack.trailingAnchor constraintEqualToAnchor:glass.contentView.trailingAnchor constant:-12.0],
+    ]];
+    return wrapper;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    [self.contentStack addArrangedSubview:oneios_label(@"Ultra Dynamic Island", 28.0, UIFontWeightBold, UIColor.whiteColor)];
-    [self.contentStack addArrangedSubview:oneios_label(@"Live SpringBoard punch-hole geometry for Galaxy S24/S25/S26 Ultra.",
-                                                       13.0, UIFontWeightRegular, oneios_color_secondary())];
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 52.0;
 
-    /* Preview Card */
-    UIStackView *prevStack = nil;
-    UIVisualEffectView *prevCard = oneios_glass_card(nil, NO);
-    oneios_card_stack_in(prevCard, &prevStack);
-    [prevStack addArrangedSubview:oneios_label(@"PUNCH-HOLE ALIGNMENT PREVIEW", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-    _preview = [[OneiOSIslandPreviewView alloc] initWithFrame:CGRectZero];
-    _preview.translatesAutoresizingMaskIntoConstraints = NO;
-    [_preview.heightAnchor constraintEqualToConstant:76.0].active = YES;
-    [prevStack addArrangedSubview:_preview];
-    [prevStack addArrangedSubview:oneios_label(@"Dashed circle: S24 Ultra front camera cutout. Solid pill: compact island.",
-                                               11.0, UIFontWeightRegular, oneios_color_secondary())];
-    [self.contentStack addArrangedSubview:prevCard];
+    _previewHeaderWrapper = [self buildPreviewHeaderView];
+    self.tableView.tableHeaderView = _previewHeaderWrapper;
 
-    /* Controls Card */
-    UIStackView *ctrlStack = nil;
-    UIVisualEffectView *ctrlCard = oneios_glass_card(nil, YES);
-    oneios_card_stack_in(ctrlCard, &ctrlStack);
-    [ctrlStack addArrangedSubview:oneios_label(@"MODE & GEOMETRY", 11.0, UIFontWeightSemibold, oneios_color_accent())];
-
+    /* Controls instantiated once and hosted cleanly in InsetGrouped cells */
     _modeControl = [[UISegmentedControl alloc] initWithItems:@[ @"Punch Dot", @"Off", @"Standard" ]];
+    _modeControl.translatesAutoresizingMaskIntoConstraints = NO;
     _modeControl.selectedSegmentIndex = 0;
-    [_modeControl addTarget:self action:@selector(onPrefsChanged) forControlEvents:UIControlEventValueChanged];
-    [ctrlStack addArrangedSubview:_modeControl];
+    [_modeControl addTarget:self action:@selector(onPrefsChangedImmediate) forControlEvents:UIControlEventValueChanged];
 
-    /* Expand on Live Activity toggle (maps to hideActive = !on in UltraIslandTweak.m) */
-    UIStackView *swRow = [[UIStackView alloc] init];
-    swRow.axis = UILayoutConstraintAxisHorizontal;
-    swRow.alignment = UIStackViewAlignmentCenter;
-    swRow.distribution = UIStackViewDistributionEqualSpacing;
-    [swRow addArrangedSubview:oneios_label(@"Show Active Live Activities", 14.0, UIFontWeightMedium, UIColor.whiteColor)];
     _expandSwitch = [[UISwitch alloc] init];
     _expandSwitch.on = YES;
-    _expandSwitch.onTintColor = oneios_color_accent();
-    [_expandSwitch addTarget:self action:@selector(onPrefsChanged) forControlEvents:UIControlEventValueChanged];
-    [swRow addArrangedSubview:_expandSwitch];
-    [ctrlStack addArrangedSubview:swRow];
+    [_expandSwitch addTarget:self action:@selector(onPrefsChangedImmediate) forControlEvents:UIControlEventValueChanged];
 
-    /* Top Offset slider (-10.0 .. +8.0 pt) */
-    UIStackView *offHead = [[UIStackView alloc] init];
-    offHead.axis = UILayoutConstraintAxisHorizontal;
-    offHead.distribution = UIStackViewDistributionEqualSpacing;
-    [offHead addArrangedSubview:oneios_label(@"Top Offset (topOffsetPt)", 13.5, UIFontWeightMedium, UIColor.whiteColor)];
-    _offsetValueLabel = oneios_mono_label(@"-5.5 pt", 13.5, UIFontWeightSemibold, oneios_color_accent());
-    [offHead addArrangedSubview:_offsetValueLabel];
-    [ctrlStack addArrangedSubview:offHead];
+    _previewActiveSwitch = [[UISwitch alloc] init];
+    _previewActiveSwitch.on = NO;
+    [_previewActiveSwitch addTarget:self action:@selector(onPreviewToggleChanged) forControlEvents:UIControlEventValueChanged];
 
-    _offsetSlider = [[UISlider alloc] init];
-    _offsetSlider.minimumValue = -10.0f;
-    _offsetSlider.maximumValue = 8.0f;
-    _offsetSlider.value = (float)kUltraDefaultTopOffset;
-    _offsetSlider.minimumTrackTintColor = oneios_color_accent();
-    [_offsetSlider addTarget:self action:@selector(onSliderLive) forControlEvents:UIControlEventValueChanged];
-    [_offsetSlider addTarget:self action:@selector(onPrefsChanged) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
-    [ctrlStack addArrangedSubview:_offsetSlider];
+    _offsetCell = [[OneiOSSliderCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    _offsetCell.titleLabel.text = @"Top Offset";
+    _offsetCell.slider.minimumValue = -10.0f;
+    _offsetCell.slider.maximumValue = 8.0f;
+    _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
+    [_offsetCell.slider addTarget:self action:@selector(onSliderValueChanged) forControlEvents:UIControlEventValueChanged];
+    [_offsetCell.slider addTarget:self
+                           action:@selector(onSliderTouchEnded)
+                 forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
 
-    /* Compact Scale slider (0.30 .. 1.00x) */
-    UIStackView *scHead = [[UIStackView alloc] init];
-    scHead.axis = UILayoutConstraintAxisHorizontal;
-    scHead.distribution = UIStackViewDistributionEqualSpacing;
-    [scHead addArrangedSubview:oneios_label(@"Compact Scale (compactScale)", 13.5, UIFontWeightMedium, UIColor.whiteColor)];
-    _scaleValueLabel = oneios_mono_label(@"0.50x", 13.5, UIFontWeightSemibold, oneios_color_accent());
-    [scHead addArrangedSubview:_scaleValueLabel];
-    [ctrlStack addArrangedSubview:scHead];
-
-    _scaleSlider = [[UISlider alloc] init];
-    _scaleSlider.minimumValue = 0.30f;
-    _scaleSlider.maximumValue = 1.00f;
-    _scaleSlider.value = (float)kUltraDefaultCompactScale;
-    _scaleSlider.minimumTrackTintColor = oneios_color_accent();
-    [_scaleSlider addTarget:self action:@selector(onSliderLive) forControlEvents:UIControlEventValueChanged];
-    [_scaleSlider addTarget:self action:@selector(onPrefsChanged) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
-    [ctrlStack addArrangedSubview:_scaleSlider];
-
-    /* Preset Buttons */
-    UIStackView *btnRow = [[UIStackView alloc] init];
-    btnRow.axis = UILayoutConstraintAxisHorizontal;
-    btnRow.distribution = UIStackViewDistributionFillEqually;
-    btnRow.spacing = 10.0;
-
-    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [resetBtn setTitle:@"Reset S24 Ultra Default" forState:UIControlStateNormal];
-    [resetBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    resetBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
-    resetBtn.backgroundColor = [oneios_color_indigo() colorWithAlphaComponent:0.85];
-    resetBtn.layer.cornerRadius = 11.0;
-    [resetBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
-    [resetBtn addTarget:self action:@selector(onResetS24Ultra) forControlEvents:UIControlEventTouchUpInside];
-
-    UIButton *stockBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [stockBtn setTitle:@"Stock iPhone" forState:UIControlStateNormal];
-    [stockBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    stockBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
-    stockBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
-    stockBtn.layer.cornerRadius = 11.0;
-    [stockBtn.heightAnchor constraintEqualToConstant:42.0].active = YES;
-    [stockBtn addTarget:self action:@selector(onStockPreset) forControlEvents:UIControlEventTouchUpInside];
-
-    [btnRow addArrangedSubview:resetBtn];
-    [btnRow addArrangedSubview:stockBtn];
-    [ctrlStack addArrangedSubview:btnRow];
-
-    _statusLabel = oneios_label(@"Loaded com.oneios.island.plist", 11.5, UIFontWeightRegular, oneios_color_secondary());
-    [ctrlStack addArrangedSubview:_statusLabel];
-    [self.contentStack addArrangedSubview:ctrlCard];
+    _scaleCell = [[OneiOSSliderCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    _scaleCell.titleLabel.text = @"Compact Scale";
+    _scaleCell.slider.minimumValue = 0.30f;
+    _scaleCell.slider.maximumValue = 1.00f;
+    _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
+    [_scaleCell.slider addTarget:self action:@selector(onSliderValueChanged) forControlEvents:UIControlEventValueChanged];
+    [_scaleCell.slider addTarget:self
+                          action:@selector(onSliderTouchEnded)
+                forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
 
     [self loadPreferences];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (_previewHeaderWrapper && self.tableView.bounds.size.width > 0.0) {
+        CGFloat width = self.tableView.bounds.size.width;
+        if (fabs(_previewHeaderWrapper.frame.size.width - width) > 0.5) {
+            CGRect f = _previewHeaderWrapper.frame;
+            f.size.width = width;
+            _previewHeaderWrapper.frame = f;
+            self.tableView.tableHeaderView = _previewHeaderWrapper;
+        }
+    }
+}
+
+- (void)dealloc {
+    [_debounceSaveTimer invalidate];
 }
 
 - (NSString *)selectedModeString {
@@ -1414,14 +1953,44 @@ static NSString *oneios_trigger_import_wifi(void) {
 }
 
 - (void)syncPreviewAndLabels {
-    double offset = round((double)_offsetSlider.value * 2.0) / 2.0;
-    double scale = round((double)_scaleSlider.value * 100.0) / 100.0;
-    _offsetValueLabel.text = [NSString stringWithFormat:@"%+.1f pt", offset];
-    _scaleValueLabel.text = [NSString stringWithFormat:@"%.2fx", scale];
-    _preview.mode = [self selectedModeString];
+    double offset = round((double)_offsetCell.slider.value * 2.0) / 2.0;
+    double scale = round((double)_scaleCell.slider.value * 100.0) / 100.0;
+    NSString *mode = [self selectedModeString];
+    BOOL hideActive = !_expandSwitch.on;
+    BOOL previewActive = _previewActiveSwitch.on;
+
+    OneiOSIslandPreviewMetrics m = oneios_compute_island_preview(mode, offset, scale, hideActive, previewActive);
+
+    _offsetCell.valueLabel.text = [NSString stringWithFormat:@"%+.1f pt", offset];
+    _scaleCell.valueLabel.text = [NSString stringWithFormat:@"%.2fx · %.0f×%.0f pt", scale, m.width, m.height];
+
+    BOOL compactEditable = [mode isEqualToString:@"punch_dot"];
+    _offsetCell.slider.enabled = compactEditable;
+    _scaleCell.slider.enabled = compactEditable;
+    _offsetCell.titleLabel.textColor = compactEditable ? UIColor.labelColor : UIColor.secondaryLabelColor;
+    _scaleCell.titleLabel.textColor = compactEditable ? UIColor.labelColor : UIColor.secondaryLabelColor;
+
+    _preview.mode = mode;
     _preview.topOffsetPt = offset;
     _preview.compactScale = scale;
+    _preview.hideActive = hideActive;
+    _preview.previewActive = previewActive;
     [_preview setNeedsDisplay];
+
+    if (!m.visible) {
+        _geometryReadoutLabel.text = previewActive
+            ? @"Off · Active Live Activity hidden"
+            : @"Off · Idle pill hidden (camera cutout visible)";
+    } else if (previewActive) {
+        _geometryReadoutLabel.text = [NSString stringWithFormat:@"Active Preview · %.0f × %.0f pt · y %.1f pt",
+                                                                m.width, m.height, m.top];
+    } else if ([mode isEqualToString:@"standard"]) {
+        _geometryReadoutLabel.text = [NSString stringWithFormat:@"Standard · %.0f × %.0f pt · y %.1f pt",
+                                                                m.width, m.height, m.top];
+    } else {
+        _geometryReadoutLabel.text = [NSString stringWithFormat:@"Punch Dot · %.0f × %.0f pt · y %.1f pt",
+                                                                m.width, m.height, m.top];
+    }
 }
 
 - (void)loadPreferences {
@@ -1441,44 +2010,65 @@ static NSString *oneios_trigger_import_wifi(void) {
     get_double(plist, @"compactScale", &scale);
     get_bool(plist, @"hideActive", &hideActive);
 
-    _offsetSlider.value = (float)fmin(fmax(offset, -10.0), 8.0);
-    _scaleSlider.value = (float)fmin(fmax(scale, 0.30), 1.00);
+    _offsetCell.slider.value = (float)fmin(fmax(offset, -10.0), 8.0);
+    _scaleCell.slider.value = (float)fmin(fmax(scale, 0.30), 1.00);
     _expandSwitch.on = !hideActive;
     [self syncPreviewAndLabels];
-    _statusLabel.text = plist ? @"Loaded /private/var/mobile/Library/Preferences/com.oneios.island.plist"
-                              : @"Using S24 Ultra defaults (plist will be created on save)";
+
+    _statusText = plist
+        ? @"Loaded com.oneios.island.plist. Changes apply live to SpringBoard."
+        : @"Using Galaxy S24 Ultra defaults (plist created on first change).";
 }
 
-- (void)onSliderLive {
+- (void)onPreviewToggleChanged {
     [self syncPreviewAndLabels];
 }
 
-- (void)onPrefsChanged {
+- (void)onSliderValueChanged {
+    [self syncPreviewAndLabels];
+    [_debounceSaveTimer invalidate];
+    _debounceSaveTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+                                                          target:self
+                                                        selector:@selector(savePreferences)
+                                                        userInfo:nil
+                                                         repeats:NO];
+}
+
+- (void)onSliderTouchEnded {
+    [_debounceSaveTimer invalidate];
+    _debounceSaveTimer = nil;
     [self syncPreviewAndLabels];
     [self savePreferences];
 }
 
-- (void)onResetS24Ultra {
+- (void)onPrefsChangedImmediate {
+    [_debounceSaveTimer invalidate];
+    _debounceSaveTimer = nil;
+    [self syncPreviewAndLabels];
+    [self savePreferences];
+}
+
+- (void)resetS24UltraPreset {
     _modeControl.selectedSegmentIndex = 0;
-    _offsetSlider.value = (float)kUltraDefaultTopOffset;
-    _scaleSlider.value = (float)kUltraDefaultCompactScale;
+    _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
+    _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
     _expandSwitch.on = YES;
-    [self syncPreviewAndLabels];
-    [self savePreferences];
+    _previewActiveSwitch.on = NO;
+    [self onPrefsChangedImmediate];
 }
 
-- (void)onStockPreset {
+- (void)applyStockPreset {
     _modeControl.selectedSegmentIndex = 2;
-    _offsetSlider.value = 0.0f;
-    _scaleSlider.value = 1.0f;
+    _offsetCell.slider.value = 0.0f;
+    _scaleCell.slider.value = 1.0f;
     _expandSwitch.on = YES;
-    [self syncPreviewAndLabels];
-    [self savePreferences];
+    _previewActiveSwitch.on = NO;
+    [self onPrefsChangedImmediate];
 }
 
 - (void)savePreferences {
-    double offset = round((double)_offsetSlider.value * 2.0) / 2.0;
-    double scale = round((double)_scaleSlider.value * 100.0) / 100.0;
+    double offset = round((double)_offsetCell.slider.value * 2.0) / 2.0;
+    double scale = round((double)_scaleCell.slider.value * 100.0) / 100.0;
     BOOL expand = _expandSwitch.on;
     NSString *mode = [self selectedModeString];
     int64_t nowMs = (int64_t)llround([[NSDate date] timeIntervalSince1970] * 1000.0);
@@ -1494,153 +2084,377 @@ static NSString *oneios_trigger_import_wifi(void) {
         @"updatedAtMs" : @(nowMs),
     };
 
+    /* Keep cfprefsd synchronized with the canonical plist keys */
+    for (NSString *key in dict) {
+        CFPreferencesSetAppValue((__bridge CFStringRef)key,
+                                 (__bridge CFPropertyListRef)dict[key],
+                                 kOneiOSIslandPrefDomain);
+    }
+    Boolean cfSynced = CFPreferencesAppSynchronize(kOneiOSIslandPrefDomain);
+
     NSError *err = nil;
     NSData *xmlData = [NSPropertyListSerialization dataWithPropertyList:dict
                                                                  format:NSPropertyListXMLFormat_v1_0
                                                                 options:0
                                                                   error:&err];
     if (!xmlData) {
-        _statusLabel.text = [NSString stringWithFormat:@"Plist serialize error: %@", err.localizedDescription];
+        _statusText = [NSString stringWithFormat:@"Plist serialize error: %@", err.localizedDescription];
+        [self refreshStatusFooter];
         return;
     }
 
     NSString *parent = [kOneiOSIslandPlistPath stringByDeletingLastPathComponent];
     [[NSFileManager defaultManager] createDirectoryAtPath:parent
                               withIntermediateDirectories:YES
-                                               attributes:nil
+                                               attributes:@{ NSFilePosixPermissions : @(0755) }
                                                     error:nil];
 
     NSString *writeErr = nil;
     BOOL wrote = oneios_atomic_write_data(kOneiOSIslandPlistPath, xmlData, &writeErr);
     uint32_t notifyStatus = notify_post(kOneiOSIslandNotifyName);
     if (wrote) {
-        _statusLabel.text = [NSString stringWithFormat:@"Saved com.oneios.island.plist & notified SpringBoard (%s, status=%u)",
-                                                       kOneiOSIslandNotifyName, notifyStatus];
+        _statusText = [NSString stringWithFormat:@"Saved com.oneios.island.plist (cf=%d) and notified SpringBoard (status=%u).",
+                                                 cfSynced ? 1 : 0, notifyStatus];
     } else {
-        _statusLabel.text = [NSString stringWithFormat:@"Save failed: %@ (notify=%u)",
-                                                       writeErr ?: @"unknown error", notifyStatus];
+        _statusText = [NSString stringWithFormat:@"Save failed: %@ (cf=%d, notify=%u).",
+                                                 writeErr ?: @"unknown error", cfSynced ? 1 : 0, notifyStatus];
+    }
+    [self refreshStatusFooter];
+}
+
+- (void)refreshStatusFooter {
+    UITableViewHeaderFooterView *footer = [self.tableView footerViewForSection:2];
+    if (footer) {
+        footer.textLabel.text = _statusText;
+        [footer setNeedsLayout];
+    } else {
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                      withRowAnimation:UITableViewRowAnimationNone];
+    }
+}
+
+#pragma mark - UITableViewDataSource
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return 3;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    switch (section) {
+        case 0: return 3; /* Mode segmented control, Show Active switch, Preview Active switch */
+        case 1: return 2; /* Top Offset slider, Compact Scale slider */
+        case 2: return 2; /* Reset S24 Ultra, Stock iPhone */
+        default: return 0;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    switch (section) {
+        case 0: return @"Mode & Behavior";
+        case 1: return @"Compact Geometry";
+        case 2: return @"Presets";
+        default: return nil;
+    }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    (void)tableView;
+    if (section == 1) {
+        return @"Vertical offset stays bounded so the compact pill always covers the S24 Ultra front camera lens.";
+    }
+    if (section == 2) {
+        return _statusText;
+    }
+    return nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        if (indexPath.row == 0) {
+            static NSString *const kModeId = @"ModeSegCell";
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kModeId];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kModeId];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+            if (_modeControl.superview != cell.contentView) {
+                [_modeControl removeFromSuperview];
+                [cell.contentView addSubview:_modeControl];
+                [NSLayoutConstraint activateConstraints:@[
+                    [_modeControl.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10.0],
+                    [_modeControl.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10.0],
+                    [_modeControl.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
+                    [_modeControl.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+                    [_modeControl.heightAnchor constraintGreaterThanOrEqualToConstant:32.0],
+                ]];
+            }
+            return cell;
+        }
+        static NSString *const kSwId = @"SwitchCell";
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kSwId];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kSwId];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+            cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        }
+        if (indexPath.row == 1) {
+            cell.textLabel.text = @"Show Active Live Activities";
+            cell.accessoryView = _expandSwitch;
+        } else {
+            cell.textLabel.text = @"Preview Active Activity";
+            cell.accessoryView = _previewActiveSwitch;
+        }
+        return cell;
+    }
+
+    if (indexPath.section == 1) {
+        return indexPath.row == 0 ? _offsetCell : _scaleCell;
+    }
+
+    static NSString *const kPresetId = @"PresetCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:kPresetId];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:kPresetId];
+        cell.textLabel.font = oneios_font(UIFontTextStyleBody);
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    }
+    if (indexPath.row == 0) {
+        cell.textLabel.text = @"Reset to S24 Ultra Default";
+        cell.textLabel.textColor = UIColor.systemBlueColor;
+        cell.imageView.image = oneios_symbol(@"arrow.counterclockwise", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemBlueColor;
+    } else {
+        cell.textLabel.text = @"Stock iPhone Layout";
+        cell.textLabel.textColor = UIColor.labelColor;
+        cell.imageView.image = oneios_symbol(@"iphone.gen3", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.secondaryLabelColor;
+    }
+    return cell;
+}
+
+#pragma mark - UITableViewDelegate
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 2) return;
+    if (indexPath.row == 0) {
+        [self resetS24UltraPreset];
+    } else if (indexPath.row == 1) {
+        [self applyStockPreset];
     }
 }
 
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Tab 4: Logs                                                                */
+/* Tab 4: Logs (iOS 27 HIG Navigation Bar + Segmented Filter + Live Tail)     */
 /* -------------------------------------------------------------------------- */
 
 @interface OneiOSLogsViewController : UIViewController
 @end
 
 @implementation OneiOSLogsViewController {
-    CAGradientLayer *_bgGradient;
-    UITextView *_textView;
+    UISegmentedControl *_filterControl;
     UILabel *_metaLabel;
-    NSString *_lastLogText;
+    UITextView *_textView;
+    NSString *_rawLogText;
+    NSString *_filteredLogText;
+    NSString *_resolvedLogPath;
+    BOOL _visible;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        self.title = @"Logs";
+        _rawLogText = @"";
+        _filteredLogText = @"";
+        _resolvedLogPath = [kOneiOSPrimaryRunDir stringByAppendingPathComponent:kOneiOSRecentLogFile];
+    }
+    return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.11 alpha:1.0];
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
-    CAGradientLayer *grad = [CAGradientLayer layer];
-    grad.colors = @[
-        (id)[UIColor colorWithRed:0.06 green:0.09 blue:0.18 alpha:1.0].CGColor,
-        (id)[UIColor colorWithRed:0.03 green:0.04 blue:0.08 alpha:1.0].CGColor,
-    ];
-    grad.frame = self.view.bounds;
-    [self.view.layer insertSublayer:grad atIndex:0];
-    _bgGradient = grad;
+    UIBarButtonItem *refreshItem = [[UIBarButtonItem alloc]
+        initWithImage:oneios_symbol(@"arrow.clockwise", UIImageSymbolScaleMedium)
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(reloadLogs)];
+    UIBarButtonItem *shareItem = [[UIBarButtonItem alloc]
+        initWithImage:oneios_symbol(@"square.and.arrow.up", UIImageSymbolScaleMedium)
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(shareLogs:)];
+    UIBarButtonItem *copyItem = [[UIBarButtonItem alloc]
+        initWithImage:oneios_symbol(@"doc.on.doc", UIImageSymbolScaleMedium)
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(copyLogs)];
+    self.navigationItem.rightBarButtonItems = @[ shareItem, copyItem, refreshItem ];
 
-    UILabel *title = oneios_label(@"Session Logs", 28.0, UIFontWeightBold, UIColor.whiteColor);
-    _metaLabel = oneios_label(@"/private/var/run/oneios/recent.log", 12.0, UIFontWeightRegular, oneios_color_secondary());
+    _filterControl = [[UISegmentedControl alloc] initWithItems:@[ @"All", @"GPU", @"Wi-Fi", @"Camera", @"Thermal" ]];
+    _filterControl.translatesAutoresizingMaskIntoConstraints = NO;
+    _filterControl.selectedSegmentIndex = 0;
+    [_filterControl addTarget:self action:@selector(applyFilter) forControlEvents:UIControlEventValueChanged];
 
-    UIButton *refreshBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    refreshBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [refreshBtn setTitle:@"Refresh" forState:UIControlStateNormal];
-    [refreshBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    refreshBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
-    refreshBtn.backgroundColor = [oneios_color_indigo() colorWithAlphaComponent:0.85];
-    refreshBtn.layer.cornerRadius = 10.0;
-    [refreshBtn.heightAnchor constraintEqualToConstant:36.0].active = YES;
-    [refreshBtn addTarget:self action:@selector(reloadLogs) forControlEvents:UIControlEventTouchUpInside];
+    _metaLabel = [[UILabel alloc] init];
+    _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _metaLabel.font = oneios_font(UIFontTextStyleFootnote);
+    _metaLabel.textColor = UIColor.secondaryLabelColor;
+    _metaLabel.adjustsFontForContentSizeCategory = YES;
+    _metaLabel.text = _resolvedLogPath;
 
-    UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    copyBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [copyBtn setTitle:@"Copy" forState:UIControlStateNormal];
-    [copyBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    copyBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
-    copyBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.16];
-    copyBtn.layer.cornerRadius = 10.0;
-    [copyBtn.heightAnchor constraintEqualToConstant:36.0].active = YES;
-    [copyBtn addTarget:self action:@selector(copyLogs) forControlEvents:UIControlEventTouchUpInside];
+    UIView *logCard = [[UIView alloc] init];
+    logCard.translatesAutoresizingMaskIntoConstraints = NO;
+    logCard.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    logCard.layer.cornerRadius = 16.0;
+    logCard.layer.cornerCurve = kCACornerCurveContinuous;
+    logCard.layer.masksToBounds = YES;
 
-    UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[ refreshBtn, copyBtn ]];
-    buttons.translatesAutoresizingMaskIntoConstraints = NO;
-    buttons.axis = UILayoutConstraintAxisHorizontal;
-    buttons.distribution = UIStackViewDistributionFillEqually;
-    buttons.spacing = 10.0;
-
-    UIVisualEffectView *logCard = oneios_glass_card(nil, NO);
     _textView = [[UITextView alloc] init];
     _textView.translatesAutoresizingMaskIntoConstraints = NO;
     _textView.editable = NO;
     _textView.selectable = YES;
+    _textView.alwaysBounceVertical = YES;
     _textView.backgroundColor = UIColor.clearColor;
-    _textView.textColor = [UIColor colorWithWhite:0.93 alpha:1.0];
-    _textView.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
-    _textView.textContainerInset = UIEdgeInsetsMake(12.0, 10.0, 12.0, 10.0);
-    [logCard.contentView addSubview:_textView];
+    _textView.textColor = UIColor.labelColor;
+    _textView.font = oneios_mono_code_font(12.0);
+    _textView.adjustsFontForContentSizeCategory = YES;
+    _textView.textContainerInset = UIEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
+    [logCard addSubview:_textView];
 
-    [self.view addSubview:title];
+    [self.view addSubview:_filterControl];
     [self.view addSubview:_metaLabel];
-    [self.view addSubview:buttons];
     [self.view addSubview:logCard];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [title.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16.0],
-        [title.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
-        [title.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [_filterControl.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8.0],
+        [_filterControl.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16.0],
+        [_filterControl.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
 
-        [_metaLabel.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:4.0],
-        [_metaLabel.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
-        [_metaLabel.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [_metaLabel.topAnchor constraintEqualToAnchor:_filterControl.bottomAnchor constant:8.0],
+        [_metaLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+        [_metaLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
 
-        [buttons.topAnchor constraintEqualToAnchor:_metaLabel.bottomAnchor constant:12.0],
-        [buttons.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
-        [buttons.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [logCard.topAnchor constraintEqualToAnchor:_metaLabel.bottomAnchor constant:8.0],
+        [logCard.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16.0],
+        [logCard.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
+        [logCard.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12.0],
 
-        [logCard.topAnchor constraintEqualToAnchor:buttons.bottomAnchor constant:12.0],
-        [logCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
-        [logCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
-        [logCard.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-14.0],
-
-        [_textView.topAnchor constraintEqualToAnchor:logCard.contentView.topAnchor],
-        [_textView.bottomAnchor constraintEqualToAnchor:logCard.contentView.bottomAnchor],
-        [_textView.leadingAnchor constraintEqualToAnchor:logCard.contentView.leadingAnchor],
-        [_textView.trailingAnchor constraintEqualToAnchor:logCard.contentView.trailingAnchor],
+        [_textView.topAnchor constraintEqualToAnchor:logCard.topAnchor],
+        [_textView.bottomAnchor constraintEqualToAnchor:logCard.bottomAnchor],
+        [_textView.leadingAnchor constraintEqualToAnchor:logCard.leadingAnchor],
+        [_textView.trailingAnchor constraintEqualToAnchor:logCard.trailingAnchor],
     ]];
 
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onTelemetryTick)
+                                                 name:kOneiOSTelemetryUpdatedNotification
+                                               object:nil];
     [self reloadLogs];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    _visible = YES;
     [self reloadLogs];
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    _bgGradient.frame = self.view.bounds;
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    _visible = NO;
 }
 
-- (UIStatusBarStyle)preferredStatusBarStyle {
-    return UIStatusBarStyleLightContent;
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)onTelemetryTick {
+    if (_visible) {
+        [self reloadLogs];
+    }
+}
+
+- (BOOL)lineMatchesCurrentFilter:(NSString *)line {
+    NSInteger idx = _filterControl.selectedSegmentIndex;
+    if (idx <= 0) return YES;
+    NSString *low = line.lowercaseString;
+    switch (idx) {
+        case 1: /* GPU */
+            return [low containsString:@"gpu"] || [low containsString:@"kgsl"] ||
+                   [low containsString:@"scanout"] || [low containsString:@"vulkan"] ||
+                   [low containsString:@"turnip"] || [low containsString:@"reims"] ||
+                   [low containsString:@"frame"] || [low containsString:@"drm"] ||
+                   [low containsString:@"metal"] || [low containsString:@"fps"];
+        case 2: /* Wi-Fi */
+            return [low containsString:@"wifi"] || [low containsString:@"wi-fi"] ||
+                   [low containsString:@"wlan"] || [low containsString:@"uplink"] ||
+                   [low containsString:@"dns"] || [low containsString:@"en0"] ||
+                   [low containsString:@"net"];
+        case 3: /* Camera */
+            return [low containsString:@"camera"] || [low containsString:@"cam"] ||
+                   [low containsString:@"isp"] || [low containsString:@"avcapture"];
+        case 4: /* Thermal */
+            return [low containsString:@"thermal"] || [low containsString:@"temp"] ||
+                   [low containsString:@"soc"] || [low containsString:@"lrp"] ||
+                   [low containsString:@"skin"] || [low containsString:@"battery"];
+        default:
+            return YES;
+    }
+}
+
+- (void)applyFilter {
+    BOOL atBottom = (_textView.contentOffset.y + _textView.bounds.size.height + 36.0 >= _textView.contentSize.height);
+    if (_rawLogText.length == 0) {
+        _filteredLogText = @"";
+        _textView.text = [NSString stringWithFormat:@"No log entries yet.\n\nWaiting for %@ from the OneiOS host bridge.",
+                                                    _resolvedLogPath];
+        _metaLabel.text = [NSString stringWithFormat:@"%@ · empty", _resolvedLogPath];
+        return;
+    }
+
+    NSArray<NSString *> *allLines = [_rawLogText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableArray<NSString *> *matched = [NSMutableArray arrayWithCapacity:allLines.count];
+    for (NSString *line in allLines) {
+        if (line.length == 0) continue;
+        if ([self lineMatchesCurrentFilter:line]) {
+            [matched addObject:line];
+        }
+    }
+
+    NSString *filterName = [_filterControl titleForSegmentAtIndex:_filterControl.selectedSegmentIndex] ?: @"All";
+    if (matched.count == 0) {
+        _filteredLogText = @"";
+        _textView.text = [NSString stringWithFormat:@"No %@ log entries in the recent buffer.", filterName];
+        _metaLabel.text = [NSString stringWithFormat:@"%@ · 0 matching (%@)", _resolvedLogPath, filterName];
+        return;
+    }
+
+    NSString *joined = [matched componentsJoinedByString:@"\n"];
+    if (![joined isEqualToString:_filteredLogText]) {
+        _filteredLogText = joined;
+        _textView.text = joined;
+        if (atBottom && _textView.text.length > 0) {
+            [_textView scrollRangeToVisible:NSMakeRange(_textView.text.length - 1, 1)];
+        }
+    }
+    _metaLabel.text = [NSString stringWithFormat:@"%@ · %lu lines (%@)",
+                                                 _resolvedLogPath, (unsigned long)matched.count, filterName];
 }
 
 - (void)reloadLogs {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:kOneiOSRecentLogPath];
+        NSString *resolved = oneios_resolve_read_path(kOneiOSRecentLogFile);
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:resolved];
         NSString *text = nil;
         if (fh) {
             unsigned long long size = [fh seekToEndOfFile];
@@ -1656,30 +2470,35 @@ static NSString *oneios_trigger_import_wifi(void) {
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (text.length > 0) {
-                self->_lastLogText = text;
-                self->_textView.text = text;
-                NSUInteger lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]].count;
-                self->_metaLabel.text = [NSString stringWithFormat:@"%@  (%lu lines)", kOneiOSRecentLogPath, (unsigned long)lines];
-                if (self->_textView.text.length > 0) {
-                    [self->_textView scrollRangeToVisible:NSMakeRange(self->_textView.text.length - 1, 1)];
-                }
-            } else {
-                self->_lastLogText = @"";
-                self->_textView.text = @"No log entries yet.\n\nWaiting for /private/var/run/oneios/recent.log from the OneiOS host bridge.";
-                self->_metaLabel.text = [NSString stringWithFormat:@"%@  (empty)", kOneiOSRecentLogPath];
-            }
+            self->_resolvedLogPath = resolved;
+            self->_rawLogText = text ?: @"";
+            [self applyFilter];
         });
     });
 }
 
 - (void)copyLogs {
-    if (_lastLogText.length > 0) {
-        UIPasteboard.generalPasteboard.string = _lastLogText;
-        _metaLabel.text = @"Copied recent.log to clipboard.";
+    NSString *payload = _filteredLogText.length > 0 ? _filteredLogText : _rawLogText;
+    if (payload.length > 0) {
+        UIPasteboard.generalPasteboard.string = payload;
+        _metaLabel.text = @"Copied visible logs to clipboard.";
     } else {
         _metaLabel.text = @"Nothing to copy.";
     }
+}
+
+- (void)shareLogs:(UIBarButtonItem *)sender {
+    NSString *payload = _filteredLogText.length > 0 ? _filteredLogText : _rawLogText;
+    if (payload.length == 0) {
+        _metaLabel.text = @"No log entries available to share.";
+        return;
+    }
+    UIActivityViewController *sheet = [[UIActivityViewController alloc] initWithActivityItems:@[ payload ]
+                                                                        applicationActivities:nil];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.barButtonItem = sender;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end
@@ -1694,42 +2513,42 @@ static NSString *oneios_trigger_import_wifi(void) {
 
 @implementation OneiOSAppDelegate
 
-- (UITabBarItem *)makeTabItem:(NSString *)title symbol:(NSString *)symbol tag:(NSInteger)tag {
+- (UINavigationController *)wrapTab:(UIViewController *)vc
+                              title:(NSString *)tabTitle
+                             symbol:(NSString *)symbol
+                                tag:(NSInteger)tag {
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.navigationBar.prefersLargeTitles = YES;
     UIImage *img = [UIImage systemImageNamed:symbol];
-    return [[UITabBarItem alloc] initWithTitle:title image:img tag:tag];
+    nav.tabBarItem = [[UITabBarItem alloc] initWithTitle:tabTitle image:img tag:tag];
+    return nav;
 }
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    (void)application;
     (void)launchOptions;
     signal(SIGPIPE, SIG_IGN);
 
     [[OneiOSTelemetryStore sharedStore] start];
 
-    OneiOSOverviewViewController *overviewVC = [[OneiOSOverviewViewController alloc] init];
-    overviewVC.tabBarItem = [self makeTabItem:@"Overview" symbol:@"gauge.with.dots.needle.67percent" tag:0];
-
-    OneiOSThermalsViewController *thermalsVC = [[OneiOSThermalsViewController alloc] init];
-    thermalsVC.tabBarItem = [self makeTabItem:@"Thermals" symbol:@"thermometer.medium" tag:1];
-
-    OneiOSIslandViewController *islandVC = [[OneiOSIslandViewController alloc] init];
-    islandVC.tabBarItem = [self makeTabItem:@"Island" symbol:@"capsule.fill" tag:2];
-
-    OneiOSLogsViewController *logsVC = [[OneiOSLogsViewController alloc] init];
-    logsVC.tabBarItem = [self makeTabItem:@"Logs" symbol:@"doc.text.magnifyingglass" tag:3];
+    UINavigationController *overviewNav = [self wrapTab:[[OneiOSOverviewViewController alloc] init]
+                                                  title:@"Overview"
+                                                 symbol:@"gauge.with.dots.needle.67percent"
+                                                    tag:0];
+    UINavigationController *thermalsNav = [self wrapTab:[[OneiOSThermalsViewController alloc] init]
+                                                  title:@"Thermals"
+                                                 symbol:@"thermometer.medium"
+                                                    tag:1];
+    UINavigationController *islandNav = [self wrapTab:[[OneiOSIslandViewController alloc] init]
+                                                title:@"Island"
+                                               symbol:@"iphone.gen3"
+                                                  tag:2];
+    UINavigationController *logsNav = [self wrapTab:[[OneiOSLogsViewController alloc] init]
+                                              title:@"Logs"
+                                             symbol:@"doc.text.magnifyingglass"
+                                                tag:3];
 
     UITabBarController *tabs = [[UITabBarController alloc] init];
-    tabs.viewControllers = @[ overviewVC, thermalsVC, islandVC, logsVC ];
-    tabs.tabBar.tintColor = oneios_color_accent();
-    tabs.tabBar.unselectedItemTintColor = [UIColor colorWithWhite:0.65 alpha:1.0];
-
-    UITabBarAppearance *appearance = [[UITabBarAppearance alloc] init];
-    [appearance configureWithDefaultBackground];
-    appearance.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.14 alpha:0.86];
-    tabs.tabBar.standardAppearance = appearance;
-    if ([tabs.tabBar respondsToSelector:@selector(setScrollEdgeAppearance:)]) {
-        tabs.tabBar.scrollEdgeAppearance = appearance;
-    }
+    tabs.viewControllers = @[ overviewNav, thermalsNav, islandNav, logsNav ];
 
     UIWindowScene *activeScene = nil;
     for (UIScene *scene in application.connectedScenes) {
@@ -1747,8 +2566,7 @@ static NSString *oneios_trigger_import_wifi(void) {
         self.window = [[UIWindow alloc] initWithFrame:bounds];
 #pragma clang diagnostic pop
     }
-    self.window.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    self.window.tintColor = oneios_color_accent();
+    self.window.tintColor = UIColor.systemBlueColor;
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];
     return YES;

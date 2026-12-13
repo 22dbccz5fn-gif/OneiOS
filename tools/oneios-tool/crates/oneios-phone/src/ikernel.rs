@@ -1434,7 +1434,10 @@ pub fn sync_v54_cleanup_script() -> &'static str {
     "set -e\n\
      R=/data/local/tmp/oneios/ikernel-root\n\
      MP=\"$R/private/var/Managed Preferences/mobile/com.apple.springboard.plist\"\n\
-     if [ -f \"$MP\" ]; then rm -f \"$MP\"; echo '@@CLEANED managed-springboard-dont-lock'; fi\n"
+     if [ -f \"$MP\" ]; then rm -f \"$MP\"; echo '@@CLEANED managed-springboard-dont-lock'; fi\n\
+     for MG in \"$R\"/private/var/containers/Shared/SystemGroup/*/Library/Caches/com.apple.MobileGestalt.plist; do\n\
+       if [ -f \"$MG\" ]; then rm -f \"$MG\"; echo '@@CLEANED mobilegestalt-cache'; fi\n\
+     done\n"
 }
 
 fn sync_native_cellular(conf: &str) -> Result<bool> {
@@ -2028,41 +2031,21 @@ pub fn sync_v54(
             });
         }
     }
-    let cl_ff = sys_prefs_dir.join("FeatureFlags/Domain/CoreLocation.plist");
-    if cl_ff.is_file() {
-        items.push(UpdateItem {
-            local: cl_ff,
-            rel: "private/var/preferences/FeatureFlags/Domain/CoreLocation.plist".into(),
-            sha256: String::new(),
-            mode: "0644",
-            in_root: true,
-        });
+    for ff_name in ["CoreLocation.plist", "Andromeda.plist"] {
+        let ff = sys_prefs_dir.join("FeatureFlags/Domain").join(ff_name);
+        if ff.is_file() {
+            items.push(UpdateItem {
+                local: ff,
+                rel: format!("private/var/preferences/FeatureFlags/Domain/{ff_name}"),
+                sha256: String::new(),
+                mode: "0644",
+                in_root: true,
+            });
+        }
     }
     if has_v54_cam {
         let source = fs::read(&cam_orig_local)?;
-        let mut lenses = std::collections::HashMap::new();
-        lenses.insert(
-            "Back Camera".to_string(),
-            oneios_fwprep::camera::CameraLens {
-                width: 1280,
-                height: 720,
-                pixel_size: Some(0.0014),
-                focal_length: Some(6.3),
-                lens_f_number: Some(1.7),
-                has_auto_focus: Some(true),
-            },
-        );
-        lenses.insert(
-            "Front Camera".to_string(),
-            oneios_fwprep::camera::CameraLens {
-                width: 1280,
-                height: 720,
-                pixel_size: Some(0.00112),
-                focal_length: Some(3.25),
-                lens_f_number: Some(2.2),
-                has_auto_focus: Some(true),
-            },
-        );
+        let lenses = oneios_fwprep::camera::s24_ultra_default_lenses();
         let patched = oneios_fwprep::camera::configure_camera_profile(&source, &lenses)
             .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
         let cam_out = work.join("AVCaptureSession.patched.plist");

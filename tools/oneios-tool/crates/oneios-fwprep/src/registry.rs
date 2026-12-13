@@ -629,6 +629,10 @@ fn dt_to_nodes(n: &DtNode, id: &mut Ids, kind: DeviceKind) -> RegNode {
                 props.del("has-exclaves");
                 // Strip aod-default-disable so MobileGestalt's DeviceDisablesAODByDefault returns false.
                 props.del("aod-default-disable");
+                // V54AP sets front-cam-rotation-isp = 270 for its portrait-mounted square Charleston front
+                // sensor; our camera bridge and V54/AVCaptureSession.plist deliver landscape front frames
+                // (matching D27AP where this key is absent and FrontCameraRotationForISP defaults to 0).
+                props.del("front-cam-rotation-isp");
                 // MobileGestalt's HWModelDescriptionForCamera reads /product unique-model to resolve
                 // CMCapture.framework/<TARGET>/AVCaptureSession.plist (stripping trailing "AP").
                 // Real V54AP/V68AP DeviceTrees already include unique-model; guarantee it on stripped trees.

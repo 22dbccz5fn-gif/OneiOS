@@ -4,9 +4,9 @@
 
 The library declares the modules for the parallel port.
 The macOS watermark uses the image crate with JPEG support.
-Done: `flags.rs`, `plistx.rs`, `util.rs`, `readat.rs` (`ReadAt`, `Section`, `ReadAtStream`), `localfd.rs` (`receive_firmware_fd` with SCM_RIGHTS round-trip and bad-marker tests), and `localipsw.rs` (`open_local_ipsw`, `parse_local_ipsw`, `IpswMember`, `LocalIpsw::section`, `LocalIpsw::tree`, ZIP64 and CRC tests).
-Next: wire and complete `aea/` (`decrypt.rs`, `reader.rs`, tests), port `identity.rs`, and wire `main.go` dispatch in `lib.rs`.
-Workspace offline check reaches `oneios-fwprep` and is currently blocked only by concurrent WIP errors in sibling B/C/D modules (`data.rs`, `launchd.rs`, `macos.rs`); slice A unit tests pass cleanly in the `out/agents/fwprep-a/files/check/` snapshot (7/7 passed).
+Done: `flags.rs`, `plistx.rs`, `util.rs`, `readat.rs` (`ReadAt`, `Section`, `ReadAtStream`), `localfd.rs` (`receive_firmware_fd` with SCM_RIGHTS round-trip and bad-marker tests), `localipsw.rs` (`open_local_ipsw`, `parse_local_ipsw`, `IpswMember`, `LocalIpsw::section`, `LocalIpsw::tree`, ZIP64 and CRC tests), and `aea/` (`Metadata`, `read_metadata`, `info`, `fetch_fcs_key`, `decrypt`/`decrypt_file`, `Reader`, `Compression`; LZFSE/LZVN/LZBITMAP/LZMA/ZLIB codecs, SHA-256/Murmur64 checksums, multi-threaded cluster decrypt + padding verification, concurrent LRU single-flight `Reader`).
+Next: port `identity.rs` and wire `main.go` CLI/library dispatch in `lib.rs`.
+Slice A unit tests pass cleanly in the `out/agents/fwprep-a/files/check/` snapshot (16/16 passed).
 
 ## B. Cache and registry
 

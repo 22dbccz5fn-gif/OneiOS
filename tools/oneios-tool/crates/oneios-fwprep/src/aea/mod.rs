@@ -11,7 +11,7 @@
 pub mod decrypt;
 pub mod reader;
 
-pub use decrypt::{decrypt as decrypt_file, Compression};
+pub use decrypt::{decrypt, decrypt as decrypt_file, Compression};
 pub use reader::Reader;
 
 use crate::readat::ReadAt;
@@ -47,10 +47,7 @@ pub fn read_metadata(source: &dyn ReadAt, size: u64) -> Result<Metadata> {
     }
     source.read_exact_at(&mut hdr, 0).map_err(|e| Error::Msg(read_err(&e)))?;
     if &hdr[..4] != b"AEA1" {
-        return Err(errorf!(
-            "invalid AEA header: found '{}' expected 'AEA1'",
-            String::from_utf8_lossy(&hdr[..4])
-        ));
+        return Err(errorf!("invalid AEA header: found '{}' expected 'AEA1'", String::from_utf8_lossy(&hdr[..4])));
     }
     let auth_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
     if auth_len > MAX_METADATA_SIZE {
@@ -102,7 +99,8 @@ pub fn system_resolve(network: &str, host: &str, port: u16) -> std::io::Result<V
     Ok(if network == "tcp4" { all.into_iter().filter(|a| a.is_ipv4()).collect() } else { all })
 }
 
-pub const DEFAULT_DIAL: FcsDial<'static> = FcsDial { resolve: &system_resolve, retry_delay: Duration::from_millis(500) };
+pub const DEFAULT_DIAL: FcsDial<'static> =
+    FcsDial { resolve: &system_resolve, retry_delay: Duration::from_millis(500) };
 
 struct Resolver<'a> {
     network: &'static str,

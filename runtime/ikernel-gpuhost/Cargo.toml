@@ -4,7 +4,7 @@ name = "ikernel-gpuhost"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Rust port of iDroid's gpu-host (tiann/iDroid gpu/host, commit 2340844): the GPU's host process for ikernel"
+description = "Rust port of iDroid's gpu-host (tiann/iDroid gpu/host, commit 3bf37771): the GPU's host process for ikernel"
 publish = false
 
 [lib]

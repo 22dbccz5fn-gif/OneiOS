@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Port of iDroid's `gpu/host/frame_hint.hpp` (tiann/iDroid 2340844): the host's part of each frame, timed against
+//! Port of iDroid's `gpu/host/frame_hint.hpp` (tiann/iDroid 3bf37771): the host's part of each frame, timed against
 //! the panel's refresh for Android's performance hints (APerformanceHint, API 33).
 //!
 //! A frame of the compositor's crosses this process in stages: its command buffers, which the library takes from the
@@ -18,6 +18,11 @@
 //! This is an ordinary session. Try every thread first, even on devices that advertise a smaller limit for graphics
 //! pipeline sessions. After a refusal, try that count if smaller, then halve down to one. Prefer the thread
 //! reporting the frame and the host's own threads to the library's workers.
+//!
+//! Never hand over more than 32 ids, however many threads there are: a refusal is recoverable, but one vendor's
+//! powerhal copies the ids into a 128-byte field (32 ids) without checking the count first, and a session of 45
+//! overflowed it into a host kernel panic (#983). Over 32 the preferred order is tried truncated, and a refusal still
+//! falls back as below.
 //!
 //! Guest processes come and go with their threads. Scan at most once every two seconds and retry only when the full
 //! set changes, including after a refusal. API 34 can update a live session with setThreads. API 33 needs a new
@@ -56,6 +61,8 @@ const K_THREAD_REFRESH_NS: i64 = 2 * K_SECOND_NS;
 const K_IDLE_GAP_NS: i64 = 250_000_000;
 /// the frames of a second the summary's median is of
 const K_TIMES: usize = 256;
+/// The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
+const K_MAX_SESSION_THREADS: usize = 32;
 
 struct State {
     seams: Seams,
@@ -317,13 +324,25 @@ impl State {
         }
 
         let mut n = self.all.len();
-        let all = self.all.clone();
-        if self.try_threads(&all, n, say) {
-            return;
+        let mut ranked = Vec::new();
+        if n > K_MAX_SESSION_THREADS {
+            ranked = self.preferred();
+            n = K_MAX_SESSION_THREADS;
+            if self.try_threads(&ranked, n, say) {
+                return;
+            }
+        } else {
+            let all = self.all.clone();
+            if self.try_threads(&all, n, say) {
+                return;
+            }
         }
+        let first = n; // the largest count actually handed over, for the refusal line
         if n > 1 {
+            if ranked.is_empty() {
+                ranked = self.preferred();
+            }
             let cap = self.platform_limit();
-            let ranked = self.preferred();
             while n > 1 {
                 n = if cap != 0 && cap < n { cap } else { n.div_ceil(2) };
                 if self.try_threads(&ranked, n, say) {
@@ -334,7 +353,7 @@ impl State {
         if self.session.is_null() {
             self.tids.clear();
         }
-        self.refused(self.all.len(), say);
+        self.refused(first, say);
     }
 
     /// The log's one line for a refused session, for as long as none is taken.
@@ -376,97 +395,247 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Mutex as M;
 
     // One test at a time drives these: the seams are plain functions.
     static SERIAL: M<()> = M::new(());
-    static NOW: AtomicI64 = AtomicI64::new(0);
-    static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
-    static REPORTED: AtomicI64 = AtomicI64::new(0);
-    static TARGET: AtomicI64 = AtomicI64::new(0);
-    static SESSION_SIZE: AtomicUsize = AtomicUsize::new(0);
-    static LINES: M<Vec<String>> = M::new(Vec::new());
+    static FAKE: M<Fake> = M::new(Fake::new());
+
+    struct Fake {
+        threads: Vec<i32>,
+        workers: Vec<i32>,
+        self_: i32,
+        now: i64,
+        cap: i32,
+        refuse_above: usize,
+        creates: usize,
+        sets: usize,
+        closes: usize,
+        scans: usize,
+        targets: Vec<i64>,
+        reports: Vec<i64>,
+        asked: Vec<usize>,
+        made: Vec<Vec<i32>>,
+        set_to: Vec<Vec<i32>>,
+        log: Vec<String>,
+    }
+
+    impl Fake {
+        const fn new() -> Self {
+            Self {
+                threads: Vec::new(),
+                workers: Vec::new(),
+                self_: 0,
+                now: 0,
+                cap: 0,
+                refuse_above: usize::MAX,
+                creates: 0,
+                sets: 0,
+                closes: 0,
+                scans: 0,
+                targets: Vec::new(),
+                reports: Vec::new(),
+                asked: Vec::new(),
+                made: Vec::new(),
+                set_to: Vec::new(),
+                log: Vec::new(),
+            }
+        }
+
+        fn reset(&mut self) {
+            *self = Self::new();
+        }
+
+        fn logged(&self, text: &str) -> usize {
+            self.log.iter().filter(|l| l.contains(text)).count()
+        }
+    }
 
     fn say(s: &str) {
-        LINES.lock().unwrap().push(s.to_string());
+        FAKE.lock().unwrap().log.push(s.to_string());
     }
-    fn threads() -> Vec<i32> {
-        (1..=10).collect()
+    fn seam_threads() -> Vec<i32> {
+        let mut f = FAKE.lock().unwrap();
+        f.scans += 1;
+        f.threads.clone()
     }
-    fn now() -> i64 {
-        NOW.load(Ordering::SeqCst)
+    fn seam_now() -> i64 {
+        FAKE.lock().unwrap().now
     }
-    fn me() -> i32 {
-        7
+    fn seam_self() -> i32 {
+        FAKE.lock().unwrap().self_
     }
-    fn lib(tid: i32) -> bool {
-        tid > 5
+    fn seam_lib(tid: i32) -> bool {
+        FAKE.lock().unwrap().workers.contains(&tid)
     }
-    unsafe extern "C" fn create(_m: *mut c_void, _t: *const i32, n: usize, target: i64) -> *mut c_void {
-        if n > LIMIT.load(Ordering::SeqCst) {
-            return std::ptr::null_mut();
+    unsafe extern "C" fn seam_create(_m: *mut c_void, tids: *const i32, n: usize, _target: i64) -> *mut c_void {
+        let mut f = FAKE.lock().unwrap();
+        f.creates += 1;
+        f.asked.push(n);
+        f.made.push(std::slice::from_raw_parts(tids, n).to_vec());
+        if n > f.refuse_above {
+            std::ptr::null_mut()
+        } else {
+            8 as *mut c_void
         }
-        SESSION_SIZE.store(n, Ordering::SeqCst);
-        TARGET.store(target, Ordering::SeqCst);
-        8 as *mut c_void
     }
-    unsafe extern "C" fn update(_s: *mut c_void, t: i64) -> i32 {
-        TARGET.store(t, Ordering::SeqCst);
+    unsafe extern "C" fn seam_update(_s: *mut c_void, t: i64) -> i32 {
+        FAKE.lock().unwrap().targets.push(t);
         0
     }
-    unsafe extern "C" fn report(_s: *mut c_void, a: i64) -> i32 {
-        REPORTED.store(a, Ordering::SeqCst);
+    unsafe extern "C" fn seam_report(_s: *mut c_void, a: i64) -> i32 {
+        FAKE.lock().unwrap().reports.push(a);
         0
     }
-    unsafe extern "C" fn close(_s: *mut c_void) {}
+    unsafe extern "C" fn seam_close(_s: *mut c_void) {
+        FAKE.lock().unwrap().closes += 1;
+    }
+    unsafe extern "C" fn seam_set_threads(_s: *mut c_void, tids: *const i32, n: usize) -> i32 {
+        let mut f = FAKE.lock().unwrap();
+        f.sets += 1;
+        f.set_to.push(std::slice::from_raw_parts(tids, n).to_vec());
+        if n > f.refuse_above {
+            -1
+        } else {
+            0
+        }
+    }
+    unsafe extern "C" fn seam_max_threads(_m: *mut c_void) -> i32 {
+        FAKE.lock().unwrap().cap
+    }
 
-    fn seams() -> Seams {
+    fn test_seams() -> Seams {
         Seams {
-            threads: Some(threads),
-            now: Some(now),
-            self_: Some(me),
-            library_thread: Some(lib),
-            create: Some(create),
-            update_target: Some(update),
-            report: Some(report),
-            close: Some(close),
-            set_threads: None,
-            max_threads: None,
+            threads: Some(seam_threads),
+            now: Some(seam_now),
+            self_: Some(seam_self),
+            library_thread: Some(seam_lib),
+            create: Some(seam_create),
+            update_target: Some(seam_update),
+            report: Some(seam_report),
+            close: Some(seam_close),
+            set_threads: Some(seam_set_threads),
+            max_threads: Some(seam_max_threads),
         }
+    }
+
+    fn second(hint: &FrameHint) {
+        FAKE.lock().unwrap().now += K_SECOND_NS;
+        hint.report(5_000_000, 8_333_333);
     }
 
     #[test]
     fn reports_against_three_quarters_and_pads_after_idle() {
         let _g = SERIAL.lock().unwrap();
-        LIMIT.store(usize::MAX, Ordering::SeqCst);
-        NOW.store(1, Ordering::SeqCst);
-        let h = FrameHint::with_seams(say, seams(), std::ptr::dangling_mut::<c_void>());
+        {
+            let mut f = FAKE.lock().unwrap();
+            f.reset();
+            f.threads = (1..=10).collect();
+            f.now = 1;
+        }
+        let h = FrameHint::with_seams(say, test_seams(), std::ptr::dangling_mut::<c_void>());
         h.report(4_000_000, 8_333_333);
-        assert_eq!(SESSION_SIZE.load(Ordering::SeqCst), 10);
-        assert_eq!(TARGET.load(Ordering::SeqCst), 6_249_999);
-        assert_eq!(REPORTED.load(Ordering::SeqCst), 4_000_000);
-        NOW.store(1 + 300_000_000, Ordering::SeqCst);
+        {
+            let f = FAKE.lock().unwrap();
+            assert_eq!(f.asked, vec![10]);
+            assert_eq!(f.targets, vec![6_249_999]);
+            assert_eq!(f.reports, vec![4_000_000]);
+        }
+        FAKE.lock().unwrap().now = 1 + 300_000_000;
         h.report(4_000_000, 8_333_333);
-        assert_eq!(REPORTED.load(Ordering::SeqCst), 2 * 6_249_999);
+        assert_eq!(FAKE.lock().unwrap().reports.last().copied(), Some(2 * 6_249_999));
         // A second or more is not a frame.
         h.report(K_SECOND_NS, 8_333_333);
-        assert_eq!(REPORTED.load(Ordering::SeqCst), 2 * 6_249_999);
+        assert_eq!(FAKE.lock().unwrap().reports.len(), 2);
     }
 
     #[test]
     fn a_refused_session_halves_down() {
         let _g = SERIAL.lock().unwrap();
-        LINES.lock().unwrap().clear();
-        LIMIT.store(3, Ordering::SeqCst);
-        NOW.store(1, Ordering::SeqCst);
-        let h = FrameHint::with_seams(say, seams(), std::ptr::dangling_mut::<c_void>());
+        {
+            let mut f = FAKE.lock().unwrap();
+            f.reset();
+            f.threads = (1..=10).collect();
+            f.workers = (6..=10).collect();
+            f.self_ = 7;
+            f.refuse_above = 3;
+            f.now = 1;
+        }
+        let h = FrameHint::with_seams(say, test_seams(), std::ptr::dangling_mut::<c_void>());
         h.report(4_000_000, 8_333_333);
         // 10 refused, then 5, then 3.
-        assert_eq!(SESSION_SIZE.load(Ordering::SeqCst), 3);
-        assert!(LINES.lock().unwrap().iter().any(|l| l == "the frame hint: the session takes 3 of the 10 threads"));
+        {
+            let f = FAKE.lock().unwrap();
+            assert_eq!(f.asked, vec![10, 5, 3]);
+            assert_eq!(f.logged("the frame hint: the session takes 3 of the 10 threads"), 1);
+        }
         let s = h.lock.lock().unwrap();
         // self (7) first, then the host's own threads.
         assert_eq!(s.tids, vec![1, 2, 7]);
+    }
+
+    #[test]
+    fn thread_cap_limits_session_and_set_threads_to_32() {
+        let _g = SERIAL.lock().unwrap();
+        {
+            let mut f = FAKE.lock().unwrap();
+            f.reset();
+            f.self_ = 130;
+            f.threads = (101..=145).collect(); // 45 threads, none refused
+        }
+        let hint = FrameHint::with_seams(say, test_seams(), std::ptr::dangling_mut::<c_void>());
+        second(&hint);
+        {
+            let f = FAKE.lock().unwrap();
+            assert_eq!(f.asked, vec![32], "never more than 32 ids are handed over");
+            assert_eq!(f.made[0].len(), 32);
+            assert_eq!(f.made[0][0], 130, "reporter's thread comes first");
+            assert_eq!(f.made[0].last().copied(), Some(132), "host's threads follow in order");
+            assert_eq!(f.logged("takes 32 of the 45 threads"), 1, "one line for the truncated session");
+        }
+        FAKE.lock().unwrap().threads.extend(146..=150);
+        second(&hint);
+        second(&hint);
+        let f = FAKE.lock().unwrap();
+        assert_eq!(f.sets, 1);
+        assert_eq!(f.set_to[0].len(), 32, "a grown set is still capped at 32 through setThreads");
+    }
+
+    #[test]
+    fn cap_after_refusal_tries_32_then_advertised_cap() {
+        let _g = SERIAL.lock().unwrap();
+        {
+            let mut f = FAKE.lock().unwrap();
+            f.reset();
+            f.self_ = 130;
+            f.cap = 5;
+            f.refuse_above = 5;
+            f.threads = (101..=146).collect();
+        }
+        let hint = FrameHint::with_seams(say, test_seams(), std::ptr::dangling_mut::<c_void>());
+        second(&hint);
+        let f = FAKE.lock().unwrap();
+        assert_eq!(f.asked, vec![32, 5], "try the advertised five after 32 of the 46 were refused");
+        assert_eq!(f.made.len(), 2);
+        assert_eq!(f.made[1].len(), 5);
+        assert_eq!(f.made[1][0], 130, "takes the thread reporting the frame first");
+        assert_eq!(f.logged("refused"), 0, "no final refusal");
+    }
+
+    #[test]
+    fn refusal_over_cap_logs_32_threads() {
+        let _g = SERIAL.lock().unwrap();
+        {
+            let mut f = FAKE.lock().unwrap();
+            f.reset();
+            f.self_ = 130;
+            f.refuse_above = 0;
+            f.threads = (101..=145).collect();
+        }
+        let hint = FrameHint::with_seams(say, test_seams(), std::ptr::dangling_mut::<c_void>());
+        second(&hint);
+        let f = FAKE.lock().unwrap();
+        assert_eq!(f.asked, vec![32, 16, 8, 4, 2, 1]);
+        assert_eq!(f.logged("the session of 32 threads was refused"), 1);
     }
 }

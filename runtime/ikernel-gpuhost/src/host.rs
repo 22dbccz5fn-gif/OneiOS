@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Port of iDroid's `gpu/host/gpu-host.cpp` (tiann/iDroid 2340844): the GPU host's device manager (`Host`), control
+//! Port of iDroid's `gpu/host/gpu-host.cpp` (tiann/iDroid 3bf37771): the GPU host's device manager (`Host`), control
 //! ring, clients, region blocks, `Submit`/`SubmitBatch`, shared events, surfaces in place, display events and present
 //! (wired to `display_out.rs` + zero-copy `scanout.rs`), and trace/dump output.
 
@@ -169,6 +169,15 @@ fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+}
+
+/// The clock the completion records' `gpu_start_ns`/`gpu_end_ns` are taken on: metal2vulkan's runtime counts
+/// `CLOCK_MONOTONIC` on Android, and the pinned reims-vgpu forwards those times unchanged (`Domain::Device` - an
+/// offset between the clocks leaves a run's length as it is), so the third time of a latency is read on
+/// `CLOCK_MONOTONIC` too. `CLOCK_MONOTONIC_RAW` here would measure the NTP slew between the two clocks as well as
+/// the delay, which is the one thing this line exists to tell apart.
+fn record_now_ns() -> u64 {
+    monotonic_ns()
 }
 
 fn trace_now_ms() -> f64 {
@@ -508,6 +517,15 @@ struct Client {
     gpu_longest_ns: u64,
     gpu_first_ns: u64,
     gpu_last_ns: u64,
+    /// The delivery of completions, as the record's own times say: from the GPU ending a command buffer to this
+    /// process reading its completion record. 1 ms buckets to 255, the rest in the last one: the distribution says
+    /// whether the wait is the GPU or the delivery.
+    lat_ms: [u64; 256],
+    lat_count: u64,
+    lat_sum_ms: u64,
+    lat_max_ms: u64,
+    lat_run_ns: u64,
+    lat_first_ns: u64,
     calls_noted: BTreeMap<u64, (u64, u64)>,
     submits_noted: BTreeMap<u32, u64>,
     refusal_cache_hits: u64,
@@ -557,41 +575,15 @@ struct TraceState {
     trace_base_ns: u64,
 }
 
-struct HostState {
-    waiters: BTreeMap<u64, Waiter>,
-    refused_pipelines: HashMap<u64, RefusedPipeline>,
-    clients: BTreeMap<u64, Client>,
-    client_ids: u64,
-    slots: RgfxContextSlots,
-    context_units: u32,
-    next_context: u32,
-    id_owners: IdOwners,
+/// Free spans in the shared region (`offset -> bytes`, no two adjacent). Reclaiming pages can take milliseconds;
+/// keep it off the completion thread's `lock`. Take `blocks_lock` before `lock`, and never wait for it while
+/// holding `surface_lock`.
+#[derive(Default)]
+struct FreeBlocks {
     free: BTreeMap<u64, u64>,
-    events: BTreeMap<u64, EventPort>,
-    event_names: u64,
-    display_context: u32,
-    display_queue: u64,
 }
 
-impl HostState {
-    fn new() -> Self {
-        Self {
-            waiters: BTreeMap::new(),
-            refused_pipelines: HashMap::new(),
-            clients: BTreeMap::new(),
-            client_ids: 0,
-            slots: K_RGFX_CONTEXT_SLOTS_EMPTY,
-            context_units: kRgfxContextOldSpanUnits,
-            next_context: 1,
-            id_owners: [0; RGFX_RESOURCE_ID_SMALL_CHUNKS as usize],
-            free: BTreeMap::new(),
-            events: BTreeMap::new(),
-            event_names: 0,
-            display_context: 0,
-            display_queue: 0,
-        }
-    }
-
+impl FreeBlocks {
     fn take_block(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let mut chosen = None;
         for (&lo, &len) in &self.free {
@@ -613,8 +605,8 @@ impl HostState {
         Some(at)
     }
 
-    /// A block free again, reading zero from here: its pages given back to the system, or cleared where the kernel
-    /// refuses that.
+    /// The device has let go and the block is neither a client's nor free. Keep it that way until it reads as zero,
+    /// without holding up other clients' queue completions on `lock`.
     fn give_block(&mut self, region: *mut u8, offset: u64, mut bytes: u64) {
         unsafe {
             let at = region.add(offset as usize);
@@ -635,6 +627,40 @@ impl HostState {
             }
         }
         self.free.insert(offset, bytes);
+    }
+}
+
+struct HostState {
+    waiters: BTreeMap<u64, Waiter>,
+    refused_pipelines: HashMap<u64, RefusedPipeline>,
+    clients: BTreeMap<u64, Client>,
+    client_ids: u64,
+    slots: RgfxContextSlots,
+    context_units: u32,
+    next_context: u32,
+    id_owners: IdOwners,
+    events: BTreeMap<u64, EventPort>,
+    event_names: u64,
+    display_context: u32,
+    display_queue: u64,
+}
+
+impl HostState {
+    fn new() -> Self {
+        Self {
+            waiters: BTreeMap::new(),
+            refused_pipelines: HashMap::new(),
+            clients: BTreeMap::new(),
+            client_ids: 0,
+            slots: K_RGFX_CONTEXT_SLOTS_EMPTY,
+            context_units: kRgfxContextOldSpanUnits,
+            next_context: 1,
+            id_owners: [0; RGFX_RESOURCE_ID_SMALL_CHUNKS as usize],
+            events: BTreeMap::new(),
+            event_names: 0,
+            display_context: 0,
+            display_queue: 0,
+        }
     }
 
     /// Whether the buffer `seqno` of queue `queue` still runs (`lock` held): not where the queue is gone.
@@ -681,10 +707,20 @@ struct PresentState {
 type SizeDescKey = [u8; SIZEOF_RgfxTextureDescriptor];
 type SizeAnsBytes = [u8; SIZEOF_RgfxSizeAndAlign];
 
+/// Two-generation texture size-and-align cache. `HashMap` hashes the full 48-byte binary descriptor in 8-byte
+/// blocks (including any embedded zeros) rather than byte-by-byte FNV-1a.
 #[derive(Default)]
 struct SizeCache {
     cur: HashMap<SizeDescKey, SizeAnsBytes>,
     prev: HashMap<SizeDescKey, SizeAnsBytes>,
+}
+
+impl SizeCache {
+    /// Keep both generations' buckets across rotations (`size_cache_lock` held).
+    fn rotate(&mut self) {
+        std::mem::swap(&mut self.cur, &mut self.prev);
+        self.cur.clear();
+    }
 }
 
 /// The GPU host: holds the graphics device, serves guest clients over `gpulink`, and forwards presented surfaces to
@@ -702,6 +738,7 @@ pub struct Host {
     post_lock: Mutex<PostState>,
     trace_lock: Mutex<TraceState>,
 
+    blocks_lock: Mutex<FreeBlocks>,
     lock: Mutex<HostState>,
     replies_changed: Condvar,
     queues_changed: Condvar,
@@ -737,6 +774,7 @@ impl Host {
             stop_service: AtomicBool::new(false),
             post_lock: Mutex::new(PostState { produced: 0, seqno: 0 }),
             trace_lock: Mutex::new(TraceState::default()),
+            blocks_lock: Mutex::new(FreeBlocks::default()),
             lock: Mutex::new(HostState::new()),
             replies_changed: Condvar::new(),
             queues_changed: Condvar::new(),
@@ -928,8 +966,8 @@ impl Host {
 
         let end = (size - RGFX_CURSOR_SPAN) & !(K_PAGE - 1);
         {
-            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+            let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
         }
 
         self.perf.init();
@@ -1391,25 +1429,25 @@ impl Host {
         if let Some(&v) = sc.cur.get(key) {
             return Some(v);
         }
-        let v = sc.prev.remove(key)?;
+        // Detach before rotating: the old generation may be cleared beneath this hit.
+        let (k, v) = sc.prev.remove_entry(key)?;
         if sc.cur.len() >= K_SIZE_CACHE_GEN_MAX {
-            let cur = std::mem::take(&mut sc.cur);
-            sc.prev = cur;
+            sc.rotate();
         }
-        sc.cur.insert(*key, v);
+        sc.cur.insert(k, v);
         Some(v)
     }
 
     fn store_size_cache(&self, key: SizeDescKey, val: SizeAnsBytes) {
         let mut sc = self.size_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if sc.cur.contains_key(&key) {
-            return;
-        }
         if sc.cur.len() >= K_SIZE_CACHE_GEN_MAX {
-            let cur = std::mem::take(&mut sc.cur);
-            sc.prev = cur;
+            // A concurrent answer for an existing key must not age out the previous generation.
+            if sc.cur.contains_key(&key) {
+                return;
+            }
+            sc.rotate();
         }
-        sc.cur.insert(key, val);
+        sc.cur.entry(key).or_insert(val);
     }
 
     // ---- Serving a connection -----------------------------------------------------------------------------------
@@ -1656,6 +1694,12 @@ impl Host {
             gpu_longest_ns: 0,
             gpu_first_ns: 0,
             gpu_last_ns: 0,
+            lat_ms: [0; 256],
+            lat_count: 0,
+            lat_sum_ms: 0,
+            lat_max_ms: 0,
+            lat_run_ns: 0,
+            lat_first_ns: 0,
             calls_noted: BTreeMap::new(),
             submits_noted: BTreeMap::new(),
             refusal_cache_hits: 0,
@@ -1717,14 +1761,15 @@ impl Host {
     /// The context's close, as the kext's at a process's end: its queues no longer watched and destroyed, its
     /// `CONTEXT_CLOSE` answered, then its id chunks and blocks free again.
     fn close_context(&self, c: &Arc<ClientShared>) {
-        let (queues, had, context) = {
+        let (queues, blocks, had, context) = {
             let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let Some(cl) = st.clients.get_mut(&c.id) else { return };
             let queues = std::mem::take(&mut cl.queues);
+            let blocks = std::mem::take(&mut cl.blocks);
             if !queues.is_empty() {
                 self.queues_changed.notify_all();
             }
-            (queues, cl.has_context, cl.context)
+            (queues, blocks, cl.has_context, cl.context)
         };
         if !had {
             return;
@@ -1738,23 +1783,26 @@ impl Host {
         let mut reply = Vec::new();
         self.post_wait(close_msg, RGFX_EVT_COMPLETE, &mut reply);
         let status = status_of(&reply);
+        let s = self.started();
+        let block_count = blocks.len();
+        if !blocks.is_empty() {
+            let mut reclaim = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for (offset, bytes) in blocks {
+                reclaim.give_block(s.region(), offset, bytes);
+            }
+        }
         if status != RGFX_STATUS_OK {
             self.say(&format!("context {context}: its close was answered {status}"));
         }
-        let s = self.started();
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         rgfx_id_chunks_hand(&mut st.id_owners, c.id, 0);
-        let (blocks, first_unit, units) = match st.clients.get_mut(&c.id) {
+        let (first_unit, units) = match st.clients.get_mut(&c.id) {
             Some(cl) => {
                 cl.has_context = false;
-                (std::mem::take(&mut cl.blocks), cl.first_unit, cl.units)
+                (cl.first_unit, cl.units)
             }
             None => return,
         };
-        let block_count = blocks.len();
-        for (offset, bytes) in blocks {
-            st.give_block(s.region(), offset, bytes);
-        }
         rgfx_context_slots_give(&mut st.slots, first_unit, units);
         self.verbose(&format!("context {context} closed ({} queues, {block_count} blocks)", queues.len()));
     }
@@ -1993,13 +2041,14 @@ impl Host {
                 }
                 let bytes = (size + K_PAGE - 1) & !(K_PAGE - 1);
                 let (offset, context) = {
+                    let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     if !cl.has_context {
                         return K_IO_RETURN_BAD_ARGUMENT;
                     }
                     let ctx = cl.context;
-                    let Some(offset) = st.take_block(bytes, align) else {
+                    let Some(offset) = blocks.take_block(bytes, align) else {
                         self.say(&format!("context {ctx}: no room for a block of {bytes} bytes"));
                         return K_IO_RETURN_NO_MEMORY;
                     };
@@ -2022,8 +2071,8 @@ impl Host {
                     let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     let Some(bytes) = cl.blocks.remove(&offset) else { return K_IO_RETURN_BAD_ARGUMENT };
                     let before = cl.queues.len();
-                    cl.queues
-                        .retain(|q| !(q.create.complete_offset >= offset && q.create.complete_offset - offset < bytes));
+                    let in_block = |at: u64| at >= offset && at - offset < bytes;
+                    cl.queues.retain(|q| !(in_block(q.create.submit_offset) || in_block(q.create.complete_offset)));
                     if cl.queues.len() != before {
                         self.queues_changed.notify_all();
                     }
@@ -2046,8 +2095,8 @@ impl Host {
                     ));
                     return K_IO_RETURN_SUCCESS;
                 }
-                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                st.give_block(s.region(), offset, bytes);
+                let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                blocks.give_block(s.region(), offset, bytes);
                 K_IO_RETURN_SUCCESS
             }
             kRgfxAccelMethodQueueCreate => {
@@ -2788,7 +2837,7 @@ impl Host {
         };
         let with_layout = struct_in.len() >= SIZEOF_RgfxSurfacePagesLayout;
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
+        let offset = loop {
             if let Some(b) = surf.surfaces.get_mut(&surface) {
                 if b.making || b.releasing {
                     let (guard, _) = self
@@ -2822,12 +2871,25 @@ impl Host {
                 rp.map_size = K_SURFACE_SPAN;
                 return K_IO_RETURN_SUCCESS;
             }
-            break;
-        }
-        let offset = {
-            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(off) = st.take_block(K_SURFACE_TAKEN, K_PAGE) else { return K_IO_RETURN_NO_RESOURCES };
-            off
+            // A present needs surface_lock too. If reclamation is busy, let it through and recheck whether another
+            // client made the block while we waited.
+            let mut blocks = match self.blocks_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    drop(surf);
+                    let blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if surf.surfaces.contains_key(&surface) {
+                        continue;
+                    }
+                    blocks
+                }
+            };
+            let Some(off) = blocks.take_block(K_SURFACE_TAKEN, K_PAGE) else {
+                return K_IO_RETURN_NO_RESOURCES;
+            };
+            break off;
         };
         surf.serials += 1;
         let serial = surf.serials;
@@ -2875,8 +2937,13 @@ impl Host {
         let r = self.post_with(msg, RGFX_EVT_COMPLETE, Some(&mut reply), None, gone);
         let status = if r == K_IO_RETURN_SUCCESS { status_of(&reply) } else { RGFX_STATUS_REFUSED };
 
-        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         if r != K_IO_RETURN_SUCCESS || status != RGFX_STATUS_OK {
+            if r == K_IO_RETURN_SUCCESS {
+                // Refused: the device holds nothing of it, and the process copies the surface.
+                let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                blocks.give_block(s.region(), offset, K_SURFACE_TAKEN);
+            }
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
             if r == K_IO_RETURN_SUCCESS {
                 surf.refused += 1;
                 if surf.refused <= 8 {
@@ -2884,13 +2951,13 @@ impl Host {
                         "surface {surface}: the device refused its pages (status {status}): it is copied"
                     ));
                 }
-                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                st.give_block(s.region(), offset, K_SURFACE_TAKEN);
             }
+            // (One not answered may be the device's yet: its block is not given out again.)
             surf.surfaces.remove(&surface);
             self.surface_changed.notify_all();
             return if r == K_IO_RETURN_SUCCESS { K_IO_RETURN_UNSUPPORTED } else { r };
         }
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = surf.surfaces.get_mut(&surface) {
             b.making = false;
             b.holds.insert(c.id, 1);
@@ -2948,16 +3015,16 @@ impl Host {
             }
             false
         });
-        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         if status_of(&reply) == RGFX_STATUS_OK {
-            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.give_block(s.region(), offset, K_SURFACE_TAKEN);
+            let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            blocks.give_block(s.region(), offset, K_SURFACE_TAKEN);
         } else {
             self.say(&format!(
                 "surface {surface}: the release of its block at {offset:#x} was answered {}; it stays held",
                 status_of(&reply)
             ));
         }
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         surf.surfaces.remove(&surface);
         self.surface_changed.notify_all();
         K_IO_RETURN_SUCCESS
@@ -3140,15 +3207,19 @@ impl Host {
             return false;
         }
         disp.failed = true;
-        let (offset, context) = {
-            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(off) = st.take_block(K_DISPLAY_BLOCK, K_PAGE) else {
+        let offset = {
+            let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(off) = blocks.take_block(K_DISPLAY_BLOCK, K_PAGE) else {
                 self.say("the display: no room for its queue's rings");
                 return false;
             };
+            off
+        };
+        let context = {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let ctx = st.next_context;
             st.next_context = if ctx + 1 < K_CONTEXT_NUMBER_LIMIT { ctx + 1 } else { 1 };
-            (off, ctx)
+            ctx
         };
         self.post_fire(block_grant(RGFX_CMD_BLOCK_GRANT, context, offset, K_DISPLAY_BLOCK));
         let obj_id = ((context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -3566,28 +3637,31 @@ impl Host {
                     c.queues[qi].completed = seqno;
                     moved = true;
                 }
-                if self.config.verbose && (w1 as usize) >= SIZEOF_RgfxCbComplete {
+                if (w1 as usize) >= SIZEOF_RgfxCbComplete {
                     let mut done = [0u8; SIZEOF_RgfxCbComplete];
                     unsafe { std::ptr::copy_nonoverlapping(rec, done.as_mut_ptr(), done.len()) };
                     let start_ns = get(&done, RgfxCbComplete_gpu_start_ns);
                     let end_ns = get(&done, RgfxCbComplete_gpu_end_ns);
-                    self.note_gpu_time(c, start_ns, end_ns);
-                    if self.config.trace {
-                        let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if tr.trace_base_ns == 0 {
-                            tr.trace_base_ns = start_ns;
+                    self.note_delivery(c, start_ns, end_ns);
+                    if self.config.verbose {
+                        self.note_gpu_time(c, start_ns, end_ns);
+                        if self.config.trace {
+                            let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if tr.trace_base_ns == 0 {
+                                tr.trace_base_ns = start_ns;
+                            }
+                            let base = tr.trace_base_ns;
+                            let text = tr.posted_text.remove(&(queue_obj, seqno));
+                            if tr.posted_text.len() > 4096 {
+                                tr.posted_text.clear();
+                            }
+                            self.say(&format!(
+                                "cb {c_name}: seq {seqno} from {:.1} ms ran {:.1} ms:{}",
+                                (start_ns as f64 - base as f64) / 1e6,
+                                (end_ns.saturating_sub(start_ns)) as f64 / 1e6,
+                                text.as_deref().unwrap_or(" ?")
+                            ));
                         }
-                        let base = tr.trace_base_ns;
-                        let text = tr.posted_text.remove(&(queue_obj, seqno));
-                        if tr.posted_text.len() > 4096 {
-                            tr.posted_text.clear();
-                        }
-                        self.say(&format!(
-                            "cb {c_name}: seq {seqno} from {:.1} ms ran {:.1} ms:{}",
-                            (start_ns as f64 - base as f64) / 1e6,
-                            (end_ns.saturating_sub(start_ns)) as f64 / 1e6,
-                            text.as_deref().unwrap_or(" ?")
-                        ));
                     }
                 }
             }
@@ -3920,6 +3994,86 @@ impl Host {
             at += w1 as u64;
         }
         c.queues[qi].posted_seen = producer;
+    }
+
+    /// A completion's delivery: from the GPU's end of a command buffer (the record's own time) to this look at its
+    /// record, both on `record_now_ns`'s clock. 1 ms buckets; the line is printed once a second of observations.
+    /// Costs a clock read and an array increment per completion, and changes no wait, poll or present.
+    ///
+    /// The gap is an upper bound, not the delivery itself: the decoder splits a command buffer between encoders by
+    /// itself (`reims-vgpu`'s `decode/split.rs`), and the record's end falls before the last part's own end by the
+    /// GPU's waits between parts (`wire.rs` `RgfxCbComplete`), so a gap measured from it counts those waits too.
+    /// The host cannot tell such a buffer apart: it does not offer `RGFX_FEATURE_CB_PARTS`, so no
+    /// `RGFX_CMD_COMMAND_BUFFER_PART` reaches it.
+    fn note_delivery(&self, c: &mut Client, start_ns: u64, end_ns: u64) {
+        if end_ns == 0 || end_ns < start_ns {
+            return;
+        }
+        self.note_delivery_at(c, start_ns, end_ns, record_now_ns());
+    }
+
+    fn note_delivery_at(&self, c: &mut Client, start_ns: u64, end_ns: u64, now: u64) {
+        if end_ns == 0 || end_ns < start_ns || now < end_ns {
+            return;
+        }
+        let gap_ms = (now - end_ns) / 1_000_000;
+        c.lat_count += 1;
+        c.lat_sum_ms += gap_ms;
+        if gap_ms > c.lat_max_ms {
+            c.lat_max_ms = gap_ms;
+        }
+        c.lat_ms[gap_ms.min(255) as usize] += 1;
+        c.lat_run_ns += end_ns - start_ns;
+        if c.lat_first_ns == 0 {
+            c.lat_first_ns = now;
+        }
+        if now - c.lat_first_ns < 1_000_000_000 {
+            return;
+        }
+        // A ceiling rank, so that a percentile of a small sample is a bucket that holds a sample (p50 of one is
+        // that one), and a flag each so bucket 0 - under a millisecond - is reported as 0 rather than read as
+        // "not found".
+        let rank = |n: u64, p: u64| (n * p).div_ceil(100);
+        let want50 = rank(c.lat_count, 50);
+        let want95 = rank(c.lat_count, 95);
+        let want99 = rank(c.lat_count, 99);
+        let (mut p50, mut p95, mut p99, mut seen) = (0u64, 0u64, 0u64, 0u64);
+        let (mut got50, mut got95, mut got99) = (false, false, false);
+        for (i, &count) in c.lat_ms.iter().enumerate() {
+            seen += count;
+            if !got50 && seen >= want50 {
+                p50 = i as u64;
+                got50 = true;
+            }
+            if !got95 && seen >= want95 {
+                p95 = i as u64;
+                got95 = true;
+            }
+            if !got99 && seen >= want99 {
+                p99 = i as u64;
+                got99 = true;
+            }
+        }
+        self.say(&format!(
+            "delivery (an upper bound: a buffer split between encoders counts its later parts): {}: {} completions \
+             over a {:.1} s window, the GPU ran {:.1} ms of them, each seen this long after the GPU ended it: p50 \
+             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms",
+            c.shared.name,
+            c.lat_count,
+            (now - c.lat_first_ns) as f64 / 1e9,
+            c.lat_run_ns as f64 / 1e6,
+            p50,
+            p95,
+            p99,
+            c.lat_max_ms,
+            c.lat_sum_ms / c.lat_count.max(1)
+        ));
+        c.lat_first_ns = now;
+        c.lat_ms.fill(0);
+        c.lat_count = 0;
+        c.lat_sum_ms = 0;
+        c.lat_max_ms = 0;
+        c.lat_run_ns = 0;
     }
 
     fn note_gpu_time(&self, c: &mut Client, start_ns: u64, end_ns: u64) {
@@ -4981,6 +5135,289 @@ mod tests {
         rq.input[0] = port;
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+
+        drop(client_fd);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn size_cache_rotation_retains_capacity_and_avoids_duplicate_eviction() {
+        let host = Host::new(HostConfig::default(), quiet);
+        let key_of = |id: u32| -> SizeDescKey {
+            let mut k = [0u8; SIZEOF_RgfxTextureDescriptor];
+            k[0..4].copy_from_slice(&id.to_le_bytes());
+            // Include embedded zeros and trailing bytes so full binary descriptor hashing is exercised.
+            k[SIZEOF_RgfxTextureDescriptor - 4..].copy_from_slice(&id.wrapping_mul(31).to_le_bytes());
+            k
+        };
+        let val_of = |id: u32| -> SizeAnsBytes {
+            let mut v = [0u8; SIZEOF_RgfxSizeAndAlign];
+            v[0..4].copy_from_slice(&id.to_le_bytes());
+            v
+        };
+
+        // Fill generation 0 to K_SIZE_CACHE_GEN_MAX.
+        for i in 0..K_SIZE_CACHE_GEN_MAX as u32 {
+            host.store_size_cache(key_of(i), val_of(i));
+        }
+        // Store one more to rotate generation 0 -> prev, and place key_of(GEN_MAX) in cur.
+        let gen1_start = K_SIZE_CACHE_GEN_MAX as u32;
+        host.store_size_cache(key_of(gen1_start), val_of(gen1_start));
+        let (prev_cap_after_rot1, cur_cap_after_rot1) = {
+            let sc = host.size_cache_lock.lock().unwrap();
+            assert_eq!(sc.prev.len(), K_SIZE_CACHE_GEN_MAX);
+            assert_eq!(sc.cur.len(), 1);
+            (sc.prev.capacity(), sc.cur.capacity())
+        };
+        assert!(prev_cap_after_rot1 >= K_SIZE_CACHE_GEN_MAX);
+
+        // Fill generation 1 to K_SIZE_CACHE_GEN_MAX.
+        for i in (gen1_start + 1)..(2 * gen1_start) {
+            host.store_size_cache(key_of(i), val_of(i));
+        }
+
+        // Concurrent answer for an existing key in a full `cur` must NOT rotate away `prev` or overwrite.
+        host.store_size_cache(key_of(gen1_start), val_of(0xdead_beef));
+        assert_eq!(host.lookup_size_cache(&key_of(gen1_start)), Some(val_of(gen1_start)));
+        {
+            let sc = host.size_cache_lock.lock().unwrap();
+            assert_eq!(sc.cur.len(), K_SIZE_CACHE_GEN_MAX);
+            assert_eq!(sc.prev.len(), K_SIZE_CACHE_GEN_MAX);
+            assert!(sc.prev.contains_key(&key_of(0)));
+        }
+
+        // Promoting a hit from `prev` while `cur` is full detaches before rotating so the promoted entry survives
+        // in the new `cur` and both maps keep their bucket capacities across rotation.
+        let cur_cap_before_rot2 = host.size_cache_lock.lock().unwrap().cur.capacity();
+        assert_eq!(host.lookup_size_cache(&key_of(0)), Some(val_of(0)));
+        {
+            let sc = host.size_cache_lock.lock().unwrap();
+            assert_eq!(sc.cur.len(), 1);
+            assert_eq!(sc.prev.len(), K_SIZE_CACHE_GEN_MAX);
+            assert_eq!(sc.cur.get(&key_of(0)), Some(&val_of(0)));
+            assert!(sc.cur.capacity() >= prev_cap_after_rot1);
+            assert!(sc.prev.capacity() >= cur_cap_before_rot2);
+            let _ = cur_cap_after_rot1;
+        }
+    }
+
+    #[test]
+    fn delivery_latency_computes_percentiles_and_resets() {
+        static DELIVER_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn capture(s: &str) {
+            DELIVER_LINES.lock().unwrap().push(s.to_string());
+        }
+        DELIVER_LINES.lock().unwrap().clear();
+
+        let host = Host::new(HostConfig::default(), capture);
+        let shared = Arc::new(ClientShared {
+            id: 1,
+            key: 1,
+            name: "SpringBoard".into(),
+            draws_poster: false,
+            compositor: true,
+            closed: AtomicBool::new(false),
+            wakes_changed: Condvar::new(),
+        });
+        let mut client = Client {
+            shared,
+            connections: 1,
+            calls: 0,
+            has_context: false,
+            context: 0,
+            first_unit: 0,
+            units: 0,
+            blocks: BTreeMap::new(),
+            queues: Vec::new(),
+            wakes: 0,
+            gpu_buffers: 0,
+            gpu_ns: 0,
+            gpu_longest_ns: 0,
+            gpu_first_ns: 0,
+            gpu_last_ns: 0,
+            lat_ms: [0; 256],
+            lat_count: 0,
+            lat_sum_ms: 0,
+            lat_max_ms: 0,
+            lat_run_ns: 0,
+            lat_first_ns: 0,
+            calls_noted: BTreeMap::new(),
+            submits_noted: BTreeMap::new(),
+            refusal_cache_hits: 0,
+            calls_since: None,
+            posted_buffers: 0,
+            posted_bytes: 0,
+            passes: 0,
+            computes: 0,
+            blits: 0,
+            draws: 0,
+            dispatches: 0,
+        };
+
+        let t0 = 10_000_000_000u64;
+        // Invalid records are ignored.
+        host.note_delivery_at(&mut client, 100, 0, t0);
+        host.note_delivery_at(&mut client, 200, 100, t0);
+        host.note_delivery_at(&mut client, t0, t0 + 5_000_000, t0);
+        assert_eq!(client.lat_count, 0);
+
+        // 4 samples over a 1.0 s window:
+        // - gap 0 ms (sub-ms, bucket 0), run 2 ms
+        // - gap 0 ms (sub-ms, bucket 0), run 3 ms
+        // - gap 5 ms, run 1 ms
+        // - gap 400 ms (clamped to bucket 255, max stays 400), run 4 ms
+        // Total run = 10.0 ms, sum = 405 ms, mean = 101 ms; n = 4 -> want50 = 2 (0 ms), want95 = 4 (255 ms), want99 = 4 (255 ms).
+        host.note_delivery_at(&mut client, t0 - 2_500_000, t0 - 500_000, t0);
+        host.note_delivery_at(&mut client, t0 + 100_000_000 - 3_200_000, t0 + 100_000_000 - 200_000, t0 + 100_000_000);
+        host.note_delivery_at(
+            &mut client,
+            t0 + 500_000_000 - 6_000_000,
+            t0 + 500_000_000 - 5_000_000,
+            t0 + 500_000_000,
+        );
+        assert!(DELIVER_LINES.lock().unwrap().is_empty());
+
+        let t1 = t0 + 1_000_000_000;
+        host.note_delivery_at(&mut client, t1 - 404_000_000, t1 - 400_000_000, t1);
+
+        let lines = DELIVER_LINES.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            "delivery (an upper bound: a buffer split between encoders counts its later parts): SpringBoard: 4 \
+             completions over a 1.0 s window, the GPU ran 10.0 ms of them, each seen this long after the GPU ended \
+             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms"
+        );
+        // Window reset retains lat_first_ns = now and zeros counters/buckets.
+        assert_eq!(client.lat_first_ns, t1);
+        assert_eq!(client.lat_count, 0);
+        assert_eq!(client.lat_sum_ms, 0);
+        assert_eq!(client.lat_max_ms, 0);
+        assert_eq!(client.lat_run_ns, 0);
+        assert!(client.lat_ms.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn blocks_lock_keeps_reclamation_off_host_lock_and_unwatches_submit_ring() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, _| {
+                if matches!(
+                    ty,
+                    RGFX_CMD_QUEUE_CREATE | RGFX_CMD_BLOCK_RELEASE | RGFX_CMD_SURFACE_PAGES | RGFX_CMD_CONTEXT_CLOSE
+                ) {
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+
+        // 1. Holding blocks_lock (as during madvise reclamation) must not block Host::lock or surface_lock.
+        {
+            let _reclaiming = h.host.blocks_lock.lock().unwrap();
+            assert!(h.host.lock.try_lock().is_ok());
+            assert!(h.host.surface_lock.try_lock().is_ok());
+        }
+
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host_srv = Arc::clone(&h.host);
+        let srv_fd = sv[1];
+        let server = std::thread::spawn(move || host_srv.serve(srv_fd));
+
+        // Open + OpenContext + two separate blocks: submit ring in block A, complete ring in block B.
+        h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() },
+            &[],
+        );
+        let (rp, _, _) = h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request {
+                magic: gpulink::MAGIC,
+                op: gpulink::METHOD,
+                selector: kRgfxAccelMethodOpenContext,
+                scalars_out: 6,
+                ..Default::default()
+            },
+            &[],
+        );
+        let ctx = rp.out[0];
+        let mut alloc_rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodAlloc,
+            scalars_in: 2,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        alloc_rq.input[0] = 0x8000;
+        alloc_rq.input[1] = K_PAGE;
+        let blk_submit = h.rpc(client_fd.as_raw_fd(), &alloc_rq, &[]).0.out[0];
+        let blk_complete = h.rpc(client_fd.as_raw_fd(), &alloc_rq, &[]).0.out[0];
+        assert_ne!(blk_submit, blk_complete);
+
+        let mut q_rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodQueueCreate,
+            scalars_in: 6,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        q_rq.input[0] = (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+        q_rq.input[1] = blk_submit;
+        q_rq.input[2] = blk_complete;
+        q_rq.input[3] = 0x4000;
+        q_rq.input[4] = 0x4000;
+        q_rq.input[5] = 0;
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &q_rq, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.lock.lock().unwrap().clients.values().next().unwrap().queues.len(), 1);
+
+        // 2. Freeing the block holding ONLY the submit ring must unwatch the queue before reclaiming pages.
+        let mut free_rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodFree,
+            scalars_in: 1,
+            ..Default::default()
+        };
+        free_rq.input[0] = blk_submit;
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &free_rq, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.lock.lock().unwrap().clients.values().next().unwrap().queues.len(), 0);
+
+        // 3. Contended blocks_lock during surface_block drops surface_lock so present/readers are not starved,
+        //    then succeeds once blocks_lock is released.
+        let blocks_guard = h.host.blocks_lock.lock().unwrap();
+        let host_bg = Arc::clone(&h.host);
+        let client_shared = Arc::clone(&h.host.lock.lock().unwrap().clients.values().next().unwrap().shared);
+        let surf_thread = std::thread::spawn(move || {
+            let mut inp = [0u64; gpulink::SCALARS];
+            inp[2] = K_SURFACE_SPAN;
+            inp[3] = 1;
+            inp[4] = 99;
+            inp[5] = 1;
+            inp[6] = 0;
+            inp[7] = K_PAGE;
+            let mut rp = gpulink::Reply::default();
+            host_bg.surface_block(&client_shared, &inp, &[], &mut rp, || false)
+        });
+        // Even while surf_thread is blocked waiting on blocks_lock, surface_lock must stay acquirable.
+        std::thread::yield_now();
+        {
+            let _surf = h.host.surface_lock.lock().unwrap();
+        }
+        drop(blocks_guard);
+        assert_eq!(surf_thread.join().unwrap(), K_IO_RETURN_SUCCESS);
 
         drop(client_fd);
         server.join().unwrap();

@@ -40,6 +40,10 @@ pub struct Settings {
     pub program: String,
     /// ikernel-gpu-host=PATH|off|auto: the GPU host (auto = `<runtime>/bin/ikernel-gpuhost` when it is there)
     pub gpu_host: String,
+    /// ikernel-gpu-driver=auto|off|DIR: Vulkan driver directory passed to `ikernel-gpuhost --driver DIR`
+    /// (auto = `<runtime>/lib` or `<runtime>/lib/ikernel-gpu` when `libvulkan_freedreno.so` and
+    /// `libidroid_vulkan.so` are staged)
+    pub gpu_driver: String,
     /// ikernel-panel-port=N: the panel link's TCP port on 127.0.0.1 (the audio link is N + 1)
     pub panel_port: u16,
     /// ikernel-ppi=N: the panel density iOS is told
@@ -56,6 +60,7 @@ const KEYS: &[&str] = &[
     "ikernel-scratch",
     "ikernel-program",
     "ikernel-gpu-host",
+    "ikernel-gpu-driver",
     "ikernel-panel-port",
     "ikernel-ppi",
     "ikernel-realtime",
@@ -71,6 +76,7 @@ impl Default for Settings {
             scratch: String::new(),
             program: DEFAULT_PROGRAM.to_owned(),
             gpu_host: "auto".to_owned(),
+            gpu_driver: "auto".to_owned(),
             panel_port: DEFAULT_PANEL_PORT,
             ppi: DEFAULT_PPI,
             realtime: true,
@@ -102,6 +108,12 @@ impl Settings {
                 self.program = path(value)?;
             }
             "ikernel-gpu-host" => self.gpu_host = path(value)?,
+            "ikernel-gpu-driver" => {
+                if value.is_empty() {
+                    return Err(KeyError::Bad);
+                }
+                self.gpu_driver = path(value)?;
+            }
             "ikernel-panel-port" => {
                 // the audio link takes the next port
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
@@ -139,6 +151,7 @@ impl Settings {
                 "ikernel-scratch" => self.scratch.clone_from(&lower.scratch),
                 "ikernel-program" => self.program.clone_from(&lower.program),
                 "ikernel-gpu-host" => self.gpu_host.clone_from(&lower.gpu_host),
+                "ikernel-gpu-driver" => self.gpu_driver.clone_from(&lower.gpu_driver),
                 "ikernel-panel-port" => self.panel_port = lower.panel_port,
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,
@@ -150,10 +163,11 @@ impl Settings {
     }
 
     /// Fills the paths left empty from the runtime, image and data folders. `exists` says whether a file is there
-    /// (the GPU host's auto).
+    /// (the GPU host's and GPU driver's `auto`).
     pub fn resolve(&mut self, runtime: &str, image: &str, data: &str, exists: &dyn Fn(&str) -> bool) {
+        let rt = runtime.trim_end_matches('/');
         if self.bin.is_empty() {
-            self.bin = format!("{runtime}/bin/ikernel");
+            self.bin = format!("{rt}/bin/ikernel");
         }
         if self.root.is_empty() {
             self.root = format!("{image}/ikernel-root");
@@ -166,14 +180,37 @@ impl Settings {
             };
         }
         if self.gpu_host == "auto" {
-            let p = format!("{runtime}/bin/ikernel-gpuhost");
+            let p = format!("{rt}/bin/ikernel-gpuhost");
             self.gpu_host = if exists(&p) { p } else { "off".to_owned() };
+        }
+        if self.gpu_driver == "auto" {
+            let has_shim = self
+                .gpu_host()
+                .and_then(|p| std::path::Path::new(p).parent())
+                .map(|p| format!("{}/libidroid_vulkan.so", p.display()))
+                .is_some_and(|p| exists(&p))
+                || exists(&format!("{rt}/bin/libidroid_vulkan.so"))
+                || exists(&format!("{rt}/lib/libidroid_vulkan.so"));
+            if has_shim {
+                let candidates = [format!("{rt}/lib"), format!("{rt}/lib/ikernel-gpu")];
+                self.gpu_driver = candidates
+                    .into_iter()
+                    .find(|dir| exists(&format!("{dir}/libvulkan_freedreno.so")))
+                    .unwrap_or_else(|| "off".to_owned());
+            } else {
+                self.gpu_driver = "off".to_owned();
+            }
         }
     }
 
     pub fn gpu_host(&self) -> Option<&str> {
         (self.gpu_host != "off" && !self.gpu_host.is_empty() && self.gpu_host != "auto")
             .then_some(self.gpu_host.as_str())
+    }
+
+    pub fn gpu_driver(&self) -> Option<&str> {
+        (self.gpu_driver != "off" && !self.gpu_driver.is_empty() && self.gpu_driver != "auto")
+            .then_some(self.gpu_driver.as_str())
     }
 
     pub fn battery_socket(&self) -> String {
@@ -289,16 +326,68 @@ mod tests {
         assert_eq!(s.set("ikernel-program", "sbin/launchd"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-realtime", "maybe"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-log", "trap;rm"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-gpu-driver", ""), Err(KeyError::Bad));
         assert_eq!(s, Settings::default(), "a refused value changes nothing");
         s.set("ikernel-panel-port", "28000").unwrap();
         s.set("ikernel-realtime", "0").unwrap();
+        s.set("ikernel-gpu-driver", "off").unwrap();
         let mut lower = Settings::default();
         lower.set("ikernel-panel-port", "29000").unwrap();
         lower.set("ikernel-root", "/x/root").unwrap();
+        lower.set("ikernel-gpu-driver", "/lower/driver").unwrap();
         s.merge_under(&lower);
         assert_eq!(s.panel_port, 28000, "the higher layer wins");
         assert_eq!(s.root, "/x/root", "the lower layer fills what the higher did not give");
         assert!(!s.realtime);
+        assert_eq!(s.gpu_driver, "off", "the higher layer's gpu-driver override wins");
+    }
+
+    #[test]
+    fn gpu_driver_auto_detection_and_overrides() {
+        // Default <runtime>/lib/libvulkan_freedreno.so + <runtime>/bin/libidroid_vulkan.so.
+        let mut s = Settings::default();
+        s.resolve("/rt", "/img", "/data", &|p| {
+            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so" | "/rt/lib/libvulkan_freedreno.so")
+        });
+        assert_eq!(s.gpu_driver(), Some("/rt/lib"));
+
+        // Alternate <runtime>/lib/ikernel-gpu/libvulkan_freedreno.so + <runtime>/lib/libidroid_vulkan.so.
+        let mut alt = Settings::default();
+        alt.resolve("/rt/", "/img", "/data", &|p| {
+            matches!(
+                p,
+                "/rt/bin/ikernel-gpuhost"
+                    | "/rt/lib/libidroid_vulkan.so"
+                    | "/rt/lib/ikernel-gpu/libvulkan_freedreno.so"
+            )
+        });
+        assert_eq!(alt.gpu_driver(), Some("/rt/lib/ikernel-gpu"));
+
+        // Missing shim disables auto driver even when Turnip is present.
+        let mut no_shim = Settings::default();
+        no_shim.resolve("/rt", "/img", "/data", &|p| {
+            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/lib/libvulkan_freedreno.so")
+        });
+        assert_eq!(no_shim.gpu_driver(), None);
+
+        // Missing Turnip disables auto driver even when shim is present.
+        let mut no_turnip = Settings::default();
+        no_turnip.resolve("/rt", "/img", "/data", &|p| {
+            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so")
+        });
+        assert_eq!(no_turnip.gpu_driver(), None);
+
+        // Explicit off override suppresses auto-detection even when both libraries exist.
+        let mut off = Settings::default();
+        off.set("ikernel-gpu-driver", "off").unwrap();
+        off.resolve("/rt", "/img", "/data", &|_| true);
+        assert_eq!(off.gpu_driver(), None);
+
+        // Explicit directory override is preserved verbatim.
+        let mut custom = Settings::default();
+        custom.set("ikernel-gpu-driver", "/vendor/turnip").unwrap();
+        custom.resolve("/rt", "/img", "/data", &|_| false);
+        assert_eq!(custom.gpu_driver(), Some("/vendor/turnip"));
     }
 
     #[test]

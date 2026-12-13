@@ -397,6 +397,13 @@ pub(crate) fn android_executable(header: &[u8; 64]) -> bool {
         && header[24..32] != [0; 8]
 }
 
+/// Reject non-ELF or wrong-target shared libraries before staging into the runtime package.
+pub(crate) fn android_shared_library(header: &[u8; 64]) -> bool {
+    header.get(..7) == Some(b"\x7fELF\x02\x01\x01")
+        && u16::from_le_bytes([header[16], header[17]]) == 3
+        && u16::from_le_bytes([header[18], header[19]]) == 183
+}
+
 /// Copy a built ARM64 executable into place whole (a temporary name, then a rename), 0755.
 pub(crate) fn stage(source: &Path, destination: &Path) -> Result<()> {
     let fail = |e: io::Error| format!("{}: {e}", source.display());
@@ -407,6 +414,18 @@ pub(crate) fn stage(source: &Path, destination: &Path) -> Result<()> {
         return Err(format!("{} is not an ARM64 ELF executable", source.display()));
     }
     copy_into_place(source, destination, 0o755)
+}
+
+/// Copy a built ARM64 shared library into place whole, validating its ELF header first.
+pub(crate) fn stage_shared_lib(source: &Path, destination: &Path, mode: u32) -> Result<()> {
+    let fail = |e: io::Error| format!("{}: {e}", source.display());
+    let mut lib = File::open(source).map_err(fail)?;
+    let mut header = [0; 64];
+    lib.read_exact(&mut header).map_err(fail)?;
+    if !android_shared_library(&header) {
+        return Err(format!("{} is not an ARM64 ELF shared library", source.display()));
+    }
+    copy_into_place(source, destination, mode)
 }
 
 pub(crate) fn copy_into_place(source: &Path, destination: &Path, mode: u32) -> Result<()> {
@@ -611,7 +630,142 @@ fn stage_port(ctx: &Ctx, built: &Path, bin: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
-fn stage_runtime_from_dir(ikernel_dir: &Path, out: &Path) -> Result<()> {
+const ADRENOTOOLS_HOOK_LIBS: [&str; 4] =
+    ["libmain_hook.so", "libhook_impl.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so"];
+
+fn first_existing_file(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+fn copy_bundle_dir(src: &Path, dst: &Path) -> Result<bool> {
+    let _ = fs::remove_dir_all(dst);
+    fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let mut has_macho = false;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&from)
+            .map_err(|e| format!("{}: {e}", from.display()))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| format!("{}: {e}", from.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let src_path = entry.path();
+            let dst_path = to.join(entry.file_name());
+            let meta = fs::symlink_metadata(&src_path).map_err(|e| format!("{}: {e}", src_path.display()))?;
+            if meta.is_dir() {
+                fs::create_dir_all(&dst_path).map_err(|e| format!("{}: {e}", dst_path.display()))?;
+                stack.push((src_path, dst_path));
+            } else if meta.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let exec = name == "reims-graphics" || (meta.permissions().mode() & 0o111 != 0);
+                copy_into_place(&src_path, &dst_path, if exec { 0o755 } else { 0o644 })?;
+                let mut magic = [0u8; 4];
+                if File::open(&src_path).and_then(|mut f| f.read_exact(&mut magic)).is_ok()
+                    && magic == [0xcf, 0xfa, 0xed, 0xfe]
+                {
+                    has_macho = true;
+                }
+            } else {
+                return Err(format!("{}: bundle entry is not a regular file or directory", src_path.display()));
+            }
+        }
+    }
+    Ok(has_macho)
+}
+
+/// Optionally stage patched iKernel GPU stack outputs (`gpu/` + `guest/.../reims-graphics.bundle`) from an ikernel
+/// build/stage directory into a runtime stage. Missing GPU artifacts are skipped so builds of `rust` + `gpuhost`
+/// alone keep working.
+pub(crate) fn stage_gpu_stack_from_dir(root: &Path, ikernel_dir: &Path, out: &Path) -> Result<Vec<PathBuf>> {
+    let mut staged = Vec::new();
+    if let Some(src) =
+        first_existing_file(&[ikernel_dir.join("gpu/lib/libreims_vgpu.so"), ikernel_dir.join("lib/libreims_vgpu.so")])
+    {
+        let dest = out.join("lib/libreims_vgpu.so");
+        stage_shared_lib(&src, &dest, 0o755)?;
+        println!("build ikernel: {}", dest.display());
+        staged.push(dest);
+    }
+    if let Some(src) = first_existing_file(&[
+        ikernel_dir.join("gpu/bin/reims-vgpu-compile"),
+        ikernel_dir.join("bin/reims-vgpu-compile"),
+    ]) {
+        let dest = out.join("bin/reims-vgpu-compile");
+        stage(&src, &dest)?;
+        println!("build ikernel: {}", dest.display());
+        staged.push(dest);
+    }
+    if let Some(src) = first_existing_file(&[
+        ikernel_dir.join("gpu/driver/libidroid_vulkan.so"),
+        ikernel_dir.join("bin/libidroid_vulkan.so"),
+        ikernel_dir.join("lib/libidroid_vulkan.so"),
+    ]) {
+        let dest = out.join("bin/libidroid_vulkan.so");
+        stage_shared_lib(&src, &dest, 0o755)?;
+        println!("build ikernel: {}", dest.display());
+        staged.push(dest);
+    }
+    for hook in ADRENOTOOLS_HOOK_LIBS {
+        if let Some(src) =
+            first_existing_file(&[ikernel_dir.join("gpu/driver").join(hook), ikernel_dir.join("bin").join(hook)])
+        {
+            let dest = out.join("bin").join(hook);
+            stage_shared_lib(&src, &dest, 0o755)?;
+            println!("build ikernel: {}", dest.display());
+            staged.push(dest);
+        }
+    }
+    if let Some(src) = first_existing_file(&[
+        ikernel_dir.join("gpu/driver/libvulkan_freedreno.so"),
+        ikernel_dir.join("lib/libvulkan_freedreno.so"),
+    ]) {
+        let dest = out.join("lib/libvulkan_freedreno.so");
+        stage_shared_lib(&src, &dest, 0o755)?;
+        println!("build ikernel: {}", dest.display());
+        staged.push(dest);
+    }
+    let bundle_candidates = [
+        ikernel_dir.join("guest/System/Library/Extensions/reims-graphics.bundle"),
+        ikernel_dir.join("gpu/reims-graphics.bundle"),
+        ikernel_dir.join("lib/guest/reims-graphics.bundle"),
+    ];
+    if let Some(src_bundle) = bundle_candidates.into_iter().find(|p| p.is_dir()) {
+        let dest_bundle = out.join("lib/guest/reims-graphics.bundle");
+        let has_macho = copy_bundle_dir(&src_bundle, &dest_bundle)?;
+        println!("build ikernel: {}", dest_bundle.display());
+        staged.push(dest_bundle.clone());
+        let dest_record = out.join("lib/guest/reims-graphics.build.json");
+        let existing_record = src_bundle.parent().map(|p| p.join("reims-graphics.build.json")).filter(|p| p.is_file());
+        if let Some(rec) = existing_record {
+            copy_into_place(&rec, &dest_record, 0o644)?;
+            staged.push(dest_record);
+        } else if has_macho {
+            oneios_ios::metal::bundle_record(
+                root,
+                &dest_bundle,
+                &dest_record,
+                "ios-ikernel",
+                &[format!("iDroid={IDROID_COMMIT}")],
+            )
+            .map_err(|e| format!("reims-graphics.build.json: {e:#}"))?;
+            fs::set_permissions(&dest_record, fs::Permissions::from_mode(0o644))
+                .map_err(|e| format!("{}: {e}", dest_record.display()))?;
+            staged.push(dest_record);
+        }
+    }
+    if let Some(src) = first_existing_file(&[
+        ikernel_dir.join("gpu/driver/LICENSES.txt"),
+        ikernel_dir.join("lib/LICENSES.ikernel-gpu.txt"),
+    ]) {
+        let dest = out.join("lib/LICENSES.ikernel-gpu.txt");
+        copy_into_place(&src, &dest, 0o644)?;
+        println!("build ikernel: {}", dest.display());
+        staged.push(dest);
+    }
+    Ok(staged)
+}
+
+pub(crate) fn stage_runtime_from_dir(root: &Path, ikernel_dir: &Path, out: &Path) -> Result<()> {
     for bin in ["ikernel", "ikernel-gpuhost"] {
         let src = ikernel_dir.join("bin").join(bin);
         if !src.is_file() {
@@ -624,12 +778,13 @@ fn stage_runtime_from_dir(ikernel_dir: &Path, out: &Path) -> Result<()> {
         stage(&src, &dest)?;
         println!("build ikernel: {}", dest.display());
     }
+    let _ = stage_gpu_stack_from_dir(root, ikernel_dir, out)?;
     Ok(())
 }
 
 pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
-        return stage_runtime_from_dir(Path::new(&dir), out);
+        return stage_runtime_from_dir(root, Path::new(&dir), out);
     }
     let ctx = Ctx::new(root, out.to_path_buf(), jobs()?, None, Vec::new(), Vec::new(), false);
     let engine = build_port(&ctx, "ikernel")?;
@@ -637,6 +792,10 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     for (built, bin) in [(&engine, "ikernel"), (&gpuhost, "ikernel-gpuhost")] {
         let path = stage_port(&ctx, built, bin)?;
         println!("build ikernel: {}", path.display());
+    }
+    let default_ikernel = root.join("out/ikernel");
+    if default_ikernel.is_dir() {
+        let _ = stage_gpu_stack_from_dir(root, &default_ikernel, out)?;
     }
     Ok(())
 }
@@ -1005,6 +1164,14 @@ mod tests {
         assert!(android_executable(&header));
         header[18] = 62;
         assert!(!android_executable(&header));
+
+        let mut so = [0; 64];
+        so[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        so[16..18].copy_from_slice(&3u16.to_le_bytes());
+        so[18..20].copy_from_slice(&183u16.to_le_bytes());
+        assert!(android_shared_library(&so));
+        so[16..18].copy_from_slice(&2u16.to_le_bytes());
+        assert!(!android_shared_library(&so), "ET_EXEC is not a shared library");
     }
 
     #[test]
@@ -1051,7 +1218,7 @@ mod tests {
         let src = dir.join("ikernel-out");
         let dst = dir.join("runtime-stage");
         fs::create_dir_all(src.join("bin")).unwrap();
-        assert!(stage_runtime_from_dir(&src, &dst).is_err());
+        assert!(stage_runtime_from_dir(&dir, &src, &dst).is_err());
 
         let mut header = [0u8; 64];
         header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -1059,14 +1226,78 @@ mod tests {
         header[18..20].copy_from_slice(&183u16.to_le_bytes());
         header[24] = 1;
         fs::write(src.join("bin/ikernel"), header).unwrap();
-        assert!(stage_runtime_from_dir(&src, &dst).is_err(), "missing ikernel-gpuhost must fail");
+        assert!(stage_runtime_from_dir(&dir, &src, &dst).is_err(), "missing ikernel-gpuhost must fail");
         fs::write(src.join("bin/ikernel-gpuhost"), header).unwrap();
 
-        stage_runtime_from_dir(&src, &dst).unwrap();
+        stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(fs::read(dst.join("bin/ikernel")).unwrap(), header);
         assert_eq!(fs::read(dst.join("bin/ikernel-gpuhost")).unwrap(), header);
         assert_eq!(dst.join("bin/ikernel").metadata().unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(dst.join("bin/ikernel-gpuhost").metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(!dst.join("lib/libreims_vgpu.so").exists(), "gpu stack is optional when unbuilt");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_runtime_from_dir_stages_optional_gpu_stack_with_modes() {
+        let dir = std::env::temp_dir().join(format!("oneios-ikernel-stage-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("ikernel-out");
+        let dst = dir.join("runtime-stage");
+        fs::create_dir_all(src.join("bin")).unwrap();
+        fs::create_dir_all(src.join("gpu/lib")).unwrap();
+        fs::create_dir_all(src.join("gpu/bin")).unwrap();
+        fs::create_dir_all(src.join("gpu/driver")).unwrap();
+        let bundle = src.join("guest/System/Library/Extensions/reims-graphics.bundle");
+        fs::create_dir_all(&bundle).unwrap();
+
+        let mut exe = [0u8; 64];
+        exe[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        exe[16..18].copy_from_slice(&2u16.to_le_bytes());
+        exe[18..20].copy_from_slice(&183u16.to_le_bytes());
+        exe[24] = 1;
+
+        let mut so = [0u8; 64];
+        so[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        so[16..18].copy_from_slice(&3u16.to_le_bytes());
+        so[18..20].copy_from_slice(&183u16.to_le_bytes());
+
+        fs::write(src.join("bin/ikernel"), exe).unwrap();
+        fs::write(src.join("bin/ikernel-gpuhost"), exe).unwrap();
+        fs::write(src.join("gpu/bin/reims-vgpu-compile"), exe).unwrap();
+        fs::write(src.join("gpu/lib/libreims_vgpu.so"), so).unwrap();
+        fs::write(src.join("gpu/driver/libidroid_vulkan.so"), so).unwrap();
+        fs::write(src.join("gpu/driver/libvulkan_freedreno.so"), so).unwrap();
+        for hook in ADRENOTOOLS_HOOK_LIBS {
+            fs::write(src.join("gpu/driver").join(hook), so).unwrap();
+        }
+        fs::write(src.join("gpu/driver/LICENSES.txt"), "Mesa Turnip MIT\n").unwrap();
+        fs::write(bundle.join("reims-graphics"), b"stub-bundle-bin").unwrap();
+        fs::write(bundle.join("Info.plist"), "<plist/>").unwrap();
+        fs::write(bundle.join("wire-version-7"), b"").unwrap();
+
+        stage_runtime_from_dir(&dir, &src, &dst).unwrap();
+        for (rel, want_mode) in [
+            ("bin/ikernel", 0o755),
+            ("bin/ikernel-gpuhost", 0o755),
+            ("bin/reims-vgpu-compile", 0o755),
+            ("bin/libidroid_vulkan.so", 0o755),
+            ("bin/libmain_hook.so", 0o755),
+            ("lib/libreims_vgpu.so", 0o755),
+            ("lib/libvulkan_freedreno.so", 0o755),
+            ("lib/guest/reims-graphics.bundle/reims-graphics", 0o755),
+            ("lib/guest/reims-graphics.bundle/Info.plist", 0o644),
+            ("lib/guest/reims-graphics.bundle/wire-version-7", 0o644),
+            ("lib/LICENSES.ikernel-gpu.txt", 0o644),
+        ] {
+            let p = dst.join(rel);
+            assert!(p.is_file(), "expected staged file {rel}");
+            assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, want_mode, "{rel}");
+        }
+
+        // Corrupt shared library must be rejected.
+        fs::write(src.join("gpu/lib/libreims_vgpu.so"), [0u8; 64]).unwrap();
+        assert!(stage_runtime_from_dir(&dir, &src, &dst).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

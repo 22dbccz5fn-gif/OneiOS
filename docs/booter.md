@@ -2740,6 +2740,7 @@ given; `display=shm` is refused).
 | `ikernel-scratch` | `<data>/ikernel-scratch` | shared memory objects and the battery and torch sockets |
 | `ikernel-program` | `/sbin/launchd` | the first program (a guest path) |
 | `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host; ikernel gets `--gpu @oneios-ikernel-gpu` |
+| `ikernel-gpu-driver` | `auto` (`<runtime>/lib` or `<runtime>/lib/ikernel-gpu` when `libvulkan_freedreno.so` and `libidroid_vulkan.so` are staged, else `off`) | custom Vulkan driver folder passed to `ikernel-gpuhost --driver DIR` (`off` disables it, `DIR` overrides auto-detection) |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
@@ -2760,7 +2761,11 @@ machine runs):
 2. xnuhost becomes the child subreaper (`PR_SET_CHILD_SUBREAPER`); SIGTERM, SIGINT, SIGHUP, SIGQUIT and SIGCHLD are
    blocked and read from one signalfd.
 3. The panel: `display::init` (DRM takeover at the panel's mode).
-4. The GPU host when set: `ikernel-gpuhost --scanout @oneios-scanout --mode WxH @oneios-ikernel-gpu`; xnuhost reads its
+4. The GPU host when set: `ikernel-gpuhost --scanout @oneios-scanout --mode WxH [--driver DIR] @oneios-ikernel-gpu`,
+   with `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) prepended to `LD_LIBRARY_PATH` so
+   `libreims_vgpu.so` resolves to the staged patched library; `--driver DIR` is passed when `ikernel-gpu-driver`
+   resolves to a directory (auto-detected when both `libvulkan_freedreno.so` and `libidroid_vulkan.so` are staged, or
+   overridden by `ikernel-gpu-driver=off|DIR`). xnuhost reads its
    output until `gpu-host: listening on ...` (at most 15 s, a blocking poll with a deadline; then iOS starts without
    it). Then ikernel with the command line above. Each child: stdin `/dev/null`, stdout and stderr to a pipe that a
    thread copies into `xnuhost.log` (`ikernel: started, pid N`, then the child's lines), `PR_SET_PDEATHSIG` SIGKILL,
@@ -2811,7 +2816,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   No pixel is read, written, or copied on the CPU.
 
 Tests: `cargo test -p xnuhost --lib ikernel` and `cargo test -p xnuhost --lib display::scanout_kms_tests` (the codecs,
-the settings, the command line, the CPU list and affinity, the child's limits and log pipe, the stop states, the
+the settings, `--driver` auto-detection and `off`/directory overrides, `LD_LIBRARY_PATH` construction, the command line,
+the CPU list and affinity, the child's limits and log pipe, the stop states, the
 process tree, the scanout link protocol/mailbox/fence lifecycle, the KMS `IN_FENCE_FD` flip arrays, and
 `config::tests::ikernel_engine_has_no_ram_block_and_no_caps`).
 

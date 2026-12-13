@@ -861,6 +861,21 @@ fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ikernel_gpu_staged_items(stage: &Path) -> Vec<&'static str> {
+    let mut items = Vec::new();
+    for path in
+        ["lib/libreims_vgpu.so", "bin/reims-vgpu-compile", "bin/libidroid_vulkan.so", "lib/libvulkan_freedreno.so"]
+    {
+        if stage.join(path).is_file() {
+            items.push(path);
+        }
+    }
+    if stage.join("lib/guest/reims-graphics.bundle").is_dir() {
+        items.push("lib/guest/reims-graphics.bundle");
+    }
+    items
+}
+
 fn notices(
     root: &Path,
     stage: &Path,
@@ -879,6 +894,17 @@ fn notices(
     if with_ikernel {
         notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
+        let gpu_items = ikernel_gpu_staged_items(stage);
+        if !gpu_items.is_empty() || stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
+            notice.push_str(&format!(
+                "\nThe staged iKernel GPU stack ({}) is built from the pinned iDroid\ngpu/sources.lock and gpu/patches series (reims-vgpu, metal2vulkan, libadrenotools, Mesa Turnip;\ndocs/port-handoff/gpu-patches.md).",
+                gpu_items.join(", ")
+            ));
+            if stage.join("lib/LICENSES.ikernel-gpu.txt").is_file() {
+                notice.push_str("\nDriver and library license notices are in lib/LICENSES.ikernel-gpu.txt.");
+            }
+            notice.push('\n');
+        }
     }
     fs::write(stage.join("NOTICE"), notice)?;
     let license = root.join("LICENSE");
@@ -941,6 +967,23 @@ fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
     }
     if !stage.join("LICENSE.ikernel").is_file() {
         return fail("--with-ikernel requires LICENSE.ikernel to be staged");
+    }
+    for lib in ["lib/libreims_vgpu.so", "lib/libvulkan_freedreno.so"] {
+        let path = stage.join(lib);
+        if path.exists() {
+            if !path.is_file() || !binary_kind(&path)? {
+                return fail(format!("{lib} is not an arm64 ELF shared library"));
+            }
+            mode(&path, 0o755)?;
+        }
+    }
+    let bundle = stage.join("lib/guest/reims-graphics.bundle");
+    if bundle.exists() && (!bundle.join("reims-graphics").is_file() || !bundle.join("Info.plist").is_file()) {
+        return fail("lib/guest/reims-graphics.bundle is missing reims-graphics or Info.plist");
+    }
+    let gpu_licenses = stage.join("lib/LICENSES.ikernel-gpu.txt");
+    if gpu_licenses.is_file() {
+        mode(&gpu_licenses, 0o644)?;
     }
     Ok(())
 }
@@ -1210,6 +1253,92 @@ mod tests {
         assert!(members.contains(&"bin/ikernel".to_owned()));
         assert!(members.contains(&"bin/ikernel-gpuhost".to_owned()));
         assert!(members.contains(&"LICENSE.ikernel".to_owned()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ikernel_gpu_stack_stages_and_passes_manifest_and_archive() {
+        let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-gpu-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        let ikernel_out = dir.join("ikernel-out");
+        let stage = dir.join("stage");
+        fs::create_dir_all(root.join("runtime/ikernel")).unwrap();
+        fs::write(root.join("runtime/ikernel/LICENSE"), b"GNU GENERAL PUBLIC LICENSE\n").unwrap();
+        fs::write(root.join("LICENSE"), b"MIT License\n").unwrap();
+        fs::create_dir_all(stage.join("bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/lib")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/bin")).unwrap();
+        fs::create_dir_all(ikernel_out.join("gpu/driver")).unwrap();
+        let bundle = ikernel_out.join("guest/System/Library/Extensions/reims-graphics.bundle");
+        fs::create_dir_all(&bundle).unwrap();
+
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24] = 1;
+
+        let mut so = [0u8; 64];
+        so[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        so[16..18].copy_from_slice(&3u16.to_le_bytes());
+        so[18..20].copy_from_slice(&183u16.to_le_bytes());
+
+        fs::write(stage.join("bin/xnuhost"), elf).unwrap();
+        mode(&stage.join("bin/xnuhost"), 0o755).unwrap();
+        fs::write(ikernel_out.join("bin/ikernel"), elf).unwrap();
+        fs::write(ikernel_out.join("bin/ikernel-gpuhost"), elf).unwrap();
+        fs::write(ikernel_out.join("gpu/bin/reims-vgpu-compile"), elf).unwrap();
+        fs::write(ikernel_out.join("gpu/lib/libreims_vgpu.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/libidroid_vulkan.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/libmain_hook.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/libvulkan_freedreno.so"), so).unwrap();
+        fs::write(ikernel_out.join("gpu/driver/LICENSES.txt"), b"Mesa Turnip MIT\n").unwrap();
+        fs::write(bundle.join("reims-graphics"), b"stub-bundle-bin").unwrap();
+        fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(bundle.join("wire-version-7"), b"").unwrap();
+
+        crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
+        validate_binaries(&stage).unwrap();
+        notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
+        validate_ikernel(&stage, true).unwrap();
+        pack::manifest(&stage, "0.0.0-dev", "deadbeef", "0", "1", "0").unwrap();
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(stage.join("runtime.json")).unwrap()).unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        let has = |path: &str, want_mode: &str| files.iter().any(|f| f["path"] == path && f["mode"] == want_mode);
+        assert!(has("bin/xnuhost", "0755"));
+        assert!(has("bin/ikernel", "0755"));
+        assert!(has("bin/ikernel-gpuhost", "0755"));
+        assert!(has("bin/reims-vgpu-compile", "0755"));
+        assert!(has("bin/libidroid_vulkan.so", "0755"));
+        assert!(has("bin/libmain_hook.so", "0755"));
+        assert!(has("lib/libreims_vgpu.so", "0755"));
+        assert!(has("lib/libvulkan_freedreno.so", "0755"));
+        assert!(has("lib/guest/reims-graphics.bundle/reims-graphics", "0755"));
+        assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
+        assert!(has("lib/guest/reims-graphics.bundle/wire-version-7", "0644"));
+        assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
+        assert!(has("LICENSE.ikernel", "0644"));
+        assert!(has("NOTICE", "0644"));
+
+        let notice = fs::read_to_string(stage.join("NOTICE")).unwrap();
+        assert!(notice.contains("lib/libreims_vgpu.so"));
+        assert!(notice.contains("bin/libidroid_vulkan.so"));
+        assert!(notice.contains("lib/libvulkan_freedreno.so"));
+        assert!(notice.contains("lib/guest/reims-graphics.bundle"));
+        assert!(notice.contains("lib/LICENSES.ikernel-gpu.txt"));
+
+        let mut members = vec!["runtime.json".to_owned()];
+        members.extend(walk_files(&stage).unwrap().into_iter().filter(|p| p != "runtime.json"));
+        let list = dir.join("members");
+        fs::write(&list, members.join("\n") + "\n").unwrap();
+        let tar_path = dir.join("out.tar");
+        pack::archive(&stage, &list, "1700000000", &tar_path).unwrap();
+        assert!(tar_path.is_file() && tar_path.metadata().unwrap().len() > 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

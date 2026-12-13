@@ -62,6 +62,13 @@ Anything below that the booter, release-kernel or image-build cannot meet: chang
   target's, the default's first (`"metals"`: the `metal` objects; `"cameras"`: the `camera` objects plus the `target` of
   the Metal bundle beside them). `make-image` takes the kernel, the pairing files (`<stage>/kb-<build>/`) and the
   plug-ins of the image's build when the request names none; the app names `xnu` and `kb` for 24B156 itself.
+- Optional, `--with-ikernel` / `WITH_IKERNEL=1` (native runtime, section 4b): `bin/ikernel` (GPL-3.0-or-later,
+  `LICENSE.ikernel`) and `bin/ikernel-gpuhost` (mode `0755`), plus the optional patched iKernel GPU stack when built
+  (`oneios-tool build ikernel gpu`): `lib/libreims_vgpu.so` (patched `reims-vgpu` + `metal2vulkan`),
+  `bin/reims-vgpu-compile`, `bin/libidroid_vulkan.so` and its `libadrenotools` hooks (`bin/lib*_hook.so`),
+  `lib/libvulkan_freedreno.so` (Mesa Turnip), `lib/guest/reims-graphics.bundle` (with `reims-graphics.build.json`
+  when it carries a Mach-O), and `lib/LICENSES.ikernel-gpu.txt` (referenced by `NOTICE`). All are ordinary verified
+  `files` entries in `runtime.json`.
 
 ### Phone checks in the package
 
@@ -331,6 +338,38 @@ the Android takeover's CPU cap (PID) could not be ended`), and a policy's `scali
 back while the cap was at level 1 or more (`FAILSAFE: the Android takeover's CPU cap is still in force: NODE could not
 be written back`). At level 0 a node that cannot be written back is logged only, as in `hosted`. `return.log` says
 `Android takeover: its CPU cap ended at level N (...)`.
+
+## 4b. Native runtime (`engine=ikernel`, `--mode ikernel`; 2026-12-13, host-tested, not phone-booted)
+
+`engine=ikernel` in `xnuhost.conf` or `--mode ikernel` on `xnuhost`'s command line (equivalent to `--set engine=ikernel`;
+keeps `mode=takeover`, the OneOS session) runs iOS natively as Linux processes under `bin/ikernel`, with `xnuhost` as
+its session supervisor and hardware bridge ([docs/booter.md](../docs/booter.md) 2.10).
+
+- **Automatic takeover mode:** `engine=ikernel` automatically drives the panel via DRM takeover at its native mode
+  (`display=drm` is forced unless given; `display=shm` is refused), without SurfaceFlinger or the hosted display helper.
+  The switch's session ABI (`--session-abi 1`, `--runtime`, `--image`, `--data`, `--session`, mount namespace, cgroup,
+  OOM score, and Volume Up + Volume Down return chord) is unchanged.
+- **Whole-phone CPU, GPU, and RAM (zero reserved RAM cap):** `engine=ikernel` skips hosted RAM sizing completely. There
+  is no guest RAM block, no `ram=`/`ram-percent=` limit, no `memory.max` of ours, no `mlock` or prefault, no task trim,
+  and no pressure valve: iOS processes allocate and free directly from the host kernel (`ram=all`, zero reserved RAM
+  limit of our own; `ram-session-reserve` is logged only for the return path). `xnuhost` widens its CPU affinity to
+  every online CPU before spawning children (bounded only by the session cgroup's cpuset) and applies no CPU frequency
+  or GPU clock/level caps. The start line checked on phone boots is
+  `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=NMiB realtime=on|off`.
+- **Staged binaries and patched GPU stack:** Under `<runtime>/`: `bin/ikernel` and `bin/ikernel-gpuhost` (required with
+  `--with-ikernel`, covered by `LICENSE.ikernel`), and optionally the patched iDroid GPU stack: `lib/libreims_vgpu.so`,
+  `bin/reims-vgpu-compile`, `bin/libidroid_vulkan.so` (+ `bin/lib*_hook.so`), `lib/libvulkan_freedreno.so` (Mesa
+  Turnip), `lib/guest/reims-graphics.bundle` (+ `lib/guest/reims-graphics.build.json`), and `lib/LICENSES.ikernel-gpu.txt`.
+- **GPU host startup and driver auto-detection:** When `xnuhost` starts `bin/ikernel-gpuhost` (listening on
+  `@oneios-ikernel-gpu` and scanning out zero-copy dma-bufs over `@oneios-scanout`), it prepends `<runtime>/lib` (and
+  `<runtime>/lib/ikernel-gpu` if present) to `LD_LIBRARY_PATH` so `libreims_vgpu.so` always resolves to the staged
+  patched library. With `ikernel-gpu-driver=auto` (default), `xnuhost` detects `libvulkan_freedreno.so` in
+  `<runtime>/lib` or `<runtime>/lib/ikernel-gpu` together with `libidroid_vulkan.so` (in `<runtime>/bin` or
+  `<runtime>/lib`) and passes `--driver <dir>` to `ikernel-gpuhost`; `ikernel-gpu-driver=off|DIR` overrides it.
+- **Safety and return:** `xnuhost` becomes child subreaper (`PR_SET_CHILD_SUBREAPER`), applies the bounded realtime
+  policy of section 5 (`RLIMIT_RTPRIO` 40, `RLIMIT_RTTIME` 200 ms, `CAP_SYS_NICE` dropped, `ikernel-realtime=0`
+  rollback), keeps its return guard thread at `SCHED_FIFO` 50 when granted, never grabs side keys, and kills and reaps
+  every descendant on exit or stop before restoring the panel.
 
 ## 5. What xnuhost must do for the switch
 

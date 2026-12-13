@@ -76,16 +76,61 @@ pub fn claim_all_cpus() -> Vec<usize> {
 }
 
 /// The GPU host's command line: Vulkan for iOS on `GPU_SOCKET`, its frames to xnuhost's scanout link at the panel's
-/// mode (runtime/ikernel-gpuhost/PROTOCOL.md).
-pub fn gpu_host_argv(path: &str, panel: Panel) -> Vec<String> {
-    vec![
+/// mode (runtime/ikernel-gpuhost/PROTOCOL.md), plus `--driver DIR` when a custom Vulkan driver (Mesa Turnip) is
+/// staged or configured.
+pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<String> {
+    let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
         SCANOUT_SOCKET.into(),
         "--mode".into(),
         format!("{}x{}", panel.width, panel.height),
-        options::GPU_SOCKET.into(),
-    ]
+    ];
+    if let Some(dir) = driver.filter(|d| !d.is_empty()) {
+        argv.push("--driver".into());
+        argv.push(dir.to_owned());
+    }
+    argv.push(options::GPU_SOCKET.into());
+    argv
+}
+
+/// Child environment for `ikernel-gpuhost`: prepends `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present)
+/// to `LD_LIBRARY_PATH` so `libreims_vgpu.so` resolves to the staged patched library before any system path.
+pub fn gpu_host_env(base_env: &[String], runtime: &str, has_dir: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let rt = runtime.trim_end_matches('/');
+    let mut prefixes = Vec::new();
+    if !rt.is_empty() {
+        prefixes.push(format!("{rt}/lib"));
+        let gpu_lib = format!("{rt}/lib/ikernel-gpu");
+        if has_dir(&gpu_lib) {
+            prefixes.push(gpu_lib);
+        }
+    }
+    if prefixes.is_empty() {
+        return base_env.to_vec();
+    }
+    let mut out = Vec::with_capacity(base_env.len() + 1);
+    let mut existing = Vec::new();
+    for entry in base_env {
+        if let Some(val) = entry.strip_prefix("LD_LIBRARY_PATH=") {
+            existing.extend(val.split(':').filter(|p| !p.is_empty()));
+        } else {
+            out.push(entry.clone());
+        }
+    }
+    let mut combined: Vec<String> = Vec::with_capacity(prefixes.len() + existing.len());
+    for dir in prefixes {
+        if !combined.iter().any(|d| d == &dir) {
+            combined.push(dir);
+        }
+    }
+    for dir in existing {
+        if !combined.iter().any(|d| d == dir) {
+            combined.push(dir.to_owned());
+        }
+    }
+    out.push(format!("LD_LIBRARY_PATH={}", combined.join(":")));
+    out
 }
 
 fn env() -> Vec<String> {
@@ -164,9 +209,10 @@ fn run_children(
     let env = env();
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
     if let Some(path) = s.gpu_host() {
-        let argv = gpu_host_argv(path, panel);
+        let argv = gpu_host_argv(path, panel, s.gpu_driver());
+        let gpu_env = gpu_host_env(&env, &config.runtime, &|d| std::path::Path::new(d).is_dir());
         logi!("ikernel: gpu host: {}", argv.join(" "));
-        match supervisor::spawn(&argv, &env, policy) {
+        match supervisor::spawn(&argv, &gpu_env, policy) {
             Ok(gpu) => {
                 let up =
                     childlog::wait_for(&gpu.log, GPU_HOST_START_MS, |l| childlog::parse(l) == Some(Event::GpuHost));
@@ -248,10 +294,33 @@ mod tests {
 
     #[test]
     fn gpu_host_command_line() {
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", Panel { width: 1440, height: 3120, hz: 120 });
+        let panel = Panel { width: 1440, height: 3120, hz: 120 };
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, None);
         assert_eq!(
             a.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
+        );
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, Some("/rt/lib"));
+        assert_eq!(
+            with_driver.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
+        );
+    }
+
+    #[test]
+    fn gpu_host_ld_library_path_prepends_runtime_libs() {
+        let base = vec!["PATH=/system/bin".to_owned()];
+        let env_plain = gpu_host_env(&base, "/data/runtime", &|_| false);
+        assert!(env_plain.contains(&"PATH=/system/bin".to_owned()));
+        assert!(env_plain.contains(&"LD_LIBRARY_PATH=/data/runtime/lib".to_owned()));
+
+        let base_existing =
+            vec!["HOME=/data".to_owned(), "LD_LIBRARY_PATH=/vendor/lib64:/data/runtime/lib:/system/lib64".to_owned()];
+        let env_with_subdir = gpu_host_env(&base_existing, "/data/runtime/", &|d| d == "/data/runtime/lib/ikernel-gpu");
+        assert!(env_with_subdir.contains(&"HOME=/data".to_owned()));
+        assert_eq!(
+            env_with_subdir.iter().find(|e| e.starts_with("LD_LIBRARY_PATH=")).map(String::as_str),
+            Some("LD_LIBRARY_PATH=/data/runtime/lib:/data/runtime/lib/ikernel-gpu:/vendor/lib64:/system/lib64")
         );
     }
 }

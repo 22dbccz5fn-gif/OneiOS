@@ -6,13 +6,9 @@
 //!   idle, on display off (`IDPW(0)`), and at session exit (`Bridge::stop()` / `Drop`).
 //! - Raises `min_pwrlevel` to a high interactive floor (`pick_interactive_level`: `~903 MHz` / `idx 1` or `>= 850 MHz`
 //!   on Adreno 750, falling back to `idx 1` -> `idx 0`) and pokes `touch_wake` on touch input or sustained animation
-//!   flips (consecutive frames <= 250 ms apart), holding for `hold_ms` (`gpu-anim-hold-ms`, default 2500 ms when 0) so
-//!   120 Hz Liquid Glass / Control Center animations never drop back to the 231 MHz idle floor while idle clock ticks
-//!   leave the GPU at governor minimum.
-//! - Frames up to [`ANIM_FRAME_GAP_NS`] (250 ms, 4 fps) apart count as an animation: Boot #17's Lock Screen poster ran
-//!   at 6-10 fps *because* the GPU sat at 231 MHz (MercuryPosterEx 668-759 ms/s of GPU), and those 100-160 ms gaps were
-//!   past the old 60 ms threshold, so the floor dropped when the finger lifted and never came back. At the hold's end
-//!   the watchdog reads `gpu_busy_percentage` once: [`BUSY_KEEP_PCT`] or more keeps the floor another hold.
+//!   flips, holding for `hold_ms` (`gpu-anim-hold-ms`, default 2500 ms when 0). Fast flips and slower flips near
+//!   touch/wake extend the hold directly. For slower unattended scenes the watchdog reads GPU utilization off the
+//!   scanout path, so a saturated Lock Screen poster can boost while low-load 20 Hz ticks leave the floor at idle.
 //! - Zero polling: one `Condvar` watchdog thread sleeps indefinitely when idle and wakes once at `hold_until`.
 //! - The CPU side of the same bursts ([`UiClamp`]): the ikernel tree has no `CAP_SYS_NICE` (realtime.rs), so its own
 //!   `uclamp.min` requests fail (Boot #17: `sched_setattr(uclamp.min=0) failed ... errno 1`, Cortex-X4 at 6 %/995 MHz).
@@ -44,20 +40,20 @@ const BATT_TEMP_PATH: &str = "/sys/class/power_supply/battery/temp";
 const TOUCH_WAKE_COOLDOWN_NS: u64 = 50_000_000;
 /// Minimum spacing between idle-state `gpu_busy_percentage` probes triggered by isolated/slow frames.
 const BUSY_PROBE_COOLDOWN_NS: u64 = 250_000_000;
-/// Two frames closer than this (250 ms, >= 4 Hz) are an animation, including one the GPU is too slow for (a saturated
-/// Lock Screen poster at 6-10 fps), rather than an isolated idle tick (the clock: one a minute; a caret: 2 Hz).
-const ANIM_FRAME_GAP_NS: u64 = 250_000_000;
-/// A flip within the last 500 ms at hold expiry keeps the GPU boosted; idle drop requires both `gpu_busy_percentage < 5%`
-/// and no flips for more than this duration.
-const IDLE_NO_FLIP_NS: u64 = 500_000_000;
+/// Accept slower animation flips for this long after touch or panel wake.
+const INPUT_FRAME_GAP_NS: u64 = 250_000_000;
+const INPUT_RECENT_NS: u64 = 500_000_000;
 /// Default hold duration when `gpu-level=hold|deadline` is active and `gpu-anim-hold-ms` was left at 0.
 const DEFAULT_HOLD_MS: u64 = 2500;
-/// GPU busy threshold (%): `>= 5%` keeps the floor at hold expiry and promotes slow/first Lock Screen Liquid Glass
-/// frames off the 231 MHz idle floor; `< 5%` (with no flips for > 500 ms) drops cleanly back to idle.
-const BUSY_KEEP_PCT: u32 = 5;
+/// At hold expiry (or an idle probe), real load must justify boosting a slow unattended scene. Boot #21 held the
+/// floor through low-load 20 Hz ticks from `CA_DISABLE_APT=1`. A slow saturated poster still raises the floor.
+const BUSY_KEEP_PCT: u32 = 10;
+/// Fast flips (40 Hz or more) qualify even without touch, including a scroll settling after the finger lifts.
+const SMOOTH_FRAME_GAP_NS: u64 = 25_000_000;
 const BUSY_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
-/// Thread list refresh while active (new app threads): at most this often, on an event, never on a timer.
-const UI_REFRESH_NS: u64 = 1_000_000_000;
+/// Thread list refresh while active (new app threads): at most this often, on an event, never on a timer. Boot #21:
+/// 1 s refreshes walked ~650 thread comms a second (4-6% of xnuhost's CPU while boosted).
+const UI_REFRESH_NS: u64 = 5_000_000_000;
 /// Target interactive floor for Adreno 750 Liquid Glass / Control Center animations: pin to peak `idx 0`
 /// (~1000 MHz on S24 Ultra) while cool/nominal (`ThermalTier::Full`, always bounded by KGSL `thermal_pwrlevel`).
 /// Smooth thermal step-down targets (% of top GPU frequency) under real case/battery thermal pressure.
@@ -292,9 +288,11 @@ struct State {
     stop: bool,
     hold_until_ns: u64,
     last_frame_ns: u64,
-    /// The watchdog is to refresh [`UiClamp`]'s thread list (an event while active, at most once a second).
+    /// The last touch (or panel wake), for telling an interactive burst from untouched idle ticks.
+    last_input_ns: u64,
+    /// The watchdog is to refresh [`UiClamp`]'s thread list (an event while active, at most once every five seconds).
     ui_refresh: bool,
-    /// Holds extended at their end because the GPU was still busy or flipping (for the summary line).
+    /// Holds extended at their end because the GPU was still busy.
     busy_extensions: u64,
 }
 
@@ -324,7 +322,7 @@ struct Inner {
 impl Inner {
     fn apply_floor_now(&self, on: bool, force_restore: bool) {
         let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // The CPU side first and whatever the KGSL write does: idempotent, rescans at most once a second.
+        // The CPU side first and whatever the KGSL write does: idempotent, rescans at most once every five seconds.
         if let Some(ui) = &self.ui {
             ui.set(on, xh_core::time::monotonic_ns());
         }
@@ -408,6 +406,9 @@ impl Inner {
                     }
                 }
             }
+            if was_active && restored_ok {
+                logi!("ikernel: gpu boost: hold released (One UI min_pwrlevel idx {})", self.floors.orig_idx);
+            }
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.active = false;
             st.applied_idx = None;
@@ -437,6 +438,9 @@ impl Inner {
             }
             let fresh = !st.want_active && !st.active;
             let poke = wake_touch && self.should_poke_touch_wake(now_ns, fresh);
+            if wake_touch {
+                st.last_input_ns = now_ns;
+            }
             st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
             st.want_active = true;
             st.pending_busy_probe = false;
@@ -470,14 +474,13 @@ impl Inner {
             }
             let prev = st.last_frame_ns;
             st.last_frame_ns = now_ns;
-            let fast_anim = prev != 0 && now_ns.saturating_sub(prev) <= ANIM_FRAME_GAP_NS;
-            if !fast_anim {
-                // First frame after wake/boot, or slow frame (> 250 ms) while GPU may be saturated at 231 MHz (e.g.
-                // Lock Screen Liquid Glass / heavy shader compile): probe gpu_busy_percentage off the hot path rather
-                // than trapping the GPU at 231 MHz. Idle clock ticks / blinking carets (< 5% busy) stay idle.
+            let gap = if prev != 0 { now_ns.saturating_sub(prev) } else { u64::MAX };
+            let recent_input = st.last_input_ns != 0 && now_ns.saturating_sub(st.last_input_ns) <= INPUT_RECENT_NS;
+            let animated = gap <= SMOOTH_FRAME_GAP_NS || (recent_input && gap <= INPUT_FRAME_GAP_NS);
+            if !animated {
+                // An isolated or slow unattended flip may come from a saturated GPU or a quiet compositor tick.
+                // Check GPU use on the watchdog, including at active hold expiry.
                 if st.want_active || st.active {
-                    // Already boosted: extend hold so slow saturated frames keep the floor alive.
-                    st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
                     if self.async_sysfs && self.ui_refresh_due(&mut st, now_ns) {
                         self.wake.notify_one();
                     }
@@ -541,6 +544,7 @@ impl Inner {
                 st.pending_busy_probe = false;
                 st.hold_until_ns = 0;
                 st.last_frame_ns = 0;
+                st.last_input_ns = 0;
                 if self.async_sysfs {
                     self.wake.notify_one();
                     (false, false)
@@ -563,7 +567,7 @@ impl Inner {
         }
     }
 
-    /// While active, asks the watchdog for a thread-list refresh at most once a second (new app threads).
+    /// While active, asks the watchdog for a thread-list refresh at most once every five seconds (new app threads).
     fn ui_refresh_due(&self, st: &mut State, now_ns: u64) -> bool {
         let due = st.active && !st.ui_refresh && self.ui.as_ref().is_some_and(|u| u.refresh_due(now_ns));
         st.ui_refresh |= due;
@@ -585,19 +589,16 @@ impl Inner {
                 st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
             }
         }
-        // A hold that ends while the GPU is still busy (>= 5%) OR a frame flipped within the last 500 ms goes on:
-        // one sysfs read at the deadline, never a poll. Without it a saturated scene (Lock Screen Liquid Glass) lost
-        // the floor and fell back to 231 MHz.
-        let (expiring, recent_flip) = {
+        // Qualifying flips already update the deadline. Low-load compositor ticks may continue even
+        // at idle, so only measured GPU use can extend an expiring hold without those events.
+        let expiring = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let exp = !st.stop && st.want_active && st.display_on && st.active && now_ns >= st.hold_until_ns;
-            let recent = st.last_frame_ns != 0 && now_ns.saturating_sub(st.last_frame_ns) <= IDLE_NO_FLIP_NS;
-            (exp, recent)
+            !st.stop && st.want_active && st.display_on && st.active && now_ns >= st.hold_until_ns
         };
-        if expiring && (recent_flip || self.sysfs.gpu_busy_pct().is_some_and(|p| p >= BUSY_KEEP_PCT)) {
+        if expiring && self.sysfs.gpu_busy_pct().is_some_and(|p| p >= BUSY_KEEP_PCT) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.stop && st.display_on && st.want_active {
-                st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
+            if !st.stop && st.display_on && st.want_active && now_ns >= st.hold_until_ns {
+                st.hold_until_ns = now_ns.saturating_add(self.hold_ns);
                 st.busy_extensions += 1;
             }
         }
@@ -656,16 +657,15 @@ impl KgslBoost {
         match kgsl {
             Some((floors, floor, touch_wake_ok)) => {
                 logi!(
-                    "ikernel: gpu boost: KGSL min_pwrlevel floor {} MHz (idx {}, warm idx {}, hot idx {}, orig {}, hold {} ms, frames <= {} ms apart, busy >= {}% or flip <= {} ms keeps it, touch_wake={}, ui uclamp {})",
+                    "ikernel: gpu boost: KGSL min_pwrlevel floor {} MHz (idx {}, warm idx {}, hot idx {}, orig {}, hold {} ms, untouched flips <= {} ms apart or busy >= {}% keep it, touch_wake={}, ui uclamp {})",
                     floor.freq_hz / 1_000_000,
                     floors.boost_idx,
                     floors.warm_idx,
                     floors.hot_idx,
                     floors.orig_idx,
                     hold_ms,
-                    ANIM_FRAME_GAP_NS / 1_000_000,
+                    SMOOTH_FRAME_GAP_NS / 1_000_000,
                     BUSY_KEEP_PCT,
-                    IDLE_NO_FLIP_NS / 1_000_000,
                     if touch_wake_ok { "on" } else { "off" },
                     if ui.is_some() { "on" } else { "off" }
                 );
@@ -723,6 +723,7 @@ impl KgslBoost {
                 stop: false,
                 hold_until_ns: 0,
                 last_frame_ns: 0,
+                last_input_ns: 0,
                 ui_refresh: false,
                 busy_extensions: 0,
             }),
@@ -1143,7 +1144,7 @@ impl UiClamp {
         UiClamp { ops, last_scan_ns: AtomicU64::new(0), st: Mutex::new(UiState::default()) }
     }
 
-    /// While on, a refresh is due once a second (cheap check from the event paths).
+    /// While on, a refresh is due every five seconds (cheap check from the event paths).
     fn refresh_due(&self, now_ns: u64) -> bool {
         now_ns.saturating_sub(self.last_scan_ns.load(Ordering::Relaxed)) >= UI_REFRESH_NS
     }
@@ -1498,22 +1499,22 @@ mod tests {
         let s = ui.set(true, 10_000_000_000).unwrap();
         assert_eq!(s, UiScan { ui: 2, app: 1, readback_ok: 3, failed: 0 });
         assert_eq!(*sets.lock().unwrap(), vec![(100, 768), (101, 768), (102, 512)]);
-        // A second event inside a second neither rescans nor sets again; after a second a refresh catches new threads.
+        // Events inside the refresh interval do not rescan; a later event picks up new threads.
         assert!(ui.set(true, 10_500_000_000).is_none());
         assert!(!ui.refresh_due(10_500_000_000));
         threads.lock().unwrap().push(t(106, SCHED_OTHER, -8, 0));
-        assert!(ui.refresh_due(11_000_000_000));
-        let r = ui.set(true, 11_000_000_000).unwrap();
+        assert!(ui.refresh_due(10_000_000_000 + UI_REFRESH_NS));
+        let r = ui.set(true, 10_000_000_000 + UI_REFRESH_NS).unwrap();
         assert_eq!((r.ui, r.app), (1, 0), "only the new thread");
         // Someone else changes 101 meanwhile: the release leaves it.
         threads.lock().unwrap().iter_mut().find(|t| t.tid == 101).unwrap().util_min = 900;
-        ui.set(false, 12_000_000_000);
+        ui.set(false, 16_000_000_000);
         let ts = threads.lock().unwrap().clone();
         let u = |tid| ts.iter().find(|t| t.tid == tid).unwrap().util_min;
         assert_eq!((u(100), u(101), u(102), u(103), u(104), u(105), u(106)), (0, 900, 0, 0, 0, 1024, 0));
         // Idempotent off.
         let n = sets.lock().unwrap().len();
-        ui.set(false, 13_000_000_000);
+        ui.set(false, 17_000_000_000);
         assert_eq!(sets.lock().unwrap().len(), n);
     }
 
@@ -1571,7 +1572,8 @@ mod tests {
             false,
             None,
         );
-        // Boot #17's Lock Screen poster: frames 150 ms apart (6-7 fps at 231 MHz) are an animation now.
+        // Slow flips keep the hold for a recent touch even before the GPU reports busy.
+        boost.inner.arm_at(950_000_000, true);
         boost.inner.on_frame_at(1_000_000_000);
         boost.inner.on_frame_at(1_150_000_000);
         assert_eq!(*writes.lock().unwrap(), vec![1]);
@@ -1680,7 +1682,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_first_frame_with_busy_gpu_lifts_off_231mhz_and_recent_flip_prevents_premature_drop() {
+    fn slow_first_frame_with_busy_gpu_boosts_then_low_load_twenty_hz_releases_hold() {
         struct BusySysfs {
             writes: Arc<Mutex<Vec<usize>>>,
             busy: Arc<AtomicU64>,
@@ -1697,32 +1699,38 @@ mod tests {
         }
         let writes = Arc::new(Mutex::new(Vec::new()));
         let busy = Arc::new(AtomicU64::new(80));
+        let (ui, _, clamps) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], None);
         let boost = KgslBoost::with_sysfs(
             13,
             1,
             1200,
             Box::new(BusySysfs { writes: writes.clone(), busy: busy.clone() }),
             false,
-            None,
+            Some(ui),
         );
         // Very first Lock Screen Liquid Glass frame while GPU is saturated at 231 MHz (80% busy) boosts immediately!
         boost.inner.on_frame_at(1_000_000_000);
         assert_eq!(*writes.lock().unwrap(), vec![1]);
 
-        // Hold expires with GPU at 5% busy (borderline active): still keeps floor.
-        busy.store(5, Ordering::Relaxed);
+        // A saturated scene can keep the hold even when fresh flips are slow.
+        busy.store(u64::from(BUSY_KEEP_PCT), Ordering::Relaxed);
         assert!(boost.inner.watchdog_step(2_300_000_000).unwrap().is_some());
         assert_eq!(*writes.lock().unwrap(), vec![1]);
 
-        // GPU drops below 5%, but a frame flipped 300 ms ago (<= 500 ms IDLE_NO_FLIP_NS): keeps floor!
-        busy.store(2, Ordering::Relaxed);
-        boost.inner.state.lock().unwrap().last_frame_ns = 3_300_000_000;
-        assert!(boost.inner.watchdog_step(3_600_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![1]);
-
-        // Now GPU < 5% AND no flips for > 500 ms (1600 ms since last flip): drops cleanly to idle (idx 13).
-        assert!(boost.inner.watchdog_step(4_900_000_000).unwrap().is_none());
+        // Boot #21 produced a flip every 50 ms with very little actual GPU work.
+        busy.store(3, Ordering::Relaxed);
+        for tick in 0..24 {
+            boost.inner.on_frame_at(2_320_000_000 + tick * 50_000_000);
+        }
+        assert!(boost.inner.watchdog_step(3_500_000_000).unwrap().is_none());
         assert_eq!(*writes.lock().unwrap(), vec![1, 13]);
+        assert_eq!(*clamps.lock().unwrap(), vec![(100, UI_UCLAMP), (100, 0)]);
+        boost.inner.on_frame_at(3_520_000_000);
+        assert_eq!(*writes.lock().unwrap(), vec![1, 13]);
+
+        // A return to fast flips boosts immediately even without touching the display.
+        boost.inner.on_frame_at(3_528_000_000);
+        assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1]);
     }
 
     #[test]

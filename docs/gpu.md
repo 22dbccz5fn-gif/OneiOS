@@ -2496,6 +2496,21 @@ showed it to iOS (section 5.1), and that patch has compiled but not run. Whether
 writes above have the effect they have on the iPad, and whether MetalCheck passes are all open.
 
 
+### Native ikernel KGSL idle boost
+
+Boot 21 on the Galaxy S24 Ultra showed 200 panel flips per ten seconds during a quiet screen, while backboardd used
+about 25 ms of GPU time per second. These 20 Hz flips renewed the hold, which kept both the KGSL floor and UI CPU
+clamp elevated and triggered recurring thread scans.
+
+The ikernel hold now accepts unattended flip gaps of at most 25 ms, and gaps of at most 250 ms within 500 ms of touch
+or panel wake. A slower unattended flip can still start a boost through the watchdog's GPU busy check. At hold expiry,
+GPU busy of at least 10 percent extends it. Low-load 20 Hz flips now let the hold expire and release the floor and
+CPU clamp. Active thread scans are spaced at least five seconds apart. The thermal limits are unchanged.
+
+The host regression replays the 50 ms idle flips and checks GPU and CPU boost release, then restores the boost with a
+fast flip. Phone validation still needs to compare the `ikernel: gpu boost: hold released`, `ikernel: scanout:` and
+`thermal:` lines through a quiet screen and a scroll on the S24 Ultra.
+
 ### Radeon AIR shader reuse and persistent cache
 
 The Xclipse/Radeon Metal add-on shares live vertex and fragment stages within one Gallium context when the lowered input NIR is identical. Pipeline state such as blending stays separate. Destroying a pipeline drops its reference; the last owner deletes the driver stage. The radeonsi ACO cache is enabled and uses a build ID derived from the Mesa pin, patches, and iOS toolchain. The plug-in prefers Metal's per-process cache container, then Darwin's cache directory, then a process directory under HOME. An existing `MESA_SHADER_CACHE_DIR` wins. `MESA_SHADER_CACHE_DISABLE=true` disables persistence and `RWA_DISABLE_STAGE_CACHE=1` disables stage sharing; neither is set by default. No Qualcomm/Turnip defaults change.

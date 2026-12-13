@@ -446,17 +446,17 @@ pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
     } else {
         top
     };
-    let mut r = u64::MAX;
-    match cur.map(|c| c.load(Ordering::Relaxed)) {
+    let mut r = match cur.map(|c| c.load(Ordering::Relaxed)) {
         Some(c) if c >= h && c < pref_hi => {
-            r = search(c, pref_hi);
+            let mut r = search(c, pref_hi);
             if r == u64::MAX && c > h {
                 let wrap_hi = if c + n < pref_hi { c + n } else { pref_hi };
                 r = search(h, wrap_hi);
             }
+            r
         }
-        _ => r = search(h, pref_hi),
-    }
+        _ => search(h, pref_hi),
+    };
     if r == u64::MAX && pref_hi < top {
         r = search(pref_hi, top);
     }

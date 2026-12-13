@@ -174,7 +174,7 @@ impl LocalGuard {
         unsafe { &mut (*g_local.get())[i] }
     }
 
-    fn erase_slot(&mut self, i: usize) {
+    fn erase_slot_locked(&mut self, i: usize) {
         // SAFETY: g_local_lock held exclusively via &mut self.
         unsafe {
             let l = &mut *g_local.get();
@@ -194,13 +194,13 @@ impl LocalGuard {
         }
     }
 
-    fn insert_slot(&mut self, m: LocalMap) -> bool {
+    fn insert_slot_locked(&mut self, m: LocalMap) -> bool {
         if self.used() >= kLocalMaps {
             // Evict a non-write-protected entry (safe: only loses fast-path reuse hint).
             let victim = self.maps().iter().position(|x| !x.cow_ro);
             match victim {
                 None => return false,
-                Some(v) => self.erase_slot(v),
+                Some(v) => self.erase_slot_locked(v),
             }
         }
         // SAFETY: g_local_lock held exclusively via &mut self; *used < kLocalMaps.
@@ -220,7 +220,7 @@ impl LocalGuard {
     // Removes or splits any LocalMap overlapping [lo, hi). If splitting a cow_ro entry cannot
     // allocate a slot for the surviving right tail, unprotects that tail so no writable page
     // is ever left write-protected without a LocalMap entry.
-    fn remove_overlap(&mut self, lo: u64, hi: u64) {
+    fn remove_overlap_locked(&mut self, lo: u64, hi: u64) {
         if hi <= lo || self.used() == 0 {
             return;
         }
@@ -236,7 +236,7 @@ impl LocalGuard {
                 continue;
             }
             if lo <= m.lo && hi >= m.hi {
-                self.erase_slot(iu);
+                self.erase_slot_locked(iu);
             } else if lo <= m.lo {
                 let delta = hi - m.lo;
                 let slot = self.get_mut(iu);
@@ -249,7 +249,7 @@ impl LocalGuard {
                 right.lo = hi;
                 right.file_off += hi - m.lo;
                 self.get_mut(iu).hi = lo;
-                if !self.insert_slot(right) && right.cow_ro && (right.orig_prot & PROT_WRITE) != 0 {
+                if !self.insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE) != 0 {
                     mprotect(right.lo, right.hi - right.lo, right.orig_prot);
                 }
             }
@@ -1418,13 +1418,13 @@ fn copy_bytes(src: u64, size: u64, dst: u64, dst_checked: bool) -> c_int {
 // guard was installed and the range is now read-only.
 fn begin_cow_guard(addr: u64, len: u64, orig_prot: c_int) -> bool {
     let mut lg = LocalGuard::new();
-    lg.remove_overlap(addr, addr + len);
+    lg.remove_overlap_locked(addr, addr + len);
     let m = lm(addr, addr + len, 0, 0, orig_prot, true, false, true);
-    if !lg.insert_slot(m) {
+    if !lg.insert_slot_locked(m) {
         return false;
     }
     if (orig_prot & PROT_WRITE) != 0 && mprotect(addr, len, orig_prot & !PROT_WRITE) != 0 {
-        lg.remove_overlap(addr, addr + len);
+        lg.remove_overlap_locked(addr, addr + len);
         return false;
     }
     true
@@ -1442,7 +1442,7 @@ fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int
     let r =
         unsafe { libc::mmap(addr as *mut c_void, len as usize, ro_prot, libc::MAP_PRIVATE | libc::MAP_FIXED, fd, 0) };
     if r == libc::MAP_FAILED {
-        lg.erase_slot(slot);
+        lg.erase_slot_locked(slot);
         if (orig_prot & PROT_WRITE) != 0 {
             mprotect(addr, len, orig_prot);
         }
@@ -1458,7 +1458,7 @@ fn abort_cow_guard(addr: u64, len: u64) {
     let mut lg = LocalGuard::new();
     if let Some(i) = lg.find_guard_slot(addr, len) {
         let orig = lg.get(i).orig_prot;
-        lg.erase_slot(i);
+        lg.erase_slot_locked(i);
         if (orig & PROT_WRITE) != 0 {
             mprotect(addr, len, orig);
         }
@@ -1508,7 +1508,7 @@ pub fn on_write_fault(addr: u64) -> bool {
             if (m.orig_prot & PROT_WRITE) == 0 {
                 return false;
             }
-            lg.erase_slot(i);
+            lg.erase_slot_locked(i);
             mprotect(m.lo, m.hi - m.lo, m.orig_prot);
             return true;
         }
@@ -1533,7 +1533,7 @@ pub fn prepare_write(addr: u64, len: u64) -> bool {
     while i >= 0 {
         let m = lg.get(i as usize);
         if m.cow_ro && (m.orig_prot & PROT_WRITE) != 0 && m.lo < hi && m.hi > addr {
-            lg.erase_slot(i as usize);
+            lg.erase_slot_locked(i as usize);
             mprotect(m.lo, m.hi - m.lo, m.orig_prot);
             changed = true;
         }
@@ -1633,7 +1633,7 @@ pub fn on_unmap(addr: u64, len: u64) {
         return;
     }
     let mut lg = LocalGuard::new();
-    lg.remove_overlap(u0, u1);
+    lg.remove_overlap_locked(u0, u1);
 }
 
 pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
@@ -1651,7 +1651,7 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
     let mut lg = LocalGuard::new();
     if (new_prot & PROT_WRITE) != 0 || (new_prot & PROT_READ) == 0 {
         // Becoming writable (may be dirtied without faulting) or unreadable: drop CoW/shared tracking.
-        lg.remove_overlap(lo, hi);
+        lg.remove_overlap_locked(lo, hi);
         return;
     }
     // Remaining read-only (PROT_READ or PROT_READ|PROT_EXEC): keep cow_ro clean, update orig_prot.
@@ -1670,11 +1670,11 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
             lg.get_mut(iu).orig_prot = new_prot;
         } else {
             // Partial protect: remove and re-insert split pieces with updated orig_prot.
-            lg.erase_slot(iu);
+            lg.erase_slot_locked(iu);
             if orig.lo < lo {
                 let mut left = orig;
                 left.hi = lo;
-                if !lg.insert_slot(left) && left.cow_ro && (left.orig_prot & PROT_WRITE) != 0 {
+                if !lg.insert_slot_locked(left) && left.cow_ro && (left.orig_prot & PROT_WRITE) != 0 {
                     mprotect(left.lo, left.hi - left.lo, left.orig_prot);
                 }
             }
@@ -1683,12 +1683,12 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
             mid.hi = orig.hi.min(hi);
             mid.file_off += mid.lo - orig.lo;
             mid.orig_prot = new_prot;
-            lg.insert_slot(mid);
+            lg.insert_slot_locked(mid);
             if hi < orig.hi {
                 let mut right = orig;
                 right.lo = hi;
                 right.file_off += hi - orig.lo;
-                if !lg.insert_slot(right) && right.cow_ro && (right.orig_prot & PROT_WRITE) != 0 {
+                if !lg.insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE) != 0 {
                     mprotect(right.lo, right.hi - right.lo, right.orig_prot);
                 }
             }
@@ -1784,9 +1784,9 @@ pub fn zero(addr: u64, size: u64) -> c_int {
 #[allow(clippy::too_many_arguments)]
 fn map_snapshot_at(dst: u64, size: u64, idx: c_int, foff: u64, dst_prot: c_int, snap_prot: c_int, fd: c_int) -> bool {
     let mut lg = LocalGuard::new();
-    lg.remove_overlap(dst, dst + size);
+    lg.remove_overlap_locked(dst, dst + size);
     let dm = lm(dst, dst + size, idx, foff, dst_prot, true, false, true);
-    if !lg.insert_slot(dm) {
+    if !lg.insert_slot_locked(dm) {
         return false;
     }
     vm::note_ro_cache_write(dst, size);
@@ -1804,7 +1804,7 @@ fn map_snapshot_at(dst: u64, size: u64, idx: c_int, foff: u64, dst_prot: c_int, 
     if r != libc::MAP_FAILED {
         true
     } else {
-        lg.remove_overlap(dst, dst + size);
+        lg.remove_overlap_locked(dst, dst + size);
         false
     }
 }
@@ -2039,7 +2039,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             vm::note_ro_cache_write(addr, len);
             {
                 let mut lg = LocalGuard::new();
-                lg.remove_overlap(addr, addr + len);
+                lg.remove_overlap_locked(addr, addr + len);
             }
             // SAFETY: maps the entry file over the guest range it was copied from.
             let r = unsafe {
@@ -2059,7 +2059,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                 return 1;
             }
             let mut lg = LocalGuard::new();
-            lg.insert_slot(lm(addr, addr + len, idx, 0, PROT_READ | PROT_WRITE, false, true, false));
+            lg.insert_slot_locked(lm(addr, addr + len, idx, 0, PROT_READ | PROT_WRITE, false, true, false));
         }
     }
 
@@ -2149,8 +2149,8 @@ pub fn map_entry(
     let mut tracked = false;
     if track_cow {
         let mut lg = LocalGuard::new();
-        lg.remove_overlap(addr, addr + len);
-        tracked = lg.insert_slot(lm(addr, addr + len, index as c_int, offset, prot, true, false, true));
+        lg.remove_overlap_locked(addr, addr + len);
+        tracked = lg.insert_slot_locked(lm(addr, addr + len, index as c_int, offset, prot, true, false, true));
         if !tracked {
             map_prot = prot;
         }
@@ -2177,11 +2177,11 @@ pub fn map_entry(
     }
     if !tracked {
         let mut lg = LocalGuard::new();
-        lg.remove_overlap(addr, addr + len);
+        lg.remove_overlap_locked(addr, addr + len);
         if !use_private {
-            lg.insert_slot(lm(addr, addr + len, index as c_int, offset, prot, false, true, false));
+            lg.insert_slot_locked(lm(addr, addr + len, index as c_int, offset, prot, false, true, false));
         } else if e.immutable && (prot & PROT_WRITE) == 0 {
-            lg.insert_slot(lm(addr, addr + len, index as c_int, offset, prot, true, false, true));
+            lg.insert_slot_locked(lm(addr, addr + len, index as c_int, offset, prot, true, false, true));
         }
     }
     *addr_io = addr;
@@ -2635,8 +2635,8 @@ mod tests {
         let _t = TEST_LOCK.lock().unwrap();
         reset_local();
         let mut lg = LocalGuard::new();
-        assert!(lg.insert_slot(lm(0x10000, 0x20000, 3, 0, PROT_READ, false, true, false)));
-        lg.remove_overlap(0x14000, 0x18000);
+        assert!(lg.insert_slot_locked(lm(0x10000, 0x20000, 3, 0, PROT_READ, false, true, false)));
+        lg.remove_overlap_locked(0x14000, 0x18000);
         assert_eq!(lg.used(), 2);
         let mut v: Vec<(u64, u64, u64)> = lg.maps().iter().map(|m| (m.lo, m.hi, m.file_off)).collect();
         v.sort();
@@ -2652,7 +2652,7 @@ mod tests {
         for i in 0..kLocalMaps {
             let base = 0x100000 + (i as u64) * 0x10000;
             let is_cow = i >= kLocalMaps / 2;
-            assert!(lg.insert_slot(lm(
+            assert!(lg.insert_slot_locked(lm(
                 base,
                 base + 0x10000,
                 (i + 1) as c_int,
@@ -2666,7 +2666,7 @@ mod tests {
         assert_eq!(lg.used(), kLocalMaps);
         assert_eq!(g_cow_count.load(Ordering::Relaxed) as usize, kLocalMaps / 2);
         // Inserting one more evicts a non-cow_ro slot and keeps every cow_ro slot.
-        assert!(lg.insert_slot(lm(0x9000000, 0x9010000, 999, 0, PROT_READ | PROT_WRITE, true, false, true)));
+        assert!(lg.insert_slot_locked(lm(0x9000000, 0x9010000, 999, 0, PROT_READ | PROT_WRITE, true, false, true)));
         assert_eq!(lg.used(), kLocalMaps);
         assert_eq!(g_cow_count.load(Ordering::Relaxed) as usize, kLocalMaps / 2 + 1);
         drop(lg);
@@ -2689,7 +2689,7 @@ mod tests {
         reset_local();
         {
             let mut lg = LocalGuard::new();
-            assert!(lg.insert_slot(lm(0x20000, 0x50000, 7, 0x1000, PROT_READ | PROT_WRITE, true, false, true)));
+            assert!(lg.insert_slot_locked(lm(0x20000, 0x50000, 7, 0x1000, PROT_READ | PROT_WRITE, true, false, true)));
         }
         // Partial read-only protect splits into 3 pieces, updating middle orig_prot to PROT_READ.
         on_protect(0x30000, 0x10000, PROT_READ);

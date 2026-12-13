@@ -136,7 +136,37 @@ pub fn main() -> i32 {
         let _ = msg::send(channel, &Msg { a: tag, seq: sequence, ..Msg::new(Kind::StillFrame) }, &[], None);
     })));
     match core.list() {
-        Ok(n) => cam_log!("{}: {n} cameras", core.backend_name()),
+        Ok(n) => {
+            cam_log!("{}: {n} cameras", core.backend_name());
+            if core.backend_name() != "test" {
+                for c in core.cameras().iter().filter(|c| c.role != Role::Other && c.role != Role::None) {
+                    let max_still = c.pick_still_size(0, 0);
+                    let max_prev = c.pick_size(crate::proto::OC_MAX_WIDTH as i32, crate::proto::OC_MAX_HEIGHT as i32);
+                    cam_log!(
+                        "{}: role {} id={} parent='{}' equiv={:.0}mm active={}x{}@({},{}) ae={}/{}[{}..{}] max_reg=({},{}) min_fd={:?} zoom={:?} prev={:?} still={:?}",
+                        core.backend_name(),
+                        c.role.name(),
+                        c.id,
+                        c.parent,
+                        c.equiv35,
+                        c.active_array[2],
+                        c.active_array[3],
+                        c.active_array[0],
+                        c.active_array[1],
+                        c.ae_comp_step.0,
+                        c.ae_comp_step.1,
+                        c.ae_comp_range[0],
+                        c.ae_comp_range[1],
+                        c.max_ae_regions,
+                        c.max_af_regions,
+                        c.min_focus_distance,
+                        c.zoom_range,
+                        max_prev,
+                        max_still
+                    );
+                }
+            }
+        }
         Err(e) => cam_log!("{}: no cameras: {}", core.backend_name(), strerror(e)),
     }
 

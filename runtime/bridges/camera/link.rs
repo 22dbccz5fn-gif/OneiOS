@@ -246,6 +246,11 @@ impl Camera {
         (st.running && st.still_width > 0 && st.still_height > 0).then_some((st.still_width, st.still_height))
     }
 
+    /// Capacity in bytes of each still-lane slot in the attached ring (or `OC_FRAME_BYTES_MAX` before attach).
+    pub fn still_slot_bytes(&self) -> u32 {
+        self.shared.lock().ring.as_ref().map_or(crate::proto::OC_FRAME_BYTES_MAX, RingReader::still_slot_bytes)
+    }
+
     /// True once the helper's control socket has ended (`EPIPE` / closed).
     pub fn is_gone(&self) -> bool {
         self.shared.lock().gone

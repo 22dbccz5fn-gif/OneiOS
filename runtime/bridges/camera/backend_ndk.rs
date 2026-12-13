@@ -258,9 +258,10 @@ pub use ffi::NdkBackend;
 mod ffi {
     use super::*;
     use crate::backend_hal::{
-        TAG_CONTROL_AE_EXPOSURE_COMPENSATION, TAG_CONTROL_AE_LOCK, TAG_CONTROL_AE_MODE, TAG_CONTROL_AE_REGIONS,
-        TAG_CONTROL_AF_MODE, TAG_CONTROL_AF_REGIONS, TAG_CONTROL_AF_TRIGGER, TAG_CONTROL_ZOOM_RATIO, TAG_FLASH_MODE,
-        TAG_LENS_FOCUS_DISTANCE, TAG_SENSOR_EXPOSURE_TIME, TAG_SENSOR_SENSITIVITY,
+        ControlCaps, TAG_CONTROL_AE_EXPOSURE_COMPENSATION, TAG_CONTROL_AE_LOCK, TAG_CONTROL_AE_MODE,
+        TAG_CONTROL_AE_REGIONS, TAG_CONTROL_AF_MODE, TAG_CONTROL_AF_REGIONS, TAG_CONTROL_AF_TRIGGER, TAG_CONTROL_MODE,
+        TAG_CONTROL_ZOOM_RATIO, TAG_FLASH_MODE, TAG_LENS_FOCUS_DISTANCE, TAG_SCALER_CROP_REGION,
+        TAG_SENSOR_EXPOSURE_TIME, TAG_SENSOR_SENSITIVITY,
     };
     use crate::cam_log;
     use crate::convert::Yuv;
@@ -686,8 +687,7 @@ mod ffi {
         running: bool,
         torch_sysfs: Option<String>,
         controls: ControlState,
-        array_w: i32,
-        array_h: i32,
+        caps: ControlCaps,
         fps_range: [i32; 2],
     }
 
@@ -709,8 +709,7 @@ mod ffi {
                 running: false,
                 torch_sysfs: None,
                 controls: ControlState::default(),
-                array_w: 0,
-                array_h: 0,
+                caps: ControlCaps::empty(),
                 fps_range: [15, 30],
             }
         }
@@ -730,46 +729,87 @@ mod ffi {
     unsafe fn apply_controls_to_request(
         request: *mut ACaptureRequest,
         controls: &ControlState,
-        array_w: i32,
-        array_h: i32,
+        caps: &ControlCaps,
         force_af_idle: bool,
     ) {
         // SAFETY: caller passes a valid live `ACaptureRequest` handle owned by this backend.
         unsafe {
+            let fixed_focus = caps.min_focus_distance == Some(0.0);
+            let [ax, ay, aw, ah] = caps.active_array;
+            let ctrl_auto: u8 = 1;
+            let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_MODE, 1, &ctrl_auto);
             if let Some(af_mode) = controls.af_mode {
-                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_MODE, 1, &af_mode);
+                let resolved = caps.resolve_af_mode(af_mode);
+                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_MODE, 1, &resolved);
             }
-            if controls.af_trigger != 0 || force_af_idle {
+            if !fixed_focus && (controls.af_trigger != 0 || force_af_idle) {
                 let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_TRIGGER, 1, &controls.af_trigger);
             }
-            if let Some(region) = controls.af_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
-                let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AF_REGIONS, 5, region.as_ptr());
+            if !fixed_focus && caps.max_af_regions > 0 {
+                if let Some(region) = controls.af_region.and_then(|r| r.to_active_array(ax, ay, aw, ah)) {
+                    let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AF_REGIONS, 5, region.as_ptr());
+                }
             }
-            if let Some(dist) = controls.focus_distance {
-                let _ = ACaptureRequest_setEntry_float(request, TAG_LENS_FOCUS_DISTANCE, 1, &dist);
+            if !fixed_focus {
+                if let Some(dist) = controls.focus_distance {
+                    let clamped = match caps.min_focus_distance {
+                        Some(max_d) if max_d > 0.0 => dist.clamp(0.0, max_d),
+                        _ => dist.clamp(0.0, 100.0),
+                    };
+                    let _ = ACaptureRequest_setEntry_float(request, TAG_LENS_FOCUS_DISTANCE, 1, &clamped);
+                }
             }
             let (ae_mode, flash_mode) = controls.effective_ae_and_flash(0);
             if let Some(ae) = ae_mode {
                 let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AE_MODE, 1, &ae);
             }
             if let Some(locked) = controls.ae_lock {
-                let v = u8::from(locked);
-                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AE_LOCK, 1, &v);
+                if caps.ae_lock_available {
+                    let v = u8::from(locked);
+                    let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AE_LOCK, 1, &v);
+                }
             }
-            if let Some(steps) = controls.ae_compensation_steps() {
+            if let Some(steps) = controls.ae_compensation_steps_for(
+                caps.ae_comp_step.0,
+                caps.ae_comp_step.1,
+                caps.ae_comp_range[0],
+                caps.ae_comp_range[1],
+            ) {
                 let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AE_EXPOSURE_COMPENSATION, 1, &steps);
             }
-            if let Some(region) = controls.ae_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
-                let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AE_REGIONS, 5, region.as_ptr());
+            if caps.max_ae_regions > 0 {
+                if let Some(region) = controls.ae_region.and_then(|r| r.to_active_array(ax, ay, aw, ah)) {
+                    let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AE_REGIONS, 5, region.as_ptr());
+                }
             }
             if let Some(iso) = controls.iso {
-                let _ = ACaptureRequest_setEntry_i32(request, TAG_SENSOR_SENSITIVITY, 1, &iso);
+                let clamped = caps.iso_range.map_or(iso, |(lo, hi)| iso.clamp(lo, hi));
+                let _ = ACaptureRequest_setEntry_i32(request, TAG_SENSOR_SENSITIVITY, 1, &clamped);
             }
             if let Some(ns) = controls.exposure_duration_ns {
-                let _ = ACaptureRequest_setEntry_i64(request, TAG_SENSOR_EXPOSURE_TIME, 1, &ns);
+                let clamped = caps.exposure_time_range.map_or(ns, |(lo, hi)| ns.clamp(lo, hi));
+                let _ = ACaptureRequest_setEntry_i64(request, TAG_SENSOR_EXPOSURE_TIME, 1, &clamped);
             }
             if let Some(z) = controls.zoom_ratio {
-                let _ = ACaptureRequest_setEntry_float(request, TAG_CONTROL_ZOOM_RATIO, 1, &z);
+                match caps.zoom_range {
+                    Some((zmin, zmax)) if zmax > 1.0 => {
+                        let clamped = z.clamp(zmin, zmax);
+                        let _ = ACaptureRequest_setEntry_float(request, TAG_CONTROL_ZOOM_RATIO, 1, &clamped);
+                        if aw > 0 && ah > 0 {
+                            let full = [ax, ay, aw, ah];
+                            let _ = ACaptureRequest_setEntry_i32(request, TAG_SCALER_CROP_REGION, 4, full.as_ptr());
+                        }
+                    }
+                    _ => {
+                        let clamped = z.clamp(0.5, 100.0);
+                        let _ = ACaptureRequest_setEntry_float(request, TAG_CONTROL_ZOOM_RATIO, 1, &clamped);
+                        if clamped > 1.001 {
+                            if let Some(crop) = caps.crop_region_for_zoom(clamped) {
+                                let _ = ACaptureRequest_setEntry_i32(request, TAG_SCALER_CROP_REGION, 4, crop.as_ptr());
+                            }
+                        }
+                    }
+                }
             }
             if let Some(flash) = flash_mode {
                 let _ = ACaptureRequest_setEntry_u8(request, TAG_FLASH_MODE, 1, &flash);
@@ -878,8 +918,7 @@ mod ffi {
                 on_ready: on_session_ready,
                 on_active: on_session_active,
             };
-            self.array_w = if camera.pixel_w > 0 { camera.pixel_w } else { width };
-            self.array_h = if camera.pixel_h > 0 { camera.pixel_h } else { height };
+            self.caps = ControlCaps::from_cam_info(camera, width, height);
             self.fps_range = range;
             let physical = !camera.parent.is_empty();
             // A physical camera behind a logical one: the logical camera is opened, the stream is the physical one's.
@@ -964,7 +1003,7 @@ mod ffi {
                     let status = ACaptureRequest_setEntry_float(self.request, ACAMERA_CONTROL_ZOOM_RATIO, 1, &zoom);
                     cam_log!("ndk: zoom ratio {:.2} in the request: status {status} {}", zoom, status_name(status));
                 }
-                apply_controls_to_request(self.request, &self.controls, self.array_w, self.array_h, false);
+                apply_controls_to_request(self.request, &self.controls, &self.caps, false);
                 *sink() = Some(stream); // running: from here frames and errors are handed on
                 check(
                     "createCaptureSession",
@@ -1187,7 +1226,7 @@ mod ffi {
                     }
                 }
                 let force_idle = matches!(control, CameraControl::AfTrigger(0) | CameraControl::Reset);
-                apply_controls_to_request(self.request, &self.controls, self.array_w, self.array_h, force_idle);
+                apply_controls_to_request(self.request, &self.controls, &self.caps, force_idle);
                 let mut seq = -1;
                 if armed_trigger {
                     let _ =

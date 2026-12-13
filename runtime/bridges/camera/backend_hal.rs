@@ -989,12 +989,17 @@ pub const TAG_CONTROL_AE_EXPOSURE_COMPENSATION: u32 = 0x0001_0001; // int32
 pub const TAG_CONTROL_AE_LOCK: u32 = 0x0001_0002; // byte (0=OFF, 1=ON)
 pub const TAG_CONTROL_AE_MODE: u32 = 0x0001_0003; // byte (0=OFF, 1=ON, 2=ON_AUTO_FLASH, 3=ON_ALWAYS_FLASH)
 pub const TAG_CONTROL_AE_REGIONS: u32 = 0x0001_0004; // int32[5] ([x0, y0, x1, y1, weight])
+pub const TAG_CONTROL_AE_PRECAPTURE_TRIGGER: u32 = 0x0001_0006; // byte (0=IDLE, 1=START, 2=CANCEL)
 pub const TAG_CONTROL_AF_MODE: u32 = 0x0001_0007; // byte (0=OFF, 1=AUTO, 2=MACRO, 3=CONT_VIDEO, 4=CONT_PICTURE)
 pub const TAG_CONTROL_AF_REGIONS: u32 = 0x0001_0008; // int32[5] ([x0, y0, x1, y1, weight])
 pub const TAG_CONTROL_AF_TRIGGER: u32 = 0x0001_0009; // byte (0=IDLE, 1=START, 2=CANCEL)
+pub const TAG_CONTROL_MODE: u32 = 0x0001_000f; // byte (0=OFF, 1=AUTO, 2=USE_SCENE_MODE)
+pub const TAG_CONTROL_AE_STATE: u32 = 0x0001_001f; // byte
+pub const TAG_CONTROL_AF_STATE: u32 = 0x0001_0020; // byte
 pub const TAG_CONTROL_ZOOM_RATIO: u32 = 0x0001_002f; // float
 pub const TAG_FLASH_MODE: u32 = 0x0004_0002; // byte (0=OFF, 1=SINGLE, 2=TORCH)
 pub const TAG_LENS_FOCUS_DISTANCE: u32 = 0x0008_0003; // float (diopters)
+pub const TAG_SCALER_CROP_REGION: u32 = 0x000d_0000; // int32[4] ([x, y, width, height])
 pub const TAG_SENSOR_EXPOSURE_TIME: u32 = 0x000e_0000; // int64 (nanoseconds)
 pub const TAG_SENSOR_SENSITIVITY: u32 = 0x000e_0002; // int32 (ISO)
 
@@ -1148,9 +1153,236 @@ pub fn patch_camera_metadata(base: &[u8], overrides: &[MetaOverride]) -> Option<
     Some(out)
 }
 
+/// Per-camera control capabilities derived from `CamInfo` characteristics so capture-request metadata matches the
+/// active sensor's exact active-array coordinates, EV step/range, AF modes, focus diopter range, and zoom limits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlCaps {
+    /// `ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE` `[left, top, width, height]`.
+    pub active_array: [i32; 4],
+    /// `ANDROID_CONTROL_AE_COMPENSATION_STEP` `(num, den)` EV per step.
+    pub ae_comp_step: (i32, i32),
+    /// `ANDROID_CONTROL_AE_COMPENSATION_RANGE` `[min_step, max_step]`.
+    pub ae_comp_range: [i32; 2],
+    pub ae_lock_available: bool,
+    pub max_ae_regions: i32,
+    pub max_af_regions: i32,
+    pub af_modes: Vec<u8>,
+    pub min_focus_distance: Option<f32>,
+    pub zoom_range: Option<(f32, f32)>,
+    pub iso_range: Option<(i32, i32)>,
+    pub exposure_time_range: Option<(i64, i64)>,
+    /// Optical baseline zoom applied when a secondary physical role falls back to its logical parent camera.
+    pub base_zoom_ratio: f32,
+}
+
+impl ControlCaps {
+    pub const fn empty() -> Self {
+        Self {
+            active_array: [0, 0, 0, 0],
+            ae_comp_step: (1, 3),
+            ae_comp_range: [-12, 12],
+            ae_lock_available: true,
+            max_ae_regions: 1,
+            max_af_regions: 1,
+            af_modes: Vec::new(),
+            min_focus_distance: None,
+            zoom_range: None,
+            iso_range: None,
+            exposure_time_range: None,
+            base_zoom_ratio: 1.0,
+        }
+    }
+
+    pub fn for_dimensions(array_w: i32, array_h: i32) -> Self {
+        Self { active_array: [0, 0, array_w, array_h], ..Self::empty() }
+    }
+
+    pub fn from_cam_info(cam: &crate::meta::CamInfo, fallback_w: i32, fallback_h: i32) -> Self {
+        let active_array = if cam.active_array[2] > 0 && cam.active_array[3] > 0 {
+            cam.active_array
+        } else if cam.pixel_w > 0 && cam.pixel_h > 0 {
+            [0, 0, cam.pixel_w, cam.pixel_h]
+        } else {
+            [0, 0, fallback_w, fallback_h]
+        };
+        let ae_comp_step = if cam.ae_comp_step.0 > 0 && cam.ae_comp_step.1 > 0 { cam.ae_comp_step } else { (1, 3) };
+        let ae_comp_range = if cam.ae_comp_range[0] < cam.ae_comp_range[1] { cam.ae_comp_range } else { [-12, 12] };
+        Self {
+            active_array,
+            ae_comp_step,
+            ae_comp_range,
+            ae_lock_available: cam.ae_lock_available,
+            max_ae_regions: cam.max_ae_regions,
+            max_af_regions: cam.max_af_regions,
+            af_modes: cam.af_modes.clone(),
+            min_focus_distance: cam.min_focus_distance,
+            zoom_range: cam.zoom_range,
+            iso_range: cam.iso_range,
+            exposure_time_range: cam.exposure_time_range,
+            base_zoom_ratio: 1.0,
+        }
+    }
+
+    /// Resolves a requested `ANDROID_CONTROL_AF_MODE` against `self.af_modes`, falling back cleanly when a lens
+    /// omits a mode (e.g. fixed-focus or continuous-video-only sensors) so the HAL never rejects the request.
+    pub fn resolve_af_mode(&self, requested: u8) -> u8 {
+        if self.min_focus_distance == Some(0.0) {
+            return 0;
+        }
+        if self.af_modes.is_empty() || self.af_modes.contains(&requested) {
+            return requested;
+        }
+        let fallback_order: &[u8] = match requested {
+            4 => &[3, 1, 0],
+            3 => &[4, 1, 0],
+            1 => &[2, 4, 3, 0],
+            2 => &[1, 4, 0],
+            _ => &[0, 4, 1],
+        };
+        fallback_order.iter().copied().find(|m| self.af_modes.contains(m)).unwrap_or(self.af_modes[0])
+    }
+
+    /// Computes a centered `ANDROID_SCALER_CROP_REGION` `[x, y, width, height]` inside `active_array` for `zoom >= 1`.
+    pub fn crop_region_for_zoom(&self, zoom: f32) -> Option<[i32; 4]> {
+        let [ax, ay, aw, ah] = self.active_array;
+        if aw <= 0 || ah <= 0 {
+            return None;
+        }
+        if zoom <= 1.001 {
+            return Some([ax, ay, aw, ah]);
+        }
+        let cw = ((aw as f32 / zoom).round() as i32).clamp(2, aw) & !1;
+        let ch = ((ah as f32 / zoom).round() as i32).clamp(2, ah) & !1;
+        let cx = ax + (aw - cw) / 2;
+        let cy = ay + (ah - ch) / 2;
+        Some([cx, cy, cw, ch])
+    }
+}
+
+impl Default for ControlCaps {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 /// Builds a capture-request metadata buffer from `base` (the preview template) with all active `ControlState` and
-/// `torch_level` overrides applied. When `force_af_trigger_idle` is true, explicitly emits `ANDROID_CONTROL_AF_TRIGGER = 0`
-/// so a prior one-shot trigger returns to `IDLE` on the next repeating request.
+/// `torch_level` overrides scaled to the camera's real [`ControlCaps`]. When `force_af_trigger_idle` is true,
+/// explicitly emits `ANDROID_CONTROL_AF_TRIGGER = 0` so a prior one-shot trigger returns to `IDLE` on the next
+/// repeating request.
+pub fn build_control_settings_with_caps(
+    base: &[u8],
+    controls: &crate::msg::ControlState,
+    torch_level: u32,
+    caps: &ControlCaps,
+    force_af_trigger_idle: bool,
+) -> Option<Vec<u8>> {
+    let mut overrides = Vec::with_capacity(16);
+    let fixed_focus = caps.min_focus_distance == Some(0.0);
+    let any_3a_override = controls.af_mode.is_some()
+        || controls.af_trigger != 0
+        || controls.af_region.is_some()
+        || controls.focus_distance.is_some()
+        || controls.ae_mode.is_some()
+        || controls.ae_lock.is_some()
+        || controls.ae_bias_milli_ev.is_some()
+        || controls.ae_region.is_some()
+        || controls.iso.is_some()
+        || controls.exposure_duration_ns.is_some();
+    if any_3a_override {
+        // Keep ANDROID_CONTROL_MODE = AUTO (1) so individual AF_MODE / AE_MODE / EV / region tags always apply
+        // without disabling AWB or the non-manual halves of 3A.
+        overrides.push(MetaOverride::byte(TAG_CONTROL_MODE, 1));
+    }
+    if let Some(af_mode) = controls.af_mode {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_MODE, caps.resolve_af_mode(af_mode)));
+    }
+    if !fixed_focus && (controls.af_trigger != 0 || force_af_trigger_idle) {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_TRIGGER, controls.af_trigger));
+    }
+    let [ax, ay, aw, ah] = caps.active_array;
+    if !fixed_focus && caps.max_af_regions > 0 {
+        if let Some(region) = controls.af_region.and_then(|r| r.to_active_array(ax, ay, aw, ah)) {
+            overrides.push(MetaOverride::i32s(TAG_CONTROL_AF_REGIONS, &region));
+        }
+    }
+    if !fixed_focus {
+        if let Some(dist) = controls.focus_distance {
+            let clamped = match caps.min_focus_distance {
+                Some(max_d) if max_d > 0.0 => dist.clamp(0.0, max_d),
+                _ => dist.clamp(0.0, 100.0),
+            };
+            overrides.push(MetaOverride::f32_val(TAG_LENS_FOCUS_DISTANCE, clamped));
+        }
+    }
+    let (ae_mode, flash_mode) = controls.effective_ae_and_flash(torch_level);
+    if let Some(ae) = ae_mode {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AE_MODE, ae));
+    }
+    if let Some(locked) = controls.ae_lock {
+        if caps.ae_lock_available {
+            overrides.push(MetaOverride::byte(TAG_CONTROL_AE_LOCK, u8::from(locked)));
+        }
+    }
+    if let Some(steps) = controls.ae_compensation_steps_for(
+        caps.ae_comp_step.0,
+        caps.ae_comp_step.1,
+        caps.ae_comp_range[0],
+        caps.ae_comp_range[1],
+    ) {
+        overrides.push(MetaOverride::i32_val(TAG_CONTROL_AE_EXPOSURE_COMPENSATION, steps));
+    }
+    if caps.max_ae_regions > 0 {
+        if let Some(region) = controls.ae_region.and_then(|r| r.to_active_array(ax, ay, aw, ah)) {
+            overrides.push(MetaOverride::i32s(TAG_CONTROL_AE_REGIONS, &region));
+        }
+    }
+    if let Some(iso) = controls.iso {
+        let clamped = match caps.iso_range {
+            Some((lo, hi)) => iso.clamp(lo, hi),
+            None => iso,
+        };
+        overrides.push(MetaOverride::i32_val(TAG_SENSOR_SENSITIVITY, clamped));
+    }
+    if let Some(ns) = controls.exposure_duration_ns {
+        let clamped = match caps.exposure_time_range {
+            Some((lo, hi)) => ns.clamp(lo, hi),
+            None => ns,
+        };
+        overrides.push(MetaOverride::i64_val(TAG_SENSOR_EXPOSURE_TIME, clamped));
+    }
+    let base_z =
+        if caps.base_zoom_ratio.is_finite() && caps.base_zoom_ratio > 0.0 { caps.base_zoom_ratio } else { 1.0 };
+    let effective_zoom =
+        controls.zoom_ratio.map(|z| z * base_z).or_else(|| ((base_z - 1.0).abs() > 1e-3).then_some(base_z));
+    if let Some(zoom) = effective_zoom {
+        match caps.zoom_range {
+            Some((zmin, zmax)) if zmax > 1.0 => {
+                let clamped = zoom.clamp(zmin, zmax);
+                overrides.push(MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, clamped));
+                // Keep SCALER_CROP_REGION at full active array when CONTROL_ZOOM_RATIO is used (prevents double zoom).
+                if aw > 0 && ah > 0 {
+                    overrides.push(MetaOverride::i32s(TAG_SCALER_CROP_REGION, &[ax, ay, aw, ah]));
+                }
+            }
+            _ => {
+                let clamped = zoom.clamp(0.5, 100.0);
+                overrides.push(MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, clamped));
+                if clamped > 1.001 {
+                    if let Some(crop) = caps.crop_region_for_zoom(clamped) {
+                        overrides.push(MetaOverride::i32s(TAG_SCALER_CROP_REGION, &crop));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(flash) = flash_mode {
+        overrides.push(MetaOverride::byte(TAG_FLASH_MODE, flash));
+    }
+    patch_camera_metadata(base, &overrides)
+}
+
+/// Convenience wrapper for [`build_control_settings_with_caps`] using default `(1/3 EV, [-12..12])` capabilities and
+/// an active array of `[0, 0, array_w, array_h]`.
 pub fn build_control_settings(
     base: &[u8],
     controls: &crate::msg::ControlState,
@@ -1159,61 +1391,41 @@ pub fn build_control_settings(
     array_h: i32,
     force_af_trigger_idle: bool,
 ) -> Option<Vec<u8>> {
-    let mut overrides = Vec::with_capacity(12);
-    if let Some(af_mode) = controls.af_mode {
-        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_MODE, af_mode));
-    }
-    if controls.af_trigger != 0 || force_af_trigger_idle {
-        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_TRIGGER, controls.af_trigger));
-    }
-    if let Some(region) = controls.af_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
-        overrides.push(MetaOverride::i32s(TAG_CONTROL_AF_REGIONS, &region));
-    }
-    if let Some(dist) = controls.focus_distance {
-        overrides.push(MetaOverride::f32_val(TAG_LENS_FOCUS_DISTANCE, dist));
-    }
-    let (ae_mode, flash_mode) = controls.effective_ae_and_flash(torch_level);
-    if let Some(ae) = ae_mode {
-        overrides.push(MetaOverride::byte(TAG_CONTROL_AE_MODE, ae));
-    }
-    if let Some(locked) = controls.ae_lock {
-        overrides.push(MetaOverride::byte(TAG_CONTROL_AE_LOCK, u8::from(locked)));
-    }
-    if let Some(steps) = controls.ae_compensation_steps() {
-        overrides.push(MetaOverride::i32_val(TAG_CONTROL_AE_EXPOSURE_COMPENSATION, steps));
-    }
-    if let Some(region) = controls.ae_region.and_then(|r| r.to_sensor_array(array_w, array_h)) {
-        overrides.push(MetaOverride::i32s(TAG_CONTROL_AE_REGIONS, &region));
-    }
-    if let Some(iso) = controls.iso {
-        overrides.push(MetaOverride::i32_val(TAG_SENSOR_SENSITIVITY, iso));
-    }
-    if let Some(ns) = controls.exposure_duration_ns {
-        overrides.push(MetaOverride::i64_val(TAG_SENSOR_EXPOSURE_TIME, ns));
-    }
-    if let Some(zoom) = controls.zoom_ratio {
-        overrides.push(MetaOverride::f32_val(TAG_CONTROL_ZOOM_RATIO, zoom));
-    }
-    if let Some(flash) = flash_mode {
-        overrides.push(MetaOverride::byte(TAG_FLASH_MODE, flash));
-    }
-    patch_camera_metadata(base, &overrides)
+    let caps = ControlCaps::for_dimensions(array_w, array_h);
+    build_control_settings_with_caps(base, controls, torch_level, &caps, force_af_trigger_idle)
 }
 
-/// Unbiased capture result AE / zoom telemetry read continuously from HAL `CaptureResult.result` metadata
-/// (so AE values never go stale after the first ~22 frames).
+/// Unbiased capture result AE / AF / zoom telemetry read continuously from HAL `CaptureResult.result` metadata
+/// (so AE/AF values never go stale after the first ~22 frames).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ResultAe {
     pub frame: u32,
     pub exposure_ns: i64,
     pub iso: i32,
     pub zoom_ratio: f32,
+    pub ae_state: u8,
+    pub af_state: u8,
+    pub ae_comp: i32,
+    pub focus_distance: f32,
 }
 
 impl ResultAe {
+    pub const fn new() -> Self {
+        Self {
+            frame: 0,
+            exposure_ns: 0,
+            iso: 0,
+            zoom_ratio: 0.0,
+            ae_state: 0,
+            af_state: 0,
+            ae_comp: 0,
+            focus_distance: 0.0,
+        }
+    }
+
     /// Updates any tags present in `meta` (partial results may carry only a subset of tags).
     pub fn update_from_metadata(&mut self, frame: u32, meta: &[u8]) {
-        use crate::meta::{find, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64};
+        use crate::meta::{find, CAM_META_BYTE, CAM_META_FLOAT, CAM_META_INT32, CAM_META_INT64};
         if meta.len() < 48 {
             return;
         }
@@ -1240,6 +1452,33 @@ impl ResultAe {
                 let z = e.f32_at(0);
                 if z.is_finite() && z > 0.0 {
                     self.zoom_ratio = z;
+                    self.frame = frame;
+                }
+            }
+        }
+        if let Ok(e) = find(meta, TAG_CONTROL_AE_STATE) {
+            if e.ty == CAM_META_BYTE && e.count >= 1 {
+                self.ae_state = e.data[0];
+                self.frame = frame;
+            }
+        }
+        if let Ok(e) = find(meta, TAG_CONTROL_AF_STATE) {
+            if e.ty == CAM_META_BYTE && e.count >= 1 {
+                self.af_state = e.data[0];
+                self.frame = frame;
+            }
+        }
+        if let Ok(e) = find(meta, TAG_CONTROL_AE_EXPOSURE_COMPENSATION) {
+            if e.ty == CAM_META_INT32 && e.count >= 1 {
+                self.ae_comp = e.i32_at(0);
+                self.frame = frame;
+            }
+        }
+        if let Ok(e) = find(meta, TAG_LENS_FOCUS_DISTANCE) {
+            if e.ty == CAM_META_FLOAT && e.count >= 1 {
+                let fd = e.f32_at(0);
+                if fd.is_finite() && fd >= 0.0 {
+                    self.focus_distance = fd;
                     self.frame = frame;
                 }
             }
@@ -2201,5 +2440,66 @@ pub(crate) mod tests {
         assert_eq!(find(&manual, TAG_SENSOR_SENSITIVITY).unwrap().i32_at(0), 800);
         let exp = find(&manual, TAG_SENSOR_EXPOSURE_TIME).unwrap();
         assert_eq!(i64::from_ne_bytes(exp.data[0..8].try_into().unwrap()), 10_000_000);
+    }
+
+    #[test]
+    fn build_control_settings_with_caps_respects_s24u_ev_step_active_array_and_zoom() {
+        use crate::meta::find;
+        use crate::meta::tests::Builder;
+        use crate::msg::{CameraControl, ControlState, MeteringRegion};
+
+        let base = Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).bytes(TAG_CONTROL_AE_MODE, &[1]).finish();
+        let caps = ControlCaps {
+            active_array: [16, 12, 4000, 3000],
+            ae_comp_step: (1, 10), // Samsung 0.1 EV per step
+            ae_comp_range: [-20, 20],
+            ae_lock_available: true,
+            max_ae_regions: 1,
+            max_af_regions: 1,
+            af_modes: vec![0, 1, 3, 4],
+            min_focus_distance: Some(10.0),
+            zoom_range: Some((0.6, 100.0)),
+            iso_range: Some((50, 3200)),
+            exposure_time_range: Some((100_000, 10_000_000_000)),
+            base_zoom_ratio: 1.0,
+        };
+        let mut st = ControlState::default();
+        st.apply(CameraControl::AfMode(1));
+        st.apply(CameraControl::AfTrigger(1));
+        st.apply(CameraControl::AfRegion(MeteringRegion { x0: 2500, y0: 5000, x1: 7500, y1: 10000, weight: 1000 }));
+        st.apply(CameraControl::AeBiasMilliEv(1500)); // +1.5 EV -> step 15 at 1/10 EV
+        st.apply(CameraControl::ZoomRatio(5.0));
+
+        let buf = build_control_settings_with_caps(&base, &st, 0, &caps, false).expect("s24u settings");
+        assert_eq!(find(&buf, TAG_CONTROL_MODE).unwrap().data[0], 1);
+        assert_eq!(find(&buf, TAG_CONTROL_AE_EXPOSURE_COMPENSATION).unwrap().i32_at(0), 15);
+        let af_r = find(&buf, TAG_CONTROL_AF_REGIONS).unwrap();
+        assert_eq!(
+            (af_r.i32_at(0), af_r.i32_at(1), af_r.i32_at(2), af_r.i32_at(3), af_r.i32_at(4)),
+            (1016, 1512, 3016, 3012, 1000)
+        );
+        // When CONTROL_ZOOM_RATIO_RANGE is advertised, SCALER_CROP_REGION stays full active array (no double zoom).
+        assert!((find(&buf, TAG_CONTROL_ZOOM_RATIO).unwrap().f32_at(0) - 5.0).abs() < 1e-6);
+        let crop = find(&buf, TAG_SCALER_CROP_REGION).unwrap();
+        assert_eq!((crop.i32_at(0), crop.i32_at(1), crop.i32_at(2), crop.i32_at(3)), (16, 12, 4000, 3000));
+
+        // Base zoom ratio (e.g. logical-parent fallback for Tele5 at 5x) composes cleanly with user zoom.
+        let mut tele5_caps = caps.clone();
+        tele5_caps.base_zoom_ratio = 5.0;
+        let mut tele_st = ControlState::default();
+        tele_st.apply(CameraControl::ZoomRatio(2.0));
+        let tele_buf = build_control_settings_with_caps(&base, &tele_st, 0, &tele5_caps, false).expect("tele5");
+        assert!((find(&tele_buf, TAG_CONTROL_ZOOM_RATIO).unwrap().f32_at(0) - 10.0).abs() < 1e-6);
+
+        // Fixed-focus camera ignores AF_REGIONS / LENS_FOCUS_DISTANCE and clamps AF_MODE to 0.
+        let mut ff_caps = caps;
+        ff_caps.min_focus_distance = Some(0.0);
+        ff_caps.af_modes = vec![0];
+        let mut ff_st = ControlState::default();
+        ff_st.apply(CameraControl::AfMode(4));
+        ff_st.apply(CameraControl::AfRegion(MeteringRegion { x0: 4000, y0: 4000, x1: 6000, y1: 6000, weight: 1000 }));
+        let ff_buf = build_control_settings_with_caps(&base, &ff_st, 0, &ff_caps, false).expect("fixed focus");
+        assert_eq!(find(&ff_buf, TAG_CONTROL_AF_MODE).unwrap().data[0], 0);
+        assert!(find(&ff_buf, TAG_CONTROL_AF_REGIONS).is_err());
     }
 }

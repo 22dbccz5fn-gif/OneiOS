@@ -368,15 +368,16 @@ struct Stream {
     base_settings: Vec<u8>,
     /// active camera id while streaming (so set_torch knows whether to patch request settings vs device AIDL)
     active_id: String,
-    /// sensor active-array dimensions (used to scale normalized AF/AE metering regions)
-    array_w: i32,
-    array_h: i32,
+    /// active camera's control capabilities (active array, EV step/range, AF modes, focus/zoom ranges)
+    caps: ControlCaps,
     /// torch level in 0..=1000 applied to the active capture stream
     torch_level: u32,
     /// live camera control overrides (AF, AE, bias, ISO, exposure duration, zoom, flash)
     controls: ControlState,
     /// set after a one-shot AF_TRIGGER (START/CANCEL) is queued so the next request resets AF_TRIGGER to IDLE
     pending_af_idle_reset: bool,
+    /// log one HAL result feedback line after controls update (zero per-frame log spam)
+    ctrl_feedback_pending: bool,
     next_frame: u32,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
@@ -402,14 +403,13 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     lock_err_logged: false,
     buffers: Vec::new(),
     stills: StillPlan::new(),
-    ae: ResultAe { frame: 0, exposure_ns: 0, iso: 0, zoom_ratio: 0.0 },
+    ae: ResultAe::new(),
     results_said: 0,
     flushed: 0,
     settings: Vec::new(),
     base_settings: Vec::new(),
     active_id: String::new(),
-    array_w: 0,
-    array_h: 0,
+    caps: ControlCaps::empty(),
     torch_level: 0,
     controls: ControlState {
         af_mode: None,
@@ -426,6 +426,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
         flash_mode: None,
     },
     pending_af_idle_reset: false,
+    ctrl_feedback_pending: false,
     next_frame: 0,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
@@ -628,6 +629,19 @@ fn result_meta(frame: u32, fmq: i64, meta: &[u8]) {
         }
     }
     st.ae.update_from_metadata(frame, meta);
+    if st.ctrl_feedback_pending {
+        st.ctrl_feedback_pending = false;
+        cam_log!(
+            "hal: ctrl feedback frame {frame}: af_state={} ae_state={} ae_comp={} fd={:.2} iso={} exp={}us zoom={:.2}x",
+            st.ae.af_state,
+            st.ae.ae_state,
+            st.ae.ae_comp,
+            st.ae.focus_distance,
+            st.ae.iso,
+            st.ae.exposure_ns / 1000,
+            st.ae.zoom_ratio
+        );
+    }
 }
 
 use crate::backend_ndk::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN;
@@ -794,22 +808,16 @@ fn submit() {
             if bias_milli != 0 && !st.base_settings.is_empty() {
                 let mut still_ctrls = st.controls;
                 still_ctrls.ae_bias_milli_ev = Some(bias_milli.clamp(-12_000, 12_000));
-                if let Some(biased) = build_control_settings(
-                    &st.base_settings,
-                    &still_ctrls,
-                    st.torch_level,
-                    st.array_w,
-                    st.array_h,
-                    false,
-                ) {
+                if let Some(biased) =
+                    build_control_settings_with_caps(&st.base_settings, &still_ctrls, st.torch_level, &st.caps, false)
+                {
                     settings = biased;
                     // Restore normal preview controls on the next request after a biased still.
-                    if let Some(restore) = build_control_settings(
+                    if let Some(restore) = build_control_settings_with_caps(
                         &st.base_settings,
                         &st.controls,
                         st.torch_level,
-                        st.array_w,
-                        st.array_h,
+                        &st.caps,
                         false,
                     ) {
                         st.settings = restore;
@@ -821,7 +829,7 @@ fn submit() {
             st.pending_af_idle_reset = false;
             st.controls.af_trigger = 0;
             if let Some(idle_settings) =
-                build_control_settings(&st.base_settings, &st.controls, st.torch_level, st.array_w, st.array_h, true)
+                build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, true)
             {
                 st.settings = idle_settings;
             }
@@ -1076,6 +1084,8 @@ pub struct HalBackend {
     devices: Vec<(String, usize)>,
     /// Cameras advertising `ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_SESSION_CONFIGURABLE` (AIDL v2/v3).
     session_configurable: Vec<String>,
+    /// Control capabilities of logical parent cameras (used if a physical stream falls back to its logical parent).
+    parent_caps: Vec<(String, ControlCaps)>,
     /// Retained FMQ reply parcels so the HAL's request/result metadata queue FDs stay alive until `SESSION_CLOSE`.
     req_queue: Option<Reply>,
     res_queue: Option<Reply>,
@@ -1222,11 +1232,11 @@ impl HalBackend {
         st.settings = Vec::new();
         st.base_settings = Vec::new();
         st.active_id.clear();
-        st.array_w = 0;
-        st.array_h = 0;
+        st.caps = ControlCaps::empty();
         st.torch_level = 0;
         st.controls = ControlState::default();
         st.pending_af_idle_reset = false;
+        st.ctrl_feedback_pending = false;
     }
 
     fn allocate_stream_buffers(
@@ -1430,13 +1440,12 @@ impl HalBackend {
         let session_params = settings.clone();
         {
             let mut st = stream();
-            st.array_w = if camera.pixel_w > 0 { camera.pixel_w } else { width };
-            st.array_h = if camera.pixel_h > 0 { camera.pixel_h } else { height };
+            st.caps = ControlCaps::from_cam_info(camera, width, height);
             st.base_settings = settings.clone();
             let armed = st.controls.af_trigger != 0;
             st.pending_af_idle_reset = armed;
             st.settings =
-                build_control_settings(&st.base_settings, &st.controls, st.torch_level, st.array_w, st.array_h, false)
+                build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, false)
                     .unwrap_or(settings);
         }
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
@@ -1452,38 +1461,98 @@ impl HalBackend {
         let step = "configureStreams";
         let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
         let still_req = self.still_wanted;
-        let configured = if let Some((sw, sh)) = still_req {
-            match self.try_configure_streams(
-                session,
-                (width, height),
-                physical_id,
-                Some((sw, sh)),
-                &session_params,
-                &plan,
-            ) {
-                Ok((preview, still_hal, used_attempt)) => {
-                    if still_hal.is_none() {
-                        cam_log!(
-                            "hal: camera {}: configureStreams omitted still stream {sw}x{sh}: preview alone",
-                            camera.id
-                        );
+        let try_with_still_ladder = |this: &mut Self,
+                                     phys: &str|
+         -> Result<
+            (HalStream, Option<(HalStream, i32, i32)>, ConfigureAttempt),
+            ConfigureErr,
+        > {
+            if let Some((sw, sh)) = still_req {
+                let mut candidates = vec![(sw, sh)];
+                candidates.extend(camera.fallback_still_sizes(sw, sh, width, height));
+                for &(cw, ch) in &candidates {
+                    match this.try_configure_streams(
+                        session,
+                        (width, height),
+                        phys,
+                        Some((cw, ch)),
+                        &session_params,
+                        &plan,
+                    ) {
+                        Ok((preview, still_hal, used_attempt)) => {
+                            if still_hal.is_none() {
+                                cam_log!(
+                                    "hal: camera {}: configureStreams omitted still stream {cw}x{ch}: preview alone",
+                                    camera.id
+                                );
+                            } else if (cw, ch) != (sw, sh) {
+                                cam_log!(
+                                    "hal: camera {}: still stream stepped down {sw}x{sh} -> {cw}x{ch} beside {width}x{height}",
+                                    camera.id
+                                );
+                            }
+                            return Ok((preview, still_hal.map(|h| (h, cw, ch)), used_attempt));
+                        }
+                        Err((Some(f), _)) if !preview_configuration_refused(f) => {
+                            return Err((Some(f), step));
+                        }
+                        Err(_) => {
+                            cam_log!(
+                                "hal: camera {}: configureStreams refused still stream {cw}x{ch} beside {width}x{height}",
+                                camera.id
+                            );
+                            flush_stderr();
+                        }
                     }
-                    Ok((preview, still_hal.map(|h| (h, sw, sh)), used_attempt))
                 }
-                Err(_) => {
-                    cam_log!(
-                        "hal: camera {}: configureStreams refused still stream {sw}x{sh} beside {width}x{height}; retrying preview alone",
-                        camera.id
-                    );
-                    flush_stderr();
-                    self.try_configure_streams(session, (width, height), physical_id, None, &session_params, &plan)
-                        .map(|(preview, _, used_attempt)| (preview, None, used_attempt))
-                }
+                cam_log!(
+                    "hal: camera {}: configureStreams refused all still sizes beside {width}x{height}; retrying preview alone",
+                    camera.id
+                );
+                flush_stderr();
             }
-        } else {
-            self.try_configure_streams(session, (width, height), physical_id, None, &session_params, &plan)
+            this.try_configure_streams(session, (width, height), phys, None, &session_params, &plan)
                 .map(|(preview, _, used_attempt)| (preview, None, used_attempt))
         };
+
+        let mut configured = try_with_still_ladder(self, physical_id);
+        // If Samsung's AIDL HAL refuses a standalone physical-camera stream (e.g. tele3 id=52 or tele5 id=58 behind
+        // logical parent cam 0), fall back cleanly to the already-open logical parent stream with the lens's optical
+        // baseline zoom ratio so 3x / 5x / 0.6x still stream smoothly.
+        if let Err((Some(f), _)) = configured {
+            if !physical_id.is_empty() && preview_configuration_refused(f) {
+                let role_zoom = match camera.role {
+                    crate::proto::Role::Ultrawide => 0.6f32,
+                    crate::proto::Role::Tele3 => 3.0f32,
+                    crate::proto::Role::Tele5 => 5.0f32,
+                    _ => 1.0f32,
+                };
+                cam_log!(
+                    "hal: camera {} refused physical stream (phys='{physical_id}'); retrying logical parent '{open_id}' at {role_zoom:.1}x zoom",
+                    camera.id
+                );
+                flush_stderr();
+                configured = try_with_still_ladder(self, "");
+                if configured.is_ok() {
+                    let mut st = stream();
+                    if let Some(parent_caps) =
+                        self.parent_caps.iter().find(|(id, _)| id == open_id).map(|(_, c)| c.clone())
+                    {
+                        st.caps = parent_caps;
+                    }
+                    st.caps.base_zoom_ratio = role_zoom;
+                    if let Some(patched) = build_control_settings_with_caps(
+                        &st.base_settings,
+                        &st.controls,
+                        st.torch_level,
+                        &st.caps,
+                        false,
+                    ) {
+                        st.settings = patched;
+                    }
+                }
+            }
+        }
         let (hal, still_cfg, used_attempt) = match configured {
             Ok(v) => v,
             Err((last_failure, _)) => {
@@ -1571,6 +1640,7 @@ impl Backend for HalBackend {
             unsafe { AIBinder_decStrong(d as *mut AIBinder) };
         }
         self.session_configurable.clear();
+        self.parent_caps.clear();
         let is_session_configurable = |meta: &[u8]| {
             meta_find(meta, CAM_TAG_BUFFER_MANAGEMENT).ok().is_some_and(|e| {
                 e.ty == CAM_META_BYTE && e.count >= 1 && e.data[0] == BUFFER_MANAGEMENT_SESSION_CONFIGURABLE
@@ -1616,6 +1686,7 @@ impl Backend for HalBackend {
             if c.logical {
                 let phys = CamInfo::physical_ids(&meta[..]);
                 if !phys.is_empty() {
+                    self.parent_caps.push((c.id.clone(), ControlCaps::from_cam_info(&c, 0, 0)));
                     logical_parents.push((c.id.clone(), device, phys));
                 }
             }
@@ -1790,7 +1861,7 @@ impl Backend for HalBackend {
                 st.torch_level = level;
                 if !st.base_settings.is_empty() {
                     if let Some(patched) =
-                        build_control_settings(&st.base_settings, &st.controls, level, st.array_w, st.array_h, false)
+                        build_control_settings_with_caps(&st.base_settings, &st.controls, level, &st.caps, false)
                     {
                         st.settings = patched;
                         WAKE.notify_all();
@@ -1858,15 +1929,31 @@ impl Backend for HalBackend {
         }
         let force_idle = matches!(control, CameraControl::AfTrigger(0) | CameraControl::Reset);
         if st.running && !st.base_settings.is_empty() {
-            if let Some(patched) = build_control_settings(
-                &st.base_settings,
-                &st.controls,
-                st.torch_level,
-                st.array_w,
-                st.array_h,
-                force_idle,
-            ) {
+            if let Some(patched) =
+                build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, force_idle)
+            {
+                let ev_steps = st.controls.ae_compensation_steps_for(
+                    st.caps.ae_comp_step.0,
+                    st.caps.ae_comp_step.1,
+                    st.caps.ae_comp_range[0],
+                    st.caps.ae_comp_range[1],
+                );
+                cam_log!(
+                    "hal: ctrl cam {} {:?} -> af={:?}/trig={} ae={:?}/lock={:?}/bias={:?}mEV(step={:?}) fd={:?} zoom={:?}(base={:.1}x)",
+                    st.active_id,
+                    control,
+                    st.controls.af_mode,
+                    st.controls.af_trigger,
+                    st.controls.ae_mode,
+                    st.controls.ae_lock,
+                    st.controls.ae_bias_milli_ev,
+                    ev_steps,
+                    st.controls.focus_distance,
+                    st.controls.zoom_ratio,
+                    st.caps.base_zoom_ratio
+                );
                 st.settings = patched;
+                st.ctrl_feedback_pending = true;
                 WAKE.notify_all();
                 return Ok(());
             }

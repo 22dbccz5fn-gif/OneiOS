@@ -123,6 +123,12 @@ impl MeteringRegion {
 
     /// Maps normalized 0..=10000 coordinates to sensor active-array pixel coordinates `[x0, y0, x1, y1, weight]`.
     pub fn to_sensor_array(self, array_w: i32, array_h: i32) -> Option<[i32; 5]> {
+        self.to_active_array(0, 0, array_w, array_h)
+    }
+
+    /// Maps normalized 0..=10000 coordinates into an explicit `ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE`
+    /// `[left, top, width, height]` rectangle `[x0, y0, x1, y1, weight]`.
+    pub fn to_active_array(self, array_x: i32, array_y: i32, array_w: i32, array_h: i32) -> Option<[i32; 5]> {
         if self.is_empty() || array_w <= 0 || array_h <= 0 {
             return None;
         }
@@ -130,12 +136,35 @@ impl MeteringRegion {
             let clamped = v.clamp(0, 10_000) as i64;
             ((clamped * max as i64 + 5_000) / 10_000) as i32
         };
-        let x0 = scale(self.x0, array_w).clamp(0, array_w - 1);
-        let y0 = scale(self.y0, array_h).clamp(0, array_h - 1);
-        let x1 = scale(self.x1, array_w).clamp(x0 + 1, array_w);
-        let y1 = scale(self.y1, array_h).clamp(y0 + 1, array_h);
+        let rx0 = scale(self.x0, array_w).clamp(0, array_w - 1);
+        let ry0 = scale(self.y0, array_h).clamp(0, array_h - 1);
+        let rx1 = scale(self.x1, array_w).clamp(rx0 + 1, array_w);
+        let ry1 = scale(self.y1, array_h).clamp(ry0 + 1, array_h);
         let weight = self.weight.clamp(1, 1000);
-        Some([x0, y0, x1, y1, weight])
+        Some([array_x + rx0, array_y + ry0, array_x + rx1, array_y + ry1, weight])
+    }
+
+    /// Maps a normalized 0..=10000 metering rectangle from guest frame space back to sensor space, undoing a
+    /// clockwise `rotation_cw_deg` (`0`, `90`, `180`, `270`) applied when delivering preview frames to the guest.
+    pub fn rotate_from_guest(self, rotation_cw_deg: u32) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let x0 = self.x0.clamp(0, 10_000);
+        let y0 = self.y0.clamp(0, 10_000);
+        let x1 = self.x1.clamp(0, 10_000);
+        let y1 = self.y1.clamp(0, 10_000);
+        let rot = (rotation_cw_deg / 90 * 90) % 360;
+        let (sx0, sy0, sx1, sy1) = match rot {
+            // 180 deg: dst(dx, dy) = src(W-1-dx, H-1-dy) -> src = (10000 - gx, 10000 - gy)
+            180 => (10_000 - x1, 10_000 - y1, 10_000 - x0, 10_000 - y0),
+            // 90 deg CW: dst(dx, dy) = src(dy, H-1-dx) -> src = (gy, 10000 - gx)
+            90 => (y0, 10_000 - x1, y1, 10_000 - x0),
+            // 270 deg CW: dst(dx, dy) = src(W-1-dy, dx) -> src = (10000 - gy, gx)
+            270 => (10_000 - y1, x0, 10_000 - y0, x1),
+            _ => (x0, y0, x1, y1),
+        };
+        MeteringRegion { x0: sx0, y0: sy0, x1: sx1, y1: sy1, weight: self.weight }
     }
 }
 
@@ -406,9 +435,20 @@ impl ControlState {
         }
     }
 
-    /// Converts milli-EV bias into Android `ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION` steps (1/3 EV step, clamped).
+    /// Converts milli-EV bias into Android `ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION` steps using the camera's
+    /// actual `AE_COMPENSATION_STEP` (`step_num / step_den` EV per step) and `AE_COMPENSATION_RANGE` (`[min, max]`).
+    pub fn ae_compensation_steps_for(&self, step_num: i32, step_den: i32, min_step: i32, max_step: i32) -> Option<i32> {
+        let (num, den) = if step_num > 0 && step_den > 0 { (step_num, step_den) } else { (1, 3) };
+        let (lo, hi) = if min_step <= max_step { (min_step, max_step) } else { (-12, 12) };
+        self.ae_bias_milli_ev.map(|ev| {
+            let steps = ((ev as f64) * (den as f64) / (1000.0 * (num as f64))).round() as i32;
+            steps.clamp(lo, hi)
+        })
+    }
+
+    /// Converts milli-EV bias into Android `ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION` steps (default 1/3 EV step).
     pub fn ae_compensation_steps(&self) -> Option<i32> {
-        self.ae_bias_milli_ev.map(|ev| ((ev as f32) * 3.0 / 1000.0).round() as i32).map(|steps| steps.clamp(-12, 12))
+        self.ae_compensation_steps_for(1, 3, -12, 12)
     }
 }
 

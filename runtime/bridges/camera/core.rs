@@ -3,7 +3,7 @@
 //! Also the test back end (a moving picture without a camera).
 use crate::cam_log;
 use crate::convert::{yuv_to_nv12, Yuv};
-use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST};
+use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_FRAME_BYTES_MAX};
 use crate::msg::{CameraControl, ControlState};
 use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_BYTES_MAX, OC_FRAME_MAGIC};
 use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
@@ -359,7 +359,7 @@ impl FrameSink for Stream {
                 return;
             }
             let bytes = w * h * 3 / 2;
-            if bytes > s.ring.slot_bytes() as usize {
+            if bytes > s.ring.still_slot_bytes() as usize {
                 return;
             }
             let slot = s.ring.begin();
@@ -405,7 +405,7 @@ impl FrameSink for Stream {
                 return;
             }
             let bytes = w * h * 3 / 2;
-            if bytes > s.ring.slot_bytes() as usize {
+            if bytes > s.ring.still_slot_bytes() as usize {
                 return;
             }
             let Some(slot) = s.ring.begin_still() else {
@@ -489,8 +489,13 @@ impl Core {
         on_frame: Option<FrameNote>,
         on_error: Option<ErrorNote>,
     ) -> Result<Core, i32> {
-        let ring = RingWriter::create_with_still(CAM_RING_SLOTS, CAM_RING_STILL_SLOTS, OC_FRAME_BYTES_MAX)
-            .map_err(|e| errno_of(&e))?;
+        let ring = RingWriter::create_with_still_bytes(
+            CAM_RING_SLOTS,
+            CAM_RING_STILL_SLOTS,
+            OC_FRAME_BYTES_MAX,
+            CAM_STILL_FRAME_BYTES_MAX,
+        )
+        .map_err(|e| errno_of(&e))?;
         let state = StreamState {
             ring,
             running: false,
@@ -595,8 +600,7 @@ impl Core {
             cam_log!("camera {} has no picture size within {}x{}", camera.id, OC_MAX_WIDTH, OC_MAX_HEIGHT);
             return Err(libc::ENOENT);
         };
-        let still_picked =
-            still.and_then(|(sw, sh)| camera.pick_size_within(sw, sh, OC_MAX_WIDTH as i32, OC_MAX_HEIGHT as i32));
+        let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
         self.backend.set_still(still_picked);
         let (lo, hi) = camera.pick_fps(fps).unwrap_or((fps, fps));
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
@@ -830,6 +834,17 @@ impl Backend for TestBackend {
                     physical_h,
                     pixel_w: 4000,
                     pixel_h: 3000,
+                    active_array: [0, 0, 4000, 3000],
+                    ae_comp_range: [-20, 20],
+                    ae_comp_step: (1, 10),
+                    ae_lock_available: true,
+                    max_ae_regions: 1,
+                    max_af_regions: 1,
+                    af_modes: vec![0, 1, 2, 3, 4],
+                    min_focus_distance: Some(10.0),
+                    zoom_range: Some((0.6, 100.0)),
+                    iso_range: Some((50, 3200)),
+                    exposure_time_range: Some((100_000, 30_000_000_000)),
                     sizes: sizes.clone(),
                     fps: vec![(15, 30), (30, 30), (60, 60)],
                     ..CamInfo::named(id, "")

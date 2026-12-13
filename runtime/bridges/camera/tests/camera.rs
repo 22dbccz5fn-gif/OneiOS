@@ -430,3 +430,42 @@ fn helper_dedicated_still_lane_delivers_distinct_still_resolution_and_tag() {
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(xh_core::sys::errno(), libc::ESRCH);
 }
+
+#[test]
+fn helper_high_res_12mp_still_lane_beside_1080p_preview() {
+    use onecamera::meta::CAM_STILL_FRAME_BYTES_MAX;
+
+    let mut preview_buf = vec![0u8; OC_FRAME_BYTES_MAX as usize];
+    let mut still_buf = vec![0u8; CAM_STILL_FRAME_BYTES_MAX as usize];
+    let mut pf = OcFrame::default();
+    let mut sf = OcFrame::default();
+
+    let camera = Camera::helper(HELPER, Some("test")).expect("the helper starts");
+    let events = Events::listen(&camera);
+    assert_eq!(camera.list(OC_MAX_CAMERAS as usize, Duration::from_secs(5)).len(), 5);
+    assert_eq!(camera.still_slot_bytes(), CAM_STILL_FRAME_BYTES_MAX);
+
+    // 1920x1080 preview beside full 4000x3000 (12 MP) dedicated still output.
+    assert_eq!(camera.start_with_still(OC_ROLE_WIDE, 1920, 1080, 30, Some((4000, 3000))), Ok(()));
+    assert_eq!(events.state(1), Some(0));
+    assert_eq!(camera.active_mode(), (1920, 1080, 30));
+    assert_eq!(camera.still_mode(), Some((4000, 3000)));
+    assert!(next_frame(&camera, &mut pf, &mut preview_buf));
+    assert_eq!((pf.width, pf.height, pf.role, pf.still_tag()), (1920, 1080, OC_ROLE_WIDE, 0));
+
+    assert_eq!(camera.request_still(OC_ROLE_WIDE, 1500, 77), Ok(()));
+    assert!(events.wait_still_tag(77), "expected Event::StillFrame(77)");
+    assert_eq!(camera.still_frame_for_role(OC_ROLE_WIDE, &mut sf, &mut still_buf), Ok(()));
+    assert_eq!(
+        (sf.width, sf.height, sf.role, sf.still_tag(), sf.exposure_bias_milli()),
+        (4000, 3000, OC_ROLE_WIDE, 77, 1500)
+    );
+    assert_eq!(sf.bytes, 4000 * 3000 * 3 / 2);
+    assert!(is_test_picture(&sf, &still_buf));
+
+    let pid = camera.pid();
+    drop(camera);
+    // SAFETY: verify helper exited and was reaped cleanly on drop.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(xh_core::sys::errno(), libc::ESRCH);
+}

@@ -1,0 +1,4988 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Port of iDroid's `gpu/host/gpu-host.cpp` (tiann/iDroid 2340844): the GPU host's device manager (`Host`), control
+//! ring, clients, region blocks, `Submit`/`SubmitBatch`, shared events, surfaces in place, display events and present
+//! (wired to `display_out.rs` + zero-copy `scanout.rs`), and trace/dump output.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_uint, c_void, CString};
+use std::fmt::Write as _;
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::display_out::DisplayOut;
+use crate::frame_hint::FrameHint;
+use crate::gpulink;
+use crate::rgfx::{
+    block_grant, block_release, bytes, bytes_mut, get, get32, message, object_destroy, rgfx_context_base,
+    rgfx_context_slots_give, rgfx_context_slots_take, rgfx_context_units_for, rgfx_id_chunk_grant, rgfx_id_chunks_hand,
+    rgfx_port_ids_in_context, rgfx_queue_flags_granted, rgfx_queue_publish, rgfx_region_spans,
+    rgfx_shared_event_import_message, rgfx_shared_event_name_message, rgfx_shared_event_unname_message,
+    rgfx_submit_admitted, rgfx_submit_batch_size, rgfx_submit_destroys_behind, rgfx_submit_is_pipeline_create,
+    rgfx_submit_routes_queue_destroy, set, IdOwners, PublishRing, RgfxContextSlots, RgfxRegionSpan,
+    K_RGFX_CONTEXT_SLOTS_EMPTY, K_RGFX_MAX_REGION_SPANS,
+};
+use crate::rvg::{
+    self, Rvg, RvgGraphicsCallbacks, RvgGraphicsDevice, RvgGraphicsDeviceConfig, RvgMemoryMap, RvgMemoryRange,
+    RvgWindowConfig,
+};
+use crate::scanout;
+use crate::wire::*;
+
+pub const K_IO_RETURN_SUCCESS: i32 = 0;
+pub const K_IO_RETURN_INTERNAL_ERROR: i32 = 0xE000_02BCu32 as i32;
+pub const K_IO_RETURN_NO_MEMORY: i32 = 0xE000_02BDu32 as i32;
+pub const K_IO_RETURN_NO_RESOURCES: i32 = 0xE000_02BEu32 as i32;
+pub const K_IO_RETURN_BAD_ARGUMENT: i32 = 0xE000_02C2u32 as i32;
+pub const K_IO_RETURN_EXCLUSIVE_ACCESS: i32 = 0xE000_02C5u32 as i32;
+pub const K_IO_RETURN_UNSUPPORTED: i32 = 0xE000_02C7u32 as i32;
+pub const K_IO_RETURN_NOT_OPEN: i32 = 0xE000_02CDu32 as i32;
+pub const K_IO_RETURN_TIMEOUT: i32 = 0xE000_02D6u32 as i32;
+pub const K_IO_RETURN_NOT_READY: i32 = 0xE000_02D8u32 as i32;
+pub const K_IO_RETURN_ABORTED: i32 = 0xE000_02EBu32 as i32;
+
+/// The guest's page: a block's granularity, as the arm64 kext's.
+const K_PAGE: u64 = 0x4000;
+/// The largest lifecycle message and answer (ReimsGraphics.hpp).
+const K_LIFECYCLE_MESSAGE_MAX: u64 = RGFX_CONTROL_RING_DATA_SIZE / 2;
+const K_LIFECYCLE_REPLY_MAX: usize = 128;
+const K_CONTEXT_NUMBER_LIMIT: u32 = 1u32 << (64 - RGFX_CONTEXT_OBJ_ID_SHIFT);
+/// The display's context's one block: its listen queue's two rings, each a half of it.
+const K_DISPLAY_BLOCK: u64 = 0x10000;
+/// The surface RAM's place among the device's guest physical addresses (none is 0), and a surface block's parts
+/// (RgfxSurfaceBlocks.hpp): the span its holders map, the hold room, the runs, one run a surface here.
+const K_SURFACE_RAM_BASE: u64 = 0x1_0000_0000;
+const K_SURFACE_SPAN: u64 = K_PAGE;
+const K_SURFACE_RUNS_FROM: u64 = K_SURFACE_SPAN + RGFX_SURFACE_HOLD_ROOM;
+const K_SURFACE_TOTAL: u64 = K_SURFACE_RUNS_FROM + 0x1000;
+const K_SURFACE_TAKEN: u64 = (K_SURFACE_TOTAL + K_PAGE - 1) & !(K_PAGE - 1);
+const K_SURFACE_CLIENTS_AT: u64 = 12;
+const K_SURFACE_GEN_AT: u64 = 16;
+const K_DISPLAY_RING: u32 = 0x4000;
+const K_RECORD_MAGIC: u32 = 0x5644_4749;
+const K_PRESENT_COPIED: u32 = 0x4944_4350; // IDCP, CompleteAnswer::android_copy_notice
+const K_PRESENT_DRAWN_MS: u64 = 50;
+const K_SIZE_CACHE_GEN_MAX: usize = 8192;
+const K_REFUSAL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+const K_PRODUCER: usize = RgfxRingHeader_producer.0;
+const K_CONSUMER: usize = RgfxRingHeader_consumer.0;
+const K_CONSUMER_IDLE: usize = RgfxRingHeader_consumer_idle.0;
+const K_ARMED: usize = RgfxRingHeader_armed.0;
+
+/// The record ikernel reads a device from (`kernel/gpu.cpp`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Record {
+    pub magic: u32,
+    pub wire_version: u32,
+    pub region_size: u64,
+    pub features: u64,
+    pub taken: u64,
+    pub features_ext: u32,
+    pub device_info_size: u32,
+    pub video_caps_size: u32,
+    pub reserved: u32,
+}
+
+impl Record {
+    pub const SIZE: usize = 48;
+
+    pub fn encode(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4..8].copy_from_slice(&self.wire_version.to_le_bytes());
+        b[8..16].copy_from_slice(&self.region_size.to_le_bytes());
+        b[16..24].copy_from_slice(&self.features.to_le_bytes());
+        b[24..32].copy_from_slice(&self.taken.to_le_bytes());
+        b[32..36].copy_from_slice(&self.features_ext.to_le_bytes());
+        b[36..40].copy_from_slice(&self.device_info_size.to_le_bytes());
+        b[40..44].copy_from_slice(&self.video_caps_size.to_le_bytes());
+        b[44..48].copy_from_slice(&self.reserved.to_le_bytes());
+        b
+    }
+}
+
+/// Switches for `Host` (set by `main`'s CLI flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostConfig {
+    pub verbose: bool,
+    pub trace: bool,
+    pub trace_draws: bool,
+    pub batch: bool,
+    pub frame_hint: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self { verbose: false, trace: false, trace_draws: false, batch: true, frame_hint: true }
+    }
+}
+
+/// Writes a line of the host's log (`gpu-host: ...`).
+pub fn say(msg: &str) {
+    eprintln!("gpu-host: {msg}");
+}
+
+#[inline]
+unsafe fn load64(p: *const u8) -> u64 {
+    (*(p as *const AtomicU64)).load(Ordering::SeqCst)
+}
+
+#[inline]
+unsafe fn load32(p: *const u8) -> u32 {
+    (*(p as *const AtomicU32)).load(Ordering::SeqCst)
+}
+
+#[inline]
+unsafe fn store64(p: *mut u8, v: u64) {
+    (*(p as *const AtomicU64)).store(v, Ordering::SeqCst);
+}
+
+#[inline]
+unsafe fn store32(p: *mut u8, v: u32) {
+    (*(p as *const AtomicU32)).store(v, Ordering::SeqCst);
+}
+
+/// Whether the peer of a connection that owes us nothing has gone: it sends nothing while its call is in flight, so
+/// anything to read is its end.
+pub fn peer_gone(fd: RawFd) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    if unsafe { libc::poll(&mut p, 1, 0) } <= 0 {
+        return false;
+    }
+    let mut c: u8 = 0;
+    let n = unsafe { libc::recv(fd, &mut c as *mut u8 as *mut c_void, 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let e = scanout::errno();
+        return e != libc::EAGAIN && e != libc::EINTR;
+    }
+    false
+}
+
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
+}
+
+fn trace_now_ms() -> f64 {
+    monotonic_ns() as f64 / 1e6
+}
+
+fn status_of(reply: &[u8]) -> u32 {
+    if reply.len() < SIZEOF_RgfxComplete {
+        return RGFX_STATUS_INVALID_ARGUMENT;
+    }
+    get32(reply, RgfxComplete_status)
+}
+
+/// Whether a `LIBRARY_FROM_REGION` message is its library's last chunk, the one the device answers.
+pub fn last_library_chunk(msg: &[u8]) -> bool {
+    if msg.len() < SIZEOF_RgfxLibraryFromRegion {
+        return false;
+    }
+    let chunk_offset = get(msg, RgfxLibraryFromRegion_chunk_offset);
+    let byte_length = get(msg, RgfxLibraryFromRegion_byte_length);
+    let total_length = get(msg, RgfxLibraryFromRegion_total_length);
+    let end = chunk_offset.wrapping_add(byte_length);
+    end < chunk_offset || end >= total_length
+}
+
+/// A pipeline create's identity, for `refused_pipelines`: its type, the libraries its functions come from (the
+/// client's own obj_ids for them, stable across its retries), and everything from the first name offset on. Excluded:
+/// the header and the new pipeline's obj_id, which the client picks afresh for every attempt. `None` for layouts this
+/// does not know (mesh).
+pub fn pipeline_refusal_key(type_: u32, msg: &[u8]) -> Option<u64> {
+    let skip = if type_ == RGFX_CMD_RENDER_PIPELINE_CREATE && msg.len() >= SIZEOF_RgfxRenderPipelineCreate {
+        RgfxRenderPipelineCreate_vertex_name_offset.0
+    } else if type_ == RGFX_CMD_COMPUTE_PIPELINE_CREATE && msg.len() >= SIZEOF_RgfxComputePipelineCreate {
+        RgfxComputePipelineCreate_name_offset.0
+    } else {
+        return None;
+    };
+    if msg.len() <= skip {
+        return None;
+    }
+    let mut h: u64 = 1_469_598_103_934_665_603;
+    let mut mix = |slice: &[u8]| {
+        for &b in slice {
+            h ^= b as u64;
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+    };
+    mix(&type_.to_le_bytes());
+    if type_ == RGFX_CMD_RENDER_PIPELINE_CREATE {
+        mix(bytes(msg, RgfxRenderPipelineCreate_vertex_library_obj_id));
+        mix(bytes(msg, RgfxRenderPipelineCreate_fragment_library_obj_id));
+    } else {
+        mix(bytes(msg, RgfxComputePipelineCreate_function_library_obj_id));
+    }
+    mix(&msg[skip..]);
+    Some(if h != 0 { h } else { 1 })
+}
+
+// ---- GpuPerf ----------------------------------------------------------------------------------------------------
+
+/// The big.LITTLE placement of this process's render/display threads: a thread that wakes per frame gets the render
+/// priority, and on a heterogeneous CPU the performance cores.
+struct GpuPerf {
+    has_p_cores: AtomicBool,
+    p_mask: Mutex<libc::cpu_set_t>,
+    scan_lock: Mutex<()>,
+}
+
+impl GpuPerf {
+    fn new() -> Self {
+        Self {
+            has_p_cores: AtomicBool::new(false),
+            p_mask: Mutex::new(unsafe { std::mem::zeroed() }),
+            scan_lock: Mutex::new(()),
+        }
+    }
+
+    fn init(&self) {
+        struct Pol {
+            max_khz: i64,
+            mask: libc::cpu_set_t,
+        }
+        let mut pols: Vec<Pol> = Vec::new();
+        let mut min_khz: i64 = 0;
+        let mut max_khz: i64 = 0;
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") {
+            for e in entries.flatten() {
+                if pols.len() >= 16 {
+                    break;
+                }
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with("policy") {
+                    continue;
+                }
+                let max_path = format!("/sys/devices/system/cpu/cpufreq/{name}/cpuinfo_max_freq");
+                let Ok(max_str) = std::fs::read_to_string(&max_path) else { continue };
+                let Ok(khz) = max_str.trim().parse::<i64>() else { continue };
+                if khz <= 0 {
+                    continue;
+                }
+                let rel_path = format!("/sys/devices/system/cpu/cpufreq/{name}/related_cpus");
+                let Ok(rel_str) = std::fs::read_to_string(&rel_path) else { continue };
+                let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+                unsafe { libc::CPU_ZERO(&mut mask) };
+                let mut count = 0;
+                for tok in rel_str.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    let (a, b) = if let Some((lo, hi)) = tok.split_once('-') {
+                        let Ok(a) = lo.parse::<i64>() else { continue };
+                        let Ok(b) = hi.parse::<i64>() else { continue };
+                        (a, b)
+                    } else {
+                        let Ok(a) = tok.parse::<i64>() else { continue };
+                        (a, a)
+                    };
+                    for c in a..=b {
+                        if c >= 0 && (c as usize) < libc::CPU_SETSIZE as usize {
+                            unsafe {
+                                if !libc::CPU_ISSET(c as usize, &mask) {
+                                    libc::CPU_SET(c as usize, &mut mask);
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if count > 0 {
+                    if min_khz == 0 || khz < min_khz {
+                        min_khz = khz;
+                    }
+                    if khz > max_khz {
+                        max_khz = khz;
+                    }
+                    pols.push(Pol { max_khz: khz, mask });
+                }
+            }
+        }
+        if pols.len() >= 2 && max_khz > min_khz + min_khz / 10 {
+            let mut p_mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::CPU_ZERO(&mut p_mask) };
+            let mut p_cpus = 0;
+            for pol in &pols {
+                if pol.max_khz <= min_khz + min_khz / 20 {
+                    continue;
+                }
+                for c in 0..(libc::CPU_SETSIZE as usize) {
+                    unsafe {
+                        if libc::CPU_ISSET(c, &pol.mask) && !libc::CPU_ISSET(c, &p_mask) {
+                            libc::CPU_SET(c, &mut p_mask);
+                            p_cpus += 1;
+                        }
+                    }
+                }
+            }
+            *self.p_mask.lock().unwrap_or_else(|e| e.into_inner()) = p_mask;
+            self.has_p_cores.store(p_cpus >= 4, Ordering::Release);
+        }
+    }
+
+    fn boost_tid(&self, tid: i32, nice_val: i32, pin_p: bool) {
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice_val);
+            if pin_p && self.has_p_cores.load(Ordering::Acquire) {
+                let mask = *self.p_mask.lock().unwrap_or_else(|e| e.into_inner());
+                libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mask);
+            }
+        }
+    }
+
+    /// Each thread of this process whose work is a frame's: its window draw, its submissions and their completions.
+    /// Never `"reims-vgpu.grap"`: Linux truncates a thread's comm to 15 bytes, so the background shader compile pool
+    /// (`"reims-vgpu.graphics-compile-0..3"`) shares that prefix and is no part of a frame.
+    fn apply_placement(&self) {
+        let _hold = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(entries) = std::fs::read_dir("/proc/self/task") else { return };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if !name.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(tid) = name.parse::<i32>() else { continue };
+            let Ok(comm) = std::fs::read(format!("/proc/self/task/{tid}/comm")) else { continue };
+            if comm.starts_with(b"reims-vgpu.wind")
+                || comm.starts_with(b"m2v-submit")
+                || comm.starts_with(b"m2v-complete")
+            {
+                self.boost_tid(tid, -8, true);
+            }
+        }
+    }
+}
+
+// ---- Device abstraction (real libreims_vgpu vs mock for unit tests) ---------------------------------------------
+
+pub trait DeviceOps: Send + Sync {
+    fn mmio_read(&self, offset: u32) -> u32;
+    fn mmio_write_taking(&self, offset: u32, value: u32);
+}
+
+struct RvgDevice {
+    device: *mut RvgGraphicsDevice,
+    rvg: &'static Rvg,
+}
+
+// SAFETY: `libreims_vgpu`'s MMIO read/write entry points are thread-safe as used by `gpu-host.cpp`.
+unsafe impl Send for RvgDevice {}
+unsafe impl Sync for RvgDevice {}
+
+impl DeviceOps for RvgDevice {
+    fn mmio_read(&self, offset: u32) -> u32 {
+        unsafe { (self.rvg.graphics_device_mmio_read)(self.device, offset as u64) }
+    }
+
+    fn mmio_write_taking(&self, offset: u32, value: u32) {
+        unsafe { (self.rvg.graphics_device_mmio_write_taking)(self.device, offset as u64, value) }
+    }
+}
+
+struct Started {
+    device: Box<dyn DeviceOps>,
+    region: usize,
+    size: u64,
+    region_fd: RawFd,
+    features: u64,
+    taken: u64,
+    features_ext: u32,
+    ram_fd: RawFd,
+    ram_size: u64,
+    surfaces_in_place: bool,
+    display_out: Option<Arc<DisplayOut>>,
+}
+
+impl Started {
+    #[inline]
+    fn region(&self) -> *mut u8 {
+        self.region as *mut u8
+    }
+
+    #[inline]
+    fn ring0_submit(&self) -> *mut u8 {
+        unsafe { self.region().add(RGFX_CONTROL_SUBMIT_OFFSET as usize) }
+    }
+
+    #[inline]
+    fn ring0_complete(&self) -> *mut u8 {
+        unsafe { self.region().add(RGFX_CONTROL_COMPLETE_OFFSET as usize) }
+    }
+
+    #[inline]
+    fn write_reg(&self, offset: u32, value: u32) {
+        self.device.mmio_write_taking(offset, value);
+    }
+
+    fn arm_control(&self) {
+        unsafe {
+            store32(self.ring0_complete().add(K_ARMED), 1);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+// ---- Data structures --------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct QueueInfo {
+    obj_id: u64,
+    submit_offset: u64,
+    complete_offset: u64,
+    submit_data_size: u32,
+    complete_data_size: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Queue {
+    create: QueueInfo,
+    last_producer: u64,
+    completed: u64,
+    posted_seen: u64,
+}
+
+/// A surface's block in place: the region block that names its pages, and who holds it.
+#[derive(Default)]
+struct SurfaceBlock {
+    offset: u64,
+    size: u64,
+    serial: u64,
+    ram_offset: u64,
+    length: u64,
+    holds: BTreeMap<u64, i32>,
+    poster: bool,
+    making: bool,
+    releasing: bool,
+    cpu_gen: u64,
+    syncing: bool,
+    written: bool,
+    writes: Vec<(u64, u64)>,
+}
+
+/// A shared event's port, by its name: what the kext keeps of one (`RgfxPortName`), and the display's event made of
+/// it.
+#[derive(Clone, Copy, Default)]
+struct EventPort {
+    exporting: bool,
+    exported: bool,
+    display_obj: u64,
+    value: u64,
+}
+
+/// Immutable/atomic identity + condvar of a guest client, held by every connection thread serving it.
+struct ClientShared {
+    id: u64,
+    key: u64,
+    name: String,
+    draws_poster: bool,
+    compositor: bool,
+    closed: AtomicBool,
+    wakes_changed: Condvar,
+}
+
+struct Client {
+    shared: Arc<ClientShared>,
+    connections: i32,
+    calls: i32,
+    has_context: bool,
+    context: u32,
+    first_unit: u32,
+    units: u32,
+    blocks: BTreeMap<u64, u64>,
+    queues: Vec<Queue>,
+    wakes: u64,
+    gpu_buffers: u64,
+    gpu_ns: u64,
+    gpu_longest_ns: u64,
+    gpu_first_ns: u64,
+    gpu_last_ns: u64,
+    calls_noted: BTreeMap<u64, (u64, u64)>,
+    submits_noted: BTreeMap<u32, u64>,
+    refusal_cache_hits: u64,
+    calls_since: Option<Instant>,
+    posted_buffers: u64,
+    posted_bytes: u64,
+    passes: u64,
+    computes: u64,
+    blits: u64,
+    draws: u64,
+    dispatches: u64,
+}
+
+impl Client {
+    fn in_blocks(&self, offset: u64, length: u64) -> bool {
+        let Some((&base, &size)) = self.blocks.range(..=offset).next_back() else { return false };
+        offset - base <= size && length <= size - (offset - base)
+    }
+}
+
+struct Waiter {
+    type_: u32,
+    reply: Vec<u8>,
+    done: bool,
+    sent_type: u32,
+}
+
+struct RefusedPipeline {
+    reply: Vec<u8>,
+    at: Instant,
+}
+
+struct PostState {
+    produced: u64,
+    seqno: u64,
+}
+
+#[derive(Default)]
+struct TraceState {
+    sizes: BTreeMap<u64, (u32, u32)>,
+    names: HashMap<u64, String>,
+    formats: HashMap<u64, u32>,
+    kinds: HashMap<u64, u8>,
+    where_: HashMap<u64, u64>,
+    shown: HashMap<String, i32>,
+    posted_text: BTreeMap<(u64, u64), String>,
+    trace_base_ns: u64,
+}
+
+struct HostState {
+    waiters: BTreeMap<u64, Waiter>,
+    refused_pipelines: HashMap<u64, RefusedPipeline>,
+    clients: BTreeMap<u64, Client>,
+    client_ids: u64,
+    slots: RgfxContextSlots,
+    context_units: u32,
+    next_context: u32,
+    id_owners: IdOwners,
+    free: BTreeMap<u64, u64>,
+    events: BTreeMap<u64, EventPort>,
+    event_names: u64,
+    display_context: u32,
+    display_queue: u64,
+}
+
+impl HostState {
+    fn new() -> Self {
+        Self {
+            waiters: BTreeMap::new(),
+            refused_pipelines: HashMap::new(),
+            clients: BTreeMap::new(),
+            client_ids: 0,
+            slots: K_RGFX_CONTEXT_SLOTS_EMPTY,
+            context_units: kRgfxContextOldSpanUnits,
+            next_context: 1,
+            id_owners: [0; RGFX_RESOURCE_ID_SMALL_CHUNKS as usize],
+            free: BTreeMap::new(),
+            events: BTreeMap::new(),
+            event_names: 0,
+            display_context: 0,
+            display_queue: 0,
+        }
+    }
+
+    fn take_block(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        let mut chosen = None;
+        for (&lo, &len) in &self.free {
+            let at = lo.wrapping_add(align - 1) & !(align - 1);
+            if at < lo || at - lo > len || len - (at - lo) < bytes {
+                continue;
+            }
+            chosen = Some((lo, len, at));
+            break;
+        }
+        let (lo, len, at) = chosen?;
+        self.free.remove(&lo);
+        if at > lo {
+            self.free.insert(lo, at - lo);
+        }
+        if lo + len > at + bytes {
+            self.free.insert(at + bytes, lo + len - (at + bytes));
+        }
+        Some(at)
+    }
+
+    /// A block free again, reading zero from here: its pages given back to the system, or cleared where the kernel
+    /// refuses that.
+    fn give_block(&mut self, region: *mut u8, offset: u64, mut bytes: u64) {
+        unsafe {
+            let at = region.add(offset as usize);
+            if libc::madvise(at as *mut c_void, bytes as usize, libc::MADV_REMOVE) != 0 {
+                std::ptr::write_bytes(at, 0, bytes as usize);
+            }
+        }
+        if let Some((&next_off, &next_len)) = self.free.range(offset..).next() {
+            if next_off == offset + bytes {
+                bytes += next_len;
+                self.free.remove(&next_off);
+            }
+        }
+        if let Some((&prev_off, prev_len)) = self.free.range_mut(..offset).next_back() {
+            if prev_off + *prev_len == offset {
+                *prev_len += bytes;
+                return;
+            }
+        }
+        self.free.insert(offset, bytes);
+    }
+
+    /// Whether the buffer `seqno` of queue `queue` still runs (`lock` held): not where the queue is gone.
+    fn still_runs(&self, queue: u64, seqno: u64) -> bool {
+        for c in self.clients.values() {
+            for q in &c.queues {
+                if q.create.obj_id == queue {
+                    return q.completed < seqno;
+                }
+            }
+        }
+        false
+    }
+}
+
+struct DisplayState {
+    failed: bool,
+    ids: u64,
+}
+
+#[derive(Default)]
+struct SurfaceState {
+    surfaces: BTreeMap<u32, SurfaceBlock>,
+    serials: u64,
+    locks: u64,
+    downloads: u64,
+    refused: u32,
+    downloads_refused: u32,
+    waits_out: u32,
+}
+
+#[derive(Default)]
+struct PresentState {
+    copies: BTreeMap<u64, bool>,
+    present_ids: u32,
+    presents: BTreeMap<u64, u32>,
+    refused_surface: u32,
+    shown_surface: u32,
+    shown_seqno: u64,
+    shown_block: u64,
+    presents_refused: u32,
+}
+
+type SizeDescKey = [u8; SIZEOF_RgfxTextureDescriptor];
+type SizeAnsBytes = [u8; SIZEOF_RgfxSizeAndAlign];
+
+#[derive(Default)]
+struct SizeCache {
+    cur: HashMap<SizeDescKey, SizeAnsBytes>,
+    prev: HashMap<SizeDescKey, SizeAnsBytes>,
+}
+
+/// The GPU host: holds the graphics device, serves guest clients over `gpulink`, and forwards presented surfaces to
+/// `DisplayOut`.
+pub struct Host {
+    config: HostConfig,
+    say: fn(&str),
+    batch_features: u64,
+    started: OnceLock<Started>,
+
+    irq_lock: Mutex<u64>,
+    irq_changed: Condvar,
+    stop_service: AtomicBool,
+
+    post_lock: Mutex<PostState>,
+    trace_lock: Mutex<TraceState>,
+
+    lock: Mutex<HostState>,
+    replies_changed: Condvar,
+    queues_changed: Condvar,
+    events_changed: Condvar,
+
+    display_lock: Mutex<DisplayState>,
+    display_complete: AtomicU64,
+    display_consumed: AtomicU64,
+
+    surface_lock: Mutex<SurfaceState>,
+    surface_changed: Condvar,
+
+    presents_not_drawn: AtomicU64,
+    frame_hint: FrameHint,
+    present_lock: Mutex<PresentState>,
+    copy_changed: Condvar,
+
+    size_cache_lock: Mutex<SizeCache>,
+    perf: GpuPerf,
+    pipelines_refused: AtomicU32,
+}
+
+impl Host {
+    pub fn new(config: HostConfig, say_fn: fn(&str)) -> Arc<Self> {
+        let batch_features = if config.batch { kRgfxKextFeatureSubmitBatch | kRgfxKextFeatureQueuePublish } else { 0 };
+        Arc::new(Self {
+            config,
+            say: say_fn,
+            batch_features,
+            started: OnceLock::new(),
+            irq_lock: Mutex::new(0),
+            irq_changed: Condvar::new(),
+            stop_service: AtomicBool::new(false),
+            post_lock: Mutex::new(PostState { produced: 0, seqno: 0 }),
+            trace_lock: Mutex::new(TraceState::default()),
+            lock: Mutex::new(HostState::new()),
+            replies_changed: Condvar::new(),
+            queues_changed: Condvar::new(),
+            events_changed: Condvar::new(),
+            display_lock: Mutex::new(DisplayState { failed: false, ids: 1 }),
+            display_complete: AtomicU64::new(0),
+            display_consumed: AtomicU64::new(0),
+            surface_lock: Mutex::new(SurfaceState::default()),
+            surface_changed: Condvar::new(),
+            presents_not_drawn: AtomicU64::new(0),
+            frame_hint: FrameHint::new(say_fn),
+            present_lock: Mutex::new(PresentState::default()),
+            copy_changed: Condvar::new(),
+            size_cache_lock: Mutex::new(SizeCache::default()),
+            perf: GpuPerf::new(),
+            pipelines_refused: AtomicU32::new(0),
+        })
+    }
+
+    fn say(&self, msg: &str) {
+        (self.say)(msg);
+    }
+
+    fn verbose(&self, msg: &str) {
+        if self.config.verbose {
+            (self.say)(msg);
+        }
+    }
+
+    fn started(&self) -> &Started {
+        self.started.get().expect("Host::start has not succeeded")
+    }
+
+    /// Starts the graphics device (`libreims_vgpu.so`), allocates optional surface RAM, finds the region memfd, and
+    /// spawns the interrupt service thread.
+    pub fn start(self: &Arc<Self>, display: Option<Arc<DisplayOut>>, surface_ram_bytes: u64) -> bool {
+        let (ram_fd, ram_size, ram_addr) = self.alloc_surface_ram(surface_ram_bytes);
+        let ram_range =
+            RvgMemoryRange { physical_address: K_SURFACE_RAM_BASE, physical_length: ram_size, host_address: ram_addr };
+        let ram_map = RvgMemoryMap { ranges: &ram_range, range_count: 1 };
+
+        let rvg = match rvg::get() {
+            Ok(r) => r,
+            Err(e) => {
+                self.say(&format!("no graphics device ({e})"));
+                return false;
+            }
+        };
+        let cb = RvgGraphicsCallbacks {
+            ctx: Arc::as_ptr(self) as *mut c_void,
+            raise_interrupt: Some(Self::raise_trampoline),
+            ..Default::default()
+        };
+        let mut window = RvgWindowConfig::default();
+        let mut config =
+            RvgGraphicsDeviceConfig { callbacks: &cb, guest_arch: RVG_GUEST_ARCH_ARM64, ..Default::default() };
+        if let Some(ref d) = display {
+            window.mode_width = d.width() as u16;
+            window.mode_height = d.height() as u16;
+            if let Some(set_win) = rvg.android_set_native_window {
+                unsafe { set_win(d.window()) };
+            }
+            config.window = &window;
+        }
+        if ram_size != 0 {
+            config.memory_map = &ram_map;
+        }
+        let mut device: *mut RvgGraphicsDevice = std::ptr::null_mut();
+        let status = unsafe { (rvg.graphics_device_create)(&config, &mut device) };
+        if status != RVG_OK || device.is_null() {
+            self.say(&format!("no graphics device (status {status})"));
+            return false;
+        }
+        let mut size: u64 = 0;
+        let region = unsafe { (rvg.graphics_device_region)(device, &mut size) } as *mut u8;
+        let dev: Box<dyn DeviceOps> = Box::new(RvgDevice { device, rvg });
+        self.finish_start(dev, region, size, None, display, ram_fd, ram_size)
+    }
+
+    fn alloc_surface_ram(&self, surface_ram_bytes: u64) -> (RawFd, u64, *mut c_void) {
+        if surface_ram_bytes == 0 {
+            return (-1, 0, std::ptr::null_mut());
+        }
+        unsafe {
+            let name = CString::new("idroid-surfaces").unwrap();
+            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as c_uint) as RawFd;
+            let mut at = libc::MAP_FAILED;
+            if fd >= 0 && libc::ftruncate(fd, surface_ram_bytes as libc::off_t) == 0 {
+                at = libc::mmap(
+                    std::ptr::null_mut(),
+                    surface_ram_bytes as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_NORESERVE,
+                    fd,
+                    0,
+                );
+            }
+            if at == libc::MAP_FAILED {
+                self.say(&format!(
+                    "no surface RAM of {} MiB ({}): surfaces are copied",
+                    surface_ram_bytes >> 20,
+                    std::io::Error::last_os_error()
+                ));
+                if fd >= 0 {
+                    libc::close(fd);
+                }
+                (-1, 0, std::ptr::null_mut())
+            } else {
+                (fd, surface_ram_bytes, at)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_start(
+        self: &Arc<Self>,
+        device: Box<dyn DeviceOps>,
+        region: *mut u8,
+        size: u64,
+        explicit_region_fd: Option<RawFd>,
+        display: Option<Arc<DisplayOut>>,
+        ram_fd: RawFd,
+        ram_size: u64,
+    ) -> bool {
+        if device.mmio_read(RGFX_REG_MAGIC) != RGFX_MAGIC || device.mmio_read(RGFX_REG_VERSION) != RGFX_VERSION {
+            self.say(&format!("not the device, or not wire version {RGFX_VERSION}"));
+            return false;
+        }
+        let reg_size = ((device.mmio_read(RGFX_REG_REGION_SIZE_HI) as u64) << 32)
+            | device.mmio_read(RGFX_REG_REGION_SIZE_LO) as u64;
+        if region.is_null() || reg_size != size || size <= RGFX_CONTEXT_ALLOCATIONS_OFFSET + RGFX_CURSOR_SPAN {
+            self.say(&format!("a region of {size} bytes, the register says {reg_size}"));
+            return false;
+        }
+        let features =
+            ((device.mmio_read(RGFX_REG_FEATURES_HI) as u64) << 32) | device.mmio_read(RGFX_REG_FEATURES_LO) as u64;
+        let features_ext = device.mmio_read(RGFX_REG_FEATURES_EXT);
+        device.mmio_write_taking(RGFX_REG_STATUS, RGFX_STATUS_RESET);
+        // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
+        device.mmio_write_taking(RGFX_REG_DRIVER_FEATURES_LO, (features & RGFX_FEATURE_SHARED_EVENT_NAMES) as u32);
+        device.mmio_write_taking(RGFX_REG_DRIVER_FEATURES_HI, 0);
+
+        let produced = unsafe { load64(region.add(RGFX_CONTROL_SUBMIT_OFFSET as usize + K_PRODUCER)) };
+        let consumed = unsafe { load64(region.add(RGFX_CONTROL_COMPLETE_OFFSET as usize + K_CONSUMER)) };
+        self.post_lock.lock().unwrap_or_else(|e| e.into_inner()).produced = produced;
+
+        device.mmio_write_taking(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
+        if device.mmio_read(RGFX_REG_STATUS) != RGFX_STATUS_DRIVER_READY {
+            self.say("the device did not take DRIVER_READY");
+            return false;
+        }
+        let taken = ((device.mmio_read(RGFX_REG_DRIVER_FEATURES_HI) as u64) << 32)
+            | device.mmio_read(RGFX_REG_DRIVER_FEATURES_LO) as u64;
+
+        unsafe {
+            store32(region.add(RGFX_CONTROL_COMPLETE_OFFSET as usize + K_ARMED), 1);
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        let region_fd = match explicit_region_fd {
+            Some(fd) => fd,
+            None => Self::find_region_file(region, size),
+        };
+        if region_fd < 0 {
+            self.say("the region's file is not among this process's");
+            return false;
+        }
+
+        let surfaces_in_place = ram_size != 0
+            && (features & RGFX_FEATURE_SURFACE_PAGES) != 0
+            && (features & RGFX_FEATURE_SURFACE_CACHE) != 0;
+
+        let started = Started {
+            device,
+            region: region as usize,
+            size,
+            region_fd,
+            features,
+            taken,
+            features_ext,
+            ram_fd,
+            ram_size,
+            surfaces_in_place,
+            display_out: display,
+        };
+        if self.started.set(started).is_err() {
+            return false;
+        }
+
+        let end = (size - RGFX_CURSOR_SPAN) & !(K_PAGE - 1);
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+        }
+
+        self.perf.init();
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("gpu-service".into())
+            .spawn(move || this.service_loop(consumed))
+            .expect("gpu service thread");
+
+        let info_slice =
+            unsafe { std::slice::from_raw_parts(region.add(RGFX_DEVICE_INFO_OFFSET as usize), SIZEOF_RgfxDeviceInfo) };
+        let info_version = get32(info_slice, RgfxDeviceInfo_version);
+        let max_buffer_length = if info_version == RGFX_DEVICE_INFO_VERSION {
+            let sizes_bytes = bytes(info_slice, RgfxDeviceInfo_sizes);
+            let off = (RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH as usize) * 8;
+            u64::from_le_bytes(sizes_bytes[off..off + 8].try_into().unwrap())
+        } else {
+            0
+        };
+        let min_linear_align = if info_version == RGFX_DEVICE_INFO_VERSION {
+            get(info_slice, RgfxDeviceInfo_min_linear_alignment_bgra8)
+        } else {
+            0
+        };
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.context_units = rgfx_context_units_for(max_buffer_length);
+        }
+
+        self.say(&format!(
+            "wire {RGFX_VERSION}, region {} MiB, features {features:#x} ext {features_ext:#x}, taken {taken:#x}, \
+             device info version {info_version}",
+            size >> 20
+        ));
+        self.say(&format!(
+            "surfaces: {} (surface RAM {} MiB, linear textures' rows aligned to {min_linear_align} bytes)",
+            if surfaces_in_place { "in place, cached" } else { "copied" },
+            ram_size >> 20
+        ));
+        self.perf.apply_placement();
+        true
+    }
+
+    /// The region's file: the library maps a memfd of its own and hands out the mapping alone, so it is found among
+    /// this process's files by the mapping's inode.
+    fn find_region_file(region: *mut u8, size: u64) -> RawFd {
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else { return -1 };
+        let target_lo = region as usize as u64;
+        let mut inode: u64 = 0;
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(range) = parts.next() else { continue };
+            let Some(_perms) = parts.next() else { continue };
+            let Some(off_s) = parts.next() else { continue };
+            let Some(_dev) = parts.next() else { continue };
+            let Some(ino_s) = parts.next() else { continue };
+            let Some((lo_s, _hi_s)) = range.split_once('-') else { continue };
+            let Ok(lo) = u64::from_str_radix(lo_s, 16) else { continue };
+            let Ok(off) = u64::from_str_radix(off_s, 16) else { continue };
+            let Ok(ino) = ino_s.parse::<u64>() else { continue };
+            if lo == target_lo && off == 0 {
+                inode = ino;
+                break;
+            }
+        }
+        if inode == 0 {
+            return -1;
+        }
+        let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return -1 };
+        let mut found: RawFd = -1;
+        for e in dir.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Ok(fd) = name.parse::<RawFd>() else { continue };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                continue;
+            }
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_ino == inode && (st.st_size as u64) >= size {
+                found = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+                break;
+            }
+        }
+        if found < 0 {
+            return -1;
+        }
+        unsafe {
+            let probe = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                found,
+                RGFX_CONTROL_COMPLETE_OFFSET as libc::off_t,
+            );
+            if probe == libc::MAP_FAILED {
+                libc::close(found);
+                return -1;
+            }
+            let armed_ptr = region.add(RGFX_CONTROL_COMPLETE_OFFSET as usize + K_ARMED);
+            let before = load32(armed_ptr);
+            store32(armed_ptr, before ^ 1);
+            let same = load32((probe as *const u8).add(K_ARMED)) == (before ^ 1);
+            store32(armed_ptr, before);
+            libc::munmap(probe, 4096);
+            if !same {
+                libc::close(found);
+                return -1;
+            }
+        }
+        found
+    }
+
+    unsafe extern "C" fn raise_trampoline(ctx: *mut c_void, vector: u32) {
+        if ctx.is_null() {
+            return;
+        }
+        let host = &*(ctx as *const Host);
+        host.raise(vector);
+    }
+
+    /// Device interrupt callback.
+    pub fn raise(&self, vector: u32) {
+        if vector != RGFX_CONTROL_VECTOR {
+            return;
+        }
+        let mut raised = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *raised += 1;
+        self.irq_changed.notify_all();
+    }
+
+    // ---- Interrupt service loop ---------------------------------------------------------------------------------
+
+    fn service_loop(self: Arc<Self>, mut consumed: u64) {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        self.perf.boost_tid(tid, -8, true);
+        self.perf.apply_placement();
+
+        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        let mut serviced: u64 = 0;
+        let mut posted_scratch: Vec<u8> = Vec::new();
+        let s = self.started();
+
+        loop {
+            {
+                let mut raised = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
+                while *raised == serviced && !self.stop_service.load(Ordering::Acquire) {
+                    raised = self.irq_changed.wait(raised).unwrap_or_else(|e| e.into_inner());
+                }
+                if self.stop_service.load(Ordering::Acquire) {
+                    return;
+                }
+                serviced = *raised;
+            }
+            loop {
+                let produced = unsafe { load64(s.ring0_complete().add(K_PRODUCER)) };
+                while consumed != produced {
+                    let off = (consumed % data) as usize;
+                    let rec = unsafe { s.ring0_complete().add(RGFX_RING_HEADER_SIZE as usize + off) };
+                    let mut words = [0u8; 8];
+                    unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
+                    let h_type = u32::from_le_bytes(words[0..4].try_into().unwrap());
+                    let h_size = u32::from_le_bytes(words[4..8].try_into().unwrap());
+                    if h_size < 8 || h_size % 8 != 0 || (h_size as u64) > data - (consumed % data) {
+                        self.say(&format!(
+                            "a broken record on the control completion ring (type {h_type}, size {h_size})"
+                        ));
+                        std::process::abort();
+                    }
+                    let mut bytes = vec![0u8; h_size as usize];
+                    unsafe { std::ptr::copy_nonoverlapping(rec, bytes.as_mut_ptr(), h_size as usize) };
+                    consumed += h_size as u64;
+                    unsafe { store64(s.ring0_complete().add(K_CONSUMER), consumed) };
+                    if h_type == RGFX_MSG_PAD || (h_size as usize) < SIZEOF_RgfxMsgHeader {
+                        continue;
+                    }
+                    let seqno = get(&bytes, RgfxMsgHeader_seqno);
+                    if h_type == K_PRESENT_COPIED {
+                        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(done) = p.copies.get_mut(&seqno) {
+                            *done = true;
+                            self.copy_changed.notify_all();
+                        }
+                        continue;
+                    }
+                    if h_type == RGFX_EVT_COMPLETE && self.present_answered(seqno, status_of(&bytes)) {
+                        continue;
+                    }
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(w) = st.waiters.get_mut(&seqno) {
+                        if w.type_ == h_type {
+                            w.reply = bytes;
+                            w.done = true;
+                            self.replies_changed.notify_all();
+                        }
+                    }
+                }
+                s.arm_control();
+                if unsafe { load64(s.ring0_complete().add(K_PRODUCER)) } == consumed {
+                    break;
+                }
+            }
+            self.take_display_ring();
+            {
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut completed = false;
+                for c in st.clients.values_mut() {
+                    let mut client_woke = false;
+                    let c_name = c.shared.name.clone();
+                    for qi in 0..c.queues.len() {
+                        if self.config.verbose {
+                            self.note_posted_idx(c, qi, &mut posted_scratch);
+                        }
+                        let complete = unsafe { s.region().add(c.queues[qi].create.complete_offset as usize) };
+                        let producer = unsafe { load64(complete.add(K_PRODUCER)) };
+                        if producer == c.queues[qi].last_producer {
+                            continue;
+                        }
+                        completed |= self.note_completed_idx(c, qi, &c_name, complete, producer);
+                        c.queues[qi].last_producer = producer;
+                        if producer != unsafe { load64(complete.add(K_CONSUMER)) } {
+                            c.wakes += 1;
+                            client_woke = true;
+                        }
+                    }
+                    if client_woke {
+                        c.shared.wakes_changed.notify_all();
+                    }
+                }
+                if completed {
+                    self.queues_changed.notify_all();
+                }
+            }
+        }
+    }
+
+    fn take_display_ring(&self) {
+        let at = self.display_complete.load(Ordering::Acquire);
+        if at == 0 {
+            return;
+        }
+        let s = self.started();
+        let ring = unsafe { s.region().add(at as usize) };
+        let mut display_consumed = self.display_consumed.load(Ordering::Relaxed);
+        let ring_size = K_DISPLAY_RING as u64;
+        loop {
+            let produced = unsafe { load64(ring.add(K_PRODUCER)) };
+            while display_consumed != produced {
+                let off = (display_consumed % ring_size) as usize;
+                let rec = unsafe { ring.add(RGFX_RING_HEADER_SIZE as usize + off) };
+                let mut words = [0u8; 8];
+                unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
+                let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
+                if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > ring_size - (display_consumed % ring_size) {
+                    self.say(&format!("a broken record on the display's ring (type {w0}, size {w1})"));
+                    self.display_complete.store(0, Ordering::Release);
+                    return;
+                }
+                let mut sig_obj = 0u64;
+                let mut sig_val = 0u64;
+                if w0 == RGFX_EVT_EVENT_SIGNALLED && (w1 as usize) >= SIZEOF_RgfxEventSignalled {
+                    let mut buf = [0u8; SIZEOF_RgfxEventSignalled];
+                    unsafe { std::ptr::copy_nonoverlapping(rec, buf.as_mut_ptr(), buf.len()) };
+                    sig_obj = get(&buf, RgfxEventSignalled_obj_id);
+                    sig_val = get(&buf, RgfxEventSignalled_value);
+                }
+                display_consumed += w1 as u64;
+                self.display_consumed.store(display_consumed, Ordering::Relaxed);
+                unsafe { store64(ring.add(K_CONSUMER), display_consumed) };
+                if sig_obj == 0 {
+                    continue;
+                }
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut advanced = false;
+                for e in st.events.values_mut() {
+                    if e.display_obj == sig_obj && e.value < sig_val {
+                        e.value = sig_val;
+                        advanced = true;
+                    }
+                }
+                if advanced {
+                    self.events_changed.notify_all();
+                }
+            }
+            unsafe { store32(ring.add(K_ARMED), 1) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if unsafe { load64(ring.add(K_PRODUCER)) } == display_consumed {
+                break;
+            }
+        }
+    }
+
+    // ---- Control ring posting -----------------------------------------------------------------------------------
+
+    fn post_with<G: FnMut() -> bool>(
+        &self,
+        mut msg: Vec<u8>,
+        reply_type: u32,
+        mut reply_out: Option<&mut Vec<u8>>,
+        out_seqno: Option<&mut u64>,
+        mut gone: G,
+    ) -> i32 {
+        let s = self.started();
+        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        let seqno;
+        {
+            let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let h_type = get32(&msg, RgfxMsgHeader_type);
+            posting.seqno += 1;
+            seqno = posting.seqno;
+            let len = msg.len();
+            set(&mut msg, RgfxMsgHeader_size, len as u64);
+            set(&mut msg, RgfxMsgHeader_seqno, seqno);
+
+            let left = data - (posting.produced % data);
+            let pad = if left < len as u64 { left } else { 0 };
+            let mut spins = 0;
+            while data - (posting.produced - unsafe { load64(s.ring0_submit().add(K_CONSUMER)) }) < pad + len as u64 {
+                if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
+                    s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+                }
+                std::thread::sleep(Duration::from_micros(if spins < 100 { 50 } else { 1000 }));
+                spins += 1;
+            }
+            if pad != 0 {
+                let mut words = [0u8; 8];
+                words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
+                words[4..8].copy_from_slice(&(pad as u32).to_le_bytes());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        words.as_ptr(),
+                        s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
+                        8,
+                    );
+                }
+                posting.produced += pad;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    msg.as_ptr(),
+                    s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
+                    len,
+                );
+            }
+            posting.produced += len as u64;
+            if reply_type != 0 {
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.waiters
+                    .insert(seqno, Waiter { type_: reply_type, reply: Vec::new(), done: false, sent_type: h_type });
+            }
+            unsafe { store64(s.ring0_submit().add(K_PRODUCER), posting.produced) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
+                s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+            }
+        }
+        if let Some(o) = out_seqno {
+            *o = seqno;
+        }
+        if reply_type == 0 {
+            return K_IO_RETURN_SUCCESS;
+        }
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = K_IO_RETURN_SUCCESS;
+        while !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+            let (guard, _) =
+                self.replies_changed.wait_timeout(st, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if st.waiters.get(&seqno).is_some_and(|w| w.done) {
+                break;
+            }
+            drop(st); // (the caller's question may post)
+            let is_gone = gone();
+            st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if is_gone && !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+                r = K_IO_RETURN_ABORTED;
+                break;
+            }
+        }
+        if let Some(w) = st.waiters.remove(&seqno) {
+            if r == K_IO_RETURN_SUCCESS {
+                if let Some(ref mut out) = reply_out {
+                    **out = w.reply;
+                }
+            }
+        }
+        r
+    }
+
+    fn post_fire(&self, msg: Vec<u8>) -> i32 {
+        self.post_with(msg, 0, None, None, || false)
+    }
+
+    fn post_wait(&self, msg: Vec<u8>, reply_type: u32, reply: &mut Vec<u8>) -> i32 {
+        self.post_with(msg, reply_type, Some(reply), None, || false)
+    }
+
+    /// Posts `count` whole messages lying back to back in `messages`, each header's type and size set, which no one
+    /// waits for, on the control ring in their order under one hold of it, and rings its doorbell once after them.
+    fn post_run(&self, mut messages: &[u8], count: u32) {
+        let s = self.started();
+        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..count {
+            let h_type = get32(messages, RgfxMsgHeader_type);
+            let h_size = get32(messages, RgfxMsgHeader_size) as usize;
+            posting.seqno += 1;
+            let seqno = posting.seqno;
+            let left = data - (posting.produced % data);
+            let pad = if left < h_size as u64 { left } else { 0 };
+            let mut spins = 0;
+            while data - (posting.produced - unsafe { load64(s.ring0_submit().add(K_CONSUMER)) }) < pad + h_size as u64
+            {
+                unsafe { store64(s.ring0_submit().add(K_PRODUCER), posting.produced) };
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
+                    s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+                }
+                std::thread::sleep(Duration::from_micros(if spins < 100 { 50 } else { 1000 }));
+                spins += 1;
+            }
+            if pad != 0 {
+                let mut words = [0u8; 8];
+                words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
+                words[4..8].copy_from_slice(&(pad as u32).to_le_bytes());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        words.as_ptr(),
+                        s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
+                        8,
+                    );
+                }
+                posting.produced += pad;
+            }
+            unsafe {
+                let at = s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize);
+                std::ptr::copy_nonoverlapping(messages.as_ptr(), at, h_size);
+                let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
+                set(&mut hdr, RgfxMsgHeader_type, h_type as u64);
+                set(&mut hdr, RgfxMsgHeader_size, h_size as u64);
+                set(&mut hdr, RgfxMsgHeader_seqno, seqno);
+                std::ptr::copy_nonoverlapping(hdr.as_ptr(), at, SIZEOF_RgfxMsgHeader);
+            }
+            posting.produced += h_size as u64;
+            messages = &messages[h_size..];
+        }
+        unsafe { store64(s.ring0_submit().add(K_PRODUCER), posting.produced) };
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
+            s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+        }
+    }
+
+    // ---- Size cache ---------------------------------------------------------------------------------------------
+
+    fn lookup_size_cache(&self, key: &SizeDescKey) -> Option<SizeAnsBytes> {
+        let mut sc = self.size_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&v) = sc.cur.get(key) {
+            return Some(v);
+        }
+        let v = sc.prev.remove(key)?;
+        if sc.cur.len() >= K_SIZE_CACHE_GEN_MAX {
+            let cur = std::mem::take(&mut sc.cur);
+            sc.prev = cur;
+        }
+        sc.cur.insert(*key, v);
+        Some(v)
+    }
+
+    fn store_size_cache(&self, key: SizeDescKey, val: SizeAnsBytes) {
+        let mut sc = self.size_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if sc.cur.contains_key(&key) {
+            return;
+        }
+        if sc.cur.len() >= K_SIZE_CACHE_GEN_MAX {
+            let cur = std::mem::take(&mut sc.cur);
+            sc.prev = cur;
+        }
+        sc.cur.insert(key, val);
+    }
+
+    // ---- Serving a connection -----------------------------------------------------------------------------------
+
+    /// One connection, to its end. Closes `fd` on return.
+    pub fn serve(&self, fd: RawFd) {
+        let mut client: Option<Arc<ClientShared>> = None;
+        let mut packet = vec![0u8; gpulink::REQUEST_SIZE + gpulink::STRUCT_MAX];
+        let mut struct_out = Vec::new();
+        let s = self.started();
+
+        loop {
+            let n = loop {
+                let n = unsafe { libc::recv(fd, packet.as_mut_ptr() as *mut c_void, packet.len(), 0) };
+                if n < 0 && scanout::errno() == libc::EINTR {
+                    continue;
+                }
+                break n;
+            };
+            if n <= 0 {
+                break;
+            }
+            let n = n as usize;
+            let Some(rq) = gpulink::Request::decode(&packet[..n]) else { break };
+            if rq.magic != gpulink::MAGIC
+                || rq.scalars_in as usize > gpulink::SCALARS
+                || rq.scalars_out as usize > gpulink::SCALARS
+                || gpulink::REQUEST_SIZE + rq.struct_in_size as usize != n
+            {
+                break;
+            }
+            let mut rp = gpulink::Reply::default();
+            struct_out.clear();
+            let mut pass_fd: RawFd = -1;
+            let struct_in = &packet[gpulink::REQUEST_SIZE..n];
+
+            match rq.op {
+                gpulink::HELLO => {
+                    let r = Record {
+                        magic: K_RECORD_MAGIC,
+                        wire_version: RGFX_VERSION,
+                        region_size: s.size,
+                        features: s.features,
+                        taken: s.taken,
+                        features_ext: s.features_ext,
+                        device_info_size: SIZEOF_RgfxDeviceInfo as u32,
+                        video_caps_size: SIZEOF_RgfxVideoCaps as u32,
+                        reserved: 0,
+                    };
+                    struct_out.extend_from_slice(&r.encode());
+                    let info_caps = unsafe {
+                        std::slice::from_raw_parts(
+                            s.region().add(RGFX_DEVICE_INFO_OFFSET as usize),
+                            SIZEOF_RgfxDeviceInfo + SIZEOF_RgfxVideoCaps,
+                        )
+                    };
+                    struct_out.extend_from_slice(info_caps);
+                }
+                gpulink::OPEN => {
+                    if client.is_some() {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else {
+                        let c = self.new_client(fd);
+                        rp.client = c.id;
+                        rp.key = c.key;
+                        pass_fd = s.region_fd;
+                        client = Some(c);
+                    }
+                }
+                gpulink::ATTACH => {
+                    if client.is_some() {
+                        rp.result = K_IO_RETURN_NOT_OPEN;
+                    } else if let Some(c) = self.attach(rq.client, rq.key) {
+                        client = Some(c);
+                    } else {
+                        rp.result = K_IO_RETURN_NOT_OPEN;
+                    }
+                }
+                gpulink::EVENT_PORT => {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.taken & RGFX_FEATURE_SHARED_EVENT_NAMES == 0 {
+                        rp.result = K_IO_RETURN_UNSUPPORTED;
+                    } else {
+                        rp.scalars_out = 1;
+                        st.event_names += 1;
+                        let name = st.event_names;
+                        rp.out[0] = name;
+                        st.events.insert(name, EventPort::default());
+                    }
+                }
+                gpulink::EVENT_UNNAME => {
+                    self.event_unname(rq.input[0]);
+                }
+                gpulink::EVENT_WAIT => {
+                    rp.scalars_out = 1;
+                    rp.result = self.display_wait(fd, rq.input[0], rq.input[1], rq.input[2], &mut rp.out[0]);
+                }
+                gpulink::EVENT_SIGNAL => {
+                    rp.result = self.display_signal(rq.input[0], rq.input[1]);
+                }
+                gpulink::PRESENT => {
+                    rp.scalars_out = 1;
+                    let since_ns = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
+                    let period_ns = if rq.scalars_in > 2 { rq.input[2] } else { 0 };
+                    rp.result = self.present(rq.input[0] as u32, &mut rp.out[0], since_ns, period_ns);
+                }
+                gpulink::SURFACE_RAM => {
+                    if !s.surfaces_in_place {
+                        rp.result = K_IO_RETURN_UNSUPPORTED;
+                    } else {
+                        rp.scalars_out = 1;
+                        rp.out[0] = s.ram_size;
+                        pass_fd = s.ram_fd;
+                    }
+                }
+                gpulink::SURFACE_LOCK => {
+                    rp.result = self.surface_lock(fd, rq.input[0] as u32, rq.input[1] != 0);
+                }
+                gpulink::SURFACE_GONE => {
+                    rp.result = self.surface_gone(fd, rq.input[0] as u32);
+                }
+                gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
+                    if let Some(ref c) = client {
+                        rp.scalars_out = rq.scalars_out;
+                        rp.result = self.call(c, fd, &rq, struct_in, &mut rp, &mut struct_out);
+                        if rp.result != K_IO_RETURN_SUCCESS {
+                            self.verbose(&format!(
+                                "client {}: op {} selector {:#x} -> {:#x}",
+                                c.id, rq.op, rq.selector, rp.result as u32
+                            ));
+                        }
+                    } else {
+                        rp.result = K_IO_RETURN_NOT_OPEN;
+                    }
+                }
+                _ => {
+                    rp.result = K_IO_RETURN_UNSUPPORTED;
+                }
+            }
+            rp.struct_out_size = struct_out.len() as u32;
+            if !Self::send_packet(fd, &rp, &struct_out, pass_fd) {
+                break;
+            }
+        }
+        if let Some(c) = client {
+            self.detach(&c);
+        }
+        unsafe { libc::close(fd) };
+    }
+
+    fn send_packet(fd: RawFd, rp: &gpulink::Reply, struct_out: &[u8], pass_fd: RawFd) -> bool {
+        let header = rp.encode();
+        unsafe {
+            let mut iov = [
+                libc::iovec { iov_base: header.as_ptr() as *mut c_void, iov_len: header.len() },
+                libc::iovec { iov_base: struct_out.as_ptr() as *mut c_void, iov_len: struct_out.len() },
+            ];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = iov.as_mut_ptr();
+            msg.msg_iovlen = if struct_out.is_empty() { 1 } else { 2 };
+            let mut control = [0u64; 4];
+            if pass_fd >= 0 {
+                msg.msg_control = control.as_mut_ptr() as *mut c_void;
+                msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+                let cm = libc::CMSG_FIRSTHDR(&msg);
+                (*cm).cmsg_level = libc::SOL_SOCKET;
+                (*cm).cmsg_type = libc::SCM_RIGHTS;
+                (*cm).cmsg_len = libc::CMSG_LEN(4) as _;
+                std::ptr::copy_nonoverlapping(&pass_fd as *const RawFd as *const u8, libc::CMSG_DATA(cm), 4);
+            }
+            let n = loop {
+                let n = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL);
+                if n < 0 && scanout::errno() == libc::EINTR {
+                    continue;
+                }
+                break n;
+            };
+            n == (gpulink::REPLY_SIZE + struct_out.len()) as isize
+        }
+    }
+
+    // ---- Clients ------------------------------------------------------------------------------------------------
+
+    fn identify_peer(fd: RawFd) -> (String, bool, bool) {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
+        };
+        if !ok {
+            return ("?".to_string(), false, false);
+        }
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", cred.pid))
+            .ok()
+            .and_then(|s| s.lines().next().map(|l| l.to_string()))
+            .unwrap_or_else(|| "?".to_string());
+        let name = format!("{} {comm}", cred.pid);
+        // Linux comm keeps only the first 15 bytes of MercuryPosterExtension.
+        let draws_poster = comm == "MercuryPosterEx";
+        // backboardd can import the poster before its first present or while the panel is blank.
+        let compositor = comm == "backboardd";
+        (name, draws_poster, compositor)
+    }
+
+    fn new_client(&self, peer: RawFd) -> Arc<ClientShared> {
+        let (name, draws_poster, compositor) = Self::identify_peer(peer);
+        let mut key: u64 = 0;
+        unsafe {
+            let fd = libc::open(c"/dev/urandom".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                let mut buf = [0u8; 8];
+                if libc::read(fd, buf.as_mut_ptr() as *mut c_void, 8) == 8 {
+                    key = u64::from_ne_bytes(buf);
+                }
+                libc::close(fd);
+            }
+        }
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.client_ids += 1;
+        let id = st.client_ids;
+        let full_key = key ^ id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let shared = Arc::new(ClientShared {
+            id,
+            key: full_key,
+            name,
+            draws_poster,
+            compositor,
+            closed: AtomicBool::new(false),
+            wakes_changed: Condvar::new(),
+        });
+        let client = Client {
+            shared: Arc::clone(&shared),
+            connections: 1,
+            calls: 0,
+            has_context: false,
+            context: 0,
+            first_unit: 0,
+            units: 0,
+            blocks: BTreeMap::new(),
+            queues: Vec::new(),
+            wakes: 0,
+            gpu_buffers: 0,
+            gpu_ns: 0,
+            gpu_longest_ns: 0,
+            gpu_first_ns: 0,
+            gpu_last_ns: 0,
+            calls_noted: BTreeMap::new(),
+            submits_noted: BTreeMap::new(),
+            refusal_cache_hits: 0,
+            calls_since: None,
+            posted_buffers: 0,
+            posted_bytes: 0,
+            passes: 0,
+            computes: 0,
+            blits: 0,
+            draws: 0,
+            dispatches: 0,
+        };
+        st.clients.insert(id, client);
+        self.verbose(&format!("client {} opened ({})", shared.id, shared.name));
+        shared
+    }
+
+    fn attach(&self, id: u64, key: u64) -> Option<Arc<ClientShared>> {
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let c = st.clients.get_mut(&id)?;
+        if c.shared.key != key || c.shared.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        c.connections += 1;
+        Some(Arc::clone(&c.shared))
+    }
+
+    /// A connection of the client's ended: the client's close, at the first that does, and its end at the last.
+    fn detach(&self, c: &Arc<ClientShared>) {
+        let mut closer = false;
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !c.closed.load(Ordering::Acquire) {
+                c.closed.store(true, Ordering::Release);
+                closer = true;
+                c.wakes_changed.notify_all();
+                self.replies_changed.notify_all();
+                while st.clients.get(&c.id).is_some_and(|cl| cl.calls != 0) {
+                    st = c.wakes_changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        if closer {
+            self.close_context(c);
+        }
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let erase = if let Some(cl) = st.clients.get_mut(&c.id) {
+            cl.connections -= 1;
+            cl.connections == 0
+        } else {
+            false
+        };
+        if erase {
+            self.verbose(&format!("client {} gone ({})", c.id, c.name));
+            st.clients.remove(&c.id);
+        }
+    }
+
+    /// The context's close, as the kext's at a process's end: its queues no longer watched and destroyed, its
+    /// `CONTEXT_CLOSE` answered, then its id chunks and blocks free again.
+    fn close_context(&self, c: &Arc<ClientShared>) {
+        let (queues, had, context) = {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cl) = st.clients.get_mut(&c.id) else { return };
+            let queues = std::mem::take(&mut cl.queues);
+            if !queues.is_empty() {
+                self.queues_changed.notify_all();
+            }
+            (queues, cl.has_context, cl.context)
+        };
+        if !had {
+            return;
+        }
+        self.surface_let_go_all(c.id, context);
+        for q in &queues {
+            self.post_fire(object_destroy(q.create.obj_id));
+        }
+        let mut close_msg = message(RGFX_CMD_CONTEXT_CLOSE, SIZEOF_RgfxContextClose);
+        set(&mut close_msg, RgfxContextClose_context, context as u64);
+        let mut reply = Vec::new();
+        self.post_wait(close_msg, RGFX_EVT_COMPLETE, &mut reply);
+        let status = status_of(&reply);
+        if status != RGFX_STATUS_OK {
+            self.say(&format!("context {context}: its close was answered {status}"));
+        }
+        let s = self.started();
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        rgfx_id_chunks_hand(&mut st.id_owners, c.id, 0);
+        let (blocks, first_unit, units) = match st.clients.get_mut(&c.id) {
+            Some(cl) => {
+                cl.has_context = false;
+                (std::mem::take(&mut cl.blocks), cl.first_unit, cl.units)
+            }
+            None => return,
+        };
+        let block_count = blocks.len();
+        for (offset, bytes) in blocks {
+            st.give_block(s.region(), offset, bytes);
+        }
+        rgfx_context_slots_give(&mut st.slots, first_unit, units);
+        self.verbose(&format!("context {context} closed ({} queues, {block_count} blocks)", queues.len()));
+    }
+
+    // ---- Client calls -------------------------------------------------------------------------------------------
+
+    fn destroy_queue_if_tracked(&self, client_id: u64, obj_id: u64) -> bool {
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cl) = st.clients.get_mut(&client_id) else { return false };
+            let Some(pos) = cl.queues.iter().position(|q| q.create.obj_id == obj_id) else { return false };
+            cl.queues.remove(pos);
+            self.queues_changed.notify_all();
+        }
+        self.post_fire(object_destroy(obj_id));
+        true
+    }
+
+    fn call(
+        &self,
+        c: &Arc<ClientShared>,
+        fd: RawFd,
+        rq: &gpulink::Request,
+        struct_in: &[u8],
+        rp: &mut gpulink::Reply,
+        struct_out: &mut Vec<u8>,
+    ) -> i32 {
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if c.closed.load(Ordering::Acquire) {
+                return K_IO_RETURN_NOT_OPEN;
+            }
+            let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+            cl.calls += 1;
+        }
+        let began = if self.config.verbose { Some(Instant::now()) } else { None };
+        let r = self.dispatch(c, fd, rq, struct_in, rp, struct_out);
+        let took = began.map_or(0, |b| b.elapsed().as_micros() as u64);
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cl) = st.clients.get_mut(&c.id) {
+            cl.calls -= 1;
+            if cl.calls == 0 && c.closed.load(Ordering::Acquire) {
+                c.wakes_changed.notify_all();
+            }
+            if self.config.verbose {
+                Self::note_call(self.say, cl, rq.op, rq.selector, took);
+            }
+        }
+        r
+    }
+
+    fn note_call(say_fn: fn(&str), c: &mut Client, op: u32, selector: u32, micros: u64) {
+        let now = Instant::now();
+        if c.calls_noted.is_empty() {
+            c.calls_since = Some(now);
+        }
+        let entry = c.calls_noted.entry(((op as u64) << 32) | selector as u64).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += micros;
+        let since = c.calls_since.unwrap_or(now);
+        if now.duration_since(since) < Duration::from_secs(1) {
+            return;
+        }
+        const K_ASLEEP: u64 = ((gpulink::METHOD as u64) << 32) | kRgfxAccelMethodWaitCompletions as u64;
+        let mut all = String::new();
+        let mut asleep = String::new();
+        let mut count = 0u64;
+        let mut sum = 0u64;
+        for (&key, &(cnt, us)) in &c.calls_noted {
+            let text = format!(" {}/{:#x}:{}x{:.1}ms", (key >> 32) as u32, key as u32, cnt, us as f64 / 1e3);
+            if key == K_ASLEEP {
+                asleep = format!(" asleep for completions:{text}");
+                continue;
+            }
+            all.push_str(&text);
+            count += cnt;
+            sum += us;
+        }
+        if !c.submits_noted.is_empty() {
+            all.push_str("; submits by type");
+            for (&ty, &n) in &c.submits_noted {
+                let _ = write!(all, " {ty}:{n}");
+            }
+            c.submits_noted.clear();
+        }
+        if c.refusal_cache_hits != 0 {
+            let _ = write!(all, "; refusal cache hits {}", c.refusal_cache_hits);
+            c.refusal_cache_hits = 0;
+        }
+        if !all.is_empty() && !asleep.is_empty() {
+            all.push(';');
+        }
+        all.push_str(&asleep);
+        say_fn(&format!(
+            "calls: {}: {} in {:.2} s, {:.1} ms here;{}",
+            c.shared.name,
+            count,
+            now.duration_since(since).as_secs_f64(),
+            sum as f64 / 1e3,
+            all
+        ));
+        c.calls_noted.clear();
+    }
+
+    fn dispatch(
+        &self,
+        c: &Arc<ClientShared>,
+        fd: RawFd,
+        rq: &gpulink::Request,
+        struct_in: &[u8],
+        rp: &mut gpulink::Reply,
+        struct_out: &mut Vec<u8>,
+    ) -> i32 {
+        let s = self.started();
+        let inp = &rq.input;
+        let n_in = rq.scalars_in;
+        let n_out = rq.scalars_out;
+        let word = (s.features & 7) | (s.taken & !7u64);
+        let gone = || peer_gone(fd) || c.closed.load(Ordering::Acquire);
+
+        if rq.op != gpulink::METHOD {
+            return self.event_call(c, rq, rp, gone);
+        }
+
+        #[allow(non_upper_case_globals)]
+        match rq.selector {
+            kRgfxAccelMethodFeatures => {
+                if n_in != 0 || n_out != 3 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                rp.out[0] = word;
+                rp.out[1] = kRgfxKextFeatureZeroedBlocks
+                    | kRgfxKextFeatureContextSpan
+                    | self.batch_features
+                    | if s.taken & RGFX_FEATURE_SHARED_EVENT_NAMES != 0 { kRgfxKextFeatureSharedEvents } else { 0 };
+                rp.out[2] = kRgfxSelectorMap;
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodDeviceInfo => {
+                let all = (SIZEOF_RgfxDeviceInfo + SIZEOF_RgfxVideoCaps) as u64;
+                if n_in != 0
+                    || rq.struct_in_size != 0
+                    || (rq.struct_out_max != SIZEOF_RgfxDeviceInfo as u64 && rq.struct_out_max != all)
+                {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let info = unsafe {
+                    std::slice::from_raw_parts(
+                        s.region().add(RGFX_DEVICE_INFO_OFFSET as usize),
+                        rq.struct_out_max as usize,
+                    )
+                };
+                struct_out.clear();
+                struct_out.extend_from_slice(info);
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodOpenContext => {
+                let span_asked = n_out == 6;
+                if n_in != 0 || (n_out != 5 && !span_asked) {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let context_units = st.context_units;
+                let has_context = st.clients.get(&c.id).is_some_and(|cl| cl.has_context);
+                if !has_context {
+                    let want = if span_asked { context_units } else { kRgfxContextOldSpanUnits };
+                    let Some(first) = rgfx_context_slots_take(&mut st.slots, want, true) else {
+                        self.say(&format!(
+                            "every context slot is held ({} of {kRgfxContextUnits} units free, {want} asked)",
+                            st.slots.free_units
+                        ));
+                        return K_IO_RETURN_NO_RESOURCES;
+                    };
+                    let ctx = st.next_context;
+                    st.next_context = if ctx + 1 < K_CONTEXT_NUMBER_LIMIT { ctx + 1 } else { 1 };
+                    let Some(cl) = st.clients.get_mut(&c.id) else {
+                        rgfx_context_slots_give(&mut st.slots, first, want);
+                        return K_IO_RETURN_NOT_OPEN;
+                    };
+                    cl.first_unit = first;
+                    cl.units = want;
+                    cl.context = ctx;
+                    cl.has_context = true;
+                    self.verbose(&format!("client {}: context {ctx} at unit {first} ({want} units)", c.id));
+                }
+                let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                let span = (cl.units as u64) * RGFX_CONTEXT_VA_UNIT;
+                if !span_asked && span < RGFX_CONTEXT_VA_SPAN {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                rp.out[0] = cl.context as u64;
+                rp.out[1] = (cl.context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT;
+                rp.out[2] = rgfx_context_base(cl.first_unit);
+                rp.out[3] = 0; // the window's base: ikernel's, in the process
+                rp.out[4] = s.size;
+                if span_asked {
+                    rp.out[5] = span;
+                }
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodResourceIds => {
+                if n_out != 1 && n_out != 2 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let (g, context) = {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    if !cl.has_context {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    let ctx = cl.context;
+                    (rgfx_id_chunk_grant(&mut st.id_owners, word, c.id), ctx)
+                };
+                if g.first < 0 {
+                    self.say(&format!("context {context}: every resource-id chunk is held"));
+                    return K_IO_RETURN_NO_RESOURCES;
+                }
+                let mut grant = message(g.type_, SIZEOF_RgfxResourceIdChunk);
+                set(&mut grant, RgfxResourceIdChunk_context, context as u64);
+                set(&mut grant, RgfxResourceIdChunk_chunk, g.chunk as u64);
+                self.post_fire(grant);
+                rp.out[0] = g.first_id;
+                if n_out == 2 {
+                    rp.out[1] = (g.units as u64) * RGFX_RESOURCE_ID_SMALL_CHUNK;
+                }
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodAlloc => {
+                if n_in != 2 || n_out != 1 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let size = inp[0];
+                let align = inp[1].max(K_PAGE);
+                if size == 0 || size > s.size || (align & (align - 1)) != 0 || align > s.size {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let bytes = (size + K_PAGE - 1) & !(K_PAGE - 1);
+                let (offset, context) = {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    if !cl.has_context {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    let ctx = cl.context;
+                    let Some(offset) = st.take_block(bytes, align) else {
+                        self.say(&format!("context {ctx}: no room for a block of {bytes} bytes"));
+                        return K_IO_RETURN_NO_MEMORY;
+                    };
+                    st.clients.get_mut(&c.id).unwrap().blocks.insert(offset, bytes);
+                    (offset, ctx)
+                };
+                self.post_fire(block_grant(RGFX_CMD_BLOCK_GRANT, context, offset, bytes));
+                rp.out[0] = offset;
+                rp.map_offset = offset;
+                rp.map_size = bytes;
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodFree => {
+                if n_in != 1 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let offset = inp[0];
+                let (bytes, context) = {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    let Some(bytes) = cl.blocks.remove(&offset) else { return K_IO_RETURN_BAD_ARGUMENT };
+                    let before = cl.queues.len();
+                    cl.queues
+                        .retain(|q| !(q.create.complete_offset >= offset && q.create.complete_offset - offset < bytes));
+                    if cl.queues.len() != before {
+                        self.queues_changed.notify_all();
+                    }
+                    (bytes, cl.context)
+                };
+                let release = block_release(context, offset, bytes);
+                let mut reply = Vec::new();
+                let mut asked = false;
+                self.post_with(release, RGFX_EVT_COMPLETE, Some(&mut reply), None, || {
+                    if !asked {
+                        asked = self.present_none(Some("a block's release waits"), offset);
+                    }
+                    false
+                });
+                let st_code = status_of(&reply);
+                if st_code != RGFX_STATUS_OK {
+                    self.say(&format!(
+                        "context {context}: the release of the block at {offset:#x} was answered {st_code}; it stays \
+                         held"
+                    ));
+                    return K_IO_RETURN_SUCCESS;
+                }
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.give_block(s.region(), offset, bytes);
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodQueueCreate => {
+                let flagged = n_in == 7;
+                if (n_in != 6 && !flagged) || n_out != if flagged { 2 } else { 1 } {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                if flagged && inp[6] > u32::MAX as u64 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let granted = if flagged { rgfx_queue_flags_granted(inp[6] as u32, word) } else { 0 };
+                let obj_id = inp[0];
+                let submit_offset = inp[1];
+                let complete_offset = inp[2];
+                let submit_data_size = inp[3] as u32;
+                let complete_data_size = inp[4] as u32;
+                let priority = inp[5] as u32;
+                let msg_len = if granted != 0 {
+                    SIZEOF_RgfxQueueCreate + SIZEOF_RgfxQueueCreateFlags
+                } else {
+                    SIZEOF_RgfxQueueCreate
+                };
+                let mut msg = message(RGFX_CMD_QUEUE_CREATE, msg_len);
+                set(&mut msg, RgfxQueueCreate_obj_id, obj_id);
+                set(&mut msg, RgfxQueueCreate_submit_offset, submit_offset);
+                set(&mut msg, RgfxQueueCreate_complete_offset, complete_offset);
+                set(&mut msg, RgfxQueueCreate_submit_data_size, submit_data_size as u64);
+                set(&mut msg, RgfxQueueCreate_complete_data_size, complete_data_size as u64);
+                set(&mut msg, RgfxQueueCreate_priority, priority as u64);
+                set(&mut msg, RgfxQueueCreate_vector, RGFX_CONTROL_VECTOR as u64);
+                if granted != 0 {
+                    set(&mut msg[SIZEOF_RgfxQueueCreate..], RgfxQueueCreateFlags_flags, granted as u64);
+                }
+                {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    if !cl.has_context
+                        || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != cl.context as u64
+                        || !cl.in_blocks(submit_offset, RGFX_RING_HEADER_SIZE + submit_data_size as u64)
+                        || !cl.in_blocks(complete_offset, RGFX_RING_HEADER_SIZE + complete_data_size as u64)
+                    {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    let last_producer = unsafe { load64(s.region().add(complete_offset as usize + K_PRODUCER)) };
+                    cl.queues.push(Queue {
+                        create: QueueInfo {
+                            obj_id,
+                            submit_offset,
+                            complete_offset,
+                            submit_data_size,
+                            complete_data_size,
+                        },
+                        last_producer,
+                        completed: 0,
+                        posted_seen: 0,
+                    });
+                }
+                let mut reply = Vec::new();
+                self.post_wait(msg, RGFX_EVT_COMPLETE, &mut reply);
+                let status = status_of(&reply);
+                if status != RGFX_STATUS_OK {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cl) = st.clients.get_mut(&c.id) {
+                        if let Some(pos) = cl.queues.iter().position(|q| q.create.obj_id == obj_id) {
+                            cl.queues.remove(pos);
+                            self.queues_changed.notify_all();
+                        }
+                    }
+                } else {
+                    self.perf.apply_placement();
+                }
+                rp.out[0] = status as u64;
+                if flagged {
+                    rp.out[1] = granted as u64;
+                }
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodQueueDestroy => {
+                if n_in != 1 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                self.destroy_queue_if_tracked(c.id, inp[0]);
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodSubmit => {
+                if n_in > 1 || (n_in == 1 && inp[0] != 0) || n_out != 1 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let size = struct_in.len() as u64;
+                if size < (SIZEOF_RgfxMsgHeader + 8) as u64 || !size.is_multiple_of(8) || size > K_LIFECYCLE_MESSAGE_MAX
+                {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let type_ = get32(struct_in, RgfxMsgHeader_type);
+                let obj_id =
+                    u64::from_le_bytes(struct_in[SIZEOF_RgfxMsgHeader..SIZEOF_RgfxMsgHeader + 8].try_into().unwrap());
+                let context = {
+                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    if !cl.has_context
+                        || !rgfx_submit_admitted(type_)
+                        || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != cl.context as u64
+                    {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    cl.context
+                };
+                if rgfx_submit_routes_queue_destroy(type_) && self.destroy_queue_if_tracked(c.id, obj_id) {
+                    rp.out[0] = 0;
+                    return K_IO_RETURN_SUCCESS;
+                }
+                let mut spans = [RgfxRegionSpan::default(); K_RGFX_MAX_REGION_SPANS];
+                let span_count = rgfx_region_spans(type_, struct_in, &mut spans);
+                if span_count < 0 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                {
+                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    for span in &spans[..span_count as usize] {
+                        if !cl.in_blocks(span.offset, span.length) {
+                            return K_IO_RETURN_BAD_ARGUMENT;
+                        }
+                    }
+                }
+                if type_ == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN
+                    && struct_in.len() == SIZEOF_RgfxHeapTextureSizeAndAlign
+                {
+                    let key: SizeDescKey = bytes(struct_in, RgfxHeapTextureSizeAndAlign_desc).try_into().unwrap();
+                    if let Some(mut cached) = self.lookup_size_cache(&key) {
+                        set(&mut cached, RgfxMsgHeader_seqno, 0);
+                        let n =
+                            SIZEOF_RgfxSizeAndAlign.min(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
+                        rp.out[0] = 0;
+                        struct_out.clear();
+                        struct_out.extend_from_slice(&cached[..n]);
+                        return K_IO_RETURN_SUCCESS;
+                    }
+                }
+                let refusal_key =
+                    if rgfx_submit_is_pipeline_create(type_) { pipeline_refusal_key(type_, struct_in) } else { None };
+                if let Some(rk) = refusal_key {
+                    let cached = {
+                        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let hit = match st.refused_pipelines.get(&rk) {
+                            Some(rp_entry) if rp_entry.at.elapsed() < K_REFUSAL_CACHE_TTL => {
+                                Some(rp_entry.reply.clone())
+                            }
+                            Some(_) => {
+                                st.refused_pipelines.remove(&rk);
+                                None
+                            }
+                            None => None,
+                        };
+                        if hit.is_some() && self.config.verbose {
+                            if let Some(cl) = st.clients.get_mut(&c.id) {
+                                cl.refusal_cache_hits += 1;
+                            }
+                        }
+                        hit
+                    };
+                    if let Some(mut cached) = cached {
+                        if cached.len() >= SIZEOF_RgfxPipelineReflection {
+                            let seqno = {
+                                let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                posting.seqno += 1;
+                                posting.seqno
+                            };
+                            set(&mut cached, RgfxMsgHeader_seqno, seqno);
+                            set(&mut cached, RgfxPipelineReflection_obj_id, obj_id);
+                            rp.out[0] = seqno;
+                            let n = cached.len().min(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
+                            struct_out.clear();
+                            struct_out.extend_from_slice(&cached[..n]);
+                            return K_IO_RETURN_SUCCESS;
+                        }
+                    }
+                }
+                let reply_type = if rgfx_submit_is_pipeline_create(type_) {
+                    RGFX_EVT_PIPELINE_REFLECTION
+                } else if type_ == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN {
+                    RGFX_EVT_SIZE_AND_ALIGN
+                } else if type_ == RGFX_CMD_SAMPLER_CREATE {
+                    RGFX_EVT_SAMPLER_STATE
+                } else if type_ == RGFX_CMD_ICB_CREATE {
+                    RGFX_EVT_ICB_STATE
+                } else if type_ == RGFX_CMD_RATE_MAP_CREATE || type_ == RGFX_CMD_RATE_MAP_RESET {
+                    RGFX_EVT_RATE_MAP_STATE
+                } else if type_ == RGFX_CMD_RATE_MAP_QUERY {
+                    RGFX_EVT_RATE_MAP_ANSWER
+                } else if type_ == RGFX_CMD_FUNCTION_HANDLE_CREATE || type_ == RGFX_CMD_FUNCTION_TABLE_CREATE {
+                    RGFX_EVT_FUNCTION_POINTER_STATE
+                } else if type_ == RGFX_CMD_LIBRARY_CREATE
+                    || type_ == RGFX_CMD_LIBRARY_LOOKUP
+                    || type_ == RGFX_CMD_ARGUMENT_LAYOUT
+                    || type_ == RGFX_CMD_DYNAMIC_LIBRARY_CREATE
+                    || type_ == RGFX_CMD_PAGES_BUFFER_ADDRESS
+                    || (type_ == RGFX_CMD_LIBRARY_FROM_REGION && last_library_chunk(struct_in))
+                {
+                    RGFX_EVT_COMPLETE
+                } else {
+                    0
+                };
+                if self.config.trace {
+                    self.note_texture(struct_in);
+                }
+                if self.config.verbose {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cl) = st.clients.get_mut(&c.id) {
+                        *cl.submits_noted.entry(type_).or_insert(0) += 1;
+                    }
+                }
+                let mut msg = struct_in.to_vec();
+                if type_ == RGFX_CMD_TEXTURE_FROM_IOSURFACE && msg.len() >= SIZEOF_RgfxTextureFromIOSurface {
+                    self.prepare_surface_texture(c, context, &mut msg);
+                }
+                let mut reply = Vec::new();
+                let mut seqno = 0u64;
+                let r = self.post_with(msg, reply_type, Some(&mut reply), Some(&mut seqno), gone);
+                let closed_since = c.closed.load(Ordering::Acquire);
+                if rgfx_submit_destroys_behind(type_, true, r == K_IO_RETURN_ABORTED, closed_since) {
+                    self.post_fire(object_destroy(obj_id));
+                }
+                if reply_type == RGFX_EVT_PIPELINE_REFLECTION
+                    && r == K_IO_RETURN_SUCCESS
+                    && reply.len() >= SIZEOF_RgfxPipelineReflection
+                {
+                    let status = get32(&reply, RgfxPipelineReflection_status);
+                    if status != RGFX_PIPELINE_OK {
+                        self.pipeline_refused(&c.name, type_, struct_in, status);
+                        if let Some(rk) = refusal_key {
+                            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let now = Instant::now();
+                            if st.refused_pipelines.len() >= 512 {
+                                st.refused_pipelines.retain(|_, v| now.duration_since(v.at) < K_REFUSAL_CACHE_TTL);
+                                if st.refused_pipelines.len() >= 512 {
+                                    st.refused_pipelines.clear();
+                                }
+                            }
+                            st.refused_pipelines.insert(rk, RefusedPipeline { reply: reply.clone(), at: now });
+                        }
+                    }
+                }
+                if r != K_IO_RETURN_SUCCESS {
+                    return r;
+                }
+                if type_ == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN
+                    && struct_in.len() == SIZEOF_RgfxHeapTextureSizeAndAlign
+                    && reply.len() >= SIZEOF_RgfxSizeAndAlign
+                    && get32(&reply, RgfxMsgHeader_type) == RGFX_EVT_SIZE_AND_ALIGN
+                    && get32(&reply, RgfxSizeAndAlign_status) == RGFX_STATUS_OK
+                {
+                    let mut ans: SizeAnsBytes = reply[..SIZEOF_RgfxSizeAndAlign].try_into().unwrap();
+                    set(&mut ans, RgfxMsgHeader_seqno, 0);
+                    let key: SizeDescKey = bytes(struct_in, RgfxHeapTextureSizeAndAlign_desc).try_into().unwrap();
+                    self.store_size_cache(key, ans);
+                }
+                rp.out[0] = seqno;
+                let n = reply.len().min(rq.struct_out_max.min(K_LIFECYCLE_REPLY_MAX as u64) as usize);
+                struct_out.clear();
+                struct_out.extend_from_slice(&reply[..n]);
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodSubmitBatch => {
+                let publishes = n_in == 3;
+                let size = struct_in.len();
+                let context = {
+                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    if !cl.has_context {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    cl.context
+                };
+                if (n_in != 0 && !publishes)
+                    || n_out != if publishes { 2 } else { 1 }
+                    || size == 0
+                    || (size as u64) > kRgfxSubmitBatchBytes
+                    || (publishes && (inp[2] & !kRgfxPublishFlags) != 0)
+                {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let obj_at = |at: usize| -> u64 {
+                    u64::from_le_bytes(
+                        struct_in[at + SIZEOF_RgfxMsgHeader..at + SIZEOF_RgfxMsgHeader + 8].try_into().unwrap(),
+                    )
+                };
+                let mut count = 0u32;
+                let mut at = 0usize;
+                while at < size {
+                    if size - at < SIZEOF_RgfxMsgHeader + 8 {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    let ty = get32(&struct_in[at..], RgfxMsgHeader_type);
+                    let sz = get32(&struct_in[at..], RgfxMsgHeader_size);
+                    if sz == 0 || sz != rgfx_submit_batch_size(ty) || (sz as usize) > size - at {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    if (obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context as u64 {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    }
+                    at += sz as usize;
+                    count += 1;
+                }
+                if self.config.trace {
+                    let mut p = 0;
+                    while p < size {
+                        let sz = get32(&struct_in[p..], RgfxMsgHeader_size) as usize;
+                        self.note_texture(&struct_in[p..p + sz]);
+                        p += sz;
+                    }
+                }
+                let queue_listed = |obj_id: u64| -> bool {
+                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.clients.get(&c.id).is_some_and(|cl| cl.queues.iter().any(|q| q.create.obj_id == obj_id))
+                };
+                let mut from_at = 0usize;
+                let mut at = 0usize;
+                let mut from = 0u32;
+                for i in 0..=count {
+                    if i < count {
+                        let ty = get32(&struct_in[at..], RgfxMsgHeader_type);
+                        if !(rgfx_submit_routes_queue_destroy(ty) && queue_listed(obj_at(at))) {
+                            at += get32(&struct_in[at..], RgfxMsgHeader_size) as usize;
+                            continue;
+                        }
+                    }
+                    if i > from {
+                        self.post_run(&struct_in[from_at..], i - from);
+                    }
+                    if i < count {
+                        let obj = obj_at(at);
+                        if !self.destroy_queue_if_tracked(c.id, obj) {
+                            self.post_run(&struct_in[at..], 1);
+                        }
+                        at += get32(&struct_in[at..], RgfxMsgHeader_size) as usize;
+                    }
+                    from = i + 1;
+                    from_at = at;
+                }
+                if c.closed.load(Ordering::Acquire) {
+                    let mut at = 0usize;
+                    for _ in 0..count {
+                        let ty = get32(&struct_in[at..], RgfxMsgHeader_type);
+                        if rgfx_submit_destroys_behind(ty, true, false, true) {
+                            self.post_fire(object_destroy(obj_at(at)));
+                        }
+                        at += get32(&struct_in[at..], RgfxMsgHeader_size) as usize;
+                    }
+                }
+                if publishes {
+                    struct RingPtr(*mut u8);
+                    impl PublishRing for RingPtr {
+                        fn store_producer(&mut self, producer: u64) {
+                            unsafe { store64(self.0.add(K_PRODUCER), producer) };
+                        }
+                        fn full_fence(&mut self) {
+                            std::sync::atomic::fence(Ordering::SeqCst);
+                        }
+                        fn consumer_idle(&mut self) -> u32 {
+                            unsafe { load32(self.0.add(K_CONSUMER_IDLE)) }
+                        }
+                    }
+                    let (kept, ring_word) = {
+                        let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut kept = false;
+                        let mut ring_word = None;
+                        if let Some(cl) = st.clients.get(&c.id) {
+                            if let Some(q) = cl.queues.iter().find(|q| q.create.obj_id == inp[0]) {
+                                if q.create.submit_offset <= u32::MAX as u64 {
+                                    let mut ring = RingPtr(unsafe { s.region().add(q.create.submit_offset as usize) });
+                                    kept = true;
+                                    ring_word =
+                                        rgfx_queue_publish(&mut ring, q.create.submit_offset as u32, inp[1], inp[2]);
+                                }
+                            }
+                        }
+                        (kept, ring_word)
+                    };
+                    let before = if self.config.trace { trace_now_ms() } else { 0.0 };
+                    if let Some(w) = ring_word {
+                        s.write_reg(RGFX_REG_DOORBELL, w);
+                    }
+                    if self.config.trace {
+                        self.say(&format!(
+                            "pub {}: producer {} flags {} rung {} at {:.2}, write took {:.2}",
+                            c.name,
+                            inp[1],
+                            inp[2],
+                            i32::from(ring_word.is_some()),
+                            before,
+                            trace_now_ms() - before
+                        ));
+                    }
+                    rp.out[1] = u64::from(kept);
+                }
+                rp.out[0] = count as u64;
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodDoorbell => {
+                if n_in != 1 || inp[0] > u32::MAX as u64 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                if inp[0] == RGFX_CONTROL_RING_ID as u64 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                if self.config.trace {
+                    self.say(&format!("bell {}: {} at {:.2}", c.name, inp[0], trace_now_ms()));
+                }
+                s.write_reg(RGFX_REG_DOORBELL, inp[0] as u32);
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodWaitCompletions => {
+                if (n_in != 1 && n_in != 2) || n_out != 1 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let peer_check = Duration::from_millis(200);
+                let mut next_check = Instant::now() + peer_check;
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
+                    if wakes != inp[0] || c.closed.load(Ordering::Acquire) {
+                        rp.out[0] = wakes;
+                        return if c.closed.load(Ordering::Acquire) {
+                            K_IO_RETURN_NOT_OPEN
+                        } else {
+                            K_IO_RETURN_SUCCESS
+                        };
+                    }
+                    let wait_for = next_check.saturating_duration_since(Instant::now());
+                    let (guard, _) = c.wakes_changed.wait_timeout(st, wait_for).unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
+                    if wakes != inp[0] || c.closed.load(Ordering::Acquire) {
+                        rp.out[0] = wakes;
+                        return if c.closed.load(Ordering::Acquire) {
+                            K_IO_RETURN_NOT_OPEN
+                        } else {
+                            K_IO_RETURN_SUCCESS
+                        };
+                    }
+                    if Instant::now() >= next_check {
+                        drop(st);
+                        let is_gone = peer_gone(fd);
+                        st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        next_check = Instant::now() + peer_check;
+                        if is_gone {
+                            let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
+                            rp.out[0] = wakes;
+                            if c.closed.load(Ordering::Acquire) {
+                                return K_IO_RETURN_NOT_OPEN;
+                            }
+                            return if wakes == inp[0] { K_IO_RETURN_ABORTED } else { K_IO_RETURN_SUCCESS };
+                        }
+                    }
+                }
+            }
+            kRgfxAccelMethodSurfaceBlock => {
+                if n_in != 8 || n_out != 5 {
+                    return K_IO_RETURN_UNSUPPORTED;
+                }
+                self.surface_block(c, inp, struct_in, rp, gone)
+            }
+            kRgfxAccelMethodSurfaceBlockRelease => {
+                if n_in != 1 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let context = {
+                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.clients.get(&c.id).map_or(0, |cl| cl.context)
+                };
+                self.surface_let_go(c.id, context, inp[0], false)
+            }
+            kRgfxAccelMethodSurfaceWrites => {
+                if struct_in.len() < 24 || !struct_in.len().is_multiple_of(8) {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let w0 = u64::from_le_bytes(struct_in[0..8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(struct_in[8..16].try_into().unwrap());
+                let w2 = u64::from_le_bytes(struct_in[16..24].try_into().unwrap());
+                if w2 > ((struct_in.len() - 24) / 16) as u64 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                for i in 0..w2 as usize {
+                    let off = 24 + i * 16;
+                    let p0 = u64::from_le_bytes(struct_in[off..off + 8].try_into().unwrap());
+                    let p1 = u64::from_le_bytes(struct_in[off + 8..off + 16].try_into().unwrap());
+                    if let Some(b) = surf.surfaces.get_mut(&(p1 as u32)) {
+                        if b.offset == p0 {
+                            b.written = true;
+                            b.writes.push((w0, w1));
+                        }
+                    }
+                }
+                K_IO_RETURN_SUCCESS
+            }
+            kRgfxAccelMethodSurfaceRetire => {
+                if n_in != 2 {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                for b in surf.surfaces.values_mut() {
+                    b.writes.retain(|w| !(w.0 == inp[0] && w.1 <= inp[1]));
+                }
+                self.surface_changed.notify_all();
+                K_IO_RETURN_SUCCESS
+            }
+            _ => K_IO_RETURN_UNSUPPORTED,
+        }
+    }
+
+    fn pipeline_refused(&self, client: &str, type_: u32, msg: &[u8], status: u32) {
+        let n = self.pipelines_refused.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 64 {
+            return;
+        }
+        let mut name = String::new();
+        if type_ == RGFX_CMD_RENDER_PIPELINE_CREATE && msg.len() >= SIZEOF_RgfxRenderPipelineCreate {
+            let off = get32(msg, RgfxRenderPipelineCreate_fragment_name_offset) as usize;
+            let len = get32(msg, RgfxRenderPipelineCreate_fragment_name_len) as usize;
+            if off <= msg.len() && len <= msg.len() - off {
+                name = String::from_utf8_lossy(&msg[off..off + len]).into_owned();
+            }
+        } else if type_ == RGFX_CMD_COMPUTE_PIPELINE_CREATE && msg.len() >= SIZEOF_RgfxComputePipelineCreate {
+            let off = get32(msg, RgfxComputePipelineCreate_name_offset) as usize;
+            let len = get32(msg, RgfxComputePipelineCreate_name_len) as usize;
+            if off <= msg.len() && len <= msg.len() - off {
+                name = String::from_utf8_lossy(&msg[off..off + len]).into_owned();
+            }
+        }
+        let kind = if type_ == RGFX_CMD_RENDER_PIPELINE_CREATE {
+            "render"
+        } else if type_ == RGFX_CMD_COMPUTE_PIPELINE_CREATE {
+            "compute"
+        } else {
+            "other"
+        };
+        let display_name = if name.is_empty() { "(unnamed)" } else { name.as_str() };
+        let tail = if n == 64 { " (no more of these this run)" } else { "" };
+        self.say(&format!("pipeline refused: client {client}, {kind} pipeline {display_name}: status {status}{tail}"));
+    }
+
+    // ---- Shared event ports -------------------------------------------------------------------------------------
+
+    fn event_call<G: FnMut() -> bool>(
+        &self,
+        c: &Arc<ClientShared>,
+        rq: &gpulink::Request,
+        rp: &mut gpulink::Reply,
+        gone: G,
+    ) -> i32 {
+        let exporting = rq.op == gpulink::EVENT_EXPORT;
+        if rq.scalars_in != 4 || rq.scalars_out != if exporting { 1 } else { 2 } {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        let (name, ctx, event, listen) = (rq.input[0], rq.input[1], rq.input[2], rq.input[3]);
+        if !rgfx_port_ids_in_context(ctx, event, listen) {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        let context = {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+            if !cl.has_context || cl.context as u64 != ctx || !cl.queues.iter().any(|q| q.create.obj_id == listen) {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            }
+            let context = cl.context;
+            let Some(ev) = st.events.get_mut(&name) else { return K_IO_RETURN_BAD_ARGUMENT };
+            if exporting {
+                if ev.exported || ev.exporting {
+                    return K_IO_RETURN_EXCLUSIVE_ACCESS;
+                }
+                ev.exporting = true;
+            } else if !ev.exported {
+                return K_IO_RETURN_NOT_READY;
+            }
+            context
+        };
+        let mut reply = Vec::new();
+        if exporting {
+            let r = self.post_with(
+                rgfx_shared_event_name_message(event, name, listen),
+                RGFX_EVT_COMPLETE,
+                Some(&mut reply),
+                None,
+                gone,
+            );
+            let status = if r == K_IO_RETURN_SUCCESS { status_of(&reply) } else { RGFX_STATUS_REFUSED };
+            let named = r == K_IO_RETURN_SUCCESS && status == RGFX_STATUS_OK;
+            {
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ev) = st.events.get_mut(&name) {
+                    ev.exporting = false;
+                    ev.exported = named;
+                }
+            }
+            if !named {
+                self.post_fire(rgfx_shared_event_unname_message(name));
+            }
+            self.verbose(&format!("context {context}: event {event:#x} is port {name}'s (status {status})"));
+            rp.out[0] = status as u64;
+            return r;
+        }
+        let r = self.post_with(
+            rgfx_shared_event_import_message(event, name, listen),
+            RGFX_EVT_SHARED_EVENT_VALUE,
+            Some(&mut reply),
+            None,
+            gone,
+        );
+        if r == K_IO_RETURN_ABORTED {
+            self.post_fire(object_destroy(event));
+        }
+        if r != K_IO_RETURN_SUCCESS {
+            return r;
+        }
+        if reply.len() < SIZEOF_RgfxSharedEventValue {
+            return K_IO_RETURN_INTERNAL_ERROR;
+        }
+        rp.out[0] = get32(&reply, RgfxSharedEventValue_status) as u64;
+        rp.out[1] = get(&reply, RgfxSharedEventValue_value);
+        K_IO_RETURN_SUCCESS
+    }
+
+    fn event_unname(&self, name: u64) {
+        let _display = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let e = {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = st.events.remove(&name) else { return };
+            self.events_changed.notify_all();
+            e
+        };
+        if e.display_obj != 0 {
+            self.post_fire(object_destroy(e.display_obj));
+        }
+        if e.exported || e.exporting {
+            self.post_fire(rgfx_shared_event_unname_message(name));
+        }
+    }
+
+    // ---- Surfaces in place --------------------------------------------------------------------------------------
+
+    fn prepare_surface_texture(&self, c: &Arc<ClientShared>, context: u32, msg: &mut [u8]) {
+        let iosurface_id = get32(msg, RgfxTextureFromIOSurface_iosurface_id);
+        let desc = bytes(msg, RgfxTextureFromIOSurface_desc);
+        let usage = get32(desc, RgfxTextureDescriptor_usage);
+        let width = get32(desc, RgfxTextureDescriptor_width);
+        let height = get32(desc, RgfxTextureDescriptor_height);
+        let swizzle = get32(desc, RgfxTextureDescriptor_swizzle);
+        let pixel_format = get32(desc, RgfxTextureDescriptor_pixel_format);
+
+        const K_SHADER_READ: u32 = 1;
+        const K_RENDER_TARGET: u32 = 4;
+        if usage == K_SHADER_READ {
+            self.wait_for_surface_writers(context, iosurface_id);
+        }
+        let Some(ref display_out) = self.started().display_out else { return };
+        if width != display_out.width() || height != display_out.height() {
+            return;
+        }
+        const K_BGRA8: u32 = 80;
+        const K_BGRA8_SRGB: u32 = 81;
+        const K_RGBA: u32 = 0x0504_0302;
+        const K_RGB_ONE: u32 = 0x0104_0302;
+        if swizzle != K_RGBA {
+            return;
+        }
+        if c.draws_poster && usage == K_RENDER_TARGET && pixel_format == K_BGRA8_SRGB {
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = surf.surfaces.get_mut(&iosurface_id) {
+                b.poster = true;
+            }
+            return;
+        }
+        if !c.compositor || usage != K_SHADER_READ || pixel_format != K_BGRA8 {
+            return;
+        }
+        {
+            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !surf.surfaces.get(&iosurface_id).is_some_and(|b| b.poster) {
+                return;
+            }
+        }
+        set(bytes_mut(msg, RgfxTextureFromIOSurface_desc), RgfxTextureDescriptor_swizzle, K_RGB_ONE as u64);
+        self.verbose(&format!("opaque poster view of surface {iosurface_id}"));
+    }
+
+    fn wait_for_surface_writers(&self, context: u32, surface: u32) {
+        let writes: Vec<(u64, u64)> = {
+            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(b) = surf.surfaces.get(&surface) else { return };
+            b.writes.iter().copied().filter(|w| (w.0 >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context as u64).collect()
+        };
+        if writes.is_empty() {
+            return;
+        }
+        let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (_st, timeout) = self
+            .queues_changed
+            .wait_timeout_while(st, Duration::from_millis(500), |st| {
+                writes.iter().any(|&(q, seq)| st.still_runs(q, seq))
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if timeout.timed_out() {
+            self.verbose(&format!("surface {surface}: a read view still has pending writes after 500 ms"));
+        }
+    }
+
+    fn surface_block<G: FnMut() -> bool>(
+        &self,
+        c: &Arc<ClientShared>,
+        inp: &[u64; gpulink::SCALARS],
+        struct_in: &[u8],
+        rp: &mut gpulink::Reply,
+        mut gone: G,
+    ) -> i32 {
+        let s = self.started();
+        let size = inp[2];
+        let ram_offset = inp[6];
+        let length = inp[7];
+        let surface = inp[4] as u32;
+        if !s.surfaces_in_place || inp[3] != 1 || inp[5] == 0 || surface == 0 {
+            return K_IO_RETURN_UNSUPPORTED;
+        }
+        if size == 0
+            || size > K_SURFACE_SPAN
+            || length == 0
+            || !ram_offset.is_multiple_of(K_PAGE)
+            || !length.is_multiple_of(K_PAGE)
+            || ram_offset > s.ram_size
+            || length > s.ram_size - ram_offset
+        {
+            return K_IO_RETURN_UNSUPPORTED;
+        }
+        let context = {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.clients.get(&c.id).map_or(0, |cl| cl.context)
+        };
+        let with_layout = struct_in.len() >= SIZEOF_RgfxSurfacePagesLayout;
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(b) = surf.surfaces.get_mut(&surface) {
+                if b.making || b.releasing {
+                    let (guard, _) = self
+                        .surface_changed
+                        .wait_timeout(surf, Duration::from_millis(200))
+                        .unwrap_or_else(|e| e.into_inner());
+                    surf = guard;
+                    if gone() {
+                        return K_IO_RETURN_ABORTED;
+                    }
+                    continue;
+                }
+                if b.ram_offset != ram_offset || b.length != length || b.size != size {
+                    return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                let entry = b.holds.entry(c.id).or_insert(0);
+                let first_for_client = *entry == 0;
+                *entry += 1;
+                let n_holds = b.holds.len() as u32;
+                let (b_offset, b_size, b_serial) = (b.offset, b.size, b.serial);
+                if first_for_client {
+                    self.post_fire(block_grant(RGFX_CMD_BLOCK_SHARE, context, b_offset, b_size));
+                    unsafe { store32(s.region().add((b_offset + K_SURFACE_CLIENTS_AT) as usize), n_holds) };
+                }
+                rp.out[0] = b_offset;
+                rp.out[1] = b_size;
+                rp.out[2] = b_serial;
+                rp.out[3] = 0;
+                rp.out[4] = 1;
+                rp.map_offset = b_offset;
+                rp.map_size = K_SURFACE_SPAN;
+                return K_IO_RETURN_SUCCESS;
+            }
+            break;
+        }
+        let offset = {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(off) = st.take_block(K_SURFACE_TAKEN, K_PAGE) else { return K_IO_RETURN_NO_RESOURCES };
+            off
+        };
+        surf.serials += 1;
+        let serial = surf.serials;
+        surf.surfaces.insert(
+            surface,
+            SurfaceBlock { offset, size, serial, ram_offset, length, making: true, ..Default::default() },
+        );
+        unsafe {
+            std::ptr::write_bytes(s.region().add(offset as usize), 0, K_SURFACE_TAKEN as usize);
+            store32(s.region().add((offset + K_SURFACE_CLIENTS_AT) as usize), 1);
+            let mut run = [0u8; SIZEOF_RgfxPageRun];
+            run[0..8].copy_from_slice(&(K_SURFACE_RAM_BASE + ram_offset).to_le_bytes());
+            run[8..16].copy_from_slice(&length.to_le_bytes());
+            std::ptr::copy_nonoverlapping(
+                run.as_ptr(),
+                s.region().add((offset + K_SURFACE_RUNS_FROM) as usize),
+                SIZEOF_RgfxPageRun,
+            );
+        }
+        drop(surf);
+
+        let msg_size = if with_layout {
+            RGFX_SURFACE_PAGES_LAYOUT_OFFSET as usize + SIZEOF_RgfxSurfacePagesLayout
+        } else {
+            RGFX_SURFACE_PAGES_LAYOUT_OFFSET as usize
+        };
+        let mut msg = message(RGFX_CMD_SURFACE_PAGES, msg_size);
+        set(&mut msg, RgfxSurfacePages_context, context as u64);
+        set(&mut msg, RgfxSurfacePages_run_count, 1);
+        set(&mut msg, RgfxSurfacePages_block_offset, offset);
+        set(&mut msg, RgfxSurfacePages_block_size, K_SURFACE_TOTAL);
+        set(&mut msg, RgfxSurfacePages_runs_offset, offset + K_SURFACE_RUNS_FROM);
+        set(&mut msg, RgfxSurfacePages_length, length);
+        set(
+            &mut msg[RGFX_SURFACE_PAGES_CACHE_OFFSET as usize..],
+            RgfxSurfacePagesCache_flags,
+            RGFX_SURFACE_PAGES_CACHED as u64,
+        );
+        if with_layout {
+            msg[RGFX_SURFACE_PAGES_LAYOUT_OFFSET as usize..msg_size]
+                .copy_from_slice(&struct_in[..SIZEOF_RgfxSurfacePagesLayout]);
+        }
+
+        let mut reply = Vec::new();
+        let r = self.post_with(msg, RGFX_EVT_COMPLETE, Some(&mut reply), None, gone);
+        let status = if r == K_IO_RETURN_SUCCESS { status_of(&reply) } else { RGFX_STATUS_REFUSED };
+
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if r != K_IO_RETURN_SUCCESS || status != RGFX_STATUS_OK {
+            if r == K_IO_RETURN_SUCCESS {
+                surf.refused += 1;
+                if surf.refused <= 8 {
+                    self.say(&format!(
+                        "surface {surface}: the device refused its pages (status {status}): it is copied"
+                    ));
+                }
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.give_block(s.region(), offset, K_SURFACE_TAKEN);
+            }
+            surf.surfaces.remove(&surface);
+            self.surface_changed.notify_all();
+            return if r == K_IO_RETURN_SUCCESS { K_IO_RETURN_UNSUPPORTED } else { r };
+        }
+        if let Some(b) = surf.surfaces.get_mut(&surface) {
+            b.making = false;
+            b.holds.insert(c.id, 1);
+        }
+        self.post_fire(block_grant(RGFX_CMD_BLOCK_SHARE, context, offset, size));
+        self.surface_changed.notify_all();
+        rp.out[0] = offset;
+        rp.out[1] = size;
+        rp.out[2] = serial;
+        rp.out[3] = 1;
+        rp.out[4] = 1;
+        rp.map_offset = offset;
+        rp.map_size = K_SURFACE_SPAN;
+        self.verbose(&format!(
+            "surface {surface}: block {offset:#x} in place, {} KiB at {ram_offset:#x}{}",
+            length >> 10,
+            if with_layout { "" } else { ", no layout" }
+        ));
+        K_IO_RETURN_SUCCESS
+    }
+
+    fn surface_let_go(&self, client_id: u64, context: u32, offset: u64, all: bool) -> i32 {
+        let s = self.started();
+        let surface = {
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((&surface_id, b)) =
+                surf.surfaces.iter_mut().find(|(_, b)| b.offset == offset && !b.making && !b.releasing)
+            else {
+                return K_IO_RETURN_BAD_ARGUMENT;
+            };
+            let Some(cnt) = b.holds.get_mut(&client_id) else { return K_IO_RETURN_BAD_ARGUMENT };
+            if !all {
+                *cnt -= 1;
+                if *cnt > 0 {
+                    return K_IO_RETURN_SUCCESS;
+                }
+            }
+            b.holds.remove(&client_id);
+            if !b.holds.is_empty() {
+                let n_holds = b.holds.len() as u32;
+                let (b_offset, b_size) = (b.offset, b.size);
+                self.post_fire(block_grant(RGFX_CMD_BLOCK_UNSHARE, context, b_offset, b_size));
+                unsafe { store32(s.region().add((b_offset + K_SURFACE_CLIENTS_AT) as usize), n_holds) };
+                return K_IO_RETURN_SUCCESS;
+            }
+            b.releasing = true;
+            surface_id
+        };
+        let release = block_release(context, offset, K_SURFACE_TOTAL);
+        let mut reply = Vec::new();
+        let mut asked = false;
+        self.post_with(release, RGFX_EVT_COMPLETE, Some(&mut reply), None, || {
+            if !asked {
+                asked = self.present_none(Some("a surface block's release waits"), offset);
+            }
+            false
+        });
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if status_of(&reply) == RGFX_STATUS_OK {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.give_block(s.region(), offset, K_SURFACE_TAKEN);
+        } else {
+            self.say(&format!(
+                "surface {surface}: the release of its block at {offset:#x} was answered {}; it stays held",
+                status_of(&reply)
+            ));
+        }
+        surf.surfaces.remove(&surface);
+        self.surface_changed.notify_all();
+        K_IO_RETURN_SUCCESS
+    }
+
+    fn surface_let_go_all(&self, client_id: u64, context: u32) {
+        loop {
+            let offset = {
+                let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                surf.surfaces
+                    .values()
+                    .find(|b| b.holds.contains_key(&client_id) && !b.making && !b.releasing)
+                    .map(|b| b.offset)
+            };
+            let Some(offset) = offset else { return };
+            if self.surface_let_go(client_id, context, offset, true) != K_IO_RETURN_SUCCESS {
+                return;
+            }
+        }
+    }
+
+    fn surface_lock(&self, fd: RawFd, surface: u32, read_only: bool) -> i32 {
+        let s = self.started();
+        let peer_check = Duration::from_millis(200);
+        let mut next_check = Instant::now() + peer_check;
+        let (writes, serial, offset, written) = {
+            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let Some(b) = surf.surfaces.get(&surface) else { return K_IO_RETURN_SUCCESS };
+                if !b.making && !b.releasing && !b.syncing {
+                    break;
+                }
+                let wait_for = next_check.saturating_duration_since(Instant::now());
+                let (guard, _) = self.surface_changed.wait_timeout(surf, wait_for).unwrap_or_else(|e| e.into_inner());
+                surf = guard;
+                if Instant::now() >= next_check {
+                    drop(surf);
+                    let is_gone = peer_gone(fd);
+                    surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    next_check = Instant::now() + peer_check;
+                    if is_gone {
+                        return K_IO_RETURN_ABORTED;
+                    }
+                }
+            }
+            surf.locks += 1;
+            let b = surf.surfaces.get_mut(&surface).unwrap();
+            b.syncing = true;
+            let writes = b.writes.clone();
+            let serial = b.serial;
+            let offset = b.offset;
+            let written = b.written;
+            b.written = false;
+            (writes, serial, offset, written)
+        };
+
+        let mut result = K_IO_RETURN_SUCCESS;
+        if !writes.is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let qcheck = Duration::from_millis(100);
+            let mut next_qcheck = Instant::now() + qcheck;
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            while result == K_IO_RETURN_SUCCESS && writes.iter().any(|&(q, seq)| st.still_runs(q, seq)) {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(st);
+                    let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    surf.waits_out += 1;
+                    if surf.waits_out <= 8 {
+                        self.say(&format!(
+                            "surface {surface}: a CPU lock goes on with a command buffer that writes it not complete \
+                             after 5 s"
+                        ));
+                    }
+                    break;
+                }
+                let until = deadline.min(next_qcheck);
+                let (guard, _) = self
+                    .queues_changed
+                    .wait_timeout(st, until.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if Instant::now() >= next_qcheck {
+                    drop(st);
+                    let is_gone = peer_gone(fd);
+                    st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    next_qcheck = Instant::now() + qcheck;
+                    if is_gone {
+                        result = K_IO_RETURN_ABORTED;
+                    }
+                }
+            }
+        }
+        if written && result == K_IO_RETURN_SUCCESS {
+            let mut dl = message(RGFX_CMD_SURFACE_DOWNLOAD, SIZEOF_RgfxSurfaceDownload);
+            set(&mut dl, RgfxSurfaceDownload_block_offset, offset);
+            let mut reply = Vec::new();
+            result = self.post_with(dl, RGFX_EVT_COMPLETE, Some(&mut reply), None, || peer_gone(fd));
+            if result == K_IO_RETURN_SUCCESS && status_of(&reply) != RGFX_STATUS_OK {
+                let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                surf.downloads_refused += 1;
+                if surf.downloads_refused <= 8 {
+                    self.say(&format!(
+                        "surface {surface}: the device's copy was not written to its pages (status {})",
+                        status_of(&reply)
+                    ));
+                }
+            }
+        }
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inc_downloads = false;
+        if let Some(now_b) = surf.surfaces.get_mut(&surface) {
+            if now_b.serial == serial {
+                now_b.syncing = false;
+                if result == K_IO_RETURN_SUCCESS {
+                    if written {
+                        inc_downloads = true;
+                    }
+                    now_b.writes.retain(|w| !writes.contains(w));
+                    if !read_only {
+                        now_b.cpu_gen += 1;
+                        unsafe {
+                            store64(s.region().add((now_b.offset + K_SURFACE_GEN_AT) as usize), now_b.cpu_gen);
+                        }
+                    }
+                } else if written {
+                    now_b.written = true;
+                }
+            }
+        }
+        if inc_downloads {
+            surf.downloads += 1;
+        }
+        self.surface_changed.notify_all();
+        result
+    }
+
+    fn surface_gone(&self, fd: RawFd, surface: u32) -> i32 {
+        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let peer_check = Duration::from_millis(100);
+        let mut next_check = Instant::now() + peer_check;
+        while surf.surfaces.contains_key(&surface) {
+            let now = Instant::now();
+            if now >= deadline {
+                return K_IO_RETURN_TIMEOUT;
+            }
+            let until = deadline.min(next_check);
+            let (guard, _) = self
+                .surface_changed
+                .wait_timeout(surf, until.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            surf = guard;
+            if !surf.surfaces.contains_key(&surface) {
+                break;
+            }
+            if Instant::now() >= next_check {
+                drop(surf);
+                let is_gone = peer_gone(fd);
+                surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                next_check = Instant::now() + peer_check;
+                if is_gone {
+                    return K_IO_RETURN_ABORTED;
+                }
+            }
+        }
+        K_IO_RETURN_SUCCESS
+    }
+
+    // ---- Display events & present -------------------------------------------------------------------------------
+
+    fn display_start_locked(&self, disp: &mut DisplayState) -> bool {
+        {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.display_queue != 0 {
+                return true;
+            }
+        }
+        if disp.failed {
+            return false;
+        }
+        disp.failed = true;
+        let (offset, context) = {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(off) = st.take_block(K_DISPLAY_BLOCK, K_PAGE) else {
+                self.say("the display: no room for its queue's rings");
+                return false;
+            };
+            let ctx = st.next_context;
+            st.next_context = if ctx + 1 < K_CONTEXT_NUMBER_LIMIT { ctx + 1 } else { 1 };
+            (off, ctx)
+        };
+        self.post_fire(block_grant(RGFX_CMD_BLOCK_GRANT, context, offset, K_DISPLAY_BLOCK));
+        let obj_id = ((context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+        let complete_offset = offset + K_DISPLAY_BLOCK / 2;
+        let mut open = message(RGFX_CMD_QUEUE_CREATE, SIZEOF_RgfxQueueCreate);
+        set(&mut open, RgfxQueueCreate_obj_id, obj_id);
+        set(&mut open, RgfxQueueCreate_submit_offset, offset);
+        set(&mut open, RgfxQueueCreate_complete_offset, complete_offset);
+        set(&mut open, RgfxQueueCreate_submit_data_size, K_DISPLAY_RING as u64);
+        set(&mut open, RgfxQueueCreate_complete_data_size, K_DISPLAY_RING as u64);
+        set(&mut open, RgfxQueueCreate_vector, RGFX_CONTROL_VECTOR as u64);
+
+        let s = self.started();
+        unsafe {
+            let consumed = load64(s.region().add(complete_offset as usize + K_CONSUMER));
+            self.display_consumed.store(consumed, Ordering::Relaxed);
+            store32(s.region().add(complete_offset as usize + K_ARMED), 1);
+        }
+        self.display_complete.store(complete_offset, Ordering::Release);
+        let mut reply = Vec::new();
+        self.post_wait(open, RGFX_EVT_COMPLETE, &mut reply);
+        if status_of(&reply) != RGFX_STATUS_OK {
+            self.say(&format!("the display: its queue's create was answered {}", status_of(&reply)));
+            self.display_complete.store(0, Ordering::Release);
+            return false;
+        }
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.display_context = context;
+            st.display_queue = obj_id;
+        }
+        disp.failed = false;
+        self.say(&format!("the display holds context {context}"));
+        true
+    }
+
+    fn display_event(&self, name: u64) -> u64 {
+        let mut disp = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = st.events.get(&name) else { return 0 };
+            if !e.exported {
+                return 0;
+            }
+            if e.display_obj != 0 {
+                return e.display_obj;
+            }
+        }
+        if !self.display_start_locked(&mut disp) {
+            return 0;
+        }
+        let (display_context, display_queue) = {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            (st.display_context, st.display_queue)
+        };
+        disp.ids += 1;
+        let obj = ((display_context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | disp.ids;
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = st.events.get_mut(&name) {
+                e.display_obj = obj;
+            } else {
+                return 0;
+            }
+        }
+        let mut reply = Vec::new();
+        self.post_wait(
+            rgfx_shared_event_import_message(obj, name, display_queue),
+            RGFX_EVT_SHARED_EVENT_VALUE,
+            &mut reply,
+        );
+        let (status, val) = if reply.len() >= SIZEOF_RgfxSharedEventValue {
+            (get32(&reply, RgfxSharedEventValue_status), get(&reply, RgfxSharedEventValue_value))
+        } else {
+            (RGFX_STATUS_INVALID_ARGUMENT, 0)
+        };
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = st.events.get_mut(&name) else { return 0 };
+        if reply.len() < SIZEOF_RgfxSharedEventValue || status != RGFX_STATUS_OK {
+            self.say(&format!("the display: no event of port {name} (status {status})"));
+            e.display_obj = 0;
+            return 0;
+        }
+        if e.value < val {
+            e.value = val;
+        }
+        self.verbose(&format!("the display: event {obj:#x} of port {name}, at {val}"));
+        obj
+    }
+
+    fn display_wait(&self, fd: RawFd, name: u64, value: u64, timeout_ms: u64, now_val: &mut u64) -> i32 {
+        if self.display_event(name) == 0 {
+            return K_IO_RETURN_NOT_READY;
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let peer_check = Duration::from_millis(200);
+        let mut next_check = Instant::now() + peer_check;
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(e) = st.events.get(&name) else { return K_IO_RETURN_ABORTED };
+            *now_val = e.value;
+            if *now_val >= value {
+                return K_IO_RETURN_SUCCESS;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return K_IO_RETURN_TIMEOUT;
+            }
+            let until = deadline.min(next_check);
+            let (guard, _) = self
+                .events_changed
+                .wait_timeout(st, until.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if Instant::now() >= next_check {
+                drop(st);
+                let is_gone = peer_gone(fd);
+                st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                next_check = Instant::now() + peer_check;
+                if is_gone {
+                    return K_IO_RETURN_ABORTED;
+                }
+            }
+        }
+    }
+
+    fn display_signal(&self, name: u64, value: u64) -> i32 {
+        let obj = self.display_event(name);
+        if obj == 0 {
+            return K_IO_RETURN_NOT_READY;
+        }
+        let mut msg = message(RGFX_CMD_SHARED_EVENT_SET_VALUE, SIZEOF_RgfxSharedEventSetValue);
+        set(&mut msg, RgfxSharedEventSetValue_obj_id, obj);
+        set(&mut msg, RgfxSharedEventSetValue_value, value);
+        self.post_fire(msg);
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = st.events.get_mut(&name) {
+            if e.value < value {
+                e.value = value;
+            }
+        }
+        self.events_changed.notify_all();
+        K_IO_RETURN_SUCCESS
+    }
+
+    fn present(&self, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64) -> i32 {
+        *copied = 0;
+        let Some(ref display_out) = self.started().display_out else { return K_IO_RETURN_UNSUPPORTED };
+        if surface == 0 || !display_out.showing() {
+            self.present_none(if surface == 0 { None } else { Some("the app shows nothing") }, 0);
+            return if surface == 0 { K_IO_RETURN_SUCCESS } else { K_IO_RETURN_UNSUPPORTED };
+        }
+        let drawn = {
+            let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if surface == p.refused_surface {
+                return K_IO_RETURN_UNSUPPORTED;
+            }
+            let seqno = self.post_present_locked(&mut p, surface);
+            p.copies.insert(seqno, false);
+            display_out.note_presented(since_ns);
+            let (mut p, _) = self
+                .copy_changed
+                .wait_timeout_while(p, Duration::from_millis(K_PRESENT_DRAWN_MS), |p| {
+                    !p.copies.get(&seqno).copied().unwrap_or(false)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            let drawn = p.copies.remove(&seqno).unwrap_or(false);
+            if drawn {
+                *copied = 1;
+            } else {
+                let n = self.presents_not_drawn.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 10 || n.is_multiple_of(256) {
+                    self.say(&format!(
+                        "the display: no copy of surface {surface}'s present after {K_PRESENT_DRAWN_MS} ms ({n} so far)"
+                    ));
+                }
+            }
+            drawn
+        };
+        if drawn && since_ns != 0 && period_ns != 0 && self.config.frame_hint {
+            let now = monotonic_ns();
+            if now > since_ns {
+                self.frame_hint.report((now - since_ns) as i64, period_ns as i64);
+            }
+        }
+        K_IO_RETURN_SUCCESS
+    }
+
+    fn present_none(&self, why: Option<&str>, releasing: u64) -> bool {
+        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if p.shown_surface == 0 {
+            return false;
+        }
+        if releasing != 0 && p.shown_block != 0 && releasing != p.shown_block {
+            return false;
+        }
+        if let Some(w) = why {
+            self.verbose(&format!("the display lets go of surface {}: {w}", p.shown_surface));
+        }
+        self.post_present_locked(&mut p, 0);
+        true
+    }
+
+    fn post_present_locked(&self, p: &mut PresentState, surface: u32) -> u64 {
+        p.present_ids = p.present_ids.wrapping_add(1);
+        let tx_id = p.present_ids;
+        let mut cached = false;
+        let mut cpu_gen = 0u64;
+        p.shown_block = 0;
+        if surface != 0 {
+            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = surf.surfaces.get(&surface) {
+                if !b.making && !b.releasing {
+                    cached = true;
+                    p.shown_block = b.offset;
+                    cpu_gen = b.cpu_gen;
+                }
+            }
+        }
+        let msg_size = if cached {
+            RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen
+        } else {
+            SIZEOF_RgfxPresentSurface
+        };
+        let mut msg = message(RGFX_CMD_PRESENT_SURFACE, msg_size);
+        set(&mut msg, RgfxPresentSurface_iosurface_id, surface as u64);
+        set(&mut msg, RgfxPresentSurface_transaction_id, tx_id as u64);
+        if cached {
+            set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);
+        }
+        let mut seqno = 0u64;
+        self.post_with(msg, 0, None, Some(&mut seqno), || false);
+        p.presents.insert(seqno, surface);
+        p.shown_surface = surface;
+        p.shown_seqno = seqno;
+        seqno
+    }
+
+    fn present_answered(&self, seqno: u64, status: u32) -> bool {
+        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(surface) = p.presents.remove(&seqno) else { return false };
+        if status == RGFX_STATUS_OK {
+            p.refused_surface = 0;
+        } else {
+            if seqno == p.shown_seqno {
+                p.shown_block = 0;
+            }
+            p.refused_surface = surface;
+            p.presents_refused += 1;
+            if p.presents_refused <= 10 || p.presents_refused.is_multiple_of(256) {
+                self.say(&format!(
+                    "the display: the present of surface {surface} was answered {status} ({} so far)",
+                    p.presents_refused
+                ));
+            }
+        }
+        true
+    }
+
+    // ---- Trace & verbose accounting -----------------------------------------------------------------------------
+
+    fn note_texture(&self, msg: &[u8]) {
+        if msg.len() < SIZEOF_RgfxMsgHeader + 8 {
+            return;
+        }
+        let h_type = get32(msg, RgfxMsgHeader_type);
+        let obj_id = u64::from_le_bytes(msg[SIZEOF_RgfxMsgHeader..SIZEOF_RgfxMsgHeader + 8].try_into().unwrap());
+        let place = |id: u64, at: u64| {
+            let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if tr.where_.len() > 200_000 {
+                tr.where_.clear();
+            }
+            tr.where_.insert(id, at);
+        };
+        let placed = |id: u64| -> Option<u64> {
+            let tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+            tr.where_.get(&id).copied()
+        };
+        if h_type == RGFX_CMD_HEAP_OVER_HOST_MEMORY && msg.len() >= SIZEOF_RgfxHeapOverHostMemory {
+            return place(obj_id, get(msg, RgfxHeapOverHostMemory_region_offset));
+        } else if h_type == RGFX_CMD_HEAP_OVER_PAGES && msg.len() >= SIZEOF_RgfxHeapOverPages {
+            return place(obj_id, get(msg, RgfxHeapOverPages_block_offset));
+        } else if h_type == RGFX_CMD_BUFFER_OVER_HOST_MEMORY && msg.len() >= SIZEOF_RgfxBufferOverHostMemory {
+            return place(obj_id, get(msg, RgfxBufferOverHostMemory_region_offset));
+        } else if h_type == RGFX_CMD_BUFFER_OVER_PAGES && msg.len() >= SIZEOF_RgfxBufferOverPages {
+            return place(obj_id, get(msg, RgfxBufferOverPages_block_offset) + get(msg, RgfxBufferOverPages_offset));
+        } else if h_type == RGFX_CMD_BUFFER_AT_OFFSET && msg.len() >= SIZEOF_RgfxBufferAtOffset {
+            if let Some(heap) = placed(get(msg, RgfxBufferAtOffset_heap_obj_id)) {
+                place(obj_id, heap + get(msg, RgfxBufferAtOffset_offset));
+            }
+            return;
+        } else if h_type == RGFX_CMD_BUFFER_MANAGED_AT_OFFSET && msg.len() >= SIZEOF_RgfxBufferManagedAtOffset {
+            if let Some(heap) = placed(get(msg, RgfxBufferManagedAtOffset_heap_obj_id)) {
+                place(obj_id, heap + get(msg, RgfxBufferManagedAtOffset_offset));
+            }
+            return;
+        }
+
+        let mut wh = (0u32, 0u32);
+        let mut format = 0u32;
+        let kind: u8;
+        let mut memoryless = false;
+        let read_desc = |d: &[u8]| -> ((u32, u32), u32) {
+            (
+                (get32(d, RgfxTextureDescriptor_width), get32(d, RgfxTextureDescriptor_height)),
+                get32(d, RgfxTextureDescriptor_pixel_format),
+            )
+        };
+        if h_type == RGFX_CMD_TEXTURE_CREATE && msg.len() >= SIZEOF_RgfxTextureCreate {
+            let d = bytes(msg, RgfxTextureCreate_desc);
+            (wh, format) = read_desc(d);
+            kind = if get(msg, RgfxTextureCreate_heap_obj_id) != 0 { b'h' } else { b'p' };
+            memoryless = ((get32(d, RgfxTextureDescriptor_options) >> 4) & 0xf) == 3;
+        } else if h_type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && msg.len() >= SIZEOF_RgfxTextureFromIOSurface {
+            (wh, format) = read_desc(bytes(msg, RgfxTextureFromIOSurface_desc));
+            kind = b'i';
+        } else if h_type == RGFX_CMD_MANAGED_TEXTURE_CREATE && msg.len() >= SIZEOF_RgfxManagedTextureCreate {
+            (wh, format) = read_desc(bytes(msg, RgfxManagedTextureCreate_desc));
+            kind = b'm';
+        } else if h_type == RGFX_CMD_TEXTURE_FROM_BUFFER && msg.len() >= SIZEOF_RgfxTextureFromBuffer {
+            (wh, format) = read_desc(bytes(msg, RgfxTextureFromBuffer_desc));
+            kind = b'b';
+        } else if h_type == RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER && msg.len() >= SIZEOF_RgfxLinearTextureFromBuffer {
+            (wh, format) = read_desc(bytes(msg, RgfxLinearTextureFromBuffer_desc));
+            kind = b'l';
+        } else if h_type == RGFX_CMD_SHARED_TEXTURE_CREATE && msg.len() >= SIZEOF_RgfxSharedTextureCreate {
+            (wh, format) = read_desc(bytes(msg, RgfxSharedTextureCreate_desc));
+            kind = b's';
+        } else if h_type == RGFX_CMD_SHARED_TEXTURE_IMPORT && msg.len() >= SIZEOF_RgfxSharedTextureImport {
+            kind = b'x';
+        } else if h_type == RGFX_CMD_COMPUTE_PIPELINE_CREATE && msg.len() >= SIZEOF_RgfxComputePipelineCreate {
+            let off = get32(msg, RgfxComputePipelineCreate_name_offset) as usize;
+            let len = get32(msg, RgfxComputePipelineCreate_name_len) as usize;
+            if off > msg.len() || len > msg.len() - off {
+                return;
+            }
+            let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if tr.names.len() > 20_000 {
+                tr.names.clear();
+            }
+            tr.names.insert(obj_id, String::from_utf8_lossy(&msg[off..off + len]).into_owned());
+            return;
+        } else if h_type == RGFX_CMD_RENDER_PIPELINE_CREATE && msg.len() >= SIZEOF_RgfxRenderPipelineCreate {
+            let off = get32(msg, RgfxRenderPipelineCreate_fragment_name_offset) as usize;
+            let len = get32(msg, RgfxRenderPipelineCreate_fragment_name_len) as usize;
+            if off > msg.len() || len > msg.len() - off {
+                return;
+            }
+            let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if tr.names.len() > 20_000 {
+                tr.names.clear();
+            }
+            tr.names.insert(obj_id, String::from_utf8_lossy(&msg[off..off + len]).into_owned());
+            return;
+        } else if h_type == RGFX_CMD_TEXTURE_VIEW && msg.len() >= SIZEOF_RgfxTextureView {
+            let parent = get(msg, RgfxTextureView_parent_obj_id);
+            let pf = get32(msg, RgfxTextureView_pixel_format);
+            let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&sz) = tr.sizes.get(&parent) {
+                tr.sizes.insert(obj_id, sz);
+            }
+            tr.formats.insert(obj_id, pf);
+            tr.kinds.insert(obj_id, b'v');
+            return;
+        } else {
+            return;
+        }
+        let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if tr.sizes.len() > 200_000 {
+            tr.sizes.clear();
+            tr.formats.clear();
+            tr.kinds.clear();
+        }
+        tr.sizes.insert(obj_id, wh);
+        tr.formats.insert(obj_id, format);
+        tr.kinds.insert(obj_id, if memoryless { kind.to_ascii_uppercase() } else { kind });
+    }
+
+    fn note_completed_idx(&self, c: &mut Client, qi: usize, c_name: &str, complete: *const u8, producer: u64) -> bool {
+        let data = c.queues[qi].create.complete_data_size as u64;
+        let last_producer = c.queues[qi].last_producer;
+        if data == 0 || producer.wrapping_sub(last_producer) > data {
+            return false;
+        }
+        let queue_obj = c.queues[qi].create.obj_id;
+        let mut moved = false;
+        let mut at = last_producer;
+        while at + 8 <= producer {
+            let off = (at % data) as usize;
+            let rec = unsafe { complete.add(RGFX_RING_HEADER_SIZE as usize + off) };
+            let mut words = [0u8; 8];
+            unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
+            let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
+            if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > data - (at % data) {
+                break;
+            }
+            if self.config.trace && (w1 as usize) >= SIZEOF_RgfxMsgHeader {
+                let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
+                unsafe { std::ptr::copy_nonoverlapping(rec, hdr.as_mut_ptr(), hdr.len()) };
+                let seqno = get(&hdr, RgfxMsgHeader_seqno);
+                let kind = match w0 {
+                    RGFX_EVT_CB_COMPLETE => "complete",
+                    RGFX_EVT_CB_SUBMITTED => "submitted",
+                    RGFX_EVT_CB_SCHEDULED => "scheduled",
+                    _ => "other",
+                };
+                self.say(&format!("rec {c_name}: seq {seqno} {kind} at {:.2}", trace_now_ms()));
+            }
+            if w0 == RGFX_EVT_CB_COMPLETE && (w1 as usize) >= SIZEOF_RgfxMsgHeader {
+                let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
+                unsafe { std::ptr::copy_nonoverlapping(rec, hdr.as_mut_ptr(), hdr.len()) };
+                let seqno = get(&hdr, RgfxMsgHeader_seqno);
+                if seqno > c.queues[qi].completed {
+                    c.queues[qi].completed = seqno;
+                    moved = true;
+                }
+                if self.config.verbose && (w1 as usize) >= SIZEOF_RgfxCbComplete {
+                    let mut done = [0u8; SIZEOF_RgfxCbComplete];
+                    unsafe { std::ptr::copy_nonoverlapping(rec, done.as_mut_ptr(), done.len()) };
+                    let start_ns = get(&done, RgfxCbComplete_gpu_start_ns);
+                    let end_ns = get(&done, RgfxCbComplete_gpu_end_ns);
+                    self.note_gpu_time(c, start_ns, end_ns);
+                    if self.config.trace {
+                        let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if tr.trace_base_ns == 0 {
+                            tr.trace_base_ns = start_ns;
+                        }
+                        let base = tr.trace_base_ns;
+                        let text = tr.posted_text.remove(&(queue_obj, seqno));
+                        if tr.posted_text.len() > 4096 {
+                            tr.posted_text.clear();
+                        }
+                        self.say(&format!(
+                            "cb {c_name}: seq {seqno} from {:.1} ms ran {:.1} ms:{}",
+                            (start_ns as f64 - base as f64) / 1e6,
+                            (end_ns.saturating_sub(start_ns)) as f64 / 1e6,
+                            text.as_deref().unwrap_or(" ?")
+                        ));
+                    }
+                }
+            }
+            at += w1 as u64;
+        }
+        moved
+    }
+
+    fn note_posted_idx(&self, c: &mut Client, qi: usize, scratch: &mut Vec<u8>) {
+        let s = self.started();
+        let ring = unsafe { s.region().add(c.queues[qi].create.submit_offset as usize) };
+        let data = c.queues[qi].create.submit_data_size as u64;
+        let producer = unsafe { load64(ring.add(K_PRODUCER)) };
+        let seen = c.queues[qi].posted_seen;
+        if data == 0 || seen == 0 || producer.wrapping_sub(seen) > data {
+            c.queues[qi].posted_seen = producer;
+            return;
+        }
+        const K_POSTED_SCRATCH_CAP: usize = 256 << 10;
+        let queue_obj = c.queues[qi].create.obj_id;
+        let mut at = seen;
+        while at + 8 <= producer {
+            let off = (at % data) as usize;
+            let rec = unsafe { ring.add(RGFX_RING_HEADER_SIZE as usize + off) };
+            let mut words = [0u8; 8];
+            unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
+            let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
+            if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > data - (at % data) || (w1 as u64) > producer - at {
+                break;
+            }
+            let mut large_record: Vec<u8> = Vec::new();
+            let mut seqno = 0u64;
+            let mut use_large = false;
+            let mut whole = false;
+            if w0 == RGFX_CMD_COMMAND_BUFFER && (w1 as usize) >= SIZEOF_RgfxCommandBuffer {
+                let len = w1 as usize;
+                let dst = if len <= K_POSTED_SCRATCH_CAP {
+                    scratch.resize(len, 0);
+                    &mut *scratch
+                } else {
+                    use_large = true;
+                    large_record.resize(len, 0);
+                    &mut large_record
+                };
+                unsafe { std::ptr::copy_nonoverlapping(rec, dst.as_mut_ptr(), len) };
+                seqno = get(dst, RgfxMsgHeader_seqno);
+                whole = true;
+            } else if w0 == RGFX_CMD_COMMAND_BUFFER_IN_REGION && (w1 as usize) >= SIZEOF_RgfxCommandBufferInRegion {
+                let mut ref_buf = [0u8; SIZEOF_RgfxCommandBufferInRegion];
+                unsafe { std::ptr::copy_nonoverlapping(rec, ref_buf.as_mut_ptr(), ref_buf.len()) };
+                seqno = get(&ref_buf, RgfxMsgHeader_seqno);
+                let region_offset = get(&ref_buf, RgfxCommandBufferInRegion_region_offset);
+                let byte_length = get(&ref_buf, RgfxCommandBufferInRegion_byte_length);
+                if byte_length >= SIZEOF_RgfxCommandBuffer as u64
+                    && byte_length <= (64u64 << 20)
+                    && region_offset <= s.size
+                    && byte_length <= s.size - region_offset
+                {
+                    let len = byte_length as usize;
+                    let dst = if len <= K_POSTED_SCRATCH_CAP {
+                        scratch.resize(len, 0);
+                        &mut *scratch
+                    } else {
+                        use_large = true;
+                        large_record.resize(len, 0);
+                        &mut large_record
+                    };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(s.region().add(region_offset as usize), dst.as_mut_ptr(), len);
+                    }
+                    whole = true;
+                }
+            }
+            if whole {
+                let record: &[u8] = if use_large { &large_record } else { scratch };
+                c.posted_buffers += 1;
+                c.posted_bytes += record.len() as u64;
+                let mut text = String::new();
+                let mut kernel = String::new();
+                let mut pass_draws = 0u32;
+                let mut in_pass = false;
+                let mut pipeline_draws = 0u32;
+                let end_pass =
+                    |in_pass: &mut bool, pass_draws: &mut u32, pipeline_draws: &mut u32, text: &mut String| {
+                        if *in_pass {
+                            let _ = write!(text, ":{pass_draws}d");
+                        }
+                        *in_pass = false;
+                        *pass_draws = 0;
+                        *pipeline_draws = 0;
+                    };
+                let mut o = SIZEOF_RgfxCommandBuffer;
+                while o + SIZEOF_RgfxOpHeader <= record.len() {
+                    let op = &record[o..];
+                    let tag = get32(op, RgfxOpHeader_tag);
+                    let len = get32(op, RgfxOpHeader_len) as usize;
+                    if len < SIZEOF_RgfxOpHeader || !len.is_multiple_of(8) || len > record.len() - o {
+                        break;
+                    }
+                    let body = &op[SIZEOF_RgfxOpHeader..len];
+                    if tag == 1 {
+                        c.passes += 1;
+                        if self.config.trace {
+                            end_pass(&mut in_pass, &mut pass_draws, &mut pipeline_draws, &mut text);
+                            in_pass = true;
+                            let mut color_count = 0u32;
+                            let mut has_ds = false;
+                            if body.len() >= SIZEOF_RgfxRenderPassDesc {
+                                color_count = get32(body, RgfxRenderPassDesc_color_count);
+                                has_ds = get(body, RgfxRenderPassDesc_depth_texture_obj_id) != 0
+                                    || get(body, RgfxRenderPassDesc_stencil_texture_obj_id) != 0;
+                            }
+                            let (mut c_tex, mut c_load, mut c_store) = (0u64, 0u32, 0u32);
+                            if color_count != 0
+                                && body.len() >= SIZEOF_RgfxRenderPassDesc + SIZEOF_RgfxRenderPassColorAttachment
+                            {
+                                let col = &body[SIZEOF_RgfxRenderPassDesc..];
+                                c_tex = get(col, RgfxRenderPassColorAttachment_texture_obj_id);
+                                c_load = get32(col, RgfxRenderPassColorAttachment_load_action);
+                                c_store = get32(col, RgfxRenderPassColorAttachment_store_action);
+                            }
+                            let (wh, format, kind) = {
+                                let tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                (
+                                    tr.sizes.get(&c_tex).copied().unwrap_or((0, 0)),
+                                    tr.formats.get(&c_tex).copied().unwrap_or(0),
+                                    tr.kinds.get(&c_tex).copied().filter(|&k| k != 0).unwrap_or(b'?') as char,
+                                )
+                            };
+                            if self.config.trace_draws {
+                                let _ = write!(text, " #{:x}/f{format}{kind}", c_tex & 0xffff);
+                            }
+                            let load_ch = match c_load {
+                                1 => 'L',
+                                2 => 'C',
+                                _ => '-',
+                            };
+                            let store_ch = match c_store {
+                                1 => 'S',
+                                0 => '-',
+                                _ => 'r',
+                            };
+                            let _ = write!(
+                                text,
+                                "{}R{}x{}/{load_ch}{store_ch}{}",
+                                if self.config.trace_draws { "" } else { " " },
+                                wh.0,
+                                wh.1,
+                                if has_ds { "+ds" } else { "" }
+                            );
+                            if self.config.trace_draws {
+                                for i in 1..color_count.min(8) {
+                                    let att_off =
+                                        SIZEOF_RgfxRenderPassDesc + (i as usize) * SIZEOF_RgfxRenderPassColorAttachment;
+                                    if body.len() < att_off + SIZEOF_RgfxRenderPassColorAttachment {
+                                        break;
+                                    }
+                                    let more = &body[att_off..];
+                                    let m_tex = get(more, RgfxRenderPassColorAttachment_texture_obj_id);
+                                    if m_tex == 0 {
+                                        continue;
+                                    }
+                                    let m_load = get32(more, RgfxRenderPassColorAttachment_load_action);
+                                    let m_store = get32(more, RgfxRenderPassColorAttachment_store_action);
+                                    let (mf, mk) = {
+                                        let tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        (
+                                            tr.formats.get(&m_tex).copied().unwrap_or(0),
+                                            tr.kinds.get(&m_tex).copied().filter(|&k| k != 0).unwrap_or(b'?') as char,
+                                        )
+                                    };
+                                    let lc = match m_load {
+                                        1 => 'L',
+                                        2 => 'C',
+                                        _ => '-',
+                                    };
+                                    let sc = match m_store {
+                                        1 => 'S',
+                                        0 => '-',
+                                        _ => 'r',
+                                    };
+                                    let _ = write!(text, "+{i}#{:x}/f{mf}{mk}/{lc}{sc}", m_tex & 0xffff);
+                                }
+                            }
+                        }
+                    } else if tag == 2 {
+                        c.computes += 1;
+                        if self.config.trace {
+                            end_pass(&mut in_pass, &mut pass_draws, &mut pipeline_draws, &mut text);
+                            text.push_str(" C");
+                        }
+                    } else if tag == 3 {
+                        c.blits += 1;
+                        if self.config.trace {
+                            end_pass(&mut in_pass, &mut pass_draws, &mut pipeline_draws, &mut text);
+                            text.push_str(" B");
+                        }
+                    } else if self.config.trace && (tag == 5 || tag == 6) && body.len() >= 16 {
+                        let b0 = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let b1 = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                        end_pass(&mut in_pass, &mut pass_draws, &mut pipeline_draws, &mut text);
+                        let _ = write!(text, " {}({b0:x},{b1})", if tag == 5 { "signal" } else { "wait" });
+                    } else if self.config.trace_draws
+                        && tag == RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE
+                        && body.len() >= 8
+                    {
+                        let id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if pass_draws != pipeline_draws {
+                            let _ = write!(text, "*{}", pass_draws - pipeline_draws);
+                        }
+                        pipeline_draws = pass_draws;
+                        let name = tr.names.get(&id).map(String::as_str).unwrap_or("?");
+                        let _ = write!(text, " {{{name}}}");
+                    } else if self.config.trace_draws && tag == RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE && body.len() >= 16
+                    {
+                        let d0 = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let d1 = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                        let tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let wh = tr.sizes.get(&d0).copied().unwrap_or((0, 0));
+                        let f = tr.formats.get(&d0).copied().unwrap_or(0);
+                        let k = tr.kinds.get(&d0).copied().filter(|&k| k != 0).unwrap_or(b'?') as char;
+                        let _ = write!(text, " t{d1}=#{:x}:{}x{}/f{f}{k}", d0 & 0xffff, wh.0, wh.1);
+                    } else if self.config.trace_draws && tag == RGFX_OP_RENDER_SET_SCISSOR_RECT && body.len() >= 32 {
+                        let d0 = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let d1 = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                        let d2 = u64::from_le_bytes(body[16..24].try_into().unwrap());
+                        let d3 = u64::from_le_bytes(body[24..32].try_into().unwrap());
+                        let _ = write!(text, " s{d0},{d1}+{d2}x{d3}");
+                    } else if self.config.trace && tag == RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE && body.len() >= 8
+                    {
+                        let id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        kernel = tr.names.get(&id).cloned().unwrap_or_else(|| "?".to_string());
+                        let _ = write!(text, "[{kernel}]");
+                    } else if self.config.trace && tag == RGFX_OP_COMPUTE_SET_TEXTURE && body.len() >= 16 {
+                        let id = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let wh = tr.sizes.get(&id).copied().unwrap_or((0, 0));
+                        let f = tr.formats.get(&id).copied().unwrap_or(0);
+                        let _ = write!(text, " t{}x{}/f{f}", wh.0, wh.1);
+                        if self.config.trace_draws {
+                            let _ = write!(text, "#{:x}", id & 0xffff);
+                        }
+                    } else if self.config.trace && tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && body.len() >= 16 {
+                        let d0 = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let d1 = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                        let _ = write!(text, " block{d0}x{d1}");
+                    } else if self.config.trace
+                        && tag == RGFX_OP_COMPUTE_SET_THREADGROUP_MEMORY_LENGTH
+                        && body.len() >= 16
+                    {
+                        let d0 = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let _ = write!(text, " mem{d0}");
+                    } else if self.config.trace && tag == RGFX_OP_COMPUTE_SET_BUFFERS && body.len() >= 16 {
+                        let d0 = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let d1 = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                        for k in 0..d1 {
+                            let boff = 16 + (k as usize) * 16;
+                            if boff + 16 > body.len() {
+                                break;
+                            }
+                            let b0 = u64::from_le_bytes(body[boff..boff + 8].try_into().unwrap());
+                            let b1 = u64::from_le_bytes(body[boff + 8..boff + 16].try_into().unwrap());
+                            let loc = {
+                                let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(&base) = tr.where_.get(&b0) else { continue };
+                                if base.saturating_add(b1).saturating_add(256) > s.size {
+                                    continue;
+                                }
+                                let cnt = tr.shown.entry(kernel.clone()).or_insert(0);
+                                let prev = *cnt;
+                                *cnt += 1;
+                                if prev >= 6 {
+                                    continue;
+                                }
+                                base + b1
+                            };
+                            let mut raw = [0u8; 256];
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(s.region().add(loc as usize), raw.as_mut_ptr(), 256);
+                            }
+                            let mut all = String::new();
+                            for &chunk in raw.as_chunks::<4>().0 {
+                                let w = u32::from_le_bytes(chunk);
+                                if w == 0 {
+                                    all.push_str(" 0");
+                                } else if w < 65536 {
+                                    let _ = write!(all, " #{w}");
+                                } else {
+                                    let f = f32::from_bits(w);
+                                    let _ = write!(all, " {f:.6}");
+                                }
+                            }
+                            self.say(&format!("uniforms of {kernel} at index {}:{all}", d0 + k));
+                        }
+                    } else if self.config.trace
+                        && (tag == RGFX_OP_COMPUTE_DISPATCH_THREADGROUPS || tag == RGFX_OP_COMPUTE_DISPATCH_THREADS)
+                        && body.len() >= 48
+                    {
+                        let d0 = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let d1 = u64::from_le_bytes(body[8..16].try_into().unwrap());
+                        let d3 = u64::from_le_bytes(body[24..32].try_into().unwrap());
+                        let d4 = u64::from_le_bytes(body[32..40].try_into().unwrap());
+                        let _ = write!(
+                            text,
+                            " {}{d0}x{d1}*{d3}x{d4}",
+                            if tag == RGFX_OP_COMPUTE_DISPATCH_THREADS { "grid" } else { "groups" }
+                        );
+                        c.dispatches += 1;
+                    } else if self.config.trace && tag == 8 {
+                        end_pass(&mut in_pass, &mut pass_draws, &mut pipeline_draws, &mut text);
+                        text.push_str(" ask");
+                    } else if (4102..=4113).contains(&tag) {
+                        c.draws += 1;
+                        pass_draws += 1;
+                    } else if (8205..=8208).contains(&tag) {
+                        c.dispatches += 1;
+                    }
+                    o += len;
+                }
+                if self.config.trace {
+                    end_pass(&mut in_pass, &mut pass_draws, &mut pipeline_draws, &mut text);
+                    let _ = write!(text, " ({} bytes)", record.len());
+                    let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    tr.posted_text.insert((queue_obj, seqno), text);
+                }
+            }
+            at += w1 as u64;
+        }
+        c.queues[qi].posted_seen = producer;
+    }
+
+    fn note_gpu_time(&self, c: &mut Client, start_ns: u64, end_ns: u64) {
+        if start_ns == 0 || end_ns < start_ns {
+            return;
+        }
+        if c.gpu_first_ns == 0 {
+            c.gpu_first_ns = start_ns;
+        }
+        c.gpu_buffers += 1;
+        let dur = end_ns - start_ns;
+        c.gpu_ns += dur;
+        if dur > c.gpu_longest_ns {
+            c.gpu_longest_ns = dur;
+        }
+        if end_ns > c.gpu_last_ns {
+            c.gpu_last_ns = end_ns;
+        }
+        if c.gpu_last_ns - c.gpu_first_ns < 1_000_000_000 {
+            return;
+        }
+        self.verbose(&format!(
+            "the GPU: {}: {} command buffers in {:.2} s, {:.1} ms of the GPU's time (longest {:.1}); posted {} \
+             ({} KiB): {} render passes, {} draws, {} blit and {} compute encoders, {} dispatches",
+            c.shared.name,
+            c.gpu_buffers,
+            (c.gpu_last_ns - c.gpu_first_ns) as f64 / 1e9,
+            c.gpu_ns as f64 / 1e6,
+            c.gpu_longest_ns as f64 / 1e6,
+            c.posted_buffers,
+            c.posted_bytes >> 10,
+            c.passes,
+            c.draws,
+            c.blits,
+            c.computes,
+            c.dispatches
+        ));
+        c.gpu_buffers = 0;
+        c.gpu_ns = 0;
+        c.gpu_longest_ns = 0;
+        c.gpu_first_ns = 0;
+        c.gpu_last_ns = 0;
+        c.posted_buffers = 0;
+        c.posted_bytes = 0;
+        c.passes = 0;
+        c.computes = 0;
+        c.blits = 0;
+        c.draws = 0;
+        c.dispatches = 0;
+    }
+
+    // ---- SIGUSR1 dump -------------------------------------------------------------------------------------------
+
+    /// The last records of a ring, as `"type/seqno"` (an answer's command buffer after `':'`).
+    ///
+    /// # Safety
+    /// `ring` must point to a valid `RgfxRingHeader` followed by at least `data` bytes.
+    pub unsafe fn records(ring: *const u8, data: u64) -> String {
+        let producer = unsafe { load64(ring.add(K_PRODUCER)) };
+        if producer > data {
+            return "wrapped".to_string();
+        }
+        let mut all = String::new();
+        let mut at = 0u64;
+        while at + 8 <= producer {
+            let rec = unsafe { ring.add(RGFX_RING_HEADER_SIZE as usize + at as usize) };
+            let mut words = [0u8; 8];
+            unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
+            let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
+            if w1 < 8 || w1 % 8 != 0 {
+                break;
+            }
+            let mut seqno = 0u64;
+            let mut object = 0u64;
+            if w1 >= 16 {
+                let mut b = [0u8; 8];
+                unsafe { std::ptr::copy_nonoverlapping(rec.add(8), b.as_mut_ptr(), 8) };
+                seqno = u64::from_le_bytes(b);
+            }
+            if w1 >= 24 {
+                let mut b = [0u8; 8];
+                unsafe { std::ptr::copy_nonoverlapping(rec.add(16), b.as_mut_ptr(), 8) };
+                object = u64::from_le_bytes(b);
+            }
+            let _ = write!(all, "{w0}/{seqno}:{:x}({w1}) ", object & 0xffff_ffff);
+            if w0 == RGFX_CMD_COMMAND_BUFFER && (w1 as usize) >= SIZEOF_RgfxCommandBuffer {
+                all.push('{');
+                let ops = unsafe { rec.add(SIZEOF_RgfxCommandBuffer) };
+                let ops_len = w1 as usize - SIZEOF_RgfxCommandBuffer;
+                let mut o = 0usize;
+                while o + SIZEOF_RgfxOpHeader <= ops_len {
+                    let mut h = [0u8; SIZEOF_RgfxOpHeader];
+                    unsafe { std::ptr::copy_nonoverlapping(ops.add(o), h.as_mut_ptr(), h.len()) };
+                    let tag = get32(&h, RgfxOpHeader_tag);
+                    let len = get32(&h, RgfxOpHeader_len) as usize;
+                    if len < SIZEOF_RgfxOpHeader || !len.is_multiple_of(8) {
+                        break;
+                    }
+                    let _ = write!(all, "{tag}");
+                    if len > SIZEOF_RgfxOpHeader && len <= SIZEOF_RgfxOpHeader + 32 {
+                        all.push('[');
+                        let mut b = SIZEOF_RgfxOpHeader;
+                        while b + 8 <= len && o + b + 8 <= ops_len {
+                            let mut v = [0u8; 8];
+                            unsafe { std::ptr::copy_nonoverlapping(ops.add(o + b), v.as_mut_ptr(), 8) };
+                            let _ = write!(all, "{:x} ", u64::from_le_bytes(v));
+                            b += 8;
+                        }
+                        all.push(']');
+                    }
+                    all.push(' ');
+                    o += len;
+                }
+                all.push_str("} ");
+            }
+            at += w1 as u64;
+        }
+        if all.len() > 6000 {
+            let start = all.len() - 6000;
+            all = format!("... {}", &all[start..]);
+        }
+        all
+    }
+
+    /// SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
+    pub fn dump(&self) {
+        let Some(s) = self.started.get() else {
+            self.say("not started");
+            return;
+        };
+        {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.say(&format!(
+                "display: context {}, queue {:#x}, {} event ports",
+                st.display_context,
+                st.display_queue,
+                st.events.len()
+            ));
+            for (&name, e) in &st.events {
+                if e.exported || e.display_obj != 0 {
+                    self.say(&format!(
+                        "  event port {name}:{} display event {:#x} value {}",
+                        if e.exported { "" } else { " not exported," },
+                        e.display_obj,
+                        e.value
+                    ));
+                }
+            }
+        }
+        let raised = *self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            self.say(&format!(
+                "control ring: posted {} taken by the host {} (idle {}); answers {} taken {} (armed {}); raised \
+                 {raised}",
+                load64(s.ring0_submit().add(K_PRODUCER)),
+                load64(s.ring0_submit().add(K_CONSUMER)),
+                load32(s.ring0_submit().add(K_CONSUMER_IDLE)),
+                load64(s.ring0_complete().add(K_PRODUCER)),
+                load64(s.ring0_complete().add(K_CONSUMER)),
+                load32(s.ring0_complete().add(K_ARMED)),
+            ));
+        }
+        for (&seqno, w) in &st.waiters {
+            self.say(&format!(
+                "  control message {seqno} (type {}) waits for its answer (type {})",
+                w.sent_type, w.type_
+            ));
+        }
+        {
+            let p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for (&seqno, &surface) in &p.presents {
+                self.say(&format!("  the present of surface {surface} (control message {seqno}) is not answered"));
+            }
+        }
+        {
+            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.say(&format!(
+                "surfaces: {} blocks in place; {} made, {} locks, {} downloads",
+                surf.surfaces.len(),
+                surf.serials,
+                surf.locks,
+                surf.downloads
+            ));
+            for (&id, b) in &surf.surfaces {
+                self.say(&format!(
+                    "  surface {id}: block {:#x}, {} KiB at {:#x}, {} holders, generation {}{}{}{}, {} writes pending",
+                    b.offset,
+                    b.length >> 10,
+                    b.ram_offset,
+                    b.holds.len(),
+                    b.cpu_gen,
+                    if b.making { ", making" } else { "" },
+                    if b.releasing { ", releasing" } else { "" },
+                    if b.written { ", written" } else { "" },
+                    b.writes.len()
+                ));
+            }
+        }
+        for (&id, c) in &st.clients {
+            self.say(&format!(
+                "client {id} ({}): context {}, {} queues, {} calls in flight, wakes {}{}",
+                c.shared.name,
+                c.context,
+                c.queues.len(),
+                c.calls,
+                c.wakes,
+                if c.shared.closed.load(Ordering::Acquire) { ", closing" } else { "" }
+            ));
+            for q in &c.queues {
+                let submit = unsafe { s.region().add(q.create.submit_offset as usize) };
+                let complete = unsafe { s.region().add(q.create.complete_offset as usize) };
+                unsafe {
+                    self.say(&format!(
+                        "  queue {:#x}: posted {} taken by the host {} (idle {}); answers {} taken {} (armed {}), \
+                         last look {}",
+                        q.create.obj_id,
+                        load64(submit.add(K_PRODUCER)),
+                        load64(submit.add(K_CONSUMER)),
+                        load32(submit.add(K_CONSUMER_IDLE)),
+                        load64(complete.add(K_PRODUCER)),
+                        load64(complete.add(K_CONSUMER)),
+                        load32(complete.add(K_ARMED)),
+                        q.last_producer
+                    ));
+                }
+                for (which, ring, len) in [
+                    ("posted", submit as *const u8, q.create.submit_data_size as u64),
+                    ("answers", complete as *const u8, q.create.complete_data_size as u64),
+                ] {
+                    let all = unsafe { Self::records(ring, len) };
+                    let mut at = 0;
+                    while at < all.len() {
+                        let end = (at + 700).min(all.len());
+                        self.say(&format!("    {which}: {}", &all[at..end]));
+                        at = end;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn quiet(_: &str) {}
+
+    struct FakeDevice {
+        region: usize,
+        size: u64,
+        features: u64,
+        features_ext: u32,
+        status: AtomicU32,
+        driver_lo: AtomicU32,
+        driver_hi: AtomicU32,
+        doorbells: Mutex<Vec<u32>>,
+        on_control_doorbell: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+
+    impl FakeDevice {
+        fn new(region: *mut u8, size: u64, features: u64) -> Arc<Self> {
+            Arc::new(Self {
+                region: region as usize,
+                size,
+                features,
+                features_ext: 0x1234,
+                status: AtomicU32::new(0),
+                driver_lo: AtomicU32::new(0),
+                driver_hi: AtomicU32::new(0),
+                doorbells: Mutex::new(Vec::new()),
+                on_control_doorbell: Mutex::new(None),
+            })
+        }
+
+        fn push_control_reply(&self, host: &Host, reply: &[u8]) {
+            let ring = unsafe { (self.region as *mut u8).add(RGFX_CONTROL_COMPLETE_OFFSET as usize) };
+            let data = RGFX_CONTROL_RING_DATA_SIZE;
+            let mut prod = unsafe { load64(ring.add(K_PRODUCER)) };
+            let left = data - (prod % data);
+            if left < reply.len() as u64 {
+                let mut words = [0u8; 8];
+                words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
+                words[4..8].copy_from_slice(&(left as u32).to_le_bytes());
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        words.as_ptr(),
+                        ring.add(RGFX_RING_HEADER_SIZE as usize + (prod % data) as usize),
+                        8,
+                    );
+                }
+                prod += left;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    reply.as_ptr(),
+                    ring.add(RGFX_RING_HEADER_SIZE as usize + (prod % data) as usize),
+                    reply.len(),
+                );
+            }
+            prod += reply.len() as u64;
+            unsafe { store64(ring.add(K_PRODUCER), prod) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            host.raise(RGFX_CONTROL_VECTOR);
+        }
+
+        /// Drains all newly submitted control-ring messages and calls `handle(type, seqno, bytes)`.
+        fn drain_control(&self, mut handle: impl FnMut(u32, u64, &[u8])) {
+            let ring = unsafe { (self.region as *mut u8).add(RGFX_CONTROL_SUBMIT_OFFSET as usize) };
+            let data = RGFX_CONTROL_RING_DATA_SIZE;
+            let prod = unsafe { load64(ring.add(K_PRODUCER)) };
+            let mut cons = unsafe { load64(ring.add(K_CONSUMER)) };
+            while cons != prod {
+                let rec = unsafe { ring.add(RGFX_RING_HEADER_SIZE as usize + (cons % data) as usize) };
+                let mut words = [0u8; 8];
+                unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
+                let ty = u32::from_le_bytes(words[0..4].try_into().unwrap());
+                let sz = u32::from_le_bytes(words[4..8].try_into().unwrap()) as usize;
+                let mut buf = vec![0u8; sz];
+                unsafe { std::ptr::copy_nonoverlapping(rec, buf.as_mut_ptr(), sz) };
+                cons += sz as u64;
+                unsafe { store64(ring.add(K_CONSUMER), cons) };
+                if ty != RGFX_MSG_PAD && sz >= SIZEOF_RgfxMsgHeader {
+                    let seqno = get(&buf, RgfxMsgHeader_seqno);
+                    handle(ty, seqno, &buf);
+                }
+            }
+        }
+    }
+
+    struct ArcDev(Arc<FakeDevice>);
+    impl DeviceOps for ArcDev {
+        fn mmio_read(&self, offset: u32) -> u32 {
+            match offset {
+                RGFX_REG_MAGIC => RGFX_MAGIC,
+                RGFX_REG_VERSION => RGFX_VERSION,
+                RGFX_REG_REGION_SIZE_LO => self.0.size as u32,
+                RGFX_REG_REGION_SIZE_HI => (self.0.size >> 32) as u32,
+                RGFX_REG_FEATURES_LO => self.0.features as u32,
+                RGFX_REG_FEATURES_HI => (self.0.features >> 32) as u32,
+                RGFX_REG_FEATURES_EXT => self.0.features_ext,
+                RGFX_REG_STATUS => self.0.status.load(Ordering::SeqCst),
+                RGFX_REG_DRIVER_FEATURES_LO => self.0.driver_lo.load(Ordering::SeqCst),
+                RGFX_REG_DRIVER_FEATURES_HI => self.0.driver_hi.load(Ordering::SeqCst),
+                _ => 0,
+            }
+        }
+        fn mmio_write_taking(&self, offset: u32, value: u32) {
+            match offset {
+                RGFX_REG_STATUS => self.0.status.store(value, Ordering::SeqCst),
+                RGFX_REG_DRIVER_FEATURES_LO => self.0.driver_lo.store(value, Ordering::SeqCst),
+                RGFX_REG_DRIVER_FEATURES_HI => self.0.driver_hi.store(value, Ordering::SeqCst),
+                RGFX_REG_DOORBELL => {
+                    self.0.doorbells.lock().unwrap().push(value);
+                    if value == RGFX_CONTROL_RING_ID {
+                        if let Some(ref f) = *self.0.on_control_doorbell.lock().unwrap() {
+                            f();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct TestHarness {
+        host: Arc<Host>,
+        dev: Arc<FakeDevice>,
+        region: *mut u8,
+        region_size: usize,
+        region_fd: OwnedFd,
+    }
+
+    impl Drop for TestHarness {
+        fn drop(&mut self) {
+            self.host.stop_service.store(true, Ordering::Release);
+            self.host.raise(RGFX_CONTROL_VECTOR);
+            unsafe { libc::munmap(self.region as *mut c_void, self.region_size) };
+        }
+    }
+
+    impl TestHarness {
+        fn new(features: u64, with_surface_ram: bool) -> Self {
+            let region_size = (RGFX_CONTEXT_ALLOCATIONS_OFFSET + RGFX_CURSOR_SPAN + 0x10_0000) as usize;
+            let fd = unsafe {
+                let name = CString::new("test-region").unwrap();
+                let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as c_uint) as RawFd;
+                assert!(fd >= 0);
+                assert_eq!(libc::ftruncate(fd, region_size as libc::off_t), 0);
+                fd
+            };
+            let region = unsafe {
+                let p = libc::mmap(
+                    std::ptr::null_mut(),
+                    region_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                );
+                assert_ne!(p, libc::MAP_FAILED);
+                p as *mut u8
+            };
+            // Mark control submit ring consumer idle so every post rings doorbell 0.
+            unsafe {
+                store32(region.add(RGFX_CONTROL_SUBMIT_OFFSET as usize + K_CONSUMER_IDLE), 1);
+                let info =
+                    std::slice::from_raw_parts_mut(region.add(RGFX_DEVICE_INFO_OFFSET as usize), SIZEOF_RgfxDeviceInfo);
+                set(info, RgfxDeviceInfo_version, RGFX_DEVICE_INFO_VERSION as u64);
+                set(info, RgfxDeviceInfo_min_linear_alignment_bgra8, 256);
+            }
+            let dev = FakeDevice::new(region, region_size as u64, features);
+            let host = Host::new(HostConfig::default(), quiet);
+            let (ram_fd, ram_size, _) =
+                if with_surface_ram { host.alloc_surface_ram(1024 * 1024) } else { (-1, 0, std::ptr::null_mut()) };
+            let ok = host.finish_start(
+                Box::new(ArcDev(Arc::clone(&dev))),
+                region,
+                region_size as u64,
+                Some(fd),
+                None,
+                ram_fd,
+                ram_size,
+            );
+            assert!(ok);
+            Self { host, dev, region, region_size, region_fd: unsafe { OwnedFd::from_raw_fd(fd) } }
+        }
+
+        fn rpc(
+            &self,
+            sock: RawFd,
+            rq: &gpulink::Request,
+            payload: &[u8],
+        ) -> (gpulink::Reply, Vec<u8>, Option<OwnedFd>) {
+            let hdr = rq.encode();
+            let mut pkt = Vec::with_capacity(hdr.len() + payload.len());
+            pkt.extend_from_slice(&hdr);
+            pkt.extend_from_slice(payload);
+            let n = unsafe { libc::send(sock, pkt.as_ptr() as *const c_void, pkt.len(), libc::MSG_NOSIGNAL) };
+            assert_eq!(n, pkt.len() as isize);
+
+            let mut buf = vec![0u8; gpulink::REPLY_SIZE + gpulink::STRUCT_MAX];
+            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut c_void, iov_len: buf.len() };
+            let mut control = [0u64; 8];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr() as *mut c_void;
+            msg.msg_controllen = std::mem::size_of_val(&control) as _;
+            let got = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            assert!(got >= gpulink::REPLY_SIZE as isize);
+            let mut recvd_fd = None;
+            unsafe {
+                let mut c = libc::CMSG_FIRSTHDR(&msg);
+                while !c.is_null() {
+                    if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(libc::CMSG_DATA(c), &mut fd as *mut RawFd as *mut u8, 4);
+                        if fd >= 0 {
+                            recvd_fd = Some(OwnedFd::from_raw_fd(fd));
+                        }
+                    }
+                    c = libc::CMSG_NXTHDR(&msg, c);
+                }
+            }
+            let rp = gpulink::Reply::decode(&buf[..gpulink::REPLY_SIZE]).unwrap();
+            let out = buf[gpulink::REPLY_SIZE..got as usize].to_vec();
+            (rp, out, recvd_fd)
+        }
+    }
+
+    #[test]
+    fn record_layout_is_48_bytes() {
+        assert_eq!(std::mem::size_of::<Record>(), Record::SIZE);
+        let r = Record { magic: K_RECORD_MAGIC, wire_version: RGFX_VERSION, region_size: 4096, ..Default::default() };
+        let b = r.encode();
+        assert_eq!(&b[0..4], &K_RECORD_MAGIC.to_le_bytes());
+        assert_eq!(u64::from_le_bytes(b[8..16].try_into().unwrap()), 4096);
+    }
+
+    #[test]
+    fn pipeline_refusal_key_ignores_obj_id_and_seqno() {
+        let mut m1 = message(RGFX_CMD_COMPUTE_PIPELINE_CREATE, SIZEOF_RgfxComputePipelineCreate + 16);
+        set(&mut m1, RgfxMsgHeader_seqno, 1);
+        m1[16..24].copy_from_slice(&0x100u64.to_le_bytes()); // obj_id
+        set(&mut m1, RgfxComputePipelineCreate_function_library_obj_id, 0x200);
+        set(&mut m1, RgfxComputePipelineCreate_name_offset, SIZEOF_RgfxComputePipelineCreate as u64);
+        set(&mut m1, RgfxComputePipelineCreate_name_len, 6);
+        m1[SIZEOF_RgfxComputePipelineCreate..SIZEOF_RgfxComputePipelineCreate + 6].copy_from_slice(b"kernel");
+
+        let mut m2 = m1.clone();
+        set(&mut m2, RgfxMsgHeader_seqno, 999);
+        m2[16..24].copy_from_slice(&0x999u64.to_le_bytes()); // different obj_id
+        assert_eq!(
+            pipeline_refusal_key(RGFX_CMD_COMPUTE_PIPELINE_CREATE, &m1),
+            pipeline_refusal_key(RGFX_CMD_COMPUTE_PIPELINE_CREATE, &m2)
+        );
+        // Changing library changes the key.
+        set(&mut m2, RgfxComputePipelineCreate_function_library_obj_id, 0x201);
+        assert_ne!(
+            pipeline_refusal_key(RGFX_CMD_COMPUTE_PIPELINE_CREATE, &m1),
+            pipeline_refusal_key(RGFX_CMD_COMPUTE_PIPELINE_CREATE, &m2)
+        );
+        // Mesh pipeline is not keyed.
+        assert_eq!(pipeline_refusal_key(RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, &m1), None);
+    }
+
+    #[test]
+    fn last_library_chunk_detects_end_and_overflow() {
+        let mut m = message(RGFX_CMD_LIBRARY_FROM_REGION, SIZEOF_RgfxLibraryFromRegion);
+        set(&mut m, RgfxLibraryFromRegion_chunk_offset, 0);
+        set(&mut m, RgfxLibraryFromRegion_byte_length, 100);
+        set(&mut m, RgfxLibraryFromRegion_total_length, 200);
+        assert!(!last_library_chunk(&m));
+        set(&mut m, RgfxLibraryFromRegion_chunk_offset, 100);
+        assert!(last_library_chunk(&m));
+        set(&mut m, RgfxLibraryFromRegion_chunk_offset, u64::MAX - 10);
+        assert!(last_library_chunk(&m));
+    }
+
+    #[test]
+    fn hello_open_context_alloc_free_and_batch_flow() {
+        let h = TestHarness::new(RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_SMALL_ID_CHUNKS, false);
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, _| {
+                if ty == RGFX_CMD_BLOCK_RELEASE || ty == RGFX_CMD_CONTEXT_CLOSE || ty == RGFX_CMD_QUEUE_CREATE {
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host_srv = Arc::clone(&h.host);
+        let srv_fd = sv[1];
+        let server = std::thread::spawn(move || host_srv.serve(srv_fd));
+
+        // HELLO
+        let rq = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::HELLO, ..Default::default() };
+        let (rp, out, fd) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert!(fd.is_none());
+        assert_eq!(out.len(), Record::SIZE + SIZEOF_RgfxDeviceInfo + SIZEOF_RgfxVideoCaps);
+        assert_eq!(u32::from_le_bytes(out[0..4].try_into().unwrap()), K_RECORD_MAGIC);
+
+        // OPEN
+        let rq = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() };
+        let (rp, _, region_fd) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert!(rp.client >= 1);
+        assert!(region_fd.is_some());
+
+        // Features
+        let rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodFeatures,
+            scalars_out: 3,
+            ..Default::default()
+        };
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_ne!(rp.out[1] & kRgfxKextFeatureSubmitBatch, 0);
+        assert_ne!(rp.out[1] & kRgfxKextFeatureSharedEvents, 0);
+        assert_eq!(rp.out[2], kRgfxSelectorMap);
+
+        // OpenContext (6 outputs)
+        let rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodOpenContext,
+            scalars_out: 6,
+            ..Default::default()
+        };
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let ctx = rp.out[0];
+        assert_eq!(ctx, 1);
+        assert_eq!(rp.out[1], 1u64 << RGFX_CONTEXT_OBJ_ID_SHIFT);
+        assert_eq!(rp.out[4], h.region_size as u64);
+
+        // Alloc + Free
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodAlloc,
+            scalars_in: 2,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        rq.input[0] = 0x8000;
+        rq.input[1] = K_PAGE;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let block_off = rp.out[0];
+        assert_eq!(rp.map_offset, block_off);
+        assert_eq!(rp.map_size, 0x8000);
+
+        // Doorbell rejects control ring 0
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodDoorbell,
+            scalars_in: 1,
+            ..Default::default()
+        };
+        rq.input[0] = RGFX_CONTROL_RING_ID as u64;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        // SubmitBatch with one OBJECT_DESTROY
+        let mut destroy = object_destroy((ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 99);
+        set(&mut destroy, RgfxMsgHeader_size, SIZEOF_RgfxObjectDestroy as u64);
+        let rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodSubmitBatch,
+            scalars_in: 0,
+            scalars_out: 1,
+            struct_in_size: destroy.len() as u32,
+            ..Default::default()
+        };
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &destroy);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(rp.out[0], 1);
+
+        // Free block
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodFree,
+            scalars_in: 1,
+            ..Default::default()
+        };
+        rq.input[0] = block_off;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+
+        // Dump runs cleanly without deadlocking.
+        h.host.dump();
+
+        // Close client socket -> triggers detach + close_context.
+        drop(client_fd);
+        server.join().unwrap();
+        let _ = h.region_fd.as_raw_fd();
+    }
+
+    #[test]
+    fn size_cache_and_refusal_cache_avoid_second_post() {
+        let h = TestHarness::new(0, false);
+        let posts = Arc::new(AtomicU32::new(0));
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(&h.host);
+        let posts_cb = Arc::clone(&posts);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, msg| {
+                posts_cb.fetch_add(1, Ordering::SeqCst);
+                if ty == RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN {
+                    let mut rep = message(RGFX_EVT_SIZE_AND_ALIGN, SIZEOF_RgfxSizeAndAlign);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxSizeAndAlign as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxSizeAndAlign_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                } else if ty == RGFX_CMD_COMPUTE_PIPELINE_CREATE {
+                    let obj_id =
+                        u64::from_le_bytes(msg[SIZEOF_RgfxMsgHeader..SIZEOF_RgfxMsgHeader + 8].try_into().unwrap());
+                    let mut rep = message(RGFX_EVT_PIPELINE_REFLECTION, SIZEOF_RgfxPipelineReflection);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxPipelineReflection as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxPipelineReflection_obj_id, obj_id);
+                    set(&mut rep, RgfxPipelineReflection_status, RGFX_STATUS_REFUSED as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                } else if ty == RGFX_CMD_CONTEXT_CLOSE {
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host_srv = Arc::clone(&h.host);
+        let srv_fd = sv[1];
+        let server = std::thread::spawn(move || host_srv.serve(srv_fd));
+
+        let (rp, _, _) = h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() },
+            &[],
+        );
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let (rp, _, _) = h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request {
+                magic: gpulink::MAGIC,
+                op: gpulink::METHOD,
+                selector: kRgfxAccelMethodOpenContext,
+                scalars_out: 5,
+                ..Default::default()
+            },
+            &[],
+        );
+        let ctx = rp.out[0];
+
+        // Size-and-align: first call posts, second call hits size cache.
+        let mut sz_msg = message(RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, SIZEOF_RgfxHeapTextureSizeAndAlign);
+        sz_msg[16..24].copy_from_slice(&((ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1).to_le_bytes());
+        set(bytes_mut(&mut sz_msg, RgfxHeapTextureSizeAndAlign_desc), RgfxTextureDescriptor_width, 512);
+        let rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodSubmit,
+            scalars_out: 1,
+            struct_in_size: sz_msg.len() as u32,
+            struct_out_max: SIZEOF_RgfxSizeAndAlign as u64,
+            ..Default::default()
+        };
+        let (rp1, out1, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        assert_eq!((rp1.result, out1.len()), (K_IO_RETURN_SUCCESS, SIZEOF_RgfxSizeAndAlign));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        let (rp2, out2, _) = h.rpc(client_fd.as_raw_fd(), &rq, &sz_msg);
+        assert_eq!((rp2.result, out2.len()), (K_IO_RETURN_SUCCESS, SIZEOF_RgfxSizeAndAlign));
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+        // Compute pipeline refusal: first call posts, second call with fresh obj_id hits refusal cache.
+        let mut p_msg = message(RGFX_CMD_COMPUTE_PIPELINE_CREATE, SIZEOF_RgfxComputePipelineCreate + 8);
+        p_msg[16..24].copy_from_slice(&((ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 10).to_le_bytes());
+        set(&mut p_msg, RgfxComputePipelineCreate_function_library_obj_id, (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 2);
+        set(&mut p_msg, RgfxComputePipelineCreate_name_offset, SIZEOF_RgfxComputePipelineCreate as u64);
+        set(&mut p_msg, RgfxComputePipelineCreate_name_len, 4);
+        p_msg[SIZEOF_RgfxComputePipelineCreate..SIZEOF_RgfxComputePipelineCreate + 4].copy_from_slice(b"fail");
+        let rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodSubmit,
+            scalars_out: 1,
+            struct_in_size: p_msg.len() as u32,
+            struct_out_max: SIZEOF_RgfxPipelineReflection as u64,
+            ..Default::default()
+        };
+        let (rp1, out1, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
+        assert_eq!(rp1.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(get32(&out1, RgfxPipelineReflection_status), RGFX_STATUS_REFUSED);
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+
+        p_msg[16..24].copy_from_slice(&((ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 11).to_le_bytes());
+        let (rp2, out2, _) = h.rpc(client_fd.as_raw_fd(), &rq, &p_msg);
+        assert_eq!(rp2.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(get(&out2, RgfxPipelineReflection_obj_id), (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 11);
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+
+        drop(client_fd);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn records_dumper_formats_records_and_ops() {
+        let mut ring = vec![0u8; RGFX_RING_HEADER_SIZE as usize + 512];
+        // Write one RgfxCommandBuffer with one short op (tag 5, len 24).
+        let cb_len = SIZEOF_RgfxCommandBuffer + SIZEOF_RgfxOpHeader + 16;
+        let rec = &mut ring[RGFX_RING_HEADER_SIZE as usize..];
+        set(rec, RgfxMsgHeader_type, RGFX_CMD_COMMAND_BUFFER as u64);
+        set(rec, RgfxMsgHeader_size, cb_len as u64);
+        set(rec, RgfxMsgHeader_seqno, 7);
+        rec[16..24].copy_from_slice(&0xdead_beefu64.to_le_bytes());
+        let op = &mut rec[SIZEOF_RgfxCommandBuffer..];
+        set(op, RgfxOpHeader_tag, 5);
+        set(op, RgfxOpHeader_len, (SIZEOF_RgfxOpHeader + 16) as u64);
+        op[8..16].copy_from_slice(&0x12u64.to_le_bytes());
+        op[16..24].copy_from_slice(&0x34u64.to_le_bytes());
+        unsafe { store64(ring.as_mut_ptr().add(K_PRODUCER), cb_len as u64) };
+
+        let text = unsafe { Host::records(ring.as_ptr(), 512) };
+        assert!(text.contains("768/7:deadbeef(64) {5[12 34 ] }"), "got: {text}");
+    }
+
+    #[test]
+    fn surface_ram_block_lock_and_release_flow() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, _| {
+                if matches!(
+                    ty,
+                    RGFX_CMD_SURFACE_PAGES
+                        | RGFX_CMD_SURFACE_DOWNLOAD
+                        | RGFX_CMD_BLOCK_RELEASE
+                        | RGFX_CMD_CONTEXT_CLOSE
+                ) {
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host_srv = Arc::clone(&h.host);
+        let srv_fd = sv[1];
+        let server = std::thread::spawn(move || host_srv.serve(srv_fd));
+
+        // SURFACE_RAM returns fd + size
+        let (rp, _, ram_fd) = h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_RAM, ..Default::default() },
+            &[],
+        );
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(rp.out[0], 1024 * 1024);
+        assert!(ram_fd.is_some());
+
+        // OPEN + OpenContext
+        h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() },
+            &[],
+        );
+        h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request {
+                magic: gpulink::MAGIC,
+                op: gpulink::METHOD,
+                selector: kRgfxAccelMethodOpenContext,
+                scalars_out: 6,
+                ..Default::default()
+            },
+            &[],
+        );
+
+        // SurfaceBlock (8 inputs, 5 outputs)
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodSurfaceBlock,
+            scalars_in: 8,
+            scalars_out: 5,
+            ..Default::default()
+        };
+        rq.input[2] = K_SURFACE_SPAN; // size
+        rq.input[3] = 1; // in place
+        rq.input[4] = 77; // surface id
+        rq.input[5] = 1; // cached
+        rq.input[6] = 0; // ram_offset
+        rq.input[7] = K_PAGE; // length
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let surf_off = rp.out[0];
+        assert_eq!(rp.out[3], 1); // newly created
+        assert_eq!(rp.out[4], 1); // cached
+
+        // SurfaceLock (read-write bumps generation in region header)
+        let mut rq =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_LOCK, scalars_in: 2, ..Default::default() };
+        rq.input[0] = 77;
+        rq.input[1] = 0; // read-write
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let gen = unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) };
+        assert_eq!(gen, 1);
+
+        // SurfaceBlockRelease + SurfaceGone
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodSurfaceBlockRelease,
+            scalars_in: 1,
+            ..Default::default()
+        };
+        rq.input[0] = surf_off;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+
+        let mut rq =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_GONE, scalars_in: 1, ..Default::default() };
+        rq.input[0] = 77;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+
+        drop(client_fd);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shared_event_port_export_import_signal_wait_and_unname() {
+        let h = TestHarness::new(RGFX_FEATURE_SHARED_EVENT_NAMES, false);
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, _| {
+                if matches!(ty, RGFX_CMD_QUEUE_CREATE | RGFX_CMD_SHARED_EVENT_NAME | RGFX_CMD_CONTEXT_CLOSE) {
+                    let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                } else if ty == RGFX_CMD_SHARED_EVENT_IMPORT {
+                    let mut rep = message(RGFX_EVT_SHARED_EVENT_VALUE, SIZEOF_RgfxSharedEventValue);
+                    set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxSharedEventValue as u64);
+                    set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                    set(&mut rep, RgfxSharedEventValue_status, RGFX_STATUS_OK as u64);
+                    set(&mut rep, RgfxSharedEventValue_value, 5);
+                    dev_cb.push_control_reply(&host_cb, &rep);
+                }
+            });
+        }));
+
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host_srv = Arc::clone(&h.host);
+        let srv_fd = sv[1];
+        let server = std::thread::spawn(move || host_srv.serve(srv_fd));
+
+        // Open, OpenContext, Alloc, QueueCreate
+        h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request { magic: gpulink::MAGIC, op: gpulink::OPEN, ..Default::default() },
+            &[],
+        );
+        let (rp, _, _) = h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request {
+                magic: gpulink::MAGIC,
+                op: gpulink::METHOD,
+                selector: kRgfxAccelMethodOpenContext,
+                scalars_out: 6,
+                ..Default::default()
+            },
+            &[],
+        );
+        let ctx = rp.out[0];
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodAlloc,
+            scalars_in: 2,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        rq.input[0] = 0x10000;
+        rq.input[1] = K_PAGE;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        let blk = rp.out[0];
+
+        let q_id = (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodQueueCreate,
+            scalars_in: 6,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        rq.input[0] = q_id;
+        rq.input[1] = blk;
+        rq.input[2] = blk + 0x8000;
+        rq.input[3] = 0x4000;
+        rq.input[4] = 0x4000;
+        rq.input[5] = 0;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, RGFX_STATUS_OK as u64));
+
+        // EVENT_PORT
+        let (rp, _, _) = h.rpc(
+            client_fd.as_raw_fd(),
+            &gpulink::Request { magic: gpulink::MAGIC, op: gpulink::EVENT_PORT, ..Default::default() },
+            &[],
+        );
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+        let port = rp.out[0];
+
+        // EVENT_EXPORT
+        let ev_id = (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 2;
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::EVENT_EXPORT,
+            scalars_in: 4,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        rq.input[0] = port;
+        rq.input[1] = ctx;
+        rq.input[2] = ev_id;
+        rq.input[3] = q_id;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, RGFX_STATUS_OK as u64));
+
+        // EVENT_IMPORT
+        let ev2_id = (ctx << RGFX_CONTEXT_OBJ_ID_SHIFT) | 3;
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::EVENT_IMPORT,
+            scalars_in: 4,
+            scalars_out: 2,
+            ..Default::default()
+        };
+        rq.input[0] = port;
+        rq.input[1] = ctx;
+        rq.input[2] = ev2_id;
+        rq.input[3] = q_id;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!((rp.result, rp.out[0], rp.out[1]), (K_IO_RETURN_SUCCESS, RGFX_STATUS_OK as u64, 5));
+
+        // EVENT_SIGNAL to 10, then EVENT_WAIT for 10 succeeds immediately
+        let mut rq =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::EVENT_SIGNAL, scalars_in: 2, ..Default::default() };
+        rq.input[0] = port;
+        rq.input[1] = 10;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+
+        let mut rq = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::EVENT_WAIT,
+            scalars_in: 3,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        rq.input[0] = port;
+        rq.input[1] = 10;
+        rq.input[2] = 100;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!((rp.result, rp.out[0]), (K_IO_RETURN_SUCCESS, 10));
+
+        // EVENT_UNNAME
+        let mut rq =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::EVENT_UNNAME, scalars_in: 1, ..Default::default() };
+        rq.input[0] = port;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
+
+        drop(client_fd);
+        server.join().unwrap();
+    }
+}

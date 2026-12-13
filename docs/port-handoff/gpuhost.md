@@ -14,21 +14,24 @@ with no copy (`runtime/ikernel-gpuhost/PROTOCOL.md`).
 - `src/rgfx.rs`: one-to-one port of the reims-vgpu `guest/kext/src` headers (`RgfxContextSlots.hpp`, `RgfxIdChunks.hpp`, `RgfxRegionSpans.hpp`, `RgfxSubmitGate.hpp`, `RgfxQueuePublish.hpp`, `RgfxSharedEventPorts.hpp`, `RgfxFeatures.hpp`) plus wire byte field helpers, with unit tests.
 - `src/rvg.rs`, `src/ndk.rs`: lazy `dlopen` function tables and `#[repr(C)]` ABI mirrors for `libreims_vgpu.so` (verified against `wire.rs` offsets/sizes), `libmediandk.so`, and `libnativewindow.so` (including `AHardwareBuffer_getNativeHandle` and `native_handle_dmabuf`).
 - `src/display_out.rs`: port of `display_out.hpp` supporting both `--scanout` (zero-copy `AImage` -> `AHardwareBuffer_getNativeHandle` dma-buf -> `scanout::Scanout` via `scanout::Image`, with `AImage_deleteAsync` release fence handoff and no CPU pixel copies) and `--display RELAY` (iDroid app relay via `display_link.rs`, `replace_reader`, and `AHardwareBuffer_sendHandleToUnixSocket`).
+- `src/host.rs`: one-to-one port of `gpu-host.cpp` (`Host`, `GpuPerf`, control ring service loop, clients, region block allocator/coalescing, `Submit` with size & refusal caches, `SubmitBatch` with queue-destroy routing and `rgfx_queue_publish`, shared event ports, surfaces in place, display events & present wired to `display_out.rs` + zero-copy `scanout.rs` + `frame_hint.rs`, verbose/trace accounting, SIGUSR1 ring/state dump), with 8 unit/integration tests over socketpair + mock memfd device.
+- `src/main.rs`: one-to-one port of `gpu-host.cpp` `main`, CLI flags (`-v`, `--trace`, `--trace-draws`, `--scanout`, `--scanout-images`, `--scanout-modifier`, `--display`, `--mode`, `--surface-ram`, `--env`, `--no-batch`, `--no-frame-hint`, `--driver`), SIGTERM quiesce-and-exit thread, SIGUSR1 ring dump and SIGUSR2 per-thread stack dump (`_Unwind_Backtrace` + `dladdr`), `SOCK_SEQPACKET` listener loop, and 4 CLI parsing unit tests.
+- Zero `todo!()` remaining in `runtime/ikernel-gpuhost/src/`.
 
 ## In progress
 
-- `src/host.rs`, `src/main.rs`.
+- None (port complete; host-tested and Android arm64 release binary built, not yet phone-booted).
 
 ## Next step
 
-- Port `gpu-host.cpp` -> `host.rs` and `main.rs` (zero `todo!()`).
+- Stage and test on the S24 Ultra alongside `ikernel` and `xnuhost --mode ikernel` (verifying `the scanout:` and `the frame hint:` lines, and checking the UBWC modifier on the panel).
 
 ## Test commands
 
 ```sh
 cd runtime/ikernel-gpuhost
 cargo fmt --all --check
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo build --release --target aarch64-linux-android
+cargo test --offline
+cargo clippy --all-targets --offline -- -D warnings
+cargo build --release --offline --target aarch64-linux-android -p ikernel-gpuhost
 ```

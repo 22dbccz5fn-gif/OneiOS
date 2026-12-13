@@ -389,6 +389,23 @@ impl Scanout {
         self.ensure_link_locked(&mut s);
     }
 
+    /// Waits on the state's condition while the whole ring is held by xnuhost, before acquiring the next image from
+    /// an `AImageReader` sized to `config.images`.
+    pub fn wait_slot(&self) {
+        let mut s = self.lock();
+        if s.link.is_some() && s.held.len() >= self.config.images {
+            s.waited += 1;
+            let generation = s.generation;
+            drop(
+                self.image_released
+                    .wait_while(s, |s| {
+                        s.link.is_some() && s.generation == generation && s.held.len() >= self.config.images
+                    })
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+    }
+
     fn ensure_link_locked(self: &Arc<Self>, s: &mut State) {
         if s.link.is_some() || s.over {
             return;

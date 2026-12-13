@@ -99,29 +99,103 @@ snapshot client. Each frame preserves the physical units and the clock
 domain. The host sensor worker stays independent of protocol I/O, and
 hosted XNU continues to use its virtio input adapter.
 
-## Supervisor wire boundary
+## `xnuhost --mode ikernel`: supervisor, driver bridge, and zero-copy scanout
 
-`runtime/native/bridge` owns the OneiOS lifecycle protocol.
-Wire version 1 uses a fixed eight-byte frame: `ONRT`,
-little-endian protocol version, message byte, and a zero reserved byte.
-The engine sends Hello then Ready; the host can request Stop after readiness,
-and the engine can report Stopped. Unknown, malformed and out-of-order
-messages fail closed. No message opens a file, grants device access, or
-signals any process. The Linux and Android supervisor owns the child and
-passes a private duplex stream as its file descriptor 0. Startup uses one
-deadline and can be cancelled. Shutdown requires both Stopped and successful
-child exit by the same deadline. Failure closes the stream, terminates the
-child and reaps it. Session namespace setup and descendant cleanup remain
-with the OneiOS switch integration.
+`xnuhost --mode ikernel` (`engine=ikernel` in `xnuhost.conf`, implemented in `runtime/xnuhost/src/ikernel_host/` and
+`runtime/xnuhost/src/display.rs`, detailed in [booter.md](booter.md) 2.10) is the MIT host-side supervisor and hardware
+driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost` executables. Hosted XNU (`engine=xnu`) remains the
+shipping default until phone validation passes.
+
+### Full resources and bounded realtime
+
+- **Full hardware resources (owner decision 2026-12-12):** before spawning any thread or child, `xnuhost` widens its
+  CPU affinity mask to every online CPU from `/sys/devices/system/cpu/online` (respecting the session cgroup's cpuset;
+  `xnuhost` never leaves its cgroup). There is no guest RAM block, no `mlock`, no prefault, no `memory.max` cap of
+  OneiOS's, and no OneiOS CPU or GPU frequency ceiling. iOS processes allocate Linux RAM on demand just as a OneOS
+  Android GSI does; the switch retains `ram-session-reserve` for the return path. Logged at start as
+  `ikernel: cpus=N ram=all gpu=uncapped cpufreq=uncapped memory.max=none lock=off return-reserve=RMiB realtime=on|off`.
+- **Bounded realtime (`ikernel_host/realtime.rs`):** threads that iOS itself marks realtime may enter `SCHED_FIFO`
+  priorities `1..=40` under `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), and `RLIMIT_NICE=-8`, with
+  `CAP_SYS_NICE` dropped before `exec`. Linux kernel RT throttling (`/proc/sys/kernel/sched_rt_runtime_us`) is read and
+  never disabled or written; if the kernel has throttling off, the RT band is withheld. `xnuhost`'s main return-guard
+  thread runs at `SCHED_FIFO` 50 (`SCHED_RESET_ON_FORK`) when the band is granted so stop signals preempt guest
+  realtime work. `ikernel-realtime=0` disables the RT band cleanly.
+
+### Process supervision and teardown (`run.rs`, `supervisor.rs`, `childlog.rs`)
+
+- `xnuhost` becomes a child subreaper (`PR_SET_CHILD_SUBREAPER`), blocks `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT`/`SIGCHLD`
+  on a `signalfd`, and opens the DRM panel (`display::init`).
+- Before starting `ikernel-gpuhost`, `xnuhost` starts its device readers, watches the scratch directory with `inotify`
+  for `battery.sock` and `torch.sock`, and binds/listens on `@oneios-scanout`.
+- `ikernel-gpuhost` is launched first (`--scanout @oneios-scanout --mode WxH @oneios-ikernel-gpu`); `xnuhost` waits on
+  its log pipe (blocking `poll` with a 15 s deadline) for `gpu-host: listening on ...`, then spawns `ikernel`. Each
+  child gets `PR_SET_PDEATHSIG(SIGKILL)` and a dedicated log reader thread (`childlog.rs`) that forwards output to
+  `xnuhost.log` and connects host links on demand as `ikernel` announces them (no retry timer loops).
+- On a stop signal (graceful `SIGTERM` to `launchd` for `return-graceful-ms`, or immediate on a second signal) or
+  `launchd` exit, `xnuhost` stops all bridges and the scanout receiver, kills and reaps every descendant from `/proc`,
+  and closes DRM (`DROP_MASTER`).
+
+### Hardware adapters (`bridge.rs`, `panel.rs`, `touch.rs`, `sensors.rs`, `devices.rs`, `unixlink.rs`)
+
+- **Panel fallback and power:** connects to `ikernel: panel link on ADDR`. `IDFB` RGBA frames are converted to B,G,R,X
+  across a persistent worker strip pool (`strips.rs`, never single-threaded per frame) into `display::scanout_write`.
+  `IDPW` drives `onebridges::brightness` (backlight and touch IC power, restored on exit).
+- **Touch and side keys:** reads `/dev/input/event*` in one `poll` loop without `EVIOCGRAB` (side keys keep reaching
+  One UI's return readers). Multitouch protocol B (`IDTM` + `IDTC`, resynced via `EVIOCGMTSLOTS` after `SYN_DROPPED`)
+  and volume/power buttons (`IDKY`, no autorepeat; power key wakes the touch IC).
+- **Motion sensors:** `onebridges::sensors` (SSC over QRTR), forwarding accelerometer, gyro, and magnetometer samples
+  (`IDTM` + `IDSN`) only at the intervals iOS requests with `IDSR`.
+- **Battery and torch:** `inotify` on the scratch folder + shared `flock` on `PATH.lock` before `connect()`. Battery
+  feeds `onebridges::battery` readings as `IDBT` immediately on connect and on change. Torch handles `IDTR` via
+  `bin/oneios-camera`, answers `IDTS`, and turns the LED off on close.
+- **Audio and volume:** connects to `ikernel: audio link on ADDR`, reads `IDAU`, starts `bin/oneios-audio`, and streams
+  frame-aligned 16-bit mono (doubled) or stereo PCM scaled by `IDVL` from `ikernel: volume link on PATH`.
+
+### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
+
+The GPU host's frames bypass the CPU completely via the protocol in
+[runtime/ikernel-gpuhost/PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md):
+
+- `xnuhost` listens on `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte little-endian packets, at most one fd
+  via `SCM_RIGHTS`), accepting one GPU host connection at a time and refusing a second concurrent connection.
+- On `HELLO` (`OSHL`), `xnuhost` replies `READY` (`OSRD`) with `SHOWING` and the panel's `refresh_mhz`.
+- On `BUFFER` (`OSBF`) with a gralloc dma-buf fd, `display::import_dma_buf` calls `DRM_IOCTL_PRIME_FD_TO_HANDLE` and
+  `DRM_IOCTL_MODE_ADDFB2` (passing `DRM_MODE_FB_MODIFIERS` when non-linear, with `ABGR8888 -> XBGR8888` fallback),
+  logs the modifier, and caches the framebuffer by 64-bit buffer id. Unimportable buffers are logged once and answered
+  with immediate `RELEASED` for their frames.
+- On `FRAME` (`OSFR`) with an optional acquire `sync_file` fd, `display::flip_dma_buf` submits a non-blocking atomic
+  KMS commit with plane `IN_FENCE_FD` (on both primary and Qualcomm dual-SSPP split planes when active) and CRTC/
+  connector out-fence (`output_fence`, `RETIRE_FENCE`, or `OUT_FENCE_PTR`). The acquire fence is closed after the
+  commit; the display engine waits on it, never the CPU.
+- As soon as a replacing commit is accepted, `xnuhost` sends `RELEASED` (`OSRL`) for the previous on-screen frame
+  carrying the replacing commit's out-fence. On `EBUSY`, a newer `FRAME` skips the pending one (mailbox) and releases
+  the skipped frame immediately with its own acquire fence; the receiver polls the last out-fence to retry without
+  sleeping.
+- On `FORGET` (`OSFG`), disconnect, or session stop, `xnuhost` sends `READY` without `SHOWING` (on stop), releases held
+  frames, restores the dumb framebuffer on the CRTC, and destroys imported framebuffers (`RMFB` + `GEM_CLOSE` + closing
+  dma-buf fds) once off screen.
+
+## Earlier standalone `runtime/native/` crates
+
+`runtime/native/bridge` (`ONRT` wire v1), `runtime/native/memory`, and `runtime/native/display` remain in the tree as
+the earlier standalone protocol/policy crates written before `xnuhost --mode ikernel` was wired directly into `xnuhost`.
 
 ## Validation status
 
-The upstream gitlink remains the pinned C++ reference. There are 18 host
-tests for the lifecycle and child supervisor, three for motion transport,
-nine for memory admission and pressure, and three for display layout and
-buffer retirement. Android ARM64 compile checks passed. The app and release entry points still
-use hosted XNU. Native phone boot, driver parity, performance and recovery
-are unverified.
+- `xnuhost --mode ikernel` host tests (`cargo test -p xnuhost --lib ikernel`, 43 tests): codecs, settings/command line,
+  CPU affinity, realtime limits/throttling, child supervision/subreaper/teardown, strip pool, panel link, touch/keys,
+  motion sensors, unixlink inotify+flock, battery/torch/audio/volume (including odd TCP PCM splits), and zero-copy
+  scanout link (`HELLO`/`READY`, `BUFFER`/`FRAME`/`RELEASED`, `FORGET`, mailbox on `EBUSY`, protocol errors, reconnect,
+  `socketpair` + `SCM_RIGHTS`).
+- KMS scanout flip array test (`cargo test -p xnuhost --lib display::scanout_kms_tests`, 1 test) and existing display
+  suite (`cargo test -p xnuhost --lib display::`, 59 tests).
+- `cargo fmt --all --check`, `cargo clippy -p xnuhost --all-targets`, and `cargo check -p xnuhost --target
+  aarch64-linux-android` pass.
+- Standalone `runtime/native/` host tests (lifecycle, motion transport, memory admission, display retirement) remain
+  available.
+- The app and release entry points still default to hosted XNU (`engine=xnu`). Phone boot of `xnuhost --mode ikernel`,
+  UBWC modifier verification on the S24 Ultra panel, driver parity, performance, and return to One UI on hardware are
+  **not yet booted/verified on the phone**.
 
 ## Maintainer handoff
 

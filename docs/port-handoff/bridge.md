@@ -28,10 +28,16 @@ config/tests.rs,session.rs,session/bridges.rs}`, `runtime/native/`, `docs/booter
    `FRAME`/`FORGET` and replies `READY`/`RELEASED` with release fence; caches imported framebuffers per buffer id
    (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier, AB24 -> XB24 fallback), logs each buffer's modifier, supports
    mailbox skip on `EBUSY` and deferred destroy on `FORGET`/disconnect/stop.
+6. Docs updated: `docs/booter.md` (2.10), `docs/architecture.md`, and `docs/native-runtime.md` describe `xnuhost --mode
+   ikernel`, full resources, bounded realtime, hardware adapters, and zero-copy DMA-BUF KMS scanout (plain text, no
+   emojis).
 
 ## In progress / next
 
-- docs/architecture.md and docs/native-runtime.md still describe the earlier native-runtime plan, not this mode.
+- All host-side units (1-4 and docs) are complete, host-tested, and Android ARM64 compile-checked.
+- Next gate (not run in this task): phone boot on SM-S928B (`ANDROID_SERIAL=R5CX315X6FT`) once the Rust `ikernel` and
+  `ikernel-gpuhost` binaries are ready, verifying `ikernel: cpus=...`, UBWC modifier import on the S24 Ultra panel,
+  zero-copy 120 Hz KMS flips, touch/audio/brightness, and safe return to One UI.
 
 ## Test commands
 
@@ -39,7 +45,11 @@ config/tests.rs,session.rs,session/bridges.rs}`, `runtime/native/`, `docs/booter
 cd runtime
 cargo fmt --all --check
 cargo test -p xnuhost --lib ikernel
-cargo clippy -p xnuhost
+cargo test -p xnuhost --lib display::scanout_kms_tests
+cargo clippy -p xnuhost --all-targets
+cargo check -p xnuhost --target aarch64-linux-android
 ```
 
-Known on the dev host: 4 `config::tests` fail from low free RAM only (not ikernel's).
+43 `ikernel` tests + 1 `display::scanout_kms_tests` test (and 59 total `display::` tests) pass; clippy and Android ARM64
+compile check pass with zero warnings in `xnuhost`. Known on the dev host: 4 `config::tests` fail from low free RAM
+only (not ikernel's).

@@ -45,6 +45,7 @@ back stay exactly OneOS-shaped.
 | Cellular (not in iOS yet) | `runtime/bridges/cell/` (`onecell`), `runtime/bridges/wifi/cell.rs` | Mobile data for iOS through `wifi=cell` (a made-up Wi-Fi network NATed to the phone's uplink, rmnet included); the SIM, registration and data state read from Android's telephony; SIM status, SMS, calls and eSIM: feasibility and the staged plan. No baseband in iOS. | [cellular.md](cellular.md) |
 | Runtime package | `oneios-tool build package`, `.github/workflows/` | `oneios-runtime-<ver>-arm64.tar.zst` with `runtime.json`: xnuhost, the helpers and the phone check tools (plus optional `bin/oneios-gunyah` when built with `--with-gunyah`). Published on GitHub releases. No kernel, nothing of Apple's, no `.ko` kernel modules. | [releases.md](releases.md) |
 | Opt-in Native VM + Project Treble path (`/dev/kvm` primary, `/dev/gunyah` workaround) | `kernel/build-native-vm.sh`, `oneios-tool build image`, `runtime/switches/`, `runtime/gunyah/`, `oneios-tool build runtime`, `oneios-tool build package` | Experimental opt-in native-EL1 virtio XNU + Project Treble (`hw-backend=auto\|treble`) VM acceleration (`vm-backend=auto\|kvm\|gunyah`, `bin/oneios-gunyah`): `/dev/kvm` primary for most unlocked Android phones (no Gunyah needed), `/dev/gunyah` workaround for unlocked/permissive Snapdragon devices. Off by default (`vm-backend=xnuhost` untouched for locked Galaxy S24 Ultra); **host-tested only — not yet booted on a phone**. | [gunyah.md](gunyah.md) |
+| ikernel mode (`xnuhost --mode ikernel`) | `runtime/xnuhost/src/ikernel_host/`, `runtime/xnuhost/src/display.rs`, `runtime/ikernel/`, `runtime/ikernel-gpuhost/` | Opt-in engine (`engine=ikernel`, default stays `engine=xnu`): MIT `xnuhost` acts as session supervisor and hardware driver bridge for separate GPL `ikernel` and `ikernel-gpuhost` executables. Gives iOS all online CPUs and on-demand Linux RAM (no locked RAM block, no CPU/GPU caps), bounded realtime (`SCHED_FIFO` 1..40, `RLIMIT_RTTIME`, FIFO 50 return guard, `ikernel-realtime=0` off switch), OneiOS hardware bridges (panel, brightness, touch/keys, sensors, battery, torch, audio/volume), and zero-copy DMA-BUF KMS scanout (`@oneios-scanout`, `PRIME_FD_TO_HANDLE` + `ADDFB2` + atomic `IN_FENCE_FD`/out-fence). **Host-tested and Android ARM64 compile-checked only — not yet booted on a phone**. | [native-runtime.md](native-runtime.md), [booter.md](booter.md) 2.10, [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md) |
 | OneOS fork | `akshaynexus/OneOS`, branch `oneios` | The "iOS 27 (OneiOS)" card (S24 Ultra only): downloads the runtime, imports and verifies the image set, Hardware checks, and the session scripts: arm the way back, stop zygote, start xnuhost and the display helper, return in place or by reboot. | [oneos/interface.md](../oneos/interface.md), the fork's `docs/oneios.md` |
 
 ## The runtime's code
@@ -108,6 +109,34 @@ iOS: today the native touchscreen grabbed for iOS alone and a CPU cap of the for
 by the return); later the stages of [plan-ios-first-session.md](plan-ios-first-session.md) (5a). The way back is the
 same in both: the chord and the in-place return first, a restart only where the in-place return cannot put One UI
 back. xnuhost's part: [booter.md](booter.md) 2.9d.
+
+## Engine mode: `xnu` (default) and `ikernel` (`xnuhost --mode ikernel`)
+
+`engine=xnu` is the default hosted XNU path described above. Selecting `engine=ikernel` (or `xnuhost --mode ikernel`)
+switches `xnuhost` into a session supervisor and MIT driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost`
+executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)):
+
+- **No XNU or RAM block:** no vCPUs, no virtio devices, no guest RAM allocation, no prefault or `mlock`, no `memory.max`,
+  and no OneiOS CPU/GPU frequency caps. `xnuhost` widens its affinity to every online CPU before spawning children so
+  iOS inherits all cores and allocates Linux RAM on demand, while the OneOS switch keeps `ram-session-reserve` for the
+  way back.
+- **Bounded realtime:** children receive `RLIMIT_RTPRIO=40`, `RLIMIT_RTTIME` (200 ms soft / 1 s hard), `RLIMIT_NICE=-8`,
+  and drop `CAP_SYS_NICE`; Linux kernel RT throttling (`sched_rt_runtime_us`) is left enabled and never written. `xnuhost`'s
+  main return-guard thread runs at `SCHED_FIFO` 50 (`SCHED_RESET_ON_FORK`) when granted so stop signals always preempt
+  guest realtime threads (`ikernel-realtime=0` disables the RT band).
+- **Hardware adapters:** `xnuhost` owns the DRM panel (`display::init`) and OneiOS hardware bridges: `IDFB` fallback
+  frames converted in parallel on a persistent strip pool, `IDPW` panel power wired to `onebridges::brightness`, touch
+  and side keys (evdev without `EVIOCGRAB`, power key wakes the touch IC), motion sensors (`onebridges::sensors`),
+  battery (`onebridges::battery` -> `IDBT`), torch (`IDTR`/`IDTS` -> `bin/oneios-camera`), and audio/volume (`IDAU` +
+  frame-aligned PCM -> `bin/oneios-audio`, scaled by `IDVL`).
+- **Zero-copy DMA-BUF scanout:** before starting `ikernel-gpuhost`, `xnuhost` listens on `@oneios-scanout`
+  (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`; [PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md)).
+  Each gralloc buffer is imported once (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier, cached by buffer id) and flipped
+  via non-blocking atomic KMS carrying plane `IN_FENCE_FD` and CRTC/connector out-fence (`RELEASED` carries the
+  replacing commit's out-fence). No pixel is read, written, or copied on the CPU.
+- **Teardown:** `xnuhost` sets `PR_SET_CHILD_SUBREAPER` and `PR_SET_PDEATHSIG(SIGKILL)` on children; on stop or
+  `launchd` exit it notifies `READY` without `SHOWING`, releases held scanout frames, restores the dumb framebuffer and
+  destroys imported framebuffers, stops bridges, kills and reaps every descendant, and releases DRM master.
 
 ## A session, step by step
 

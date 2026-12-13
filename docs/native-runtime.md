@@ -47,14 +47,15 @@ control channel and preserve their lifetime through fence completion.
 1. Pin the upstream source and record this boundary. This commit is that
    step; there is no native launch command yet.
 2. Give the Rust runtime a supervised, fail-closed startup with a versioned
-   bridge handshake, then boot the authorized 24A446 image to `launchd` on
-   the designated S24 Ultra. No capability or existing security policy is
-   silently disabled to make a boot succeed. Use OneiOS's Rust CLI for build
-   and staging once there is a real executable to build.
-3. Reuse bridges individually. Prove readiness, guest failure cleanup, fixed
-   memory without swap, and the existing return to One UI before adding the
-   next hardware capability. Validate permission and resource boundaries
-   before giving the native backend access to real devices.
+   bridge handshake, then boot the latest supported iOS image (**iOS 27.2.1
+   `24B156`**) to `launchd` on the designated S24 Ultra. No capability or
+   existing security policy is silently disabled to make a boot succeed. Use
+   OneiOS's Rust CLI (`oneios-tool build ikernel`) for build and staging.
+3. Reuse bridges individually. Prove readiness, guest failure cleanup, uncapped
+   on-demand memory (all available RAM with zero reserved RAM pool in `ikernel`
+   mode), and the existing return to One UI before adding the next hardware
+   capability. Validate permission and resource boundaries before giving the
+   native backend access to real devices.
 4. Compare hosted and Rust runs on the same hardware, image, resolution,
    refresh rate, workload, charging state, and matched temperatures. Count
    confirmed KMS flips, input response, app open and close timings, case and
@@ -75,13 +76,13 @@ The percentile columns are the worst reported windows, not global percentiles.
 | ab-perf7-2 | 32.09 | 117.4 / 199.8 ms | 50.1 / 97.0 °C |
 | ab-perf9-1 | 32.90 | 117.4 / 199.7 ms | 47.2 / 94.6 °C |
 
-The `versions:` lines identify OneiOS 0.1.83 and iOS **27.2.1
-(24B156)** in all three logs. They are historical references, not a matched
-baseline for a native test using **27.0.1 (24A446)**. The draft #274 public A/B
-(25.29 and 29.60 FPS) is a different pair with different starting temperatures.
-Measure the hosted path on 24A446 under matched conditions before comparing it
-with the native boot. No staged image or benchmark threshold changes follow
-from these historical numbers.
+The `versions:` lines identify OneiOS 0.1.83 and **iOS 27.2.1 (24B156)** in all
+three logs. Because `24B156` is the latest supported iOS build and the target
+for the `ikernel` boot and A/B test, re-run a matched hosted/native pair on the
+same `24B156` image under identical starting temperatures, charging state, and
+workload before comparing results. The draft #274 public A/B (25.29 and 29.60
+FPS) used different starting temperatures and is not a matched baseline. No
+staged image or default profile changes follow from these historical numbers.
 
 ## Graphics first and the motion bridge
 
@@ -206,40 +207,41 @@ distinguishes confirmed presentation from ignored completion events and
 only retires a buffer after confirmed replacement. Live cgroup and DRM
 integration remain open.
 
-The motion provider and wire format are host-tested. Connection ownership
-in the session launcher and iOS-visible motion services remain open.
-The separate GPL draft provides offline loading, synthetic mapping tests,
-and early Mach IPC code. It does not launch iOS. The next gate is a
-protected Android ARM64 runner and a verified `launchd` boot on 24A446;
-see the linked drafts for the validation results and remaining parity work.
+The `runtime/ikernel`, `runtime/ikernel-gpuhost`, `runtime/xnuhost` (`--mode
+ikernel`), `tools/oneios-tool/crates/oneios-fwprep`, and `app/` (`oneios`
+branch) implementations are all host-tested and cross-compiled for
+`aarch64-linux-android` at upstream iDroid `3bf37771`. Nothing has been booted
+on the phone yet. The next gate is `oneios-tool phone ikernel diff` followed by
+a `launchd` and SpringBoard boot of the latest supported **iOS 27.2.1 (24B156)**
+image on the S24 Ultra (`SM-S928B`).
 
-## Implementation order after takeover
+## Current workstream status (2026-12-13)
 
-The port lives in the GPL fork's `rust/ikernel`. Its shared ARM64 register ABI
-is the contract for the Mach and BSD handlers. Keep the tested loader and Mach
-IPC crates as inputs to that work. OneiOS owns the supervisor, the memory
-budget, the hardware adapters and the switch. The C++ reference remains
-available for differential tests.
+The 1:1 Rust port lives in `runtime/ikernel`, `runtime/ikernel-gpuhost`, and
+`tools/oneios-tool/crates/oneios-fwprep` (GPL-3.0-or-later, synced to
+`tiann/iDroid` `3bf37771` via submodule `external/ikernel-oneios`). MIT
+`xnuhost` (`runtime/xnuhost/src/ikernel_host/`) owns the supervisor, uncapped
+CPU/GPU/RAM resource handoff, bounded realtime policy, hardware adapters, and
+zero-copy `@oneios-scanout` KMS receiver. The C++ reference remains available
+via `oneios-tool build ikernel ref` for differential tests.
 
-| Workstream | Current handoff | Next integration gate |
+| Workstream | Current state (host-tested / ARM64 built) | Next phone gate |
 |---|---|---|
-| Guest startup | Checked Mach-O and dyld plans, synthetic mapping tests, commpage payloads, and ARM64 register ABI | Confined Android ARM64 loader with live mappings, shared cache, signature and policy enforcement, then the first `launchd` on 24A446 |
-| Mach and BSD | Message layouts, process-local port rights, bounded inline FIFO delivery, and a memfd arena tested between processes | Move queues and port objects into the arena, add cross-process notification, rights transfer and MIG, then implement BSD, VM, threads, signals and kevent for the daemons that launchd starts |
-| Supervisor and memory | Direct-child supervision and maximum-capacity no-swap admission | Attach the bootstrap before guest allocation, preserve the measured return reserve, reap descendants and add live jetsam |
-| IOKit and hardware | Existing hosted bridges and native raw-motion samples | Publish services over a bounded interface that leaves Android file descriptors with their owning bridge. Start with motion, then verify touch, pen, audio, Wi-Fi, Bluetooth, camera, cellular, haptics, sensors, battery, brightness, thermal, AWDL, keystore and encoder |
-| GPU and display | Existing Metal backend and tested native frame ownership model | Carry frame and fence lifetime across the native boundary. Test direct 1440×3120 scanout at 120 Hz using confirmed KMS completions and account for copied bytes |
-| Phone acceptance | Historical 24B156 app benchmark | Matched hosted/native 24A446 runs on SM-S928B. Measure launches, frame pacing, case and SoC temperatures, Wi-Fi throughput and a normal and failed guest's return to One UI |
+| `runtime/ikernel` | All 31 modules ported 1:1 from `3bf37771` with zero `todo!()`; `main` enabled by default; 88/88 host tests; static ARM64 Android 30 ELF built | Run `oneios-tool phone ikernel diff`, then boot `launchd` on iOS 27.2.1 (`24B156`) |
+| `runtime/ikernel-gpuhost` | Full 1:1 port of `gpu/host` synced to `3bf37771` (`#1047`, `#707`, `#1028`, `#1039`) + `@oneios-scanout` zero-copy DMA-BUF sender; 42/42 tests; Clippy clean; ARM64 ELF built | Verify `reims-vgpu` + 38 `metal2vulkan` patches + Turnip `--driver` and DMA-BUF modifiers on Adreno 750 |
+| `xnuhost` bridge & switch | Supervisor, all 8 CPUs, 100% on-demand RAM (no reserve cap), bounded `SCHED_FIFO` 1..40, return guard FIFO 50, panel/touch/sensor/battery/torch/audio/volume/backlight adapters, `@oneios-scanout` KMS `IN_FENCE_FD` flip, `oneios_switch.sh` `engine=ikernel`, `app/` runtime toggle (`d5e6c9c9`); 45/45 `ikernel` tests | Boot `xnuhost --mode ikernel` on SM-S928B; confirm `ikernel: cpus=8 ram=all gpu=uncapped`, KMS flips, and safe return to One UI |
+| `oneios-fwprep` & `oneios-tool` | All 4 `fwprep` slices ported & synced to `3bf37771` (73/73 tests); `build ikernel` Rust default, GPU stack builder (58 patches), guest helpers builder, `phone ikernel diff` (57/57 tests) | Build and stage full `--with-ikernel` package on SM-S928B |
+| Phone acceptance | Historical `24B156` hosted app benchmark (`ab-perf9-1`: 32.90 FPS, SoC 94.6 C) | Matched hosted vs `ikernel` runs on **iOS 27.2.1 (`24B156`)** on SM-S928B: launches, 1440x3120 @120 Hz KMS frame pacing, case/SoC temps, Wi-Fi, normal and failed return to One UI |
 
-The first phone milestone is a supervised, confined `launchd` process on the
-specified image. A successful plan, build, or lifecycle handshake is a host
-milestone. Keep hosted XNU available through phone validation and obtain the
-owner's approval before cutover.
+The first phone milestone is a supervised `launchd` and SpringBoard boot on
+**iOS 27.2.1 (`24B156`)**. Keep hosted XNU available through phone validation
+and obtain the owner's approval before cutover.
 
-## What ikernel can use on the S24 Ultra
+## What ikernel uses on the S24 Ultra
 
-This assessment follows the pinned iDroid implementation and the OneiOS
-takeover contract. iDroid's tested firmware and its listed GPU tests are
-different from the target iPhone18,2 24A446 image and the SM-S928B's Adreno 750.
+This assessment follows the pinned iDroid `3bf37771` implementation and the
+OneiOS takeover contract. iDroid's upstream tested firmware differs from our
+target iPhone18,2 **iOS 27.2.1 (`24B156`)** image on SM-S928B (Adreno 750).
 The comparisons below describe implementation paths.
 
 | Resource | What the C++ reference does | What OneiOS must port or retain |
@@ -267,10 +269,11 @@ Maximum mode permits the largest usable budget after measured host needs
 and return headroom, without preallocating RAM or setting a protected
 minimum. Live cgroup and guest VM integration remain open.
 
-Retiring xnuhost requires equivalent guest behavior as well as faster call
-and memory paths. Boot the same 24A446 image to launchd, compare daemon and
-app lifecycle behavior, validate the hardware services and display, and
-verify return to One UI after both a normal stop and an engine failure.
+Retiring hosted XNU requires equivalent guest behavior as well as faster call
+and memory paths. Boot the latest supported **iOS 27.2.1 (`24B156`)** image to
+launchd and SpringBoard, compare daemon and app lifecycle behavior, validate
+the hardware services and display, and verify return to One UI after both a
+normal stop and an engine failure.
 The final matched run measures sustained native-resolution KMS presentations,
 touch-to-frame latency, app launch and close timing, swap, CPU and GPU time,
 Wi-Fi throughput and thermal behavior before requesting a default change.

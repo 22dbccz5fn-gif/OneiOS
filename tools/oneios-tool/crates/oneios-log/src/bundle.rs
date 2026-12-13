@@ -478,13 +478,19 @@ fn build_inner(
         };
         let plain = bytes.len() as u64;
         let name = if o.redact { clean_member(&mut engine, &input.name, "member name")? } else { input.name.clone() };
-        let unreadable = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
+        // A text log may carry stray NULs (a C string's padding printed as is, a tail the filesystem zero-filled
+        // after a crash). Drop them: the rest is still text, and the scanner then sees the bytes on both sides
+        // joined, never split. A log that is not UTF-8 even without its NULs stays binary.
+        let nuls = if o.redact { bytes.iter().filter(|&&b| b == 0).count() } else { 0 };
+        let bytes = if nuls > 0 { bytes.into_iter().filter(|&b| b != 0).collect() } else { bytes };
+        let unreadable = std::str::from_utf8(&bytes).is_err();
         let duplicate = bundle.files.iter().any(|(existing, _)| existing == &name);
         if o.redact && (unreadable || duplicate) {
             if tracker_cap.is_some() {
-                bail!("{name} cannot be safely redacted as a distinct UTF-8 log; nothing uploaded");
+                let why = if duplicate { "is selected twice" } else { "is not UTF-8 text" };
+                bail!("{name} {why}, so it cannot be safely redacted as a distinct UTF-8 log; nothing uploaded");
             }
-            bundle.reductions.push(format!("{name}: omitted (binary or duplicate member)"));
+            bundle.reductions.push(format!("{name}: omitted (not UTF-8, or a duplicate member)"));
             continue;
         }
         bundle.raw_bytes += plain;
@@ -499,6 +505,9 @@ fn build_inner(
                 format!("{name}: {} ({} line(s))\n", fmt_counts(&counts), lines)
             };
             manifest.push_str(&line);
+            if nuls > 0 {
+                manifest.push_str(&format!("{name}: {nuls} NUL byte(s) dropped\n"));
+            }
             if name == "xnuhost-session.log"
                 || name
                     .strip_prefix("xnuhost-")
@@ -976,12 +985,36 @@ mod tests {
     }
 
     #[test]
+    fn nul_padded_session_logs_upload_without_their_nuls() {
+        // xnuhost printed the SSC's padded sensor names ("STK33F11 Light\0"): 14 NULs in every session log made the
+        // tracker refuse the whole report.
+        let stage = Stage::new("nul-padded");
+        let input = stage.input("xnuhost");
+        std::fs::write(
+            &input.path,
+            b"[1.0] xnuhost I sensors: light 0: \"STK33F11 Light\0\" (Sensortek\0) 5..15 Hz: used\nimei 41111111\x0011111111\n",
+        )
+        .unwrap();
+        let options = Options { report: None, redact: true, max_bytes: DEFAULT_MAX_BYTES };
+        let mut zip = Vec::new();
+        let bundle = build_for_tracker(std::slice::from_ref(&input), &options, &mut zip).unwrap();
+        assert!(bundle.reductions.is_empty());
+        let files: BTreeMap<_, _> = unzip(&zip).into_iter().collect();
+        let log = std::str::from_utf8(&files["xnuhost-session.log"]).unwrap();
+        assert!(log.contains("\"STK33F11 Light\" (Sensortek) 5..15 Hz"), "{log}");
+        // a NUL never splits an identifier away from the scanner
+        assert!(log.contains("imei [imei:1]") && !log.contains("1111111"), "{log}");
+        let manifest = std::str::from_utf8(&files["redaction-manifest.txt"]).unwrap();
+        assert!(manifest.contains("xnuhost-session.log: 3 NUL byte(s) dropped"), "{manifest}");
+    }
+
+    #[test]
     fn tracker_rejects_unredactable_or_oversize_logs_instead_of_omitting() {
         let stage = Stage::new("lossless-refuse");
         let input = stage.input("switch");
         let options = Options { report: None, redact: true, max_bytes: DEFAULT_MAX_BYTES };
         build_for_tracker(std::slice::from_ref(&input), &options, &mut Vec::new()).unwrap();
-        std::fs::write(&input.path, b"binary\0log").unwrap();
+        std::fs::write(&input.path, b"binary\xff\xfelog").unwrap();
         let mut zip = Vec::new();
         assert!(build_for_tracker(std::slice::from_ref(&input), &options, &mut zip)
             .unwrap_err()
@@ -1014,7 +1047,7 @@ mod tests {
         assert_eq!(bundle.files.iter().filter(|(n, _)| tracker_priority(n) == 3).count(), 9);
         assert!(bundle.telemetry.is_none());
         let old = stage.input("logs/xnuhost-1794200000.log");
-        std::fs::write(&old.path, b"binary\0do not share").unwrap();
+        std::fs::write(&old.path, b"binary\xffdo not share").unwrap();
         let mut local = Vec::new();
         let bundle = build(&[old], &options, &mut local).unwrap();
         assert!(bundle.files.is_empty());

@@ -5500,6 +5500,11 @@ The research behind it: `docs/ports-2026-11-25-hw.md` sections 1 and 2.
     preventing SPU ALS auto-brightness.
   - `ak0991x` streamed at 50 Hz (3000 samples/min) because asking for 25 Hz forced the hardware up to its next rate above
     25 Hz; `pick_rate()` in `sns.rs` now picks the highest supported rate `<= target` (20 Hz on `ak0991x`).
+- The hub NUL-pads the names and vendors it reports (`"STK33F11 Light\0" (Sensortek\0)`, `"lsm6dsv\0"`): xnuhost
+  printed them as is, 14 NULs in every session's `sensors:` lines, and the OneOS app's "Send to iOSOnAnd tracker" then
+  failed (`xnuhost-session.log cannot be safely redacted as a distinct UTF-8 log`). Fixed 2026-12-12: `sns::c_text`
+  ends a hub string at its first NUL, and the log bundle drops stray NULs (tools/oneios-tool/README.md, log-bundle).
+  Host-tested; not yet phone-booted.
   - Transient SEE error events `6` (`NOT_AVAILABLE`) and `4` (`INVALID_STATE`) are now logged with human-readable names.
 
 ### iOS did not use the motion sensors: no `/product product-id` (fix/storefront-service-startup, 2026-12-06; built, not booted)

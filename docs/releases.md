@@ -4,6 +4,10 @@
 
 - [OneOS app](https://github.com/akshaynexus/OneOS/commit/2f859b5b) streams verified private ZIP uploads.
   Local exports have no default size cap. Tracker uploads allow 100 MB compressed and 256 MiB expanded.
+- The app pin includes clearer tracker errors, a 180-second upload read timeout, and a send-without-logs
+  option for reports with notes when an older runtime refuses the selected log. [OneOS report fix](https://github.com/akshaynexus/OneOS/commit/ad1be88a255307fe536e084815476d36aac322d8)
+- The runtime trims sensor string padding at the source and removes stray NUL bytes from existing UTF-8 session
+  logs before redaction. [OneiOS runtime fix](https://github.com/akshaynexus/OneiOS/pull/276)
 - [Tracker](https://github.com/akshaynexus/iOSOnAnd/commit/3d86c8a) shows admins up to 300 samples per
   opt-in session series and a fault breakdown. Public responses keep aggregate metrics.
 - Host-tested with the Android model and debug build, Rust log and serve tests, and local tracker API tests.

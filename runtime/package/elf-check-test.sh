@@ -65,16 +65,19 @@ missing() { # LIB SYMBOL NEEDED WHERE: elf-check.sh's line for a symbol that no 
 getter=ANativeWindow_getBuffersDataSpace
 setter=ANativeWindow_setBuffersDataSpace
 
-# 1. The rule: the runtime's only cdylib link is the Rust display builder's, with -Wl,-z,defs; no Cargo.toml
-#    declares a cdylib crate-type (a link of its own, outside that rule).
+# 1. The rule: both Rust cdylib links must use -Wl,-z,defs. The separately built ikernel Vulkan shim sets it
+#    in its own build.rs. No other Cargo.toml may declare a cdylib crate-type outside the Rust builder.
 builder=$ROOT/tools/oneios-tool/crates/oneios-tool/src/build_runtime.rs
 grep -q '"cdylib"' "$builder" || fail "$builder: no display cdylib link"
 grep -q 'link-arg=-Wl,-z,defs' "$builder" || fail "$builder: the display cdylib link lacks -Wl,-z,defs"
 old_cdylib=$(cd "$ROOT/runtime" && grep -rlE --include='*.sh' --exclude='*test.sh' -e '--crate-type cdylib' . || true)
 [ -z "$old_cdylib" ] || fail "a runtime shell script still links a cdylib: $old_cdylib"
 declared=$(cd "$ROOT/runtime" && grep -rlE --include=Cargo.toml '^crate-type *=.*cdylib' . || true)
-[ -z "$declared" ] || fail "a Cargo.toml declares a cdylib (link it from the Rust builder with -Wl,-z,defs instead): $declared"
-ok "the Rust display cdylib link passes -Wl,-z,defs, and no script or Cargo.toml bypasses the rule"
+shim=./ikernel-gpuhost/vulkan-shim
+[ "$declared" = "$shim/Cargo.toml" ] || fail "unexpected Cargo.toml cdylibs (only the strict-linked Vulkan shim is declared): $declared"
+grep -Fq 'println!("cargo:rustc-cdylib-link-arg=-Wl,-z,defs");' "$ROOT/runtime/$shim/build.rs" ||
+  fail "$shim: the Vulkan shim cdylib link lacks -Wl,-z,defs"
+ok "both Rust cdylib links pass -Wl,-z,defs, and no other scripts or manifests bypass the rule"
 
 # 2. liboneios-display.so as oneios-tool builds it: -z defs, libnativewindow, elf-check passes.
 ONEIOS_ROOT=$ROOT CARGO_TARGET_DIR=$T/target "$ONEIOS_TOOL" build runtime display "$T/display" > "$T/log" 2>&1 ||

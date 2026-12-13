@@ -12,6 +12,8 @@ fn main() {
     let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rerun-if-changed=vulkan_shim.map");
     println!("cargo:rerun-if-env-changed=ADRENOTOOLS_DIR");
+    // Apply the same undefined-symbol check as the OneiOS display cdylib.
+    println!("cargo:rustc-cdylib-link-arg=-Wl,-z,defs");
     println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libvulkan.so.1");
     println!("cargo:rustc-cdylib-link-arg=-Wl,--version-script,{dir}/vulkan_shim.map");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {

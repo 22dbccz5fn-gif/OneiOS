@@ -991,6 +991,7 @@ const fn atoi(name: &'static str) -> Key {
 pub const KEYS: &[Key] = &[
     atoi("session-abi"),
     key("mode", Kind::Text { max_len: 16 }),
+    key("engine", Kind::Choice(&["xnu", "ikernel"])),
     path("runtime"),
     path("image"),
     path("data"),

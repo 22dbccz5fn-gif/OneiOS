@@ -23,7 +23,8 @@ phone state, and `bin/oneios-tool conf show|set|unset|check|write|restore` reads
 `overlay/userland/xnuhost.conf` (a boot-arg switch as a word of its one `boot-args-add=` line), checking every value
 as xnuhost does, so a file xnuhost would refuse is not written without the user's `--force`
 ([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf"). The app keeps no list of its own:
-a new switch is on the screen with the runtime that has it.
+a new switch is on the screen with the runtime that has it. The checked config key `engine=xnu|ikernel` selects the
+iOS backend (default `xnu`); it is not a switch exposed on that screen. See "ikernel mode" in the [booter guide](booter.md).
 
 xnuhost logs every switch once, after the `versions:` line:
 

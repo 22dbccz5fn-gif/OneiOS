@@ -30,13 +30,19 @@ pub const GPU_HOST_START_MS: u64 = 15_000;
 /// The scanout link's socket (abstract namespace): xnuhost listens, the GPU host connects (PROTOCOL.md).
 pub const SCANOUT_SOCKET: &str = "@oneios-scanout";
 
+// Android libc already returns a usize; Linux libc exposes a C int.
+#[cfg(target_os = "android")]
+const CPU_SET_LIMIT: usize = libc::CPU_SETSIZE;
+#[cfg(not(target_os = "android"))]
+const CPU_SET_LIMIT: usize = libc::CPU_SETSIZE as usize;
+
 /// The CPUs a `/sys/devices/system/cpu/online` list names ("0-7", "0,2-3").
 pub fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for part in text.trim().split(',').filter(|p| !p.is_empty()) {
         let (a, b) = part.split_once('-').unwrap_or((part, part));
         let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) else { continue };
-        if a <= b && b < libc::CPU_SETSIZE as usize {
+        if a <= b && b < CPU_SET_LIMIT {
             out.extend(a..=b);
         }
     }
@@ -220,6 +226,8 @@ mod tests {
         assert_eq!(parse_cpu_list("0,2-3,5"), [0, 2, 3, 5]);
         assert_eq!(parse_cpu_list("3-1,x,4"), [4]);
         assert!(parse_cpu_list("").is_empty());
+        assert_eq!(parse_cpu_list(&(CPU_SET_LIMIT - 1).to_string()), [CPU_SET_LIMIT - 1]);
+        assert!(parse_cpu_list(&CPU_SET_LIMIT.to_string()).is_empty());
     }
 
     #[test]

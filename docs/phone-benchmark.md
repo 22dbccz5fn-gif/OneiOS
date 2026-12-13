@@ -20,6 +20,13 @@ The report uses confirmed KMS flips and reported window durations. It excludes p
 
 Keep raw run artifacts private. Never upload raw device logs without redaction.
 
+### Finding what made an animation slow
+
+For a short diagnostic run, set `frame-gap-probe=1` before boot (or enable it in Switches), reproduce one workload, and save the runtime log. Turn the probe off afterward. It samples host scheduling and should be off for final comparison runs unless both legs use it.
+
+- `frame-slow:` summarizes guest flush intervals over the 8,333 µs reference budget for 120 Hz. It prints the single worst interval each reporting window, split into time before first GPU submission and time from submission to the guest flush. A missing submission or fence is reported as unknown, not zero. A render fence observed inside that interval is a timing hint, not proof that it belongs to those pixels or measures GPU execution alone.
+- Pair the monotonic timestamp with nearby `frame-gap:` host runqueue and `display:` copy, queue, and confirmed KMS flip statistics. An over-budget guest flush can be caused by intentionally slower content; it is not itself a missed panel refresh. Diagnose during a known active scroll or animation, not at idle.
+
 ## S24 Ultra: 1080×2340 guest render at 120 Hz
 
 This is a separate comparison from the generic native 1440×3120 protocol above. Keep the **guest framebuffer at

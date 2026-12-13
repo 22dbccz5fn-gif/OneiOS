@@ -357,7 +357,8 @@ mod tests {
 
     #[test]
     fn a_child_runs_logs_and_is_killed_with_its_children() {
-        let policy = Policy::decide(false, None);
+        // This test needs process supervision, not permission to raise the inherited nice limit on CI.
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
         let argv = ["/bin/sh", "-c", "echo hello from the child; sleep 30 & echo $!; wait"].map(String::from);
         let child = spawn(&argv, &["PATH=/bin:/usr/bin".to_owned()], &policy).expect("spawn");
         let mut line = Vec::new();

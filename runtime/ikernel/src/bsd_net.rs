@@ -449,3 +449,500 @@ pub fn resolve4(a: &[u64]) -> Sys {
 pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
     todo_port!("bsd_net.cpp: net_call", n, a, out)
 }
+
+// IPv4 and IPv6 share Darwin's layout after the length and family bytes.
+struct Address {
+    storage: sockaddr_storage,
+    len: socklen_t,
+    dir: LoDir,
+    lo_dir: LoDir,
+}
+
+impl Default for Address {
+    fn default() -> Self {
+        Self {
+            storage: unsafe { zeroed() },
+            len: size_of::<sockaddr_storage>() as socklen_t,
+            dir: LoDir::default(),
+            lo_dir: LoDir::default(),
+        }
+    }
+}
+
+impl Address {
+    fn ptr(&mut self) -> *mut sockaddr {
+        ptr::from_mut(&mut self.storage).cast()
+    }
+
+    unsafe fn read(&mut self, addr: u64, size: u32, for_bind: bool) -> c_int {
+        if size < 2 {
+            return d::EINVAL_;
+        }
+        if !vm::range_in_guest(addr, u64::from(size)) {
+            return d::EFAULT_;
+        }
+        let src = gp::<u8>(addr);
+        if *src.add(1) == 1 {
+            let room = (size as usize - 2).min(DARWIN_UNIX_PATH);
+            return self.read_local(before_nul(core::slice::from_raw_parts(src.add(2), room)), for_bind);
+        }
+        self.read_inet(src, size)
+    }
+
+    unsafe fn read_inet(&mut self, src: *const u8, size: u32) -> c_int {
+        let (family, len) = match *src.add(1) {
+            2 => (AF_INET, size_of::<sockaddr_in>()),
+            30 => (AF_INET6, size_of::<sockaddr_in6>()),
+            _ => return d::EAFNOSUPPORT_,
+        };
+        self.len = len as socklen_t;
+        if size < self.len {
+            return d::EINVAL_;
+        }
+        ptr::copy_nonoverlapping(src, self.ptr().cast(), len);
+        self.storage.ss_family = family as sa_family_t;
+        0
+    }
+
+    fn read_local(&mut self, guest: &[u8], for_bind: bool) -> c_int {
+        unsafe {
+            let un = &mut *ptr::from_mut(&mut self.storage).cast::<sockaddr_un>();
+            un.sun_family = AF_UNIX as sa_family_t;
+            if guest.is_empty() {
+                self.len = UNIX_PATH_OFFSET as socklen_t;
+                return 0;
+            }
+            let mut name = [0u8; DARWIN_UNIX_PATH + 1];
+            name[..guest.len()].copy_from_slice(guest);
+            let name = CStr::from_bytes_with_nul_unchecked(&name[..=guest.len()]);
+            let mut ignored = [0u8; path::kMax];
+            let mut resolved = [0u8; path::kMax];
+            let e = path::resolve(name, !for_bind, &mut ignored, Some(&mut resolved), None);
+            if e != 0 {
+                return e;
+            }
+            let mut host = path::root().to_bytes().to_vec();
+            host.extend_from_slice(before_nul(&resolved));
+            if let Some(len) = set_unix_path(un, &host) {
+                self.len = len;
+                return 0;
+            }
+            // Hold the parent directory open through bind, connect, or send.
+            let slash = host.iter().rposition(|&b| b == b'/').unwrap();
+            let parent = CString::new(&host[..slash.max(1)]).unwrap();
+            self.dir.0 = open(parent.as_ptr(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if self.dir.0 < 0 {
+                return d::err(errno());
+            }
+            let mut name = format!("/proc/self/fd/{}/", self.dir.0).into_bytes();
+            name.extend_from_slice(&host[slash + 1..]);
+            let Some(len) = set_unix_path(un, &name) else { return d::ENAMETOOLONG_ };
+            self.len = len;
+            0
+        }
+    }
+
+    unsafe fn write(&mut self, dst: *mut u8, size: *mut u32) {
+        let room = size.read_unaligned() as usize;
+        let len = match c_int::from(self.storage.ss_family) {
+            AF_UNIX => {
+                let un = &*ptr::from_ref(&self.storage).cast::<sockaddr_un>();
+                let name = unix_path(un, (self.len as usize).saturating_sub(UNIX_PATH_OFFSET));
+                let port = lo_port(name);
+                if port < 0 {
+                    let (bytes, len) = Self::write_local(name, path::root().to_bytes());
+                    ptr::copy(bytes.as_ptr(), dst, room.min(len));
+                    len
+                } else {
+                    let [hi, lo] = (port as u16).to_be_bytes();
+                    let bytes = [16, 2, hi, lo, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                    ptr::copy(bytes.as_ptr(), dst, room.min(bytes.len()));
+                    bytes.len()
+                }
+            }
+            AF_INET | AF_INET6 => {
+                let family = if c_int::from(self.storage.ss_family) == AF_INET { 2 } else { 30 };
+                let bytes = self.ptr().cast::<u8>();
+                *bytes = self.len as u8;
+                *bytes.add(1) = family;
+                ptr::copy(bytes, dst, room.min(self.len as usize));
+                self.len as usize
+            }
+            _ => 0,
+        };
+        size.write_unaligned(len as u32);
+    }
+
+    fn write_local(host: &[u8], root: &[u8]) -> ([u8; DARWIN_UNIX_SIZE], usize) {
+        let mut out = [0; DARWIN_UNIX_SIZE];
+        let mut n = 2;
+        if let Some(guest) = host.strip_prefix(root) {
+            if !host.is_empty() && (guest.is_empty() || guest[0] == b'/') {
+                let guest = if guest.is_empty() { b"/" } else { guest };
+                if guest.len() < DARWIN_UNIX_PATH {
+                    out[2..2 + guest.len()].copy_from_slice(guest);
+                    n += guest.len() + 1;
+                }
+            }
+        }
+        out[0] = n as u8;
+        out[1] = 1;
+        (out, n)
+    }
+}
+
+fn lo_route(fd: c_int, dst: &mut Address, binding: bool, done: &mut bool) -> c_int {
+    *done = false;
+    if c_int::from(dst.storage.ss_family) != AF_INET {
+        return 0;
+    }
+    unsafe {
+        let ip = &*ptr::from_ref(&dst.storage).cast::<sockaddr_in>();
+        let port = u32::from(u16::from_be(ip.sin_port));
+        let is_loop = u32::from_be(ip.sin_addr.s_addr) == LOOPBACK;
+        if !binding && !is_loop {
+            if get_socket_int(fd, SO_DOMAIN) == Some(AF_UNIX) && lo_bound_port(fd) >= 0 {
+                return d::err(ENETUNREACH);
+            }
+            return 0;
+        }
+        let own = lo_bound_port(fd);
+        if binding {
+            if own >= 0 {
+                return d::EINVAL_;
+            }
+            if port == 0 || port >= LO_PRIVILEGED || !is_loop || !inet_udp(fd) {
+                return 0;
+            }
+            *done = true;
+            return lo_convert(fd, port);
+        }
+        if own < 0 {
+            if port == 0 || port >= LO_PRIVILEGED || !inet_udp(fd) {
+                return 0;
+            }
+            let mut local: sockaddr_in = zeroed();
+            let mut len = size_of::<sockaddr_in>() as socklen_t;
+            let keep = if getsockname(fd, ptr::from_mut(&mut local).cast(), &mut len) == 0
+                && c_int::from(local.sin_family) == AF_INET
+            {
+                u32::from(u16::from_be(local.sin_port))
+            } else {
+                0
+            };
+            let mut e = lo_convert(fd, keep);
+            if e != 0 && keep != 0 {
+                e = lo_convert(fd, 0);
+            }
+            if e != 0 {
+                return e;
+            }
+        }
+        let un = &mut *ptr::from_mut(&mut dst.storage).cast::<sockaddr_un>();
+        if lo_name(port, un, &mut dst.len, &mut dst.lo_dir) {
+            0
+        } else {
+            d::err(errno())
+        }
+    }
+}
+
+fn lo_routed(dst: &Address) -> bool {
+    c_int::from(dst.storage.ss_family) == AF_UNIX
+        && dst.dir.0 < 0
+        && unsafe {
+            let un = &*ptr::from_ref(&dst.storage).cast::<sockaddr_un>();
+            lo_port(unix_path(un, un.sun_path.len())) >= 0
+        }
+}
+
+fn lo_sent(dst: &Address, dgram: bool, r: ssize_t, size: usize) -> Sys {
+    if r < 0 && matches!(errno(), ENOENT | ECONNREFUSED) && lo_routed(dst) {
+        return Sys::ok(size as u64);
+    }
+    sent(dgram, r)
+}
+
+fn lo_connected(fd: c_int, dst: &Address, r: Sys) -> Sys {
+    if !lo_routed(dst) {
+        return r;
+    }
+    let own = lo_bound_port(fd);
+    let un = unsafe { &*ptr::from_ref(&dst.storage).cast::<sockaddr_un>() };
+    let port = lo_port(unix_path(un, un.sun_path.len()));
+    if own >= 0 && port > 0 {
+        LO_PEERS[own as usize].store(port as u16, Ordering::SeqCst);
+    }
+    if r.err == d::err(ENOENT) {
+        Sys::fail(d::err(ECONNREFUSED))
+    } else {
+        r
+    }
+}
+
+fn message_flags(flags: u32) -> c_int {
+    let mut result = 0;
+    for (darwin, linux) in [(0x1, MSG_OOB), (2, MSG_PEEK), (0x40, MSG_WAITALL), (0x80, MSG_DONTWAIT)] {
+        if flags & darwin != 0 {
+            result |= linux;
+        }
+    }
+    result
+}
+
+const DARWIN_SOL_SOCKET: c_int = 0xffff;
+const MAX_PASSED_FDS: usize = 253;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DarwinCmsg {
+    len: u32,
+    level: i32,
+    ty: i32,
+}
+
+const DARWIN_CMSG_HEADER: usize = size_of::<DarwinCmsg>();
+const _: () = assert!(DARWIN_CMSG_HEADER == 12);
+
+fn darwin_cmsg_align(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+unsafe fn control_to_host(addr: u64, len: u32, out: &mut Vec<usize>) -> c_int {
+    if !vm::range_in_guest(addr, u64::from(len)) {
+        return d::EFAULT_;
+    }
+    let p = gp::<u8>(addr);
+    let len = len as usize;
+    let mut fds = Vec::with_capacity(MAX_PASSED_FDS);
+    let mut at = 0;
+    while at + DARWIN_CMSG_HEADER <= len {
+        let c = p.add(at).cast::<DarwinCmsg>().read_unaligned();
+        let clen = c.len as usize;
+        if clen < DARWIN_CMSG_HEADER || clen > len - at {
+            return d::EINVAL_;
+        }
+        if c.level != DARWIN_SOL_SOCKET || c.ty != SCM_RIGHTS {
+            return d::ENOTSUP_;
+        }
+        let count = (clen - DARWIN_CMSG_HEADER) / size_of::<c_int>();
+        if count > MAX_PASSED_FDS - fds.len() {
+            return d::EINVAL_;
+        }
+        let data = p.add(at + DARWIN_CMSG_HEADER).cast::<c_int>();
+        for i in 0..count {
+            let fd = data.add(i).read_unaligned();
+            if crate::torch::is_writable_fd(fd) {
+                return d::EPERM_;
+            }
+            fds.push(fd);
+        }
+        at += darwin_cmsg_align(clen);
+    }
+    if !fds.is_empty() {
+        let bytes = (fds.len() * size_of::<c_int>()) as u32;
+        out.resize(CMSG_SPACE(bytes) as usize / size_of::<usize>(), 0);
+        let c = out.as_mut_ptr().cast::<cmsghdr>();
+        (*c).cmsg_len = CMSG_LEN(bytes) as _;
+        (*c).cmsg_level = SOL_SOCKET;
+        (*c).cmsg_type = SCM_RIGHTS;
+        ptr::copy_nonoverlapping(fds.as_ptr(), CMSG_DATA(c).cast(), fds.len());
+    }
+    0
+}
+
+unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, truncated: &mut bool) -> u32 {
+    let room = room as usize;
+    let mut at = 0;
+    let mut c = CMSG_FIRSTHDR(msg);
+    while !c.is_null() {
+        if (*c).cmsg_level == SOL_SOCKET && (*c).cmsg_type == SCM_RIGHTS {
+            let n = ((*c).cmsg_len as usize - CMSG_LEN(0) as usize) / size_of::<c_int>();
+            let fds = CMSG_DATA(c).cast::<c_int>();
+            let fit = (room.saturating_sub(at + DARWIN_CMSG_HEADER) / size_of::<c_int>()).min(n);
+            for i in fit..n {
+                close(*fds.add(i));
+            }
+            *truncated |= fit < n;
+            if fit > 0 {
+                let clen = DARWIN_CMSG_HEADER + fit * size_of::<c_int>();
+                let header = DarwinCmsg { len: clen as u32, level: DARWIN_SOL_SOCKET, ty: SCM_RIGHTS };
+                dst.add(at).cast::<DarwinCmsg>().write_unaligned(header);
+                ptr::copy_nonoverlapping(fds.cast::<u8>(), dst.add(at + DARWIN_CMSG_HEADER), fit * size_of::<c_int>());
+                for i in 0..fit {
+                    set_inert_ctl(*fds.add(i), false);
+                }
+                at = room.min(at + darwin_cmsg_align(clen));
+            }
+        }
+        c = CMSG_NXTHDR(msg, c);
+    }
+    *truncated |= msg.msg_flags & MSG_CTRUNC != 0;
+    at as u32
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DarwinMsghdr {
+    name: u64,
+    name_len: u32,
+    iov: *mut iovec,
+    count: i32,
+    control: u64,
+    control_len: u32,
+    flags: u32,
+}
+
+const _: () = assert!(size_of::<DarwinMsghdr>() == 48);
+
+fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
+    if !vm::range_in_guest(addr, size_of::<DarwinMsghdr>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    unsafe {
+        let header = gp::<DarwinMsghdr>(addr);
+        let h = header.read_unaligned();
+        if !(0..=1024).contains(&h.count) {
+            return Sys::fail(d::EINVAL_);
+        }
+        let count = h.count as usize;
+        if count > 0 && !vm::range_in_guest(h.iov as u64, (count * size_of::<iovec>()) as u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        for i in 0..count {
+            let v = h.iov.add(i).read_unaligned();
+            if v.iov_len != 0 && !vm::range_in_guest(v.iov_base as u64, v.iov_len as u64) {
+                return Sys::fail(d::EFAULT_);
+            }
+        }
+        let mut msg: msghdr = zeroed();
+        msg.msg_iov = h.iov;
+        msg.msg_iovlen = count as _;
+        let mut peer = Address::default();
+        if h.name != 0 {
+            if receive {
+                if !vm::range_in_guest(h.name, u64::from(h.name_len.min(ADDRESS_MAX))) {
+                    return Sys::fail(d::EFAULT_);
+                }
+            } else {
+                let mut e = peer.read(h.name, h.name_len, false);
+                if e == 0 {
+                    e = lo_route(fd, &mut peer, false, &mut false);
+                }
+                if e != 0 {
+                    return Sys::fail(e);
+                }
+            }
+            msg.msg_name = peer.ptr().cast();
+            msg.msg_namelen = peer.len;
+        }
+        let mut control = Vec::<usize>::new();
+        if !receive {
+            if h.control != 0 && h.control_len != 0 {
+                let e = control_to_host(h.control, h.control_len, &mut control);
+                if e != 0 {
+                    return Sys::fail(e);
+                }
+                if !control.is_empty() {
+                    msg.msg_control = control.as_mut_ptr().cast();
+                    msg.msg_controllen = (control.len() * size_of::<usize>()) as _;
+                }
+            }
+            let dgram = local_dgram(fd);
+            let sflags = flags | MSG_NOSIGNAL | if is_inert_ctl(fd) || dgram { MSG_DONTWAIT } else { 0 };
+            let mut size = 0usize;
+            for i in 0..count {
+                size = size.wrapping_add(h.iov.add(i).read_unaligned().iov_len);
+            }
+            let mut r = sendmsg(fd, &msg, sflags);
+            if r < 0 && h.name == 0 && net_lo_reconnect(fd) {
+                r = sendmsg(fd, &msg, sflags);
+            }
+            return lo_sent(&peer, dgram, r, size);
+        }
+        let control_room = if h.control != 0 { h.control_len } else { 0 };
+        if control_room != 0 {
+            if !vm::range_in_guest(h.control, u64::from(control_room)) {
+                return Sys::fail(d::EFAULT_);
+            }
+            let fds = MAX_PASSED_FDS.min(control_room as usize / size_of::<c_int>());
+            control.resize(CMSG_SPACE((fds * size_of::<c_int>()) as u32) as usize / size_of::<usize>(), 0);
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = (control.len() * size_of::<usize>()) as _;
+        }
+        let mut r = recvmsg(fd, &mut msg, flags);
+        if r < 0 && errno() == EFAULT {
+            let mut prepared = false;
+            for i in 0..count {
+                let v = h.iov.add(i).read_unaligned();
+                if v.iov_len != 0 && crate::memobj::prepare_write(v.iov_base as u64, v.iov_len as u64) {
+                    prepared = true;
+                }
+            }
+            if prepared {
+                r = recvmsg(fd, &mut msg, flags);
+            }
+        }
+        if r < 0 {
+            return Sys::fail(d::err(errno()));
+        }
+        if h.name != 0 {
+            peer.len = msg.msg_namelen;
+            peer.write(gp(h.name), &raw mut (*header).name_len);
+        }
+        let mut truncated = false;
+        let control_len =
+            if control_room != 0 { control_to_guest(&msg, gp(h.control), control_room, &mut truncated) } else { 0 };
+        (&raw mut (*header).control_len).write_unaligned(control_len);
+        let flags = (if msg.msg_flags & MSG_OOB != 0 { 0x1 } else { 0 })
+            | (if msg.msg_flags & MSG_EOR != 0 { 0x8 } else { 0 })
+            | (if msg.msg_flags & MSG_TRUNC != 0 { 0x10 } else { 0 })
+            | (if truncated { 0x20 } else { 0 });
+        (&raw mut (*header).flags).write_unaligned(flags);
+        Sys::ok(r as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internet_addresses_round_trip_and_report_untruncated_length() {
+        for (family, len) in [(2, 16usize), (30, 28)] {
+            let mut input = [0x5a; 28];
+            input[0] = len as u8;
+            input[1] = family;
+            let mut address = Address::default();
+            let mut out = [0; 28];
+            unsafe {
+                assert_eq!(address.read_inet(input.as_ptr(), len as u32 - 1), d::EINVAL_);
+                assert_eq!(address.read_inet(input.as_ptr(), len as u32), 0);
+                assert_eq!(c_int::from(address.storage.ss_family), if family == 2 { AF_INET } else { AF_INET6 });
+                let mut cap = len as u32;
+                address.write(out.as_mut_ptr(), &mut cap);
+                assert_eq!(cap as usize, len);
+                assert_eq!(out[..len], input[..len]);
+                assert_eq!(address.read_inet(input.as_ptr(), len as u32), 0);
+                out.fill(0);
+                cap = 2;
+                address.write(out.as_mut_ptr(), &mut cap);
+                assert_eq!(cap as usize, len);
+                assert_eq!(out[..2], input[..2]);
+                assert_eq!(out[2], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn unix_addresses_strip_only_a_matching_root_component() {
+        let (bytes, len) = Address::write_local(b"/root/var/run/service", b"/root");
+        assert_eq!(&bytes[..len], b"\x13\x01/var/run/service\0");
+        let (bytes, len) = Address::write_local(b"/root", b"/root");
+        assert_eq!(&bytes[..len], b"\x04\x01/\0");
+        for path in [b"/roots/var/run/service".as_slice(), b"/proc/self/fd/10/service", b""] {
+            let (bytes, len) = Address::write_local(path, b"/root");
+            assert_eq!(&bytes[..len], &[2, 1]);
+        }
+    }
+}

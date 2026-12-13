@@ -89,6 +89,21 @@ The pins and series below are from iDroid commit [3bf37771](https://github.com/t
 | --- | --- | --- | ---: |
 | None | No iDroid patch series | — | 0/0 |
 
+OneiOS's overlays (`runtime/ikernel-gpuhost/patches/mesa/`, applied by `oneios-tool build ikernel gpu` after iDroid's
+series with `git am`; their bytes are in the source stamp, so a change re-prepares Mesa). They are the hosted
+runtime's Adreno 750 Turnip fixes (`userland/metal/turnip-*.patch`) ported to Mesa `fe24cba`; the hosted runtime
+fixed its Control Center and Liquid Glass open/close glitches with them (`0cc96d48`):
+
+| Patch file | Hosted origin | Purpose |
+| --- | --- | --- |
+| `0001-turnip-a750-sysmem-prim-mode.patch` | `turnip-a750-sysmem-prim-mode.patch` | `FLUSH_PER_OVERLAP` for dynamic feedback and input-attachment draws on non-raster-order pipelines |
+| `0002-turnip-dynamic-feedback-gmem.patch` | `turnip-dynamic-feedback-gmem.patch` | a feedback loop re-dirtied at each pass begin (a split pass stays in sysmem), UCHE invalidate and blit-cache clean before feedback reads on dynamic rendering, GMEM off whenever `feedback_loops != 0`, the pass's pending flushes kept at `vkCmdEndRendering` |
+| `0003-turnip-a750-sysmem-clear-coherency.patch` | `turnip-a750-sysmem-clear-coherency.patch` | CCU flush before `BLIT_EVENT_CLEAR` in sysmem, `FD_CCU_CLEAN_BLIT_CACHE` at the end of a sysmem pass that cleared or blitted |
+| `0004-turnip-gmem-mutable-swap.patch` | `turnip-gmem-mutable-swap.patch` (KGSL hunks) | no double R/B swap of BGRA8 when a frame mixes GMEM and sysmem passes, no swapped clear colour, exact-texel loads and stores of unpadded linear surfaces, GMEM for memoryless attachments |
+
+Check: `cargo test -p oneios-tool turnip_overlays` (names, markers, `git apply --numstat`); the series applies with
+`git am` on `fe24cba` (2026-12-13).
+
 ## How iDroid applies and builds them
 
 Run `scripts/gpu-sources.sh` to prepare sibling checkouts in `work/src` (override with `IDROID_GPU_SRC`). It checks out each pin on branch `idroid` and initializes submodules. For reims-vgpu it first runs `prepare.sh` and commits the mechanical changes extending Linux target conditions to Android. It records the prepared HEAD in `refs/idroid/base`, then applies numbered patches in order with `git am -q -3 --keep-cr --committer-date-is-author-date --whitespace=nowarn`. The sibling directory name `metal2vulkan` is required by the Cargo path overrides. `scripts/gpu-sources.sh save` exports commits after the base as patches.

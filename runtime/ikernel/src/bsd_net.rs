@@ -10,6 +10,7 @@ use libc::*;
 use std::ffi::CString;
 
 use crate::darwin as d;
+use crate::gen::*;
 use crate::global::cbuf;
 use crate::sys::{dup3, errno, set_errno};
 use crate::trap::Sys;
@@ -443,12 +444,578 @@ pub fn net_lo_closed(port: c_int) {
     }
 }
 
-pub fn resolve4(a: &[u64]) -> Sys {
-    todo_port!("bsd_net.cpp: resolve4", a)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DnsProxyResult {
+    header: [u32; 5],
+    addr: sockaddr_in,
+    canon_len: u32,
 }
 
+const _: () = assert!(size_of::<DnsProxyResult>() == 40);
+
+fn parse_resolv_conf_nameserver(line: &[u8]) -> Option<&[u8]> {
+    let rest = line.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &line[i..])?;
+    let rest = rest.strip_prefix(b"nameserver")?;
+    let rest = rest.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &rest[i..])?;
+    let end = rest.iter().position(|b| b.is_ascii_whitespace()).unwrap_or(rest.len()).min(95);
+    (end > 0).then_some(&rest[..end])
+}
+
+fn dns_build_query(host: &[u8], txid: u16, pkt: &mut [u8; 512]) -> Option<usize> {
+    pkt[..12].fill(0);
+    pkt[0] = (txid >> 8) as u8;
+    pkt[1] = (txid & 0xff) as u8;
+    pkt[2] = 0x01; // RD = 1
+    pkt[5] = 0x01; // QDCOUNT = 1
+    let mut qlen = 12;
+    for label in host.split(|&b| b == b'.') {
+        if label.is_empty() {
+            continue;
+        }
+        if label.len() > 63 || qlen + 1 + label.len() + 5 > pkt.len() {
+            return None;
+        }
+        pkt[qlen] = label.len() as u8;
+        qlen += 1;
+        pkt[qlen..qlen + label.len()].copy_from_slice(label);
+        qlen += label.len();
+    }
+    pkt[qlen] = 0;
+    pkt[qlen + 1] = 0;
+    pkt[qlen + 2] = 1; // QTYPE = A
+    pkt[qlen + 3] = 0;
+    pkt[qlen + 4] = 1; // QCLASS = IN
+    Some(qlen + 5)
+}
+
+fn dns_skip_name(buf: &[u8], mut off: usize) -> usize {
+    for _ in 0..64 {
+        if off >= buf.len() {
+            break;
+        }
+        let b = buf[off];
+        if b == 0 {
+            return off + 1;
+        }
+        if b & 0xc0 == 0xc0 {
+            return if off + 2 <= buf.len() { off + 2 } else { buf.len() + 1 };
+        }
+        off += 1 + usize::from(b);
+    }
+    buf.len() + 1
+}
+
+fn dns_question_matches(pkt: &[u8], resp: &[u8]) -> bool {
+    if resp.len() < pkt.len() || pkt.len() < 16 {
+        return false;
+    }
+    // Compare QNAME labels case-insensitively and QTYPE/QCLASS exactly.
+    let qname_end = pkt.len() - 4;
+    let mut off = 12;
+    while off < qname_end {
+        let lbl = pkt[off];
+        if resp[off] != lbl {
+            return false;
+        }
+        off += 1;
+        if lbl == 0 {
+            break;
+        }
+        let lbl = usize::from(lbl);
+        if off + lbl > qname_end {
+            return false;
+        }
+        for k in 0..lbl {
+            if !resp[off + k].eq_ignore_ascii_case(&pkt[off + k]) {
+                return false;
+            }
+        }
+        off += lbl;
+    }
+    off == qname_end && resp[off..off + 4] == pkt[off..off + 4]
+}
+
+fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) {
+    if resp.len() < 12 {
+        return;
+    }
+    if resp[0] != pkt[0] || resp[1] != pkt[1] {
+        return;
+    }
+    if resp[2] & 0x80 == 0 {
+        return; // QR must be response (1)
+    }
+    if resp[2] & 0x78 != 0 {
+        return; // OPCODE must be QUERY (0)
+    }
+    if resp[2] & 0x02 != 0 {
+        return; // TC truncated
+    }
+    if resp[3] & 0x0f != 0 {
+        return; // RCODE != NOERROR
+    }
+    let qd = u16::from_be_bytes([resp[4], resp[5]]);
+    let an = u16::from_be_bytes([resp[6], resp[7]]);
+    if qd != 1 || !dns_question_matches(pkt, resp) {
+        return;
+    }
+    let mut off = pkt.len();
+    for _ in 0..an {
+        if off >= resp.len() || *len + 4 > out.len() {
+            break;
+        }
+        off = dns_skip_name(resp, off);
+        if off + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[off], resp[off + 1]]);
+        let rclass = u16::from_be_bytes([resp[off + 2], resp[off + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([resp[off + 8], resp[off + 9]]));
+        off += 10;
+        if off + rdlen > resp.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            out[*len..*len + 4].copy_from_slice(&resp[off..off + 4]);
+            *len += 4;
+        }
+        off += rdlen;
+    }
+}
+
+// Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
+// (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
+fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], len: &mut usize) {
+    // A fully qualified name can have a final dot after its 253 characters.
+    if let Some(stripped) = name.strip_suffix(b".") {
+        name = stripped;
+    }
+    if out.len() < 4 || name.is_empty() || name.len() > 253 {
+        return;
+    }
+    let host_str = core::str::from_utf8(name).ok();
+    if let Some(v4) = host_str.and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
+        out[..4].copy_from_slice(&v4.octets());
+        *len = 4;
+        return;
+    }
+
+    unsafe {
+        struct Nameserver {
+            addr: sockaddr_storage,
+            len: socklen_t,
+            family: c_int,
+        }
+        let mut servers: [Nameserver; 4] = [
+            Nameserver { addr: zeroed(), len: 0, family: AF_UNSPEC },
+            Nameserver { addr: zeroed(), len: 0, family: AF_UNSPEC },
+            Nameserver { addr: zeroed(), len: 0, family: AF_UNSPEC },
+            Nameserver { addr: zeroed(), len: 0, family: AF_UNSPEC },
+        ];
+        let mut nservers = 0usize;
+        if let Ok(contents) = std::fs::read("/etc/resolv.conf") {
+            for line in contents.split(|&b| b == b'\n') {
+                if nservers >= 4 {
+                    break;
+                }
+                let Some(ip) = parse_resolv_conf_nameserver(line) else {
+                    continue;
+                };
+                if let Some(v4) = core::str::from_utf8(ip).ok().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
+                    let sa = &mut *ptr::from_mut(&mut servers[nservers].addr).cast::<sockaddr_in>();
+                    sa.sin_family = AF_INET as sa_family_t;
+                    sa.sin_port = 53u16.to_be();
+                    sa.sin_addr = in_addr { s_addr: u32::from_ne_bytes(v4.octets()) };
+                    servers[nservers].len = size_of::<sockaddr_in>() as socklen_t;
+                    servers[nservers].family = AF_INET;
+                    nservers += 1;
+                    continue;
+                }
+                let mut scope = 0u32;
+                let ip_v6 = if let Some(pct) = ip.iter().position(|&b| b == b'%') {
+                    let mut iface = [0u8; 96];
+                    let zone = &ip[pct + 1..];
+                    if zone.is_empty() || zone.len() >= iface.len() {
+                        continue;
+                    }
+                    iface[..zone.len()].copy_from_slice(zone);
+                    scope = if_nametoindex(iface.as_ptr().cast());
+                    if scope == 0 {
+                        continue;
+                    }
+                    &ip[..pct]
+                } else {
+                    ip
+                };
+                if let Some(v6) = core::str::from_utf8(ip_v6).ok().and_then(|s| s.parse::<std::net::Ipv6Addr>().ok()) {
+                    let sa6 = &mut *ptr::from_mut(&mut servers[nservers].addr).cast::<sockaddr_in6>();
+                    sa6.sin6_family = AF_INET6 as sa_family_t;
+                    sa6.sin6_port = 53u16.to_be();
+                    sa6.sin6_addr = in6_addr { s6_addr: v6.octets() };
+                    sa6.sin6_scope_id = scope;
+                    servers[nservers].len = size_of::<sockaddr_in6>() as socklen_t;
+                    servers[nservers].family = AF_INET6;
+                    nservers += 1;
+                }
+            }
+        }
+        if nservers == 0 {
+            return;
+        }
+
+        let mut txid_bytes = [0u8; 2];
+        if !fill_random(&mut txid_bytes) {
+            return;
+        }
+        let txid = u16::from_ne_bytes(txid_bytes);
+        let mut pkt = [0u8; 512];
+        let Some(qlen) = dns_build_query(name, txid, &mut pkt) else {
+            return;
+        };
+
+        for server in &servers[..nservers] {
+            if *len != 0 {
+                break;
+            }
+            let fd = socket(server.family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                continue;
+            }
+            let tv = timeval { tv_sec: 3, tv_usec: 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr::from_ref(&tv).cast(), size_of::<timeval>() as socklen_t);
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr::from_ref(&tv).cast(), size_of::<timeval>() as socklen_t);
+            let mut resp = [0u8; 512];
+            let mut r: ssize_t = -1;
+            if connect(fd, ptr::from_ref(&server.addr).cast(), server.len) == 0
+                && send(fd, pkt.as_ptr().cast(), qlen, MSG_NOSIGNAL) == qlen as ssize_t
+            {
+                r = recv(fd, resp.as_mut_ptr().cast(), resp.len(), 0);
+            }
+            close(fd);
+            if r >= 12 {
+                dns_parse_response(&pkt[..qlen], &resp[..r as usize], out, len);
+            }
+        }
+    }
+}
+
+// The static NDK resolver cannot query this phone's DNS. Use Android's resolver
+// socket for AF_INET / SOCK_STREAM results, with the app's default network,
+// falling back to /etc/resolv.conf UDP DNS queries on standard Linux hosts.
+pub fn resolve4(a: &[u64]) -> Sys {
+    if a[5] == 0 || a[5] > 254 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], size_of::<usize>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    unsafe {
+        let name = core::slice::from_raw_parts(gp::<u8>(a[4]), a[5] as usize);
+        for &b in name {
+            if b <= b' ' || b == b'"' || b == b'\\' {
+                return Sys::fail(d::EINVAL_);
+            }
+        }
+        let len_ptr = gp::<usize>(a[3]);
+        let cap = len_ptr.read_unaligned();
+        len_ptr.write_unaligned(0);
+        if cap == 0 {
+            return Sys::ok(0);
+        }
+        if !vm::range_in_guest(a[2], cap as u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Sys::fail(d::err(errno()));
+        }
+        let tv = timeval { tv_sec: 5, tv_usec: 0 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr::from_ref(&tv).cast(), size_of::<timeval>() as socklen_t);
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr::from_ref(&tv).cast(), size_of::<timeval>() as socklen_t);
+        let mut server: sockaddr_un = zeroed();
+        server.sun_family = AF_UNIX as sa_family_t;
+        set_unix_path(&mut server, b"/dev/socket/dnsproxyd");
+        let mut query = Vec::with_capacity(name.len() + 32);
+        query.extend_from_slice(b"getaddrinfo ");
+        query.extend_from_slice(name);
+        query.extend_from_slice(b" ^ 0 2 1 6 0\0");
+        let mut status = [0u8; 4];
+        let mut used_android_dns = false;
+        let mut written = 0usize;
+        if connect(fd, ptr::from_ref(&server).cast(), size_of::<sockaddr_un>() as socklen_t) == 0 {
+            used_android_dns = true;
+            if send(fd, query.as_ptr().cast(), query.len(), MSG_NOSIGNAL) == query.len() as ssize_t
+                && recv(fd, status.as_mut_ptr().cast(), status.len(), MSG_WAITALL) == status.len() as ssize_t
+                && &status == b"222\0"
+            {
+                // Presence, flags, family, type, protocol and address length are big-endian.
+                // The sockaddr itself is native. No canonical name was requested.
+                let mut present = 0u32;
+                let mut result: DnsProxyResult = zeroed();
+                while written + 4 <= cap
+                    && recv(fd, ptr::from_mut(&mut present).cast(), size_of::<u32>(), MSG_WAITALL)
+                        == size_of::<u32>() as ssize_t
+                    && present != 0
+                    && recv(fd, ptr::from_mut(&mut result).cast(), size_of::<DnsProxyResult>(), MSG_WAITALL)
+                        == size_of::<DnsProxyResult>() as ssize_t
+                    && u32::from_be(result.header[4]) as usize == size_of::<sockaddr_in>()
+                    && c_int::from(result.addr.sin_family) == AF_INET
+                    && result.canon_len == 0
+                {
+                    ptr::copy_nonoverlapping(
+                        result.addr.sin_addr.s_addr.to_ne_bytes().as_ptr(),
+                        gp::<u8>(a[2]).add(written),
+                        4,
+                    );
+                    written += 4;
+                }
+            }
+        }
+        close(fd);
+        if !used_android_dns {
+            let out = core::slice::from_raw_parts_mut(gp::<u8>(a[2]), cap);
+            resolve4_linux_dns(name, out, &mut written);
+        }
+        len_ptr.write_unaligned(written);
+        Sys::ok(0)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ConnectxEndpoints {
+    srcif: u32,
+    src: u64,
+    src_len: u32,
+    dst: u64,
+    dst_len: u32,
+}
+
+const _: () = assert!(size_of::<ConnectxEndpoints>() == 40);
+
 pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
-    todo_port!("bsd_net.cpp: net_call", n, a, out)
+    let fd = a[0] as c_int;
+    match n {
+        B_socket => {
+            *out = open_socket(a[0] as c_int, a[1] as c_int, a[2] as c_int);
+            true
+        }
+        B_socketpair => {
+            if !vm::range_in_guest(a[3], size_of::<[c_int; 2]>() as u64) {
+                *out = Sys::fail(d::EFAULT_);
+                return true;
+            }
+            unsafe {
+                let mut pair = [0 as c_int; 2];
+                let domain = if a[0] == 1 { AF_UNIX } else { a[0] as c_int };
+                *out = host(socketpair(domain, a[1] as c_int, a[2] as c_int, pair.as_mut_ptr()));
+                if out.err == 0 {
+                    set_inert_ctl(pair[0], false);
+                    set_inert_ctl(pair[1], false);
+                    ptr::copy_nonoverlapping(pair.as_ptr().cast::<u8>(), gp(a[3]), size_of::<[c_int; 2]>());
+                }
+            }
+            true
+        }
+        B_connectx => {
+            if !vm::range_in_guest(a[1], size_of::<ConnectxEndpoints>() as u64) {
+                *out = Sys::fail(d::EFAULT_);
+                return true;
+            }
+            if a[6] != 0 && !vm::range_in_guest(a[6], size_of::<usize>() as u64) {
+                *out = Sys::fail(d::EFAULT_);
+                return true;
+            }
+            if a[7] != 0 && !vm::range_in_guest(a[7], size_of::<u32>() as u64) {
+                *out = Sys::fail(d::EFAULT_);
+                return true;
+            }
+            unsafe {
+                let ep = gp::<ConnectxEndpoints>(a[1]).read_unaligned();
+                if (ep.srcif != 0 && ep.srcif != INTERFACE_INDEX) || a[5] != 0 {
+                    *out = Sys::fail(d::ENOTSUP_);
+                    return true;
+                }
+                let mut dst = Address::default();
+                let mut src = Address::default();
+                let mut e = dst.read(ep.dst, ep.dst_len, false);
+                // WebKit retries QUIC path migration indefinitely without NECP flow
+                // registrations. Let its TCP candidate win before it starts migrating.
+                if e == 0
+                    && c_int::from(dst.storage.ss_family) == AF_INET
+                    && (*dst.ptr().cast::<sockaddr_in>()).sin_port == 443u16.to_be()
+                    && cbuf(&*crate::g_exe_path.get()).to_bytes().ends_with(b"/com.apple.WebKit.Networking")
+                    && get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM)
+                {
+                    e = d::err(ENETUNREACH);
+                }
+                if e == 0 && ep.src != 0 {
+                    e = src.read(ep.src, ep.src_len, true);
+                    let mut done = false;
+                    if e == 0 {
+                        e = lo_route(fd, &mut src, true, &mut done);
+                    }
+                    if e == 0 && !done && bind(fd, src.ptr(), src.len) < 0 {
+                        e = d::err(errno());
+                    }
+                }
+                let mut done = false;
+                if e == 0 {
+                    e = lo_route(fd, &mut dst, false, &mut done);
+                }
+                *out = if e != 0 {
+                    Sys::fail(e)
+                } else {
+                    let r = connect_socket(fd, &mut dst);
+                    lo_connected(fd, &dst, r)
+                };
+                if out.err == 0 || out.err == d::EINPROGRESS_ {
+                    if a[6] != 0 {
+                        gp::<usize>(a[6]).write_unaligned(0);
+                    }
+                    if a[7] != 0 {
+                        gp::<u32>(a[7]).write_unaligned(1);
+                    }
+                }
+            }
+            true
+        }
+        B_bind | B_connect | B_connect_nocancel => {
+            unsafe {
+                let mut addr = Address::default();
+                let is_bind = n == B_bind;
+                let mut e = addr.read(a[1], a[2] as u32, is_bind);
+                if e == d::EAFNOSUPPORT_ && !is_bind && *gp::<u8>(a[1]).add(1) == 32 {
+                    *out = Sys::ok(0); // PF_SYSTEM control socket
+                } else if e != 0 {
+                    *out = Sys::fail(e);
+                } else {
+                    let mut done = false;
+                    e = lo_route(fd, &mut addr, is_bind, &mut done);
+                    if e != 0 {
+                        *out = Sys::fail(e);
+                    } else if done {
+                        *out = Sys::ok(0);
+                    } else if is_bind {
+                        *out = host(bind(fd, addr.ptr(), addr.len));
+                    } else {
+                        let r = connect_socket(fd, &mut addr);
+                        *out = lo_connected(fd, &addr, r);
+                    }
+                }
+            }
+            true
+        }
+        B_getsockname | B_getpeername | B_recvfrom | B_recvfrom_nocancel => {
+            let is_recv = n == B_recvfrom || n == B_recvfrom_nocancel;
+            let (dst, len) = if is_recv { (a[4], a[5]) } else { (a[1], a[2]) };
+            unsafe {
+                if (!is_recv || dst != 0)
+                    && (!vm::range_in_guest(len, 4)
+                        || !vm::range_in_guest(dst, u64::from(gp::<u32>(len).read_unaligned().min(ADDRESS_MAX))))
+                {
+                    *out = Sys::fail(d::EFAULT_);
+                    return true;
+                }
+                let mut addr = Address::default();
+                let r = if is_recv {
+                    let mut receive = || {
+                        recvfrom(
+                            fd,
+                            gp(a[1]),
+                            a[2] as usize,
+                            message_flags(a[3] as u32),
+                            if dst != 0 { addr.ptr() } else { ptr::null_mut() },
+                            if dst != 0 { &mut addr.len } else { ptr::null_mut() },
+                        )
+                    };
+                    let mut r = receive();
+                    if r < 0 && errno() == EFAULT && crate::memobj::prepare_write(a[1], a[2]) {
+                        r = receive();
+                    }
+                    r
+                } else if n == B_getpeername {
+                    getpeername(fd, addr.ptr(), &mut addr.len) as ssize_t
+                } else {
+                    getsockname(fd, addr.ptr(), &mut addr.len) as ssize_t
+                };
+                if r >= 0 && dst != 0 {
+                    addr.write(gp(dst), gp(len));
+                }
+                *out = host(r as i64);
+            }
+            true
+        }
+        B_sendto | B_sendto_nocancel => {
+            if crate::torch::is_inherited_writable(fd) {
+                *out = Sys::fail(d::EPERM_);
+                return true;
+            }
+            unsafe {
+                let mut addr = Address::default();
+                let mut e = if a[4] != 0 { addr.read(a[4], a[5] as u32, false) } else { 0 };
+                let mut done = false;
+                if e == 0 && a[4] != 0 {
+                    e = lo_route(fd, &mut addr, false, &mut done);
+                }
+                let dgram = e == 0 && local_dgram(fd);
+                let sflags = MSG_NOSIGNAL
+                    | message_flags(a[3] as u32)
+                    | if is_inert_ctl(fd) || dgram { MSG_DONTWAIT } else { 0 };
+                let mut send_once = || {
+                    sendto(
+                        fd,
+                        gp(a[1]),
+                        a[2] as usize,
+                        sflags,
+                        if a[4] != 0 { addr.ptr() } else { ptr::null() },
+                        if a[4] != 0 { addr.len } else { 0 },
+                    )
+                };
+                let mut r = if e != 0 { -1 } else { send_once() };
+                if e == 0 && r < 0 && a[4] == 0 && net_lo_reconnect(fd) {
+                    r = send_once();
+                }
+                *out = if e != 0 { Sys::fail(e) } else { lo_sent(&addr, dgram, r, a[2] as usize) };
+            }
+            true
+        }
+        B_sendmsg | B_sendmsg_nocancel | B_recvmsg | B_recvmsg_nocancel => {
+            let recv = n == B_recvmsg || n == B_recvmsg_nocancel;
+            if !recv && crate::torch::is_inherited_writable(fd) {
+                *out = Sys::fail(d::EPERM_);
+                return true;
+            }
+            *out = socket_message(fd, a[1], message_flags(a[2] as u32), recv);
+            true
+        }
+        B_listen => {
+            *out = listen_socket(fd, a[1] as c_int);
+            true
+        }
+        B_accept | B_accept_nocancel => {
+            *out = accept_socket(fd, a[1], a[2]);
+            true
+        }
+        B_shutdown => {
+            *out = host(unsafe { shutdown(fd, a[1] as c_int) });
+            true
+        }
+        B_getsockopt | B_setsockopt => {
+            *out = socket_option(fd, a, n == B_getsockopt);
+            true
+        }
+        B_necp_open => {
+            *out = host(unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) });
+            true
+        }
+        B_necp_client_action => {
+            *out = necp_action(a);
+            true
+        }
+        _ => false,
+    }
 }
 
 // IPv4 and IPv6 share Darwin's layout after the length and family bytes.
@@ -1382,6 +1949,74 @@ mod tests {
         for path in [b"/roots/var/run/service".as_slice(), b"/proc/self/fd/10/service", b""] {
             let (bytes, len) = Address::write_local(path, b"/root");
             assert_eq!(&bytes[..len], &[2, 1]);
+        }
+    }
+
+    #[test]
+    fn resolv_conf_parser_extracts_nameserver_tokens() {
+        assert_eq!(parse_resolv_conf_nameserver(b"nameserver 1.1.1.1\n"), Some(b"1.1.1.1".as_slice()));
+        assert_eq!(
+            parse_resolv_conf_nameserver(b"  \tnameserver   fe80::1%eth0 # comment"),
+            Some(b"fe80::1%eth0".as_slice())
+        );
+        assert_eq!(parse_resolv_conf_nameserver(b"# nameserver 8.8.8.8"), None);
+        assert_eq!(parse_resolv_conf_nameserver(b"search example.com"), None);
+        assert_eq!(parse_resolv_conf_nameserver(b"nameserver   "), None);
+    }
+
+    #[test]
+    fn dns_query_and_response_parser_handle_compression_and_case() {
+        let mut pkt = [0u8; 512];
+        let qlen = dns_build_query(b"Example.COM", 0x1234, &mut pkt).unwrap();
+        assert_eq!(
+            &pkt[..qlen],
+            &[
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 7, b'E', b'x', b'a', b'm',
+                b'p', b'l', b'e', 3, b'C', b'O', b'M', 0, 0, 1, 0, 1,
+            ]
+        );
+        // Response with lowercase QNAME, one CNAME answer, and two compressed A answers.
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x03, 0, 0, 0, 0]);
+        resp.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+        // CNAME record (type 5)
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 0x0c]);
+        // A record 93.184.216.34
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
+        // A record 1.2.3.4
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+
+        let mut out = [0u8; 8];
+        let mut len = 0;
+        dns_parse_response(&pkt[..qlen], &resp, &mut out, &mut len);
+        assert_eq!(len, 8);
+        assert_eq!(out, [93, 184, 216, 34, 1, 2, 3, 4]);
+
+        // Truncated (TC=1) or error (RCODE!=0) response must be rejected.
+        let mut bad = resp.clone();
+        bad[2] |= 0x02;
+        let mut bad_len = 0;
+        dns_parse_response(&pkt[..qlen], &bad, &mut out, &mut bad_len);
+        assert_eq!(bad_len, 0);
+
+        let mut nxdomain = resp;
+        nxdomain[3] |= 0x03;
+        dns_parse_response(&pkt[..qlen], &nxdomain, &mut out, &mut bad_len);
+        assert_eq!(bad_len, 0);
+    }
+
+    #[test]
+    fn message_flags_and_loopback_checks_match_darwin() {
+        assert_eq!(message_flags(0x1 | 0x2 | 0x40 | 0x80), MSG_OOB | MSG_PEEK | MSG_WAITALL | MSG_DONTWAIT);
+        assert_eq!(message_flags(0), 0);
+        unsafe {
+            let mut ss: sockaddr_storage = zeroed();
+            let sin = &mut *ptr::from_mut(&mut ss).cast::<sockaddr_in>();
+            sin.sin_family = AF_INET as sa_family_t;
+            sin.sin_addr.s_addr = 0x7f000001u32.to_be();
+            assert!(net_loopback(&ss));
+            sin.sin_addr.s_addr = 0x08080808u32.to_be();
+            assert!(!net_loopback(&ss));
         }
     }
 }

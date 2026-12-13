@@ -280,7 +280,7 @@ pub(crate) fn murmur64(mut data: &[u8]) -> u64 {
 }
 
 /// Validate LZBITMAP chunk headers before decoding.
-pub(crate) fn validate_lzbitmap_size(mut data: &[u8], mut remaining: usize) -> Result<()> {
+pub(crate) fn validate_lz_bitmap_size(mut data: &[u8], mut remaining: usize) -> Result<()> {
     if data.len() < 4 || u32::from_le_bytes(data[..4].try_into().unwrap()) != 0x094d_425a {
         return Err(Error::msg("invalid LZBITMAP magic"));
     }
@@ -386,7 +386,7 @@ impl SegmentDecoder {
             self.decoded.reserve(size);
             match compression {
                 Compression::LZBITMAP => {
-                    validate_lzbitmap_size(&self.data, size)?;
+                    validate_lz_bitmap_size(&self.data, size)?;
                     zbitmap::decompress(&self.data, &mut self.decoded, size)
                         .map_err(|e| errorf!("failed to decompress LZBITMAP segment {}: {e}", job.index))?;
                     if self.decoded.len() != size {
@@ -489,6 +489,17 @@ impl SegmentDecoder {
             }
         }
         Ok(plain)
+    }
+
+    /// Hand the decoder's plaintext buffer to a caller and take back a spare buffer for reuse.
+    /// Stored segments (`compressed_size == decompressed_size`) were decrypted in `self.data`;
+    /// compressed segments were decompressed into `self.decoded`.
+    pub(crate) fn swap_output(&mut self, stored: bool, spare: Vec<u8>) -> Vec<u8> {
+        if stored {
+            std::mem::replace(&mut self.data, spare)
+        } else {
+            std::mem::replace(&mut self.decoded, spare)
+        }
     }
 }
 

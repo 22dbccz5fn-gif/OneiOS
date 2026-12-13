@@ -480,3 +480,99 @@ fn decrypt_archive_murmur_and_lzfse() {
     reader.read_exact_at(&mut got, 0).unwrap();
     assert_eq!(got, plain);
 }
+
+/// A one-segment cache forces reuse between stored and compressed segments.
+/// Include a short final segment to exercise changes of buffer size.
+fn test_reader() -> (Reader, Vec<u8>) {
+    const SIZE: usize = 4096;
+    let mut archive = Vec::new();
+    let mut plain = Vec::new();
+    let mut segments = Vec::new();
+    for (i, length) in [SIZE, SIZE, SIZE, 127].into_iter().enumerate() {
+        let data = vec![(i + 1) as u8; length];
+        let payload = if i % 2 != 0 {
+            let mut enc = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&data).unwrap();
+            enc.finish().unwrap()
+        } else {
+            data.clone()
+        };
+        let cluster_prk = Arc::new([0x42u8; 32]);
+        let mut info = Vec::new();
+        info.extend_from_slice(SEGMENT_KEY_INFO);
+        info.extend_from_slice(&(i as u32).to_le_bytes());
+        let prk = Hkdf::<Sha256>::from_prk(&cluster_prk[..]).unwrap();
+        let key = expand_header_key(&prk, &info).unwrap();
+        let ciphertext = crypt_ctr(&payload, &key.key, &key.iv).unwrap();
+        let mac = get_hmac(&key.mac, &ciphertext, &[]);
+        let checksum: [u8; 32] = Sha256::digest(&data).into();
+        let job = DecryptSegment {
+            cluster: 0,
+            index: i as u32,
+            header: SegmentHeader { compressed_size: payload.len() as u32, decompressed_size: length as u32, checksum },
+            mac,
+            cluster_prk,
+            input: archive.len() as u64,
+            output: plain.len() as u64,
+        };
+        segments.push(job);
+        archive.extend_from_slice(&ciphertext);
+        plain.extend_from_slice(&data);
+    }
+    let root = RootHeader {
+        file_size: plain.len() as u64,
+        encrypted_size: archive.len() as u64,
+        segment_size: SIZE as u32,
+        segments_per_cluster: 4,
+        compression: Compression::ZLIB,
+        checksum: CHECKSUM_SHA256,
+    };
+    let reader = Reader::from_parts_for_test(Arc::new(archive), root, segments, 1);
+    (reader, plain)
+}
+
+#[test]
+fn test_reader_eviction() {
+    let (r, want) = test_reader();
+    let held = r.segment(0).unwrap();
+    let r = Arc::new(r);
+    let want = Arc::new(want);
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let r = Arc::clone(&r);
+        let want = Arc::clone(&want);
+        handles.push(thread::spawn(move || {
+            let mut dst = vec![0u8; want.len() + 1];
+            for j in 0..16usize {
+                let off = (i * 997 + j * 1543) % want.len();
+                let (n, res) = r.read_at_partial(&mut dst, off as u64);
+                let err = res.expect_err("expected EOF");
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "read at {off}: got {n} bytes, {err}");
+                assert_eq!(&dst[..n], &want[off..], "read at {off}: mismatched bytes");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(held.as_slice(), &want[..r.root.segment_size as usize], "eviction changed a segment still in use");
+}
+
+#[test]
+fn test_reader_does_not_cache_errors() {
+    let (mut r, want) = test_reader();
+    let mut dst = vec![0u8; want.len()];
+
+    r.segments[1].mac[0] ^= 1;
+    let (n, res) = r.read_at_partial(&mut dst, 0);
+    assert!(res.is_err() && n == r.root.segment_size as usize, "corrupt segment mac: got {n} bytes, {res:?}");
+    r.segments[1].mac[0] ^= 1;
+
+    r.segments[1].header.checksum[0] ^= 1;
+    let (n, res) = r.read_at_partial(&mut dst, 0);
+    assert!(res.is_err() && n == r.root.segment_size as usize, "corrupt segment checksum: got {n} bytes, {res:?}");
+    r.segments[1].header.checksum[0] ^= 1;
+
+    let (n, res) = r.read_at_partial(&mut dst, 0);
+    assert!(res.is_ok() && n == want.len() && dst == want, "retry: got {n} bytes, {res:?}");
+}

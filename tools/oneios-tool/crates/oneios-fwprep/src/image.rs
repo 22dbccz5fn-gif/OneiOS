@@ -4,19 +4,19 @@
 //! plus parallel tree extraction (`ls`, `extract`, `decrypt` from iDroid's `image.go`).
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::aea::{read_metadata, Reader as AeaReader, DEFAULT_DIAL};
 use crate::readat::ReadAt;
 use crate::util::{
     chmod, copy_file, errno_text, errorf, mkdir_all, num_cpu, path_err, quote, read_file, remove, symlink, write_file,
-    Error, Result,
+    Error, Result, UmaskGuard,
 };
 
 // APFS constants (Apple File System Reference).
@@ -32,9 +32,9 @@ const TYPE_FILE_EXTENT: u64 = 8;
 const TYPE_DIR_REC: u64 = 9;
 const ROOT_DIR: u64 = 2;
 
-const DT_DIR: u16 = 4;
-const DT_REG: u16 = 8;
-const DT_LNK: u16 = 10;
+pub(crate) const DT_DIR: u16 = 4;
+pub(crate) const DT_REG: u16 = 8;
+pub(crate) const DT_LNK: u16 = 10;
 
 const UF_COMPRESSED: u32 = 0x20;
 const LENGTH_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
@@ -66,7 +66,7 @@ struct ApfsVolumeMeta {
     fext_root: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
     pub id: u64,
@@ -89,16 +89,16 @@ enum RawXattr {
     Stream(u64, u64),
 }
 
-/// Per-thread APFS reader with a small metadata block cache over a shared `Arc<dyn ReadAt>`.
+/// Per-thread APFS reader with an LRU metadata block cache over a shared `Arc<dyn ReadAt>`.
 pub struct ApfsReader {
     source: Arc<dyn ReadAt>,
     size: u64,
     meta: ApfsVolumeMeta,
-    cache: HashMap<u64, Vec<u8>>,
-    cache_order: VecDeque<u64>,
+    cache: HashMap<u64, (Arc<[u8]>, u64)>,
+    cache_tick: u64,
 }
 
-const BLOCK_CACHE_CAP: usize = 256;
+const BLOCK_CACHE_CAP: usize = 512;
 
 fn u16_le(d: &[u8], at: usize) -> Result<u16> {
     let bytes: [u8; 2] = d.get(at..at + 2).ok_or_else(|| errorf!("apfs: field outside block"))?.try_into().unwrap();
@@ -151,7 +151,7 @@ fn find_container(source: &dyn ReadAt, size: u64) -> Result<(u64, Vec<u8>)> {
         let entries_lba = u64_le(&gpt, 72)?;
         let count = u32_le(&gpt, 80)?.min(128) as u64;
         let entry_size = u32_le(&gpt, 84)? as usize;
-        if entry_size < 48 || entry_size > 4096 {
+        if !(48..=4096).contains(&entry_size) {
             continue;
         }
         let mut entry = vec![0u8; entry_size];
@@ -192,8 +192,8 @@ fn find_container(source: &dyn ReadAt, size: u64) -> Result<(u64, Vec<u8>)> {
 
 fn fletcher64(block: &[u8]) -> u64 {
     let (mut a, mut b) = (0u64, 0u64);
-    for (i, word) in block[8..].chunks_exact(4).enumerate() {
-        a += u32::from_le_bytes(word.try_into().unwrap()) as u64;
+    for (i, word) in block[8..].as_chunks::<4>().0.iter().enumerate() {
+        a += u32::from_le_bytes(*word) as u64;
         b += a;
         if i % 1024 == 1023 {
             a %= 0xFFFF_FFFF;
@@ -380,9 +380,11 @@ fn omap_step(data: &[u8], block: usize, oid: u64) -> Result<(u16, Option<u64>)> 
 }
 
 impl ApfsReader {
-    fn get_block(&mut self, paddr: u64) -> Result<Vec<u8>> {
-        if let Some(cached) = self.cache.get(&paddr) {
-            return Ok(cached.clone());
+    fn get_block(&mut self, paddr: u64) -> Result<Arc<[u8]>> {
+        if let Some((cached, last)) = self.cache.get_mut(&paddr) {
+            self.cache_tick = self.cache_tick.wrapping_add(1);
+            *last = self.cache_tick;
+            return Ok(Arc::clone(cached));
         }
         let off = self
             .meta
@@ -396,14 +398,15 @@ impl ApfsReader {
         }
         let mut buf = vec![0u8; self.meta.block];
         read_exact(self.source.as_ref(), &mut buf, off)?;
+        let block: Arc<[u8]> = Arc::from(buf);
         if self.cache.len() >= BLOCK_CACHE_CAP {
-            if let Some(evict) = self.cache_order.pop_front() {
+            if let Some(&evict) = self.cache.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k) {
                 self.cache.remove(&evict);
             }
         }
-        self.cache.insert(paddr, buf.clone());
-        self.cache_order.push_back(paddr);
-        Ok(buf)
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        self.cache.insert(paddr, (Arc::clone(&block), self.cache_tick));
+        Ok(block)
     }
 
     fn omap_lookup(&mut self, mut paddr: u64, oid: u64) -> Result<u64> {
@@ -848,11 +851,33 @@ fn decmpfs_chunk_place(kind: u32, fork: &[u8], k: usize) -> Option<(usize, usize
     }
 }
 
+fn inflate_zlib_exact(zlib: &mut Option<flate2::Decompress>, src: &[u8], want: usize, out: &mut Vec<u8>) -> Result<()> {
+    let d = match zlib {
+        Some(d) => {
+            d.reset(true);
+            d
+        }
+        None => zlib.insert(flate2::Decompress::new(true)),
+    };
+    let base = out.len();
+    out.resize(base + want + 1, 0);
+    let status = d
+        .decompress(src, &mut out[base..], flate2::FlushDecompress::Finish)
+        .map_err(|e| errorf!("decmpfs zlib: {e}"))?;
+    let got = d.total_out() as usize;
+    if status != flate2::Status::StreamEnd || got != want {
+        return Err(errorf!("decmpfs: decoded {got} bytes, expected {want}"));
+    }
+    out.truncate(base + got);
+    Ok(())
+}
+
 fn decmpfs_piece(
     kind: u32,
     src: &[u8],
     want: usize,
     out: &mut Vec<u8>,
+    zlib: &mut Option<flate2::Decompress>,
     dec: &mut Option<lzfse_rust::LzfseDecoder>,
     lzvn_buf: &mut Vec<u8>,
 ) -> Result<()> {
@@ -860,10 +885,7 @@ fn decmpfs_piece(
     let base = out.len();
     match kind {
         3 | 4 if first == 0x78 => {
-            flate2::read::ZlibDecoder::new(src)
-                .take(want as u64 + 1)
-                .read_to_end(out)
-                .map_err(|e| errorf!("decmpfs zlib: {e}"))?;
+            inflate_zlib_exact(zlib, src, want, out)?;
         }
         3 if first == 0xff => out.extend_from_slice(&src[1..]),
         4 if first & 0x0f == 0x0f => out.extend_from_slice(&src[1..]),
@@ -906,11 +928,12 @@ fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counte
     if size == 0 {
         return Ok(());
     }
+    let mut zlib = None;
     let mut dec = None;
     let mut lzvn_buf = Vec::new();
-    let mut scratch = Vec::with_capacity(size.min(DECMPFS_CHUNK));
+    let mut scratch = Vec::with_capacity(size.min(DECMPFS_CHUNK) + 1);
     if !decmpfs_in_resource_fork(kind) {
-        decmpfs_piece(kind, &attr[16..], size, &mut scratch, &mut dec, &mut lzvn_buf)?;
+        decmpfs_piece(kind, &attr[16..], size, &mut scratch, &mut zlib, &mut dec, &mut lzvn_buf)?;
         out.write_all(&scratch).map_err(|e| Error::msg(errno_text(&e)))?;
         counter.fetch_add(scratch.len() as i64, Ordering::Relaxed);
         return Ok(());
@@ -923,7 +946,7 @@ fn decmpfs_stream(attr: &[u8], fork: Option<&[u8]>, out: &mut impl Write, counte
             decmpfs_chunk_place(kind, fork, k).ok_or_else(|| errorf!("decmpfs: missing chunk {k} of {chunks}"))?;
         let src = fork.get(start..start + len).ok_or_else(|| errorf!("decmpfs: chunk {k} out of range"))?;
         scratch.clear();
-        decmpfs_piece(kind, src, want, &mut scratch, &mut dec, &mut lzvn_buf)?;
+        decmpfs_piece(kind, src, want, &mut scratch, &mut zlib, &mut dec, &mut lzvn_buf)?;
         out.write_all(&scratch).map_err(|e| Error::msg(errno_text(&e)))?;
         counter.fetch_add(scratch.len() as i64, Ordering::Relaxed);
     }
@@ -949,10 +972,30 @@ pub fn open_image_source(path: impl AsRef<Path>, source: Arc<dyn ReadAt>, size: 
         let cache_bytes = (workers() * 8 + 32) << 20;
         let reader = AeaReader::new(source, size, &key, cache_bytes).map_err(|e| errorf!("{}: {e}", path.display()))?;
         let plain_size = reader.size();
-        img.source = Arc::new(reader);
+        img.source = Arc::new(ArchiveReader { inner: reader, path: path.display().to_string() });
         img.size = plain_size;
     }
     Ok(img)
+}
+
+/// Names the archive in the errors of its reads: a segment that fails its check is found
+/// only when it is read, long after the archive opened, and the app takes the archive's path
+/// from the error to replace a damaged download.
+struct ArchiveReader {
+    inner: AeaReader,
+    path: String,
+}
+
+impl ReadAt for ArchiveReader {
+    fn read_exact_at(&self, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+        self.inner.read_exact_at(buf, off).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                err
+            } else {
+                std::io::Error::new(err.kind(), format!("{}: {err}", self.path))
+            }
+        })
+    }
 }
 
 impl Image {
@@ -962,13 +1005,7 @@ impl Image {
             None => open_volume_meta(self.source.as_ref(), self.size)
                 .map_err(|e| errorf!("{}: {e}", self.path.display()))?,
         };
-        Ok(ApfsReader {
-            source: self.source.clone(),
-            size: self.size,
-            meta,
-            cache: HashMap::new(),
-            cache_order: VecDeque::new(),
-        })
+        Ok(ApfsReader { source: self.source.clone(), size: self.size, meta, cache: HashMap::new(), cache_tick: 0 })
     }
 
     /// Parse and cache the volume header once so parallel worker readers skip re-probing.
@@ -993,7 +1030,7 @@ pub fn archive_key(source: &dyn ReadAt, size: u64, key_file: &Path) -> Result<Ve
         }
     }
     let keys = md.get_private_key(None, &DEFAULT_DIAL)?;
-    for (_, pem) in keys {
+    if let Some((_, pem)) = keys.into_iter().next() {
         let key = md.symmetric_key(Some(&pem), &DEFAULT_DIAL)?;
         let _ = write_file(key_file, &pem, 0o600);
         return Ok(key);
@@ -1053,10 +1090,74 @@ pub fn ls(args: &[String]) -> Result<()> {
 
 // Extraction ---------------------------------------------------------------------------------
 
+// The walker creates parent directories before handing their children to the workers.
+// Empty directories (over 200,000 on the phone) can go straight to the workers too.
+
 struct FileJob {
     id: u64,
     path: PathBuf,
     rel: String,
+    first: Option<Arc<FileTarget>>, // None for an empty directory
+}
+
+/// All names of an inode share one write. Even if another worker gets there first,
+/// the contents always go to the first path, whose parent the walker already made.
+struct FileTarget {
+    path: PathBuf,
+    result: OnceLock<std::result::Result<(), String>>,
+}
+
+impl FileTarget {
+    fn new(path: PathBuf) -> Self {
+        Self { path, result: OnceLock::new() }
+    }
+}
+
+pub type EntryFilter = Box<dyn Fn(&str, Vec<DirEntry>) -> Vec<DirEntry> + Send + Sync>;
+pub type AfterWriteFn = dyn Fn(&Path) -> Result<()> + Send + Sync;
+pub type AfterWrite = Box<AfterWriteFn>;
+
+#[derive(Default)]
+pub struct ExtractOptions {
+    pub filter: Option<EntryFilter>,
+    pub after_write: Option<AfterWrite>,
+}
+
+trait VolumeReader {
+    fn read_dir_id(&mut self, id: u64) -> Result<Vec<DirEntry>>;
+    fn open_file_id(&mut self, id: u64) -> Result<ApfsFile>;
+    fn readlink(&mut self, id: u64) -> Result<String>;
+    fn write_file_contents(
+        &mut self,
+        file: &ApfsFile,
+        buf: &mut [u8],
+        out: &mut File,
+        counter: &AtomicI64,
+    ) -> Result<()>;
+}
+
+impl VolumeReader for ApfsReader {
+    fn read_dir_id(&mut self, id: u64) -> Result<Vec<DirEntry>> {
+        ApfsReader::read_dir_id(self, id)
+    }
+
+    fn open_file_id(&mut self, id: u64) -> Result<ApfsFile> {
+        ApfsReader::open_file_id(self, id)
+    }
+
+    fn readlink(&mut self, id: u64) -> Result<String> {
+        ApfsReader::readlink(self, id)
+    }
+
+    fn write_file_contents(
+        &mut self,
+        file: &ApfsFile,
+        buf: &mut [u8],
+        out: &mut File,
+        counter: &AtomicI64,
+    ) -> Result<()> {
+        ApfsReader::write_file_contents(self, file, buf, out, counter)
+    }
 }
 
 struct DirMode {
@@ -1121,11 +1222,14 @@ impl JobQueue {
 }
 
 struct Extractor<'a> {
-    skip: Option<&'a dyn Fn(&str) -> bool>,
+    opts: &'a ExtractOptions,
     jobs: &'a JobQueue,
-    first: HashMap<u64, PathBuf>,
-    links: Vec<(PathBuf, PathBuf)>,
-    dirs: Vec<DirMode>,
+    first: HashMap<u64, Arc<FileTarget>>,
+    dirs: Vec<DirMode>, // in walk order: set backwards, children before parents
+    #[cfg(test)]
+    files: AtomicI64,
+    #[cfg(test)]
+    bytes: AtomicI64,
 }
 
 /// Keep Unix permission bits and sticky bit; drop set-id bits on the host filesystem.
@@ -1133,12 +1237,15 @@ pub fn unix_mode(mode: u16) -> u32 {
     u32::from(mode & 0o1777)
 }
 
+const EXTRACT_MASK: u32 = 0o022;
+
 /// Extract the APFS tree under `from` into `dest`, preserving permissions, symlinks, and hard links.
+/// `opts.filter` sees directories relative to `from`.
 pub fn extract(
     img: &Image,
     from: &str,
     dest: &Path,
-    skip: Option<&dyn Fn(&str) -> bool>,
+    opts: ExtractOptions,
     progress: Option<&(dyn Fn(i64, i64) + Sync)>,
 ) -> Result<()> {
     let meta = img.with_cached_volume()?;
@@ -1147,15 +1254,18 @@ pub fn extract(
         size: img.size,
         meta: meta.clone(),
         cache: HashMap::new(),
-        cache_order: VecDeque::new(),
+        cache_tick: 0,
     };
     let mut walker = make_reader();
     let top = walker.lookup(from)?;
     mkdir_all(dest, 0o755)?;
 
+    // fwprep extracts one volume at a time. Give new entries their final mode on
+    // creation even under Android's 0077 umask, saving a chmod per entry. Defer
+    // group/other write access until the file or directory is populated.
+    let _umask = UmaskGuard::set(EXTRACT_MASK as libc::mode_t);
+
     let queue = JobQueue::new(4096);
-    let files = AtomicI64::new(0);
-    let bytes = AtomicI64::new(0);
     let stop = AtomicBool::new(false);
     let failure: Mutex<Option<Error>> = Mutex::new(None);
     let fail = |err: Error| {
@@ -1168,7 +1278,8 @@ pub fn extract(
     };
 
     let done_pair = (Mutex::new(false), Condvar::new());
-    let mut ext = Extractor { skip, jobs: &queue, first: HashMap::new(), links: Vec::new(), dirs: Vec::new() };
+    let files = AtomicI64::new(0);
+    let bytes = AtomicI64::new(0);
 
     let result = std::thread::scope(|outer| {
         if let Some(cb) = progress {
@@ -1185,6 +1296,18 @@ pub fn extract(
             });
         }
 
+        let mut ext = Extractor {
+            opts: &opts,
+            jobs: &queue,
+            first: HashMap::new(),
+            dirs: Vec::new(),
+            #[cfg(test)]
+            files: AtomicI64::new(0),
+            #[cfg(test)]
+            bytes: AtomicI64::new(0),
+        };
+        let after_write = opts.after_write.as_deref();
+
         let walk_err = std::thread::scope(|inner| {
             for _ in 0..workers() {
                 inner.spawn(|| {
@@ -1194,14 +1317,14 @@ pub fn extract(
                         if stop.load(Ordering::Acquire) {
                             continue;
                         }
-                        if let Err(err) = extract_file(&mut r, &mut buf, &job, &files, &bytes) {
+                        if let Err(err) = unpack_job(&mut r, &mut buf, &job, after_write, &files, &bytes) {
                             fail(err);
                         }
                     }
                 });
             }
 
-            let res = ext.walk_dir(&mut walker, top.id, dest, "", &stop);
+            let res = ext.dir(&mut walker, top.id, dest, "", &stop);
             queue.close();
             res
         });
@@ -1233,31 +1356,48 @@ pub fn extract(
     }
 }
 
+fn mkdir_entry(r: &mut dyn VolumeReader, id: u64, path: &Path, dirs: Option<&mut Vec<DirMode>>) -> Result<()> {
+    let f = r.open_file_id(id)?;
+    let mode = unix_mode(f.mode) | 0o700;
+    let existed = match DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(e) => return Err(path_err("mkdir", path)(e)),
+    };
+    if existed || mode & EXTRACT_MASK != 0 {
+        match dirs {
+            None => chmod(path, mode)?,
+            Some(dirs) => dirs.push(DirMode { path: path.to_path_buf(), mode }),
+        }
+    }
+    Ok(())
+}
+
 impl Extractor<'_> {
-    fn walk_dir(&mut self, r: &mut ApfsReader, id: u64, dest: &Path, rel: &str, stop: &AtomicBool) -> Result<()> {
+    fn dir(&mut self, r: &mut dyn VolumeReader, id: u64, dest: &Path, rel: &str, stop: &AtomicBool) -> Result<()> {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let entries = r.read_dir_id(id).map_err(|e| errorf!("{rel}: {e}"))?;
+        let mut entries = r.read_dir_id(id).map_err(|e| errorf!("{rel}: {e}"))?;
+        if let Some(filter) = &self.opts.filter {
+            entries = filter(rel, entries);
+        }
+        if !rel.is_empty() {
+            if entries.is_empty() {
+                self.jobs.push(FileJob { id, path: dest.to_path_buf(), rel: rel.to_string(), first: None }, stop);
+                return Ok(());
+            }
+            mkdir_entry(r, id, dest, Some(&mut self.dirs)).map_err(|e| errorf!("{rel}: {e}"))?;
+        }
         for ent in entries {
             let child_rel = if rel.is_empty() { ent.name.clone() } else { format!("{rel}/{}", ent.name) };
-            if self.skip.is_some_and(|skip| skip(&child_rel)) {
-                continue;
-            }
             if ent.name.contains('/') || ent.name.contains('\0') || ent.name == "." || ent.name == ".." {
                 return Err(errorf!("unsafe name {} in {rel}", quote(&ent.name)));
             }
             let path = dest.join(&ent.name);
             match ent.kind {
                 DT_DIR => {
-                    let f = r.open_file_id(ent.id).map_err(|e| errorf!("{child_rel}: {e}"))?;
-                    match fs::create_dir(&path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(path_err("mkdir", &path)(e)),
-                    }
-                    self.dirs.push(DirMode { path: path.clone(), mode: unix_mode(f.mode) | 0o700 });
-                    self.walk_dir(r, ent.id, &path, &child_rel, stop)?;
+                    self.dir(r, ent.id, &path, &child_rel, stop)?;
                 }
                 DT_LNK => {
                     let target = r.readlink(ent.id).map_err(|e| errorf!("{child_rel}: {e}"))?;
@@ -1265,15 +1405,12 @@ impl Extractor<'_> {
                     symlink(&target, &path)?;
                 }
                 DT_REG => {
-                    if let Some(first) = self.first.get(&ent.id) {
-                        self.links.push((first.clone(), path));
-                        continue;
-                    }
-                    self.first.insert(ent.id, path.clone());
+                    let first =
+                        self.first.entry(ent.id).or_insert_with(|| Arc::new(FileTarget::new(path.clone()))).clone();
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    self.jobs.push(FileJob { id: ent.id, path, rel: child_rel }, stop);
+                    self.jobs.push(FileJob { id: ent.id, path, rel: child_rel, first: Some(first) }, stop);
                 }
                 _ => {
                     // Devices, sockets, pipes: none belong in a root that is a host directory.
@@ -1283,13 +1420,13 @@ impl Extractor<'_> {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn unpack(&self, r: &mut dyn VolumeReader, buf: &mut [u8], job: &FileJob) -> Result<()> {
+        unpack_job(r, buf, job, self.opts.after_write.as_deref(), &self.files, &self.bytes)
+    }
+
+    /// Restore deferred directory modes, children before parents.
     fn finish(&self) -> Result<()> {
-        for (first, other) in &self.links {
-            let _ = remove(other);
-            if fs::hard_link(first, other).is_err() {
-                copy_file(first, other)?;
-            }
-        }
         for dir in self.dirs.iter().rev() {
             chmod(&dir.path, dir.mode)?;
         }
@@ -1297,19 +1434,78 @@ impl Extractor<'_> {
     }
 }
 
-fn extract_file(r: &mut ApfsReader, buf: &mut [u8], job: &FileJob, files: &AtomicI64, bytes: &AtomicI64) -> Result<()> {
-    let f = r.open_file_id(job.id).map_err(|e| errorf!("{}: {e}", job.rel))?;
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&job.path)
-        .map_err(path_err("open", &job.path))?;
-    r.write_file_contents(&f, buf, &mut out, bytes).map_err(|e| errorf!("{}: {e}", job.rel))?;
-    out.flush().map_err(path_err("write", &job.path))?;
+fn unpack_job(
+    r: &mut dyn VolumeReader,
+    buf: &mut [u8],
+    job: &FileJob,
+    after_write: Option<&AfterWriteFn>,
+    files: &AtomicI64,
+    bytes: &AtomicI64,
+) -> Result<()> {
+    let Some(first) = &job.first else {
+        return mkdir_entry(r, job.id, &job.path, None);
+    };
+    let outcome = first.result.get_or_init(|| {
+        let mut res = extract_file(r, buf, job.id, &first.path, files, bytes);
+        if res.is_ok() {
+            if let Some(cb) = after_write {
+                res = cb(&first.path);
+            }
+        }
+        res.map_err(|e| e.to_string())
+    });
+    if let Err(msg) = outcome {
+        return Err(errorf!("{}: {msg}", job.rel));
+    }
+    if job.path != first.path {
+        return link_or_copy(&first.path, &job.path);
+    }
+    Ok(())
+}
+
+/// Android may deny hard links to an app. A copy needs the complete file too.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // A denied link may not have checked whether the destination exists.
+            if let Err(rem_err) = remove(to) {
+                if !rem_err.is_not_exist() {
+                    return Err(rem_err);
+                }
+            }
+            if err.kind() == std::io::ErrorKind::AlreadyExists && fs::hard_link(from, to).is_ok() {
+                return Ok(());
+            }
+            copy_file(from, to)
+        }
+    }
+}
+
+fn extract_file(
+    r: &mut dyn VolumeReader,
+    buf: &mut [u8],
+    id: u64,
+    path: &Path,
+    files: &AtomicI64,
+    bytes: &AtomicI64,
+) -> Result<()> {
+    let f = r.open_file_id(id)?;
+    let mode = unix_mode(f.mode) | 0o600;
+    let (mut out, existing) = match OpenOptions::new().write(true).create_new(true).mode(mode).open(path) {
+        Ok(file) => (file, false),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new().write(true).truncate(true).open(path).map_err(path_err("open", path))?;
+            (file, true)
+        }
+        Err(err) => return Err(path_err("open", path)(err)),
+    };
+    r.write_file_contents(&f, buf, &mut out, bytes)?;
+    out.flush().map_err(path_err("write", path))?;
+    if existing || mode & EXTRACT_MASK != 0 {
+        out.set_permissions(fs::Permissions::from_mode(mode)).map_err(path_err("chmod", path))?;
+    }
     drop(out);
-    chmod(&job.path, unix_mode(f.mode) | 0o600)?;
     files.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -1324,7 +1520,7 @@ pub fn extract_cmd(args: &[String]) -> Result<()> {
         &img,
         from,
         Path::new(&args[1]),
-        None,
+        ExtractOptions::default(),
         Some(&|files, bytes| {
             println!("progress {files} files {bytes} bytes");
         }),
@@ -1553,6 +1749,7 @@ mod tests {
 
     #[test]
     fn test_apfs_readat_and_extract() {
+        let _umask_lock = crate::util::testutil::lock_umask();
         let raw = build_test_apfs_image();
         let size = raw.len() as u64;
         let img = open_image_source("synthetic.dmg", Arc::new(raw), size).unwrap();
@@ -1572,7 +1769,15 @@ mod tests {
             &img,
             "",
             dest.path(),
-            Some(&|rel| rel == ".file"),
+            ExtractOptions {
+                filter: Some(Box::new(|dir, mut entries| {
+                    if dir.is_empty() {
+                        entries.retain(|e| e.name != ".file");
+                    }
+                    entries
+                })),
+                after_write: None,
+            },
             Some(&|f, b| {
                 *progress_state.lock().unwrap() = (f, b);
             }),
@@ -1613,5 +1818,420 @@ mod tests {
         let img = open_image_source("gpt.dmg", Arc::new(disk), size).unwrap();
         let mut r = img.reader().unwrap();
         assert_eq!(r.lookup("sub/comp.txt").unwrap().id, 12);
+    }
+
+    #[test]
+    fn test_install_entries() {
+        use crate::install::{install_entries, IOS_CACHE_DIR, MAC_CACHE_DIR};
+
+        const CACHE: &str = "dyld_shared_cache_arm64e";
+        let regular = |name: &str| DirEntry { name: name.into(), id: 0, kind: DT_REG };
+        let main = regular(CACHE);
+        let large = regular(&format!("{CACHE}.81.dyldlinkedit"));
+        let other = regular("other.symbols");
+        let entries = vec![
+            main.clone(),
+            regular(&format!("{CACHE}.atlas")),
+            large.clone(),
+            regular(&format!("{CACHE}.symbols")),
+            regular(&format!("{CACHE}.map")),
+            other.clone(),
+        ];
+        for dir in [IOS_CACHE_DIR, MAC_CACHE_DIR] {
+            let filter = install_entries(false, dir);
+            assert_eq!(
+                filter(dir, entries.clone()),
+                vec![large.clone(), main.clone(), other.clone()],
+                "cache in {dir}"
+            );
+            let nested = format!("{dir}/nested");
+            assert_eq!(filter(&nested, entries.clone()), entries, "filtered another directory");
+        }
+        assert_eq!(install_entries(true, "")(IOS_CACHE_DIR, entries.clone()), entries, "filtered the wrong volume");
+        let watch = install_entries(true, IOS_CACHE_DIR);
+        assert_eq!(watch("", vec![regular(".file"), other.clone()]), vec![other.clone()], "system root");
+        assert_eq!(watch(IOS_CACHE_DIR, entries.clone()), vec![large, main, other], "system cache");
+    }
+
+    /// A small volume exercises the worker ordering without any firmware fixtures.
+    #[derive(Clone)]
+    struct TestFile {
+        mode: u16,
+        size: u64,
+        data: Vec<u8>,
+    }
+
+    #[derive(Clone, Default)]
+    struct TestVolume {
+        dirs: HashMap<u64, Vec<DirEntry>>,
+        files: HashMap<u64, TestFile>,
+    }
+
+    impl VolumeReader for TestVolume {
+        fn read_dir_id(&mut self, id: u64) -> Result<Vec<DirEntry>> {
+            Ok(self.dirs.get(&id).cloned().unwrap_or_default())
+        }
+
+        fn open_file_id(&mut self, id: u64) -> Result<ApfsFile> {
+            let f = self.files.get(&id).ok_or_else(|| errorf!("missing test file {id}"))?;
+            Ok(ApfsFile {
+                id,
+                private_id: id,
+                mode: f.mode,
+                bsd_flags: 0,
+                size: f.size,
+                decmpfs: None,
+                resource_fork: None,
+            })
+        }
+
+        fn readlink(&mut self, _id: u64) -> Result<String> {
+            Ok("first".into())
+        }
+
+        fn write_file_contents(
+            &mut self,
+            file: &ApfsFile,
+            buf: &mut [u8],
+            out: &mut File,
+            counter: &AtomicI64,
+        ) -> Result<()> {
+            let tf = self.files.get(&file.id).ok_or_else(|| errorf!("missing test file {}", file.id))?;
+            let mut off = 0usize;
+            let total = file.size as usize;
+            while off < total {
+                let want = buf.len().min(total - off);
+                if off + want > tf.data.len() {
+                    return Err(Error::msg("unexpected EOF"));
+                }
+                buf[..want].copy_from_slice(&tf.data[off..off + want]);
+                out.write_all(&buf[..want]).map_err(|e| Error::msg(errno_text(&e)))?;
+                off += want;
+                counter.fetch_add(want as i64, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
+    /// A subcache can finish before the main file. Its rebase is not idempotent,
+    /// and only the final patch step knows which UUID's patches to apply.
+    #[test]
+    fn test_install_subcache() {
+        use crate::cache::{patch_cache, MAC_CACHE_UUID, MAC_CODE_PATCHES};
+        use crate::install::{install_options, IOS_CACHE_DIR};
+
+        let dir_guard = TempDir::new();
+        let root = dir_guard.path();
+        let dir = root.join(IOS_CACHE_DIR);
+        mkdir_all(&dir, 0o755).unwrap();
+
+        let put_u16 = |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        let put_u32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let put_u64 = |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Build a synthetic subcache with a slide v5 rebase at 0x1088 and a plain mapping
+        // covering MAC_CODE_PATCHES[0].addr.
+        let mut b = vec![0u8; 0x3000];
+        b[..15].copy_from_slice(b"dyld_v1  arm64e");
+        let map_addr = MAC_CODE_PATCHES[0].addr & !0xfff;
+        let patch_off = (0x1000 + (MAC_CODE_PATCHES[0].addr - map_addr)) as usize;
+        put_u32(&mut b, 0x10, 0x40);
+        put_u32(&mut b, 0x14, 1);
+        put_u64(&mut b, 0x40, map_addr);
+        put_u64(&mut b, 0x48, 0x1000);
+        put_u64(&mut b, 0x50, 0x1000);
+        put_u32(&mut b, patch_off, MAC_CODE_PATCHES[0].expect[0]);
+
+        put_u32(&mut b, 0x138, 0x200);
+        put_u32(&mut b, 0x13c, 1);
+        put_u64(&mut b, 0x200 + 8, 0x1000);
+        put_u64(&mut b, 0x200 + 16, 0x1000);
+        put_u64(&mut b, 0x200 + 24, 0x300);
+        put_u64(&mut b, 0x200 + 32, 26);
+        put_u32(&mut b, 0x300, 5);
+        put_u32(&mut b, 0x304, 0x1000);
+        put_u32(&mut b, 0x308, 1);
+        put_u64(&mut b, 0x310, 0x10000);
+        put_u16(&mut b, 0x318, 0x88);
+        put_u64(&mut b, 0x1088, 0x123);
+
+        let mut v = TestVolume::default();
+        v.files.insert(1, TestFile { mode: 0o644, size: b.len() as u64, data: b });
+        let opts = install_options(root, false, IOS_CACHE_DIR);
+        let queue = JobQueue::new(8);
+        let e = Extractor {
+            opts: &opts,
+            jobs: &queue,
+            first: HashMap::new(),
+            dirs: Vec::new(),
+            files: AtomicI64::new(0),
+            bytes: AtomicI64::new(0),
+        };
+        const MAIN: &str = "dyld_shared_cache_arm64e";
+        let first = Arc::new(FileTarget::new(dir.join(format!("{MAIN}.01.dylddata"))));
+        let alias = root.join("alias");
+        let mut buf = vec![0u8; 1024];
+        for path in [alias.clone(), first.path.clone()] {
+            e.unpack(&mut v, &mut buf, &FileJob { id: 1, path, rel: String::new(), first: Some(Arc::clone(&first)) })
+                .unwrap();
+        }
+
+        let check = |want_word: u32| {
+            let got = fs::read(&alias).unwrap();
+            let rebased = u64_le(&got, 0x1088).unwrap();
+            assert_eq!(rebased, 0x10123, "rebase: got {rebased:#x}");
+            let word = u32_le(&got, patch_off).unwrap();
+            assert_eq!(word, want_word, "patch: got {word:#x}, want {want_word:#x}");
+        };
+        // After unpacking subcache alone: rebased, NOT yet code-patched.
+        check(MAC_CODE_PATCHES[0].expect[0]);
+
+        // Now place the main cache file carrying MAC_CACHE_UUID and run patch_cache(dir).
+        let mut main_hdr = vec![0u8; 0x100];
+        let uuid_bytes: Vec<u8> = (0..MAC_CACHE_UUID.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&MAC_CACHE_UUID[i..i + 2], 16).unwrap())
+            .collect();
+        main_hdr[0x58..0x58 + uuid_bytes.len()].copy_from_slice(&uuid_bytes);
+        write_file(dir.join(MAIN), &main_hdr, 0o600).unwrap();
+        patch_cache(&dir).unwrap();
+        // After patch_cache: still rebased once (not double-rebased), and now code-patched.
+        check(MAC_CODE_PATCHES[0].words[0]);
+    }
+
+    #[test]
+    fn test_extract_workers() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let dir_guard = TempDir::new();
+        let root = dir_guard.path();
+        let _guard = UmaskGuard::set(EXTRACT_MASK as libc::mode_t);
+
+        const DATA: &[u8] = b"the same file";
+        let mut v = TestVolume::default();
+        v.dirs.insert(
+            1,
+            vec![
+                DirEntry { id: 2, name: "first".into(), kind: DT_REG },
+                DirEntry { id: 3, name: "parent".into(), kind: DT_DIR },
+                DirEntry { id: 4, name: "sym".into(), kind: DT_LNK },
+            ],
+        );
+        v.dirs.insert(
+            3,
+            vec![
+                DirEntry { id: 2, name: "alias".into(), kind: DT_REG },
+                DirEntry { id: 2, name: "another".into(), kind: DT_REG },
+                DirEntry { id: 5, name: "empty".into(), kind: DT_DIR },
+                DirEntry { id: 6, name: "exec".into(), kind: DT_REG },
+            ],
+        );
+        v.files.insert(2, TestFile { mode: 0o464, size: DATA.len() as u64, data: DATA.to_vec() });
+        v.files.insert(3, TestFile { mode: 0o1777, size: 0, data: Vec::new() });
+        v.files.insert(5, TestFile { mode: 0o555, size: 0, data: Vec::new() });
+        v.files.insert(6, TestFile { mode: 0o555, size: 0, data: Vec::new() });
+
+        let path = |name: &str| root.join(name);
+        write_file(path("first"), b"old contents to truncate", 0o600).unwrap();
+        DirBuilder::new().mode(0o700).create(path("parent")).unwrap();
+        write_file(path("parent/alias"), b"stale", 0o600).unwrap();
+
+        let opts = ExtractOptions::default();
+        let queue = JobQueue::new(8);
+        let stop = AtomicBool::new(false);
+        let mut e = Extractor {
+            opts: &opts,
+            jobs: &queue,
+            first: HashMap::new(),
+            dirs: Vec::new(),
+            files: AtomicI64::new(0),
+            bytes: AtomicI64::new(0),
+        };
+        e.dir(&mut v, 1, root, "", &stop).unwrap();
+        queue.close();
+
+        // Process both aliases before the original name. Either worker can win the write.
+        let original = queue.pop().unwrap();
+        assert_eq!(original.path, path("first"));
+        let mut rest = Vec::new();
+        while let Some(j) = queue.pop() {
+            rest.push(j);
+        }
+        std::thread::scope(|s| {
+            for j in rest {
+                let e_ref = &e;
+                let mut v_clone = v.clone();
+                s.spawn(move || {
+                    let mut buf = vec![0u8; 3];
+                    e_ref.unpack(&mut v_clone, &mut buf, &j).unwrap();
+                });
+            }
+        });
+        let mut buf = vec![0u8; 3];
+        e.unpack(&mut v, &mut buf, &original).unwrap();
+        e.finish().unwrap();
+
+        assert_eq!(e.files.load(Ordering::Relaxed), 2);
+        assert_eq!(e.bytes.load(Ordering::Relaxed), DATA.len() as i64);
+
+        for (name, want_mode, want_dir) in [
+            ("first", 0o664u32, false),
+            ("parent", 0o1777u32, true),
+            ("parent/empty", 0o755u32, true),
+            ("parent/exec", 0o755u32, false),
+        ] {
+            let info = fs::metadata(path(name)).unwrap();
+            assert_eq!(info.is_dir(), want_dir, "{name}: is_dir mismatch");
+            assert_eq!(info.permissions().mode() & 0o1777, want_mode, "{name}: mode mismatch");
+        }
+        let first_meta = fs::metadata(path("first")).unwrap();
+        for name in ["parent/alias", "parent/another"] {
+            let alias_meta = fs::metadata(path(name)).unwrap();
+            assert_eq!(
+                (first_meta.dev(), first_meta.ino()),
+                (alias_meta.dev(), alias_meta.ino()),
+                "missing hard link {name}"
+            );
+        }
+        assert_eq!(fs::read(path("sym")).unwrap(), DATA);
+    }
+
+    #[test]
+    fn test_extract_failed_write_does_not_link() {
+        let dir_guard = TempDir::new();
+        let root = dir_guard.path();
+        let mut v = TestVolume::default();
+        v.files.insert(1, TestFile { mode: 0o644, size: 2, data: b"x".to_vec() });
+        let opts = ExtractOptions::default();
+        let queue = JobQueue::new(4);
+        let e = Extractor {
+            opts: &opts,
+            jobs: &queue,
+            first: HashMap::new(),
+            dirs: Vec::new(),
+            files: AtomicI64::new(0),
+            bytes: AtomicI64::new(0),
+        };
+        let first = Arc::new(FileTarget::new(root.join("first")));
+        let mut buf = vec![0u8; 2];
+        for name in ["first", "alias"] {
+            let job = FileJob { id: 1, path: root.join(name), rel: name.into(), first: Some(Arc::clone(&first)) };
+            let err = e.unpack(&mut v, &mut buf, &job).unwrap_err();
+            assert!(err.to_string().contains("unexpected EOF"), "{name}: {err}");
+        }
+        assert!(!root.join("alias").exists(), "linked an incomplete file");
+    }
+
+    #[test]
+    fn test_decmpfs_resource_fork_zlib_and_checksum() {
+        // Build a resource-fork kind=4 decmpfs stream with:
+        // chunk 0: zlib-compressed 64 KiB
+        // chunk 1: stored 64 KiB (0xff marker + raw bytes)
+        // chunk 2: short final zlib-compressed 3 bytes ("END")
+        let chunk0_plain: Vec<u8> = (0..DECMPFS_CHUNK).map(|i| (i % 251) as u8).collect();
+        let chunk1_plain: Vec<u8> = vec![0x5a; DECMPFS_CHUNK];
+        let chunk2_plain: Vec<u8> = b"END".to_vec();
+
+        let compress = |raw: &[u8]| -> Vec<u8> {
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+        let c0 = compress(&chunk0_plain);
+        let mut c1 = Vec::with_capacity(1 + chunk1_plain.len());
+        c1.push(0xff);
+        c1.extend_from_slice(&chunk1_plain);
+        let c2 = compress(&chunk2_plain);
+
+        // Resource fork header: data_offset at [0..4] (big-endian), then at data_offset:
+        // 4-byte resource length + chunk table (count u32 LE, then count * (off u32 LE, len u32 LE)),
+        // followed by chunk payloads.
+        let data_offset = 256usize;
+        let blocks = [&c0[..], &c1[..], &c2[..]];
+        let table_len = 4 + 8 * blocks.len();
+        let mut fork = vec![0u8; data_offset + 4 + table_len];
+        fork[0..4].copy_from_slice(&(data_offset as u32).to_be_bytes());
+        let base = data_offset + 4;
+        fork[base..base + 4].copy_from_slice(&(blocks.len() as u32).to_le_bytes());
+        let mut cursor = table_len;
+        for (k, blk) in blocks.iter().enumerate() {
+            fork[base + 4 + 8 * k..base + 8 + 8 * k].copy_from_slice(&(cursor as u32).to_le_bytes());
+            fork[base + 8 + 8 * k..base + 12 + 8 * k].copy_from_slice(&(blk.len() as u32).to_le_bytes());
+            fork.extend_from_slice(blk);
+            cursor += blk.len();
+        }
+
+        let total_plain = chunk0_plain.len() + chunk1_plain.len() + chunk2_plain.len();
+        let mut attr = b"fpmc".to_vec();
+        attr.extend_from_slice(&4u32.to_le_bytes());
+        attr.extend_from_slice(&(total_plain as u64).to_le_bytes());
+
+        let mut want = Vec::with_capacity(total_plain);
+        want.extend_from_slice(&chunk0_plain);
+        want.extend_from_slice(&chunk1_plain);
+        want.extend_from_slice(&chunk2_plain);
+
+        let mut out = Vec::new();
+        let counter = AtomicI64::new(0);
+        decmpfs_stream(&attr, Some(&fork), &mut out, &counter).unwrap();
+        assert_eq!(out, want);
+        assert_eq!(counter.load(Ordering::Relaxed), total_plain as i64);
+
+        // Corrupt the Adler-32 trailer of chunk 0 and verify decompression fails.
+        let mut bad_fork = fork.clone();
+        bad_fork[base + table_len + c0.len() - 1] ^= 1;
+        let mut bad_out = Vec::new();
+        assert!(decmpfs_stream(&attr, Some(&bad_fork), &mut bad_out, &AtomicI64::new(0)).is_err());
+    }
+
+    #[test]
+    fn test_archive_reader_names_archive_in_read_errors() {
+        use crate::aea::decrypt::{
+            crypt_ctr, expand_header_key, get_hmac, Compression, DecryptSegment, RootHeader, SegmentHeader,
+            CHECKSUM_SHA256, SEGMENT_KEY_INFO,
+        };
+        use hkdf::Hkdf;
+        use sha2::{Digest, Sha256};
+
+        let data = vec![0xABu8; 4096];
+        let cluster_prk = Arc::new([0x42u8; 32]);
+        let mut info = Vec::new();
+        info.extend_from_slice(SEGMENT_KEY_INFO);
+        info.extend_from_slice(&0u32.to_le_bytes());
+        let prk = Hkdf::<Sha256>::from_prk(&cluster_prk[..]).unwrap();
+        let key = expand_header_key(&prk, &info).unwrap();
+        let mut ciphertext = crypt_ctr(&data, &key.key, &key.iv).unwrap();
+        let mac = get_hmac(&key.mac, &ciphertext, &[]);
+        // Tamper with ciphertext so HMAC fails on read.
+        ciphertext[0] ^= 1;
+        let seg = DecryptSegment {
+            cluster: 0,
+            index: 0,
+            header: SegmentHeader {
+                compressed_size: ciphertext.len() as u32,
+                decompressed_size: data.len() as u32,
+                checksum: Sha256::digest(&data).into(),
+            },
+            mac,
+            cluster_prk,
+            input: 0,
+            output: 0,
+        };
+        let root = RootHeader {
+            file_size: data.len() as u64,
+            encrypted_size: ciphertext.len() as u64,
+            segment_size: data.len() as u32,
+            segments_per_cluster: 1,
+            compression: Compression::NONE,
+            checksum: CHECKSUM_SHA256,
+        };
+        let aea_reader = AeaReader::from_parts_for_test(Arc::new(ciphertext), root, vec![seg], 1);
+        let wrapped = ArchiveReader { inner: aea_reader, path: "/firmware/cryptex.dmg.aea".into() };
+        let mut dst = [0u8; 16];
+        let err = wrapped.read_exact_at(&mut dst, 0).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("/firmware/cryptex.dmg.aea:"), "missing archive path in error: {msg}");
+        assert!(msg.contains("invalid segment #0 HMAC"), "missing underlying error: {msg}");
     }
 }

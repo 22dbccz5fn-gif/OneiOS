@@ -15,7 +15,7 @@ const MAX_INDEXED_SEGMENTS: u64 = 1 << 20;
 
 /// Single-flight state for a segment currently being decrypted by one reader.
 struct Pending {
-    result: Mutex<Option<std::result::Result<Arc<[u8]>, String>>>,
+    result: Mutex<Option<std::result::Result<Arc<Vec<u8>>, String>>>,
     done: Condvar,
 }
 
@@ -24,7 +24,7 @@ impl Pending {
         Self { result: Mutex::new(None), done: Condvar::new() }
     }
 
-    fn wait(&self) -> Result<Arc<[u8]>> {
+    fn wait(&self) -> Result<Arc<Vec<u8>>> {
         let mut guard = self.result.lock().unwrap();
         while guard.is_none() {
             guard = self.done.wait(guard).unwrap();
@@ -35,7 +35,7 @@ impl Pending {
         }
     }
 
-    fn complete(&self, res: std::result::Result<Arc<[u8]>, String>) {
+    fn complete(&self, res: std::result::Result<Arc<Vec<u8>>, String>) {
         let mut guard = self.result.lock().unwrap();
         *guard = Some(res);
         self.done.notify_all();
@@ -45,7 +45,7 @@ impl Pending {
 struct LruCache {
     cap: usize,
     tick: u64,
-    entries: HashMap<usize, (Arc<[u8]>, u64)>,
+    entries: HashMap<usize, (Arc<Vec<u8>>, u64)>,
 }
 
 impl LruCache {
@@ -53,23 +53,30 @@ impl LruCache {
         Self { cap: cap.max(1), tick: 0, entries: HashMap::new() }
     }
 
-    fn get(&mut self, key: usize) -> Option<Arc<[u8]>> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get(&mut self, key: usize) -> Option<Arc<Vec<u8>>> {
         let entry = self.entries.get_mut(&key)?;
         self.tick = self.tick.wrapping_add(1);
         entry.1 = self.tick;
         Some(Arc::clone(&entry.0))
     }
 
-    fn insert(&mut self, key: usize, val: Arc<[u8]>) {
+    fn remove_oldest(&mut self) -> Option<Arc<Vec<u8>>> {
+        let &evict_key = self.entries.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k)?;
+        self.entries.remove(&evict_key).map(|(val, _)| val)
+    }
+
+    fn insert(&mut self, key: usize, val: Arc<Vec<u8>>) {
         self.tick = self.tick.wrapping_add(1);
         if self.entries.contains_key(&key) {
             self.entries.insert(key, (val, self.tick));
             return;
         }
         if self.entries.len() >= self.cap {
-            if let Some((&evict_key, _)) = self.entries.iter().min_by_key(|(_, (_, last))| *last) {
-                self.entries.remove(&evict_key);
-            }
+            let _ = self.remove_oldest();
         }
         self.entries.insert(key, (val, self.tick));
     }
@@ -84,9 +91,10 @@ struct ReaderState {
 /// decrypts requested segments on demand, concurrently across distinct
 /// segments while deduplicating concurrent reads of the same segment.
 pub struct Reader {
-    source: Arc<dyn ReadAt>,
-    root: RootHeader,
-    segments: Vec<DecryptSegment>,
+    pub(crate) source: Arc<dyn ReadAt>,
+    pub(crate) root: RootHeader,
+    pub(crate) segments: Vec<DecryptSegment>,
+    capacity: usize,
     state: Mutex<ReaderState>,
     decoders: Mutex<Vec<SegmentDecoder>>,
 }
@@ -106,7 +114,7 @@ impl Reader {
         if cache_bytes == 0 {
             cache_bytes = DECRYPT_MEMORY_BUDGET;
         }
-        let cache_cap = (cache_bytes / root.segment_size as usize).max(1);
+        let capacity = (cache_bytes / root.segment_size as usize).max(1);
         let mut segments = Vec::with_capacity(seg_count as usize);
         walk_segments(None, source.as_ref(), offset, size, &main_key, cluster_mac, root, checksum_bytes, |job| {
             segments.push(job);
@@ -116,17 +124,38 @@ impl Reader {
             source,
             root,
             segments,
-            state: Mutex::new(ReaderState { cache: LruCache::new(cache_cap), inflight: HashMap::new() }),
+            capacity,
+            state: Mutex::new(ReaderState { cache: LruCache::new(capacity), inflight: HashMap::new() }),
             decoders: Mutex::new(Vec::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        source: Arc<dyn ReadAt>,
+        root: RootHeader,
+        segments: Vec<DecryptSegment>,
+        capacity: usize,
+    ) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            source,
+            root,
+            segments,
+            capacity,
+            state: Mutex::new(ReaderState { cache: LruCache::new(capacity), inflight: HashMap::new() }),
+            decoders: Mutex::new(Vec::new()),
+        }
     }
 
     pub fn size(&self) -> u64 {
         self.root.file_size
     }
 
-    /// Return the plaintext of segment `index`, decrypting it once if needed.
-    fn segment(&self, index: usize) -> Result<Arc<[u8]>> {
+    /// Pin the plaintext of segment `index` until the caller drops the returned `Arc`.
+    /// Each pin is acquired under `state`, so an evicted buffer with no remaining readers
+    /// (`Arc::try_unwrap` succeeds) can safely be reused by a decoder without copying.
+    pub(crate) fn segment(&self, index: usize) -> Result<Arc<Vec<u8>>> {
         let pending = {
             let mut state = self.state.lock().unwrap();
             if let Some(data) = state.cache.get(index) {
@@ -143,36 +172,58 @@ impl Reader {
         };
 
         let mut decoder = self.decoders.lock().unwrap().pop().unwrap_or_default();
-        let outcome = decoder
-            .decrypt(self.source.as_ref(), &self.segments[index], self.root.compression, self.root.checksum)
-            .map(|slice| Arc::<[u8]>::from(slice));
-        self.decoders.lock().unwrap().push(decoder);
+        let job = &self.segments[index];
+        let stored = job.header.compressed_size == job.header.decompressed_size;
+        let decrypted =
+            decoder.decrypt(self.source.as_ref(), job, self.root.compression, self.root.checksum).map(|_| ());
+
+        let outcome = {
+            let mut state = self.state.lock().unwrap();
+            let res = match decrypted {
+                Ok(()) => {
+                    // Give the decoder's output buffer to the cache instead of copying
+                    // a whole segment. Stored segments were decrypted in the input buffer.
+                    let mut spare = Vec::new();
+                    if state.cache.len() == self.capacity {
+                        if let Some(old) = state.cache.remove_oldest() {
+                            if let Ok(reusable) = Arc::try_unwrap(old) {
+                                spare = reusable;
+                            }
+                        }
+                    }
+                    let data = Arc::new(decoder.swap_output(stored, spare));
+                    state.cache.insert(index, Arc::clone(&data));
+                    Ok(data)
+                }
+                Err(err) => Err(err),
+            };
+            state.inflight.remove(&index);
+            res
+        };
 
         let notify_res = match &outcome {
             Ok(data) => Ok(Arc::clone(data)),
             Err(err) => Err(err.to_string()),
         };
-
-        {
-            let mut state = self.state.lock().unwrap();
-            if let Ok(data) = &outcome {
-                state.cache.insert(index, Arc::clone(data));
-            }
-            state.inflight.remove(&index);
-        }
         pending.complete(notify_res);
+        drop(pending);
+        self.decoders.lock().unwrap().push(decoder);
         outcome
     }
 
-    /// Go-style `ReadAt`: fills up to `buf.len()` bytes starting at `off`,
-    /// returning `(n, Err(UnexpectedEof))` if EOF is reached before filling `buf`.
-    pub fn read_at(&self, buf: &mut [u8], mut off: u64) -> io::Result<usize> {
+    /// Read up to `buf.len()` bytes starting at `off`, returning `(bytes_read, status)`.
+    /// Mirrors Go's `io.ReaderAt.ReadAt` semantics: returns `(n, Err(UnexpectedEof))` on EOF
+    /// and `(n, Err(err))` if a later segment fails after earlier segments were copied.
+    pub(crate) fn read_at_partial(&self, buf: &mut [u8], mut off: u64) -> (usize, io::Result<()>) {
         let mut n = 0usize;
         let total = self.size();
         let seg_size = self.root.segment_size as u64;
         while n < buf.len() && off < total {
             let index = (off / seg_size) as usize;
-            let data = self.segment(index).map_err(|e| io::Error::other(e.to_string()))?;
+            let data = match self.segment(index) {
+                Ok(data) => data,
+                Err(e) => return (n, Err(io::Error::other(e.to_string()))),
+            };
             let local_off = (off - self.segments[index].output) as usize;
             let avail = &data[local_off..];
             let count = avail.len().min(buf.len() - n);
@@ -181,9 +232,15 @@ impl Reader {
             off += count as u64;
         }
         if n < buf.len() {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+            return (n, Err(io::ErrorKind::UnexpectedEof.into()));
         }
-        Ok(n)
+        (n, Ok(()))
+    }
+
+    /// Go-style `ReadAt`: fills `buf` starting at `off`, returning `Err(UnexpectedEof)` on EOF.
+    pub fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        let (n, res) = self.read_at_partial(buf, off);
+        res.map(|()| n)
     }
 }
 

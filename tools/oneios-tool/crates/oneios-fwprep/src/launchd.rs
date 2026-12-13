@@ -11,7 +11,7 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v11\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v12\n";
 
 pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
@@ -117,11 +117,9 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.sirittsd",
     "com.apple.corespeechd",
     "com.apple.generativeexperiencesd",
-    "com.apple.siriactionsd",
     "com.apple.ospredictiond",
     "com.apple.intelligentroutingd",
     "com.apple.milod",
-    "com.apple.linkd",
     // Cellular / Telephony / FaceTime / iMessage / Voicemail.
     "com.apple.CommCenter",
     "com.apple.CommCenterMobileHelper",
@@ -215,6 +213,14 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.assetsd.nebulad",
 ];
 
+// com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
+// its control's action (LaunchAppIntent, LaunchCalculatorOpenIntent, StartTimerControlIntent,
+// BarcodeScannerIntent) a CHSIntentReference, and VoiceShortcutClient asks siriactionsd
+// (com.apple.siri.VoiceShortcuts.xpc) and linkd (com.apple.linkd.autoShortcut) for it.
+// With both disabled the connection is invalidated, the reference is nil and the extension
+// stops: "WidgetKit/ControlAction.swift:58: Fatal error: Can't create CHSIntentReference
+// from LaunchAppIntent: nilError", three rounds of every Control widget at each boot
+// (issues #703, #959). Both start only when asked for.
 pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     "com.apple.videocodecd",
     "com.apple.nanoregistryd",
@@ -228,6 +234,8 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     "com.apple.donotdisturbd",
     "com.apple.liveactivitiesd",
     "com.apple.photoanalysisd",
+    "com.apple.siriactionsd",
+    "com.apple.linkd",
 ];
 
 const LAUNCHD_EAGER_LABELS: &[&str] = &["com.apple.chronod"];
@@ -488,7 +496,10 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         return Err(Error::Usage);
     }
     let root = Path::new(&root);
+    // macOS has its own offline launchd pruning (prune_mac_launchd) and no iOS guest daemons,
+    // so `fwprep job` refreshes macOS launchd pruning and shared-cache patches for older roots.
     if is_mac(root) {
+        crate::macos::refresh_mac_launchd(root)?;
         return crate::cache::refresh_mac_cache_patches(root);
     }
     crate::data::disable_daemons(&root.join("private/var/db/com.apple.xpc.launchd"), is_watch(root))?;
@@ -606,7 +617,7 @@ mod tests {
 
     #[test]
     fn test_job_reprune_old_root() {
-        for stamp in ["p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", ""] {
+        for stamp in ["p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", ""] {
             reprune_old_root(stamp);
         }
     }
@@ -734,5 +745,271 @@ mod tests {
         disable_daemons(&db, false).unwrap();
         let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap();
         assert!(!disabled.as_dictionary().unwrap().contains_key("com.apple.sharingd"));
+    }
+
+    // siriactionsd and linkd are not disabled: a Control widget's action is made a
+    // CHSIntentReference through them, and an old root that has them disabled gets them back.
+    #[test]
+    fn test_control_widget_intent_daemons() {
+        let labels = ["com.apple.siriactionsd", "com.apple.linkd"];
+        for want in labels {
+            assert!(!LAUNCHD_DISABLED_LABELS.contains(&want), "{want} is in LAUNCHD_DISABLED_LABELS");
+        }
+        let dir = TempDir::new();
+        let db = dir.join("com.apple.xpc.launchd");
+        fs::create_dir_all(&db).unwrap();
+        let old = marshal_xml_indent(&dict([(labels[0], b(true)), (labels[1], b(true))])).unwrap();
+        fs::write(db.join("disabled.plist"), old).unwrap();
+        disable_daemons(&db, false).unwrap();
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap();
+        let map = disabled.as_dictionary().unwrap();
+        for l in labels {
+            assert!(!map.contains_key(l), "{l} still disabled on a root that had it so");
+        }
+    }
+
+    #[test]
+    fn test_prepare_macos_data_umask_and_launch_agents() {
+        use crate::macos::{ensure_mac_framebuffer_prefs, prepare_macos_data, repair_macos_data};
+        use crate::plistx::write_xml_plist;
+        use crate::util::{mkdir_all, UmaskGuard};
+
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let dir = TempDir::new();
+        let root = dir.path();
+
+        // Seed minimal SSV layout: templates, launchd.plist, and 3 sample LaunchAgents (core, disabled, non-core).
+        for d in [
+            "System/Library/Templates/Data/private/etc",
+            "System/Library/Templates/Data/private/var/db",
+            "System/Library/xpc",
+            "System/Library/LaunchDaemons",
+            "System/Library/LaunchAgents",
+            "usr/bin",
+            "usr/libexec",
+        ] {
+            mkdir_all(root.join(d), 0o755).unwrap();
+        }
+        write_file(root.join("usr/bin/ruby"), b"x", 0o755).unwrap();
+        write_file(root.join("usr/libexec/stub"), b"x", 0o755).unwrap();
+
+        let agent_spec = |label: &str| {
+            dict([
+                ("Label", s(label)),
+                ("Program", s("/usr/libexec/stub")),
+                ("RunAtLoad", b(true)),
+                ("KeepAlive", b(true)),
+                ("LaunchEvents", dict([("x", b(true))])),
+            ])
+        };
+        write_plist(
+            root.join("System/Library/xpc/launchd.plist"),
+            &dict([(
+                "LaunchDaemons",
+                dict([
+                    ("/System/Library/LaunchAgents/com.apple.Finder.plist", agent_spec("com.apple.Finder")),
+                    ("/System/Library/LaunchAgents/com.apple.Siri.plist", agent_spec("com.apple.Siri.agent")),
+                    ("/System/Library/LaunchAgents/com.apple.someother.plist", agent_spec("com.apple.someother")),
+                ]),
+            )]),
+        )
+        .unwrap();
+        for (name, label) in [
+            ("com.apple.Finder.plist", "com.apple.Finder"),
+            ("com.apple.Siri.plist", "com.apple.Siri.agent"),
+            ("com.apple.someother.plist", "com.apple.someother"),
+        ] {
+            write_xml_plist(root.join("System/Library/LaunchAgents").join(name), &agent_spec(label)).unwrap();
+        }
+
+        // Simulate Android Zygote's umask 0077.
+        let _guard = UmaskGuard::set(0o077);
+
+        prepare_macos_data(root).unwrap();
+
+        // Verify /.resolve/33 -> .. symlink and non-0700/0600 permissions.
+        assert_eq!(fs::read_link(root.join(".resolve/33")).unwrap(), Path::new(".."));
+        for (rel, want) in [
+            ("private/etc", 0o755),
+            ("private/var", 0o755),
+            ("private/var/db", 0o755),
+            ("private/var/db/.AppleSetupDone", 0o644),
+            ("Library/Preferences/com.apple.windowserver.plist", 0o644),
+            ("Library/Application Support/iDroid/desktop-init.rb", 0o755),
+            ("private/var/db/dslocal/nodes/Default/users/darwin.plist", 0o600),
+        ] {
+            let perm = fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perm, want, "{rel} mode = {perm:#o}, want {want:#o}");
+        }
+
+        // Verify 8-bit framebuffer prefs.
+        let ws_val =
+            unmarshal(&fs::read(root.join("Library/Preferences/com.apple.windowserver.plist")).unwrap()).unwrap();
+        let ws = ws_val.as_dictionary().unwrap();
+        assert_eq!(ws.get("CAEnableDeepFramebuffer").and_then(Value::as_boolean), Some(false));
+        assert_eq!(ws.get("CADeviceUseCIF10").and_then(Value::as_boolean), Some(false));
+        assert_eq!(ws.get("CAUseSWCursor").and_then(Value::as_boolean), Some(true));
+
+        // Verify LaunchAgents pruning: Finder kept with RunAtLoad, Siri removed, someother stripped to on-demand.
+        assert!(!root.join("System/Library/LaunchAgents/com.apple.Siri.plist").exists());
+        let read_agent = |name: &str| {
+            unmarshal(&fs::read(root.join("System/Library/LaunchAgents").join(name)).unwrap())
+                .unwrap()
+                .into_dictionary()
+                .unwrap()
+        };
+        let finder = read_agent("com.apple.Finder.plist");
+        assert_eq!(finder.get("RunAtLoad").and_then(Value::as_boolean), Some(true));
+        let other = read_agent("com.apple.someother.plist");
+        assert!(!other.contains_key("RunAtLoad"));
+        assert!(!other.contains_key("KeepAlive"));
+        assert!(!other.contains_key("LaunchEvents"));
+        let desktop = read_agent("dev.idroid.macos.desktop.plist");
+        assert!(desktop.contains_key("KeepAlive"));
+        assert!(!root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+
+        let cache_doc = unmarshal(&fs::read(root.join("System/Library/xpc/launchd.plist")).unwrap()).unwrap();
+        let lds = cache_doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
+        assert!(lds.contains_key("/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist"));
+        assert!(!lds.contains_key("/System/Library/LaunchAgents/com.apple.Siri.plist"));
+        let cached_finder =
+            lds.get("/System/Library/LaunchAgents/com.apple.Finder.plist").and_then(Value::as_dictionary).unwrap();
+        assert_eq!(cached_finder.get("RunAtLoad").and_then(Value::as_boolean), Some(true));
+        let cached_other =
+            lds.get("/System/Library/LaunchAgents/com.apple.someother.plist").and_then(Value::as_dictionary).unwrap();
+        assert!(!cached_other.contains_key("RunAtLoad"));
+        assert!(!cached_other.contains_key("KeepAlive"));
+
+        // Verify repair_macos_data preserves unrelated user/system preferences while updating FB keys.
+        let gp_path = root.join("Library/Preferences/.GlobalPreferences.plist");
+        write_plist(&gp_path, &dict([("AppleInterfaceStyle", s("Dark")), ("CAEnableDeepFramebuffer", b(true))]))
+            .unwrap();
+        repair_macos_data(root).unwrap();
+        let gp_val = unmarshal(&fs::read(&gp_path).unwrap()).unwrap();
+        let gp = gp_val.as_dictionary().unwrap();
+        assert_eq!(gp.get("AppleInterfaceStyle").and_then(Value::as_string), Some("Dark"));
+        assert_eq!(gp.get("CAEnableDeepFramebuffer").and_then(Value::as_boolean), Some(false));
+        assert_eq!(gp.get("CADeviceUseCIF10").and_then(Value::as_boolean), Some(false));
+        assert_eq!(gp.get("CAUseSWCursor").and_then(Value::as_boolean), Some(true));
+
+        // Verify undecodable existing preference files return an error and are not clobbered.
+        let corrupt = b"not a valid plist";
+        write_file(&gp_path, corrupt, 0o644).unwrap();
+        assert!(
+            ensure_mac_framebuffer_prefs(root).is_err(),
+            "ensure_mac_framebuffer_prefs succeeded on undecodable plist"
+        );
+        assert_eq!(fs::read(&gp_path).unwrap(), corrupt);
+    }
+
+    // Verifies that `fwprep job` re-prunes an older macOS root from its .orig backup under
+    // Android's umask 0077, strips newly disabled daemons/agents (including daemon-side
+    // PowerUIAgent, airportd, replayd, and axassetsd), preserves the desktop backdrop agent,
+    // stamps .launchd.pruned, and skips subsequent runs once current.
+    #[test]
+    fn test_refresh_mac_launchd_prunes_once() {
+        use crate::macos::MAC_LAUNCHD_PRUNE_VERSION;
+        use crate::plistx::marshal_xml;
+        use crate::util::{chmod, mkdir_all, UmaskGuard};
+
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let dir = TempDir::new();
+        let root = dir.path();
+        for rel in [
+            "System/Library/CoreServices",
+            "System/Library/xpc",
+            "System/Library/LaunchDaemons",
+            "System/Library/LaunchAgents",
+            "Library/Application Support/iDroid",
+        ] {
+            mkdir_all(root.join(rel), 0o755).unwrap();
+        }
+        let sys_ver = marshal_xml(&dict([("ProductName", s("macOS"))])).unwrap();
+        write_file(root.join("System/Library/CoreServices/SystemVersion.plist"), &sys_ver, 0o644).unwrap();
+        write_file(root.join("Library/Application Support/iDroid/desktop-init.rb"), b"#!/usr/bin/ruby\n", 0o755)
+            .unwrap();
+
+        let orig_cache = dict([(
+            "LaunchDaemons",
+            dict([
+                (
+                    "/System/Library/LaunchDaemons/com.apple.WindowServer.plist",
+                    dict([("Label", s("com.apple.WindowServer")), ("RunAtLoad", b(true))]),
+                ),
+                (
+                    "/System/Library/LaunchDaemons/com.apple.airportd.plist",
+                    dict([
+                        ("Label", s("com.apple.airportd")),
+                        ("MachServices", dict([("com.apple.airportd", b(true))])),
+                    ]),
+                ),
+                (
+                    "/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
+                    dict([
+                        ("Label", s("com.apple.PowerUIAgent")),
+                        ("MachServices", dict([("com.apple.PowerUIAgent", b(true))])),
+                    ]),
+                ),
+                (
+                    "/System/Library/LaunchAgents/com.apple.Finder.plist",
+                    dict([("Label", s("com.apple.Finder")), ("RunAtLoad", b(true))]),
+                ),
+                (
+                    "/System/Library/LaunchAgents/com.apple.replayd.plist",
+                    dict([("Label", s("com.apple.replayd")), ("MachServices", dict([("com.apple.replayd", b(true))]))]),
+                ),
+                (
+                    "/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
+                    dict([
+                        ("Label", s("com.apple.accessibility.axassetsd")),
+                        ("MachServices", dict([("com.apple.axassetsd", b(true))])),
+                    ]),
+                ),
+            ]),
+        )]);
+        let cache_path = root.join("System/Library/xpc/launchd.plist");
+        write_plist(&cache_path, &orig_cache).unwrap();
+        for (name, job) in [
+            ("com.apple.Finder.plist", dict([("Label", s("com.apple.Finder")), ("RunAtLoad", b(true))])),
+            ("com.apple.replayd.plist", dict([("Label", s("com.apple.replayd"))])),
+            ("com.apple.accessibility.axassetsd.plist", dict([("Label", s("com.apple.accessibility.axassetsd"))])),
+        ] {
+            let b = marshal_xml(&job).unwrap();
+            write_file(root.join("System/Library/LaunchAgents").join(name), &b, 0o644).unwrap();
+        }
+
+        {
+            let _guard = UmaskGuard::set(0o077);
+            job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        }
+
+        let stamp_path = root.join("System/Library/xpc/.launchd.pruned");
+        assert_eq!(fs::read(&stamp_path).unwrap(), MAC_LAUNCHD_PRUNE_VERSION.as_bytes());
+        for rel in ["System/Library/LaunchDaemons", "System/Library/LaunchAgents"] {
+            let perm = fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(perm, 0o755, "{rel} mode = {perm:#o}, want 0755");
+        }
+
+        let doc = unmarshal(&fs::read(&cache_path).unwrap()).unwrap();
+        let lds = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
+        for removed in [
+            "/System/Library/LaunchDaemons/com.apple.airportd.plist",
+            "/System/Library/LaunchDaemons/com.apple.PowerUIAgent.plist",
+            "/System/Library/LaunchAgents/com.apple.replayd.plist",
+            "/System/Library/LaunchAgents/com.apple.accessibility.axassetsd.plist",
+        ] {
+            assert!(!lds.contains_key(removed), "expected {removed} pruned from launchd.plist");
+        }
+        assert!(lds.contains_key("/System/Library/LaunchDaemons/com.apple.WindowServer.plist"));
+        assert!(lds.contains_key("/System/Library/LaunchAgents/com.apple.Finder.plist"));
+        assert!(root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist").exists());
+        assert!(!root.join("System/Library/LaunchAgents/com.apple.replayd.plist").exists());
+
+        // Second run with matching stamp must be a no-op (overwrite launchd.plist with sentinel and ensure untouched).
+        let sentinel = b"sentinel-keep";
+        chmod(&cache_path, 0o644).unwrap();
+        write_file(&cache_path, sentinel, 0o644).unwrap();
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(fs::read(&cache_path).unwrap(), sentinel);
     }
 }

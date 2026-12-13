@@ -274,8 +274,13 @@ pub fn copy_file(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
 pub fn touch(path: impl AsRef<Path>) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = path.as_ref();
-    let f =
-        std::fs::OpenOptions::new().create(true).write(true).mode(0o644).open(path).map_err(path_err("open", path))?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o644)
+        .open(path)
+        .map_err(path_err("open", path))?;
     let now = std::time::SystemTime::now();
     f.set_times(std::fs::FileTimes::new().set_accessed(now).set_modified(now)).map_err(path_err("chtimes", path))
 }
@@ -325,9 +330,35 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Set the process umask for the lifetime of this guard and restore the previous mask on drop.
+pub(crate) struct UmaskGuard(libc::mode_t);
+
+impl UmaskGuard {
+    pub(crate) fn set(mask: libc::mode_t) -> Self {
+        // SAFETY: umask always succeeds and returns the previous mask.
+        Self(unsafe { libc::umask(mask) })
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring the previously saved process umask.
+        unsafe {
+            libc::umask(self.0);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialize tests that change or depend on the process-wide umask.
+    pub fn lock_umask() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// `t.TempDir()`: a new directory, removed when the value is dropped.
     pub struct TempDir(pub PathBuf);

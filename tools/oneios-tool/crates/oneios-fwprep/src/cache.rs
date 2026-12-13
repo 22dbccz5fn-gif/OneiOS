@@ -24,10 +24,10 @@ const MRS_TPIDRRO: u32 = 0xd53b_d060;
 const MOV_FROM_X18: u32 = 0xaa12_03e0;
 
 #[derive(Clone, Debug)]
-struct CodePatch {
-    addr: u64,
-    expect: &'static [u32],
-    words: &'static [u32],
+pub(crate) struct CodePatch {
+    pub(crate) addr: u64,
+    pub(crate) expect: &'static [u32],
+    pub(crate) words: &'static [u32],
 }
 
 const fn branch(from: u64, to: u64) -> u32 {
@@ -57,11 +57,11 @@ const WATCH_CODE_PATCHES: &[CodePatch] = &[
 
 // macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc xzone KERN_NO_SPACE fallback.
 // Required with and without a GPU and never restored.
-const MAC_CODE_PATCHES: &[CodePatch] =
+pub(crate) const MAC_CODE_PATCHES: &[CodePatch] =
     &[CodePatch { addr: 0x181e8c00c, expect: &[0x3955_6108], words: &[0x5280_0008] }];
 
 const WATCH_CACHE_UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
-const MAC_CACHE_UUID: &str = "c208f2eb29b03d9eba5645fd90e37b16";
+pub(crate) const MAC_CACHE_UUID: &str = "c208f2eb29b03d9eba5645fd90e37b16";
 
 fn patches_by_cache(id: &str) -> Option<&'static [CodePatch]> {
     match id {
@@ -447,7 +447,7 @@ struct PatchContext {
 }
 
 impl PatchContext {
-    fn for_dir(dir: &Path) -> Self {
+    fn select_code_patches(dir: &Path) -> Self {
         let mut patches = CODE_PATCHES;
         let mut uuid = String::new();
         if let Ok(f) = fs::File::open(dir.join("dyld_shared_cache_arm64e")) {
@@ -469,7 +469,7 @@ impl PatchContext {
         Self { patches: CODE_PATCHES, replaced: Mutex::new(Replaced { uuid: String::new(), words: HashMap::new() }) }
     }
 
-    fn apply(&self, b: &mut [u8]) -> Result<usize> {
+    fn apply_code_patches(&self, b: &mut [u8]) -> Result<usize> {
         let maps = plain_mappings(b)?;
         let mut todo: Vec<(&CodePatch, usize)> = Vec::new();
         let mut done = 0usize;
@@ -612,13 +612,13 @@ const HWCAP_PACA: u64 = 1 << 30;
 pub fn host_options() -> Options {
     let linux = cfg!(any(target_os = "linux", target_os = "android"));
     Options {
-        ldar: cfg!(all(target_os = "linux", target_arch = "aarch64")) && !host_hwcap(HWCAP_LRCPC),
-        no_pauth: linux && cfg!(target_arch = "aarch64") && !host_hwcap(HWCAP_PACA),
+        ldar: cfg!(all(target_os = "linux", target_arch = "aarch64")) && !host_hw_cap(HWCAP_LRCPC),
+        no_pauth: linux && cfg!(target_arch = "aarch64") && !host_hw_cap(HWCAP_PACA),
     }
 }
 
-// host_hwcap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
-fn host_hwcap(bit: u64) -> bool {
+// host_hw_cap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
+fn host_hw_cap(bit: u64) -> bool {
     let Ok(aux) = fs::read("/proc/self/auxv") else {
         return true;
     };
@@ -632,7 +632,7 @@ fn host_hwcap(bit: u64) -> bool {
     true
 }
 
-fn is_cache_file_name(name: &str) -> bool {
+pub(crate) fn is_cache_file_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("dyld_shared_cache_arm64e") else {
         return false;
     };
@@ -674,19 +674,30 @@ fn glob_cache_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(all)
 }
 
+/// An install can leave these out before unpacking. The standalone cache command
+/// also accepts a directory that already contains them.
+pub(crate) fn discard_cache_file(name: &str) -> bool {
+    if !name.starts_with("dyld_shared_cache_arm64e") {
+        return false;
+    }
+    matches!(Path::new(name).extension().and_then(|e| e.to_str()), Some("atlas" | "symbols" | "map"))
+}
+
 /// prepare_cache prepares the cache files in dir in place and deletes what the device has no
 /// use for (the symbols, the atlas).
 pub fn prepare_cache<F>(dir: &Path, o: Options, progress: F) -> Result<()>
 where
     F: FnMut(usize, usize) + Send,
 {
-    let ctx = PatchContext::for_dir(dir);
+    let ctx = PatchContext::select_code_patches(dir);
     let all = glob_cache_files(dir)?;
     let mut files = Vec::new();
     for p in all {
-        match p.extension().and_then(|e| e.to_str()) {
-            Some("atlas" | "symbols" | "map") => remove(&p)?,
-            _ => files.push(p),
+        let base = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        if discard_cache_file(&base) {
+            remove(&p)?;
+        } else {
+            files.push(p);
         }
     }
     let total = files.len();
@@ -703,7 +714,7 @@ where
                     break;
                 }
                 let p = &files[idx];
-                let res = prepare_cache_file_with(p, o, &ctx);
+                let res = prepare_cache_file_with(p, o, Some(&ctx));
                 let mut guard = state.lock().unwrap();
                 if let Err(err) = res {
                     if guard.0.is_none() {
@@ -724,11 +735,15 @@ where
     ctx.save_restore_files(dir)
 }
 
-pub fn prepare_cache_file(path: &Path, o: Options) -> Result<()> {
-    prepare_cache_file_with(path, o, &PatchContext::default_patches())
+/// The standalone cache command knows the UUID before any worker starts. During
+/// install a subcache may be unpacked before the main file, so leave the small
+/// UUID-dependent patch list for `patch_cache` once all files are present.
+pub fn prepare_cache_file(path: &Path, o: Options, patch: bool) -> Result<()> {
+    let ctx = patch.then(PatchContext::default_patches);
+    prepare_cache_file_with(path, o, ctx.as_ref())
 }
 
-fn prepare_cache_file_with(path: &Path, o: Options, ctx: &PatchContext) -> Result<()> {
+fn prepare_cache_file_with(path: &Path, o: Options, ctx: Option<&PatchContext>) -> Result<()> {
     map_file(path, |b| {
         if !b.starts_with(b"dyld_v1") {
             return Ok(());
@@ -747,7 +762,9 @@ fn prepare_cache_file_with(path: &Path, o: Options, ctx: &PatchContext) -> Resul
                 rewrite_code(b, m, o);
             }
         }
-        ctx.apply(b)?;
+        if let Some(ctx) = ctx {
+            ctx.apply_code_patches(b)?;
+        }
         Ok(())
     })
 }
@@ -800,7 +817,7 @@ fn map_file(path: &Path, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> 
 
 /// patch_cache makes the code patches alone, in a prepared cache: for a patch added since.
 pub fn patch_cache(dir: &Path) -> Result<()> {
-    let ctx = PatchContext::for_dir(dir);
+    let ctx = PatchContext::select_code_patches(dir);
     let all = glob_cache_files(dir)?;
     for p in all {
         let base = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -811,7 +828,7 @@ pub fn patch_cache(dir: &Path) -> Result<()> {
             if !b.starts_with(b"dyld_v1") {
                 return Ok(());
             }
-            ctx.apply(b)?;
+            ctx.apply_code_patches(b)?;
             Ok(())
         })
         .map_err(|err| err.wrap(base))?;
@@ -842,7 +859,8 @@ pub fn refresh_watch_cache_patches(root: &Path) -> Result<()> {
     write_file_atomic(stamp, WATCH_CACHE_PATCH_VERSION.as_bytes())
 }
 
-const MAC_CACHE_PATCH_VERSION: &str = "mac-1\n"; // mac-1: libsystem_malloc xzone KERN_NO_SPACE fallback
+// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune
+const MAC_CACHE_PATCH_VERSION: &str = "mac-2\n";
 
 pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
     if !crate::launchd::is_mac(root) {
@@ -866,6 +884,7 @@ pub fn refresh_mac_cache_patches(root: &Path) -> Result<()> {
         }
     }
     patch_cache(&dir)?;
+    crate::macos::repair_macos_data(root)?;
     if let Some(parent) = stamp.parent() {
         mkdir_all(parent, 0o755)?;
     }
@@ -1109,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_code_ldapr() {
+    fn test_rewrite_code_ldar() {
         for o in [Options::default(), Options { ldar: true, no_pauth: false }] {
             let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
             let foff = m.foff as usize;
@@ -1172,7 +1191,7 @@ mod tests {
             let dir = TempDir::new();
             let path = dir.join("dyld_shared_cache_arm64e");
             write_file(&path, &build(mutate), 0o644).unwrap();
-            assert!(prepare_cache_file(&path, Options::default()).is_err(), "{name}: malformed cache accepted");
+            assert!(prepare_cache_file(&path, Options::default(), true).is_err(), "{name}: malformed cache accepted");
         }
     }
 
@@ -1210,14 +1229,14 @@ mod tests {
 
         let ctx = ctx_with("");
         let mut b = patch_cache_file(0x48);
-        assert_eq!(ctx.apply(&mut b).unwrap(), 2);
+        assert_eq!(ctx.apply_code_patches(&mut b).unwrap(), 2);
         assert_eq!(words(&b, &[0x1040, 0x2040, 0x2044]), vec![0xaaaa_aaaa, 0xbbbb_bbbb, 0xcccc_cccc]);
-        assert_eq!(ctx.apply(&mut b).unwrap(), 2);
+        assert_eq!(ctx.apply_code_patches(&mut b).unwrap(), 2);
 
         // A patch that does not fit in the file: earlier patches stay untouched and nothing recorded.
         let ctx = ctx_with(WATCH_CACHE_UUID);
         let mut b = patch_cache_file(0x44);
-        assert!(ctx.apply(&mut b).is_err());
+        assert!(ctx.apply_code_patches(&mut b).is_err());
         assert_eq!(u32_le(&b, 0x1040), 0x1111_1111);
         assert_eq!(ctx.replaced.lock().unwrap().words.len(), 0);
 
@@ -1225,13 +1244,13 @@ mod tests {
         let ctx = ctx_with("");
         let mut b = patch_cache_file(0x48);
         put_u32_le(&mut b, 0x2044, 0x4444_4444);
-        assert!(ctx.apply(&mut b).is_err());
+        assert!(ctx.apply_code_patches(&mut b).is_err());
         assert_eq!(u32_le(&b, 0x1040), 0x1111_1111);
 
         // What a cache with a list of its own replaced, for ikernel to put back for a GPU.
         let ctx = ctx_with(WATCH_CACHE_UUID);
         let mut b = patch_cache_file(0x48);
-        ctx.apply(&mut b).unwrap();
+        ctx.apply_code_patches(&mut b).unwrap();
         let want = HashMap::from([(0x10040u64, 0x1111_1111u32), (0x20040, 0x2222_2222), (0x20044, 0x3333_3333)]);
         assert_eq!(ctx.replaced.lock().unwrap().words, want);
     }
@@ -1280,5 +1299,120 @@ mod tests {
             .unwrap();
         save_apps_restore(dir).unwrap();
         assert!(!dir.join(APPS_RESTORE_FILE).exists(), "save_apps_restore wrote apps restore file for macOS cache");
+    }
+
+    // launchd_test.go's cache tests (they test cache.go's functions).
+
+    #[test]
+    fn test_watch_cache_patches_are_refreshed_once() {
+        let _umask_lock = crate::util::testutil::lock_umask();
+        let mk = |product: &str, cache: bool| -> TempDir {
+            let root = TempDir::new();
+            let cs = root.join("System/Library/CoreServices");
+            mkdir_all(&cs, 0o755).unwrap();
+            let b =
+                crate::plistx::marshal_xml(&crate::plistx::dict([("ProductName", crate::plistx::s(product))])).unwrap();
+            write_file(cs.join("SystemVersion.plist"), &b, 0o644).unwrap();
+            if cache {
+                let dir = root.join("System/Library/Caches/com.apple.dyld");
+                mkdir_all(&dir, 0o755).unwrap();
+                // Not a cache's header: patch_cache leaves such a file alone.
+                write_file(dir.join("dyld_shared_cache_arm64e"), &[0u8; 4096], 0o644).unwrap();
+            }
+            root
+        };
+        let stamp = |root: &Path| -> String {
+            std::fs::read(root.join("System/Library/Caches/idroid/cache-patches.version"))
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        };
+        for (product, cache, want) in
+            [("iPhone OS", true, ""), ("Watch OS", false, ""), ("Watch OS", true, WATCH_CACHE_PATCH_VERSION)]
+        {
+            let root = mk(product, cache);
+            for _ in 0..2 {
+                refresh_watch_cache_patches(root.path()).unwrap_or_else(|e| panic!("{product} cache={cache}: {e}"));
+            }
+            assert_eq!(stamp(root.path()), want, "{product} cache={cache}");
+        }
+
+        // macOS roots refresh cache patches under System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld.
+        for has_cache in [false, true] {
+            let root = mk("macOS", false);
+            if has_cache {
+                let dir = root.join("System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld");
+                mkdir_all(&dir, 0o755).unwrap();
+                write_file(dir.join("dyld_shared_cache_arm64e"), &[0u8; 4096], 0o555).unwrap();
+            }
+            for _ in 0..2 {
+                refresh_mac_cache_patches(root.path()).unwrap_or_else(|e| panic!("macOS cache={has_cache}: {e}"));
+            }
+            let want = if has_cache { MAC_CACHE_PATCH_VERSION } else { "" };
+            assert_eq!(stamp(root.path()), want, "macOS cache={has_cache}");
+        }
+    }
+
+    fn ctx_of(uuid: &str, words: &[(u64, u32)]) -> PatchContext {
+        PatchContext {
+            patches: CODE_PATCHES,
+            replaced: Mutex::new(Replaced { uuid: uuid.to_string(), words: words.iter().copied().collect() }),
+        }
+    }
+
+    fn read_text(path: &Path) -> String {
+        std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    }
+
+    #[test]
+    fn test_replaced_words_are_kept_beside_the_cache() {
+        let dir_guard = TempDir::new();
+        let dir = dir_guard.path();
+        let read = || read_text(&dir.join(RESTORE_FILE));
+
+        ctx_of("", &[(0x1000, 1)]).save_replaced(dir).unwrap();
+        assert_eq!(read(), "", "a cache without a list of its own");
+        ctx_of("aa", &[(0x2000, 0x22), (0x1000, 0x11)]).save_replaced(dir).unwrap();
+        assert_eq!(read(), "uuid aa\n1000 00000011\n2000 00000022\n");
+        // A later run that patches one more place, and finds 0x1000 already patched by itself.
+        ctx_of("aa", &[(0x3000, 0x33)]).save_replaced(dir).unwrap();
+        assert_eq!(read(), "uuid aa\n1000 00000011\n2000 00000022\n3000 00000033\n");
+        // The same address again: the file's word is the firmware's and stays.
+        ctx_of("aa", &[(0x1000, 0x99)]).save_replaced(dir).unwrap();
+        assert_eq!(read(), "uuid aa\n1000 00000011\n2000 00000022\n3000 00000033\n", "the kept word was replaced");
+        // Another cache in the same place: its words alone.
+        ctx_of("bb", &[(0x1000, 0x44)]).save_replaced(dir).unwrap();
+        assert_eq!(read(), "uuid bb\n1000 00000044\n");
+    }
+
+    #[test]
+    fn test_the_apps_restore_file_leaves_out_the_window_server() {
+        let dir_guard = TempDir::new();
+        let dir = dir_guard.path();
+        let read = || read_text(&dir.join(APPS_RESTORE_FILE));
+        save_apps_restore(dir).unwrap();
+        assert_eq!(read(), "", "without the first file");
+        const UUID: &str = "uuid 5d2c3c24243038ad87c8de1e45cab89c\n";
+        let all = format!("{UUID}183aca964 00000001\n183e08b14 00000002\n183e08b18 00000003\n1c3c03cfc 00000004\n");
+        write_file(dir.join(RESTORE_FILE), all.as_bytes(), 0o644).unwrap();
+        save_apps_restore(dir).unwrap();
+        assert_eq!(read(), format!("{UUID}1c3c03cfc 00000004\n"));
+        let other = TempDir::new();
+        write_file(other.join(RESTORE_FILE), b"uuid aa\n1000 00000011\n", 0o644).unwrap();
+        save_apps_restore(other.path()).unwrap();
+        assert!(!other.join(APPS_RESTORE_FILE).exists(), "a cache without a list of its own got the second file");
+    }
+
+    #[test]
+    fn test_both_restore_files_are_written_together() {
+        const UUID: &str = "5d2c3c24243038ad87c8de1e45cab89c";
+        assert!(patches_by_cache(UUID).is_some(), "no patches listed for {UUID}");
+        let dir_guard = TempDir::new();
+        let dir = dir_guard.path();
+        ctx_of(UUID, &[(0x1_83ac_a964, 1), (0x1_c3c0_3cfc, 4)]).save_restore_files(dir).unwrap();
+        assert_eq!(
+            read_text(&dir.join(RESTORE_FILE)),
+            format!("uuid {UUID}\n183aca964 00000001\n1c3c03cfc 00000004\n")
+        );
+        assert_eq!(read_text(&dir.join(APPS_RESTORE_FILE)), format!("uuid {UUID}\n1c3c03cfc 00000004\n"));
     }
 }

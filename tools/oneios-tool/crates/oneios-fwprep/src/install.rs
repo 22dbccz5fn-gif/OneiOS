@@ -8,11 +8,14 @@ use std::fs::{self, File};
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::cache::{host_options, prepare_cache};
+use crate::cache::{discard_cache_file, host_options, is_cache_file_name, patch_cache, prepare_cache_file};
 use crate::data::prepare_data;
 use crate::flags::FlagSet;
-use crate::image::{extract, open_image, open_image_source, Image};
+use crate::image::{
+    extract, open_image, open_image_source, AfterWrite, DirEntry, EntryFilter, ExtractOptions, Image, DT_REG,
+};
 use crate::localfd::receive_firmware_fd;
 use crate::localipsw::{open_local_ipsw, IpswMember, LocalIpsw};
 use crate::macos::prepare_macos_data;
@@ -103,6 +106,78 @@ impl FirmwareSet {
     }
 }
 
+pub(crate) const IOS_CACHE_DIR: &str = "System/Library/Caches/com.apple.dyld";
+pub(crate) const MAC_CACHE_DIR: &str = "System/Library/dyld";
+
+/// Only filter the volume that holds the cache. On the phone, writing the symbols
+/// just to remove them in `prepare_cache` would cost another 1.25 GB.
+pub(crate) fn install_entries(system: bool, cache_dir: &str) -> EntryFilter {
+    let cache_dir = cache_dir.to_string();
+    Box::new(move |dir: &str, mut entries: Vec<DirEntry>| {
+        if system && dir.is_empty() {
+            // The APFS driver's placeholder does not belong in the root.
+            entries.retain(|e| e.name != ".file");
+            return entries;
+        }
+        if cache_dir.is_empty() || dir != cache_dir {
+            return entries;
+        }
+        entries.retain(|e| !(e.kind == DT_REG && discard_cache_file(&e.name)));
+        // The largest subcache sorts last by name. Start it alongside the others.
+        if let Some(i) = entries.iter().position(|e| e.name.ends_with(".dyldlinkedit")) {
+            entries.swap(0, i);
+        }
+        entries
+    })
+}
+
+/// Rebase and rewrite each subcache while its pages are still hot. Waiting for the
+/// entire volume to be written can cost a second read of several GB on a phone.
+pub(crate) fn install_options(dest: &Path, system: bool, cache_dir: &str) -> ExtractOptions {
+    let filter = Some(install_entries(system, cache_dir));
+    let after_write = if !cache_dir.is_empty() {
+        let prefix_dir = dest.join(cache_dir);
+        let host = host_options();
+        Some(Box::new(move |path: &Path| -> Result<()> {
+            if let Ok(rel) = path.strip_prefix(&prefix_dir) {
+                if let Some(name) = rel.to_str() {
+                    if !name.contains('/') && is_cache_file_name(name) {
+                        return prepare_cache_file(path, host, false);
+                    }
+                }
+            }
+            Ok(())
+        }) as AfterWrite)
+    } else {
+        None
+    };
+    ExtractOptions { filter, after_write }
+}
+
+fn format_duration_ms(d: Duration) -> String {
+    let ms = (d.as_nanos() + 500_000) / 1_000_000;
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let total_secs = ms / 1_000;
+    let rem_ms = ms % 1_000;
+    if total_secs < 60 {
+        if rem_ms == 0 {
+            format!("{total_secs}s")
+        } else {
+            format!("{total_secs}.{rem_ms:03}s")
+        }
+    } else {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if rem_ms == 0 {
+            format!("{mins}m{secs}s")
+        } else {
+            format!("{mins}m{secs}.{rem_ms:03}s")
+        }
+    }
+}
+
 fn dup_stdin() -> Result<File> {
     // SAFETY: duplicating fd 0 with F_DUPFD_CLOEXEC returns a new owned descriptor or -1 on error.
     let raw = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 0) };
@@ -183,43 +258,55 @@ pub fn install(args: &[String]) -> Result<()> {
 
     remove_all(root)?;
 
+    // CI and the app's fwprep.log both capture stderr. Keep the progress
+    // protocol on stdout independent of the timings.
+    let mut current = "";
+    let mut started = Instant::now();
+    let mut step = |name: &'static str| {
+        if !current.is_empty() {
+            eprintln!("fwprep: {current} took {}", format_duration_ms(started.elapsed()));
+        }
+        current = name;
+        started = Instant::now();
+        println!("step {name}");
+    };
+
     // The System volume, with what restore leaves of the Data volume under private/var.
     step("system");
+    let system_cache = if fw.cryptex_image.is_empty() { IOS_CACHE_DIR } else { "" };
     {
         let im = open(fw.system_image)?;
-        // The volume's root has a .file (a placeholder of the APFS driver's) no root has.
-        extract(&im, "", root, Some(&|rel| rel == ".file"), Some(&progress_bytes))
+        extract(&im, "", root, install_options(root, true, system_cache), Some(&progress_bytes))
             .map_err(|err| err.wrap("system volume"))?;
     }
 
     // The OS cryptex, where the System volume's System/Cryptexes/OS points, and the shared
     // cache in it; without one the cache is on the System volume.
-    let mut cache_dir = root.join("System/Library/Caches/com.apple.dyld");
+    let mut cache_dir = root.join(system_cache);
     if !fw.cryptex_image.is_empty() {
         step("cryptex");
         let im = open(fw.cryptex_image)?;
+        let (cryptex_root, cryptex_cache) = if device == MAC_DEVICE {
+            (root.join("System/Volumes/Preboot/Cryptexes/OS"), MAC_CACHE_DIR)
+        } else {
+            (root.join("private/preboot/Cryptexes/OS"), IOS_CACHE_DIR)
+        };
+        extract(&im, "", &cryptex_root, install_options(&cryptex_root, false, cryptex_cache), Some(&progress_bytes))
+            .map_err(|err| err.wrap("OS cryptex"))?;
+        drop(im);
+        cache_dir = cryptex_root.join(cryptex_cache);
         if device == MAC_DEVICE {
-            let cryptex_root = root.join("System/Volumes/Preboot/Cryptexes/OS");
-            extract(&im, "", &cryptex_root, None, Some(&progress_bytes)).map_err(|err| err.wrap("OS cryptex"))?;
-            drop(im);
             let link_dir = root.join("System/Cryptexes");
             mkdir_all(&link_dir, 0o755)?;
             let link = link_dir.join("OS");
             if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
                 symlink("../Volumes/Preboot/Cryptexes/OS", &link)?;
             }
-            cache_dir = cryptex_root.join("System/Library/dyld");
-        } else {
-            let cryptex_root = root.join("private/preboot/Cryptexes/OS");
-            extract(&im, "", &cryptex_root, None, Some(&progress_bytes)).map_err(|err| err.wrap("OS cryptex"))?;
-            drop(im);
-            cache_dir = cryptex_root.join("System/Library/Caches/com.apple.dyld");
         }
     }
 
     step("cache");
-    prepare_cache(&cache_dir, host_options(), &|done, total| println!("progress {done} {total}"))
-        .map_err(|err| err.wrap("shared cache"))?;
+    patch_cache(&cache_dir).map_err(|err| err.wrap("shared cache"))?;
 
     step("registry");
     let tree_path = if local {
@@ -252,10 +339,6 @@ pub fn install(args: &[String]) -> Result<()> {
     }
     step("done");
     Ok(())
-}
-
-pub fn step(name: &str) {
-    println!("step {name}");
 }
 
 pub fn progress_bytes(files: i64, bytes: i64) {

@@ -19,7 +19,7 @@ use crate::registry::{
 };
 use crate::util::{
     chmod, copy_file, errorf, exists, lexists, mkdir_all, path_err, read_file, remove, remove_all, rename, stat,
-    symlink, write_file, write_file_atomic, Result,
+    symlink, write_file, write_file_atomic, Result, UmaskGuard,
 };
 
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
@@ -544,7 +544,9 @@ fn pbkdf2_sha512(password: &[u8], salt: &[u8], iter: usize, key_len: usize) -> V
 fn copy_tree_if_missing(src: &Path, dst: &Path) -> Result<()> {
     let info = fs::symlink_metadata(src).map_err(path_err("lstat", src))?;
     if info.is_dir() {
-        mkdir_all(dst, (info.permissions().mode() & 0o777) | 0o700)?;
+        let mode = (info.permissions().mode() & 0o777) | 0o700;
+        mkdir_all(dst, mode)?;
+        chmod(dst, mode)?;
         let mut entries = fs::read_dir(src)
             .map_err(path_err("open", src))?
             .collect::<io::Result<Vec<_>>>()
@@ -803,6 +805,174 @@ const MAC_DISABLED_DAEMONS: &[&str] = &[
     "com.apple.metadata.mds.index",
     "com.apple.metadata.mds.scan",
     "com.apple.metadata.mds.spindump",
+    "com.apple.postfix.master",
+    "com.apple.postfix.newaliases",
+    "com.apple.findmymacd",
+    "com.apple.airportd",
+    "com.apple.biometrickitd",
+    "com.apple.fairplaydeviceidentityd",
+    "com.apple.usbmuxd",
+    "com.apple.AirPlayXPCHelper",
+    "com.apple.GameController.gamecontrollerd",
+    "com.apple.gamepolicyd",
+    "com.apple.cmio.VDCAssistant",
+    "com.apple.cmio.iOSScreenCaptureAssistant",
+    "com.apple.cmio.registerassistantservice",
+    "com.apple.cmio.uvcassistantextension",
+    "com.apple.cmio.videodriverkithostextension",
+    "com.apple.CryptoTokenKit.ahp",
+    "com.apple.ctkd",
+    "com.apple.PerfPowerServices",
+    "com.apple.PerfPowerServicesExtended",
+    "com.apple.powerexperienced",
+    "com.apple.PowerUIAgent",
+    "com.apple.symptomsd",
+    "com.apple.symptomsd-diag",
+    "com.apple.spindump",
+    "com.apple.SubmitDiagInfo",
+    "com.apple.suhelperd",
+    "com.apple.dasd",
+    "com.apple.coreduetd",
+    "com.apple.contextstored",
+    "com.apple.biomed",
+    "com.apple.ospredictiond",
+];
+
+// Core user-session LaunchAgents that keep RunAtLoad/KeepAlive verbatim for LoginWindow
+// and Aqua Desktop. Every other non-disabled LaunchAgent has RunAtLoad/KeepAlive/LaunchEvents
+// stripped so it only spawns on demand via MachServices instead of launching ~180 idle cloud
+// and AI agents at login.
+const MAC_CORE_AGENTS: &[&str] = &[
+    "com.apple.Dock",
+    "com.apple.Dock.agent",
+    "com.apple.Finder",
+    "com.apple.WindowManager",
+    "com.apple.WindowManager.agent",
+    "com.apple.SystemUIServer",
+    "com.apple.SystemUIServer.agent",
+    "com.apple.controlcenter",
+    "com.apple.controlcenter.PreloginSystemBannerRenderer",
+    "com.apple.notificationcenterui",
+    "com.apple.notificationcenterui.agent",
+    "com.apple.UserEventAgent-Aqua",
+    "com.apple.UserEventAgent-LoginWindow",
+    "com.apple.cfprefsd.xpc.agent",
+    "com.apple.distnoted.xpc.agent",
+    "com.apple.pboard",
+    "com.apple.fontd",
+    "com.apple.fontd.useragent",
+    "com.apple.iconservices.iconservicesagent",
+    "com.apple.imklaunchagent",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.TextInputSwitcher",
+    "com.apple.talagent",
+    "com.apple.coreservices.uiagent",
+    "com.apple.coreservices.sharedfilelistd",
+    "com.apple.lsd",
+    "com.apple.tccd",
+    "com.apple.trustd.agent",
+    "com.apple.secinitd",
+    "com.apple.CoreAuthentication.agent",
+    "com.apple.wallpaper",
+    "com.apple.wallpaper.agent",
+    "dev.idroid.macos.desktop",
+];
+
+// Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
+// crash-loop in the guest even when poked on demand.
+const MAC_DISABLED_AGENTS: &[&str] = &[
+    "com.apple.Siri",
+    "com.apple.Siri.agent",
+    "com.apple.siriknowledged",
+    "com.apple.sirittsd",
+    "com.apple.SiriTTSTrainingAgent",
+    "com.apple.assistantd",
+    "com.apple.assistant_service",
+    "com.apple.siriactionsd",
+    "com.apple.intelligenceflowd",
+    "com.apple.intelligencecontextd",
+    "com.apple.intelligenceplatformd",
+    "com.apple.intelligencetasksd",
+    "com.apple.visualintelligenced",
+    "com.apple.callintelligenced",
+    "com.apple.GenerativeFunctions.agentstored",
+    "com.apple.campo",
+    "com.apple.generativeexperiencesd",
+    "com.apple.SoftwareUpdateNotificationManager",
+    "com.apple.softwareupdate_notify_agent",
+    "com.apple.sharingd",
+    "com.apple.cloudd",
+    "com.apple.bird",
+    "com.apple.itunescloudd",
+    "com.apple.findmydevice-user-agent",
+    "com.apple.findmylocateagent",
+    "com.apple.icloud.findmydeviced.findmydevice-user-agent",
+    "com.apple.icloud.searchpartyuseragent",
+    "com.apple.searchpartyd",
+    "com.apple.identityservicesd",
+    "com.apple.imagent",
+    "com.apple.callservicesd",
+    "com.apple.telephonyutilities.callservicesd",
+    "com.apple.CommCenter-osx",
+    "com.apple.remindd",
+    "com.apple.suggestd",
+    "com.apple.AppSSOAgent",
+    "com.apple.CoreLocationAgent",
+    "com.apple.AirPlayUIAgent",
+    "com.apple.chronod",
+    "com.apple.rapportd",
+    "com.apple.audioaccessoryd",
+    "com.apple.routined",
+    "com.apple.amsaccountsd",
+    "com.apple.amsengagementd",
+    "com.apple.appleaccountd",
+    "com.apple.parsecd",
+    "com.apple.linkd",
+    "com.apple.transparencyd",
+    "com.apple.ScreenTimeAgent",
+    "com.apple.knowledge-agent",
+    "com.apple.photoanalysisd",
+    "com.apple.mediaanalysisd",
+    "com.apple.photolibraryd",
+    "com.apple.askpermissiond",
+    "com.apple.AskPermissionUI",
+    "com.apple.assistant_cdmd",
+    "com.apple.siriappintentsd",
+    "com.apple.siriinferenced",
+    "com.apple.BiomeAgent",
+    "com.apple.biomesyncd",
+    "com.apple.corespotlightd",
+    "com.apple.corespotlightservice",
+    "com.apple.managedcorespotlightd",
+    "com.apple.spotlightknowledged.importer",
+    "com.apple.spotlightknowledged.updater",
+    "com.apple.findmy.findmylocateagent",
+    "com.apple.findmymacmessenger",
+    "com.apple.ScreenTimeSettingsAgent",
+    "com.apple.UsageTrackingAgent",
+    "com.apple.commerce",
+    "com.apple.synapse.contentlinkingd",
+    "com.apple.ap.promotedcontentd",
+    "com.apple.appleseed.seedusaged",
+    "com.apple.appleseed.seedusaged.postinstall",
+    "com.apple.StatusKitAgent",
+    "com.apple.PowerUIAgent",
+    "com.apple.replayd",
+    "com.apple.syncdefaultsd",
+    "com.apple.sociallayerd",
+    "com.apple.SecureBackupDaemon",
+    "com.apple.coreservices.useractivityd",
+    "com.apple.coreservices.UASharedPasteboardProgressUI",
+    "com.apple.dmd",
+    "com.apple.ManagedSettingsAgent",
+    "com.apple.cmio.ContinuityCaptureAgent",
+    "com.apple.CryptoTokenKit.ahp.agent",
+    "com.apple.ctkd",
+    "com.apple.GameController.gamecontrolleragentd",
+    "com.apple.spindump_agent",
+    "com.apple.symptomsd-diag.agent",
+    "com.apple.ContextStoreAgent",
+    "com.apple.accessibility.axassetsd",
 ];
 
 fn mac_job_program(job: &Dictionary) -> &str {
@@ -811,6 +981,38 @@ fn mac_job_program(job: &Dictionary) -> &str {
         .filter(|program| !program.is_empty())
         .or_else(|| job.get("ProgramArguments")?.as_array()?.first()?.as_string())
         .unwrap_or("")
+}
+
+pub(crate) const MAC_LAUNCHD_PRUNE_VERSION: &str = "mac-2\n";
+
+/// Prune System launchd jobs, reinstall the Aqua desktop agent when present, and write
+/// the prune version stamp only once all writes succeed.
+fn apply_mac_launchd_pruning(root: &Path) -> Result<()> {
+    let _umask = UmaskGuard::set(0);
+
+    prune_mac_launchd(root)?;
+    if exists(root.join("Library/Application Support/iDroid/desktop-init.rb")) {
+        install_mac_desktop_agent(root)?;
+    }
+    let stamp_path = root.join("System/Library/xpc/.launchd.pruned");
+    write_file_atomic(&stamp_path, MAC_LAUNCHD_PRUNE_VERSION.as_bytes())?;
+    chmod(&stamp_path, 0o444)
+}
+
+/// Re-run macOS launchd pruning on an existing root when the offline pruning rules change,
+/// without re-scanning the dyld shared cache.
+pub fn refresh_mac_launchd(root: &Path) -> Result<()> {
+    let cache_path = root.join("System/Library/xpc/launchd.plist");
+    match stat(&cache_path) {
+        Ok(_) => {}
+        Err(err) if err.is_not_exist() => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    let stamp_path = root.join("System/Library/xpc/.launchd.pruned");
+    if read_file(&stamp_path).is_ok_and(|b| b == MAC_LAUNCHD_PRUNE_VERSION.as_bytes()) {
+        return Ok(());
+    }
+    apply_mac_launchd_pruning(root)
 }
 
 /// Trim hardware and cloud jobs from the offline cache and job directories.
@@ -823,16 +1025,25 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
     let mut doc = unmarshal(&read_file(&orig_path)?)?;
     let doc_dict = doc.as_dictionary_mut().ok_or_else(|| errorf!("plist: expected dictionary"))?;
     if let Some(jobs) = doc_dict.get_mut("LaunchDaemons").and_then(Value::as_dictionary_mut) {
-        jobs.retain(|_, raw_job| {
+        jobs.retain(|key, raw_job| {
             let Some(job) = raw_job.as_dictionary_mut() else { return true };
             let label = job.get("Label").and_then(Value::as_string).unwrap_or("").to_owned();
+            let base = Path::new(key).file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let base_label = base.strip_suffix(".plist").unwrap_or(base);
+            let is_agent = key.starts_with("/System/Library/LaunchAgents/");
+            // Preserve the firmware's activation daemon definition verbatim.
             if label == "com.apple.mobileactivationd" {
                 return true;
             }
             let program = mac_job_program(job);
-            if MAC_DISABLED_DAEMONS.contains(&label.as_str())
-                || (!program.is_empty() && !exists(root.join(program.trim_start_matches('/'))))
-            {
+            if is_agent {
+                if MAC_DISABLED_AGENTS.contains(&label.as_str()) || MAC_DISABLED_AGENTS.contains(&base_label) {
+                    return false;
+                }
+            } else if MAC_DISABLED_DAEMONS.contains(&label.as_str()) {
+                return false;
+            }
+            if !program.is_empty() && !exists(root.join(program.trim_start_matches('/'))) {
                 return false;
             }
             if label == "com.apple.WindowServer" {
@@ -842,6 +1053,15 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
                 if let Some(env) = job.get_mut("EnvironmentVariables").and_then(Value::as_dictionary_mut) {
                     env.insert("CA_DISABLE_SCL_CURSOR".into(), s("1"));
                 }
+            }
+            if is_agent {
+                if MAC_CORE_AGENTS.contains(&label.as_str()) || MAC_CORE_AGENTS.contains(&base_label) {
+                    return true;
+                }
+                for k in ["RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"] {
+                    job.remove(k);
+                }
+                return true;
             }
             if MAC_CORE_DAEMONS.contains(&label.as_str()) {
                 if label == "com.apple.syslogd" {
@@ -867,6 +1087,12 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
             }
             true
         });
+        // Register the Aqua desktop backdrop helper in launchd.plist with KeepAlive=true (same as
+        // UserEventAgent-Aqua) so launchd starts it immediately at Aqua session bootstrap instead
+        // of deferring it behind loginwindow's 60-second RunAtLoad / Login Items barrier.
+        if exists(root.join("Library/Application Support/iDroid/desktop-init.rb")) {
+            jobs.insert("/System/Library/LaunchAgents/dev.idroid.macos.desktop.plist".into(), mac_desktop_agent_spec());
+        }
     }
     write_file_atomic(&cache_path, &marshal_binary(&doc)?)?;
     let _ = chmod(&cache_path, 0o444);
@@ -895,15 +1121,112 @@ pub fn prune_mac_launchd(root: &Path) -> Result<()> {
             }
         }
     }
+
     let la_dir = root.join("System/Library/LaunchAgents");
-    let la_dis = la_dir.with_extension("disabled");
-    for label in MAC_DISABLED_DAEMONS {
-        let name = format!("{label}.plist");
-        let src = la_dir.join(&name);
-        if exists(&src) {
-            let _ = mkdir_all(&la_dis, 0o755);
-            let _ = rename(src, la_dis.join(name));
+    let la_orig = la_dir.with_extension("orig");
+    if stat(&la_orig).is_err_and(|err| err.is_not_exist()) && stat(&la_dir).is_ok_and(|info| info.is_dir()) {
+        // Re-absorb any plists moved to LaunchAgents.disabled by an earlier build.
+        let la_dis = la_dir.with_extension("disabled");
+        if let Ok(dis_entries) = fs::read_dir(&la_dis) {
+            for e in dis_entries.flatten() {
+                let _ = rename(la_dis.join(e.file_name()), la_dir.join(e.file_name()));
+            }
+            let _ = remove_all(&la_dis);
         }
+        rename(&la_dir, &la_orig)?;
+    }
+    if let Ok(orig_entries) = fs::read_dir(&la_orig) {
+        remove_all(&la_dir)?;
+        mkdir_all(&la_dir, 0o755)?;
+        for e in orig_entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name_os = e.file_name();
+            let Some(name) = name_os.to_str() else { continue };
+            let Some(base_label) = name.strip_suffix(".plist") else { continue };
+            let src_path = la_orig.join(name);
+            let Ok(raw_agent) = read_file(&src_path) else { continue };
+            if MAC_DISABLED_DAEMONS.contains(&base_label) || MAC_DISABLED_AGENTS.contains(&base_label) {
+                continue;
+            }
+            let Ok(mut val) = unmarshal(&raw_agent) else { continue };
+            let Some(job) = val.as_dictionary_mut() else { continue };
+            let label = job.get("Label").and_then(Value::as_string).unwrap_or("").to_owned();
+            if MAC_DISABLED_DAEMONS.contains(&label.as_str()) || MAC_DISABLED_AGENTS.contains(&label.as_str()) {
+                continue;
+            }
+            let prog = mac_job_program(job);
+            if !prog.is_empty() && !exists(root.join(prog.trim_start_matches('/'))) {
+                continue;
+            }
+            let dst_path = la_dir.join(name);
+            if MAC_CORE_AGENTS.contains(&label.as_str()) || MAC_CORE_AGENTS.contains(&base_label) {
+                write_file(&dst_path, &raw_agent, 0o444)?;
+                continue;
+            }
+            for k in ["RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"] {
+                job.remove(k);
+            }
+            let Ok(out_agent) = marshal_xml(&val) else { continue };
+            write_file(&dst_path, &out_agent, 0o444)?;
+        }
+    }
+    Ok(())
+}
+
+fn mac_desktop_agent_spec() -> Value {
+    dict([
+        ("Label", s("dev.idroid.macos.desktop")),
+        ("LimitLoadToSessionType", s("Aqua")),
+        ("ProcessType", s("Interactive")),
+        ("ProgramArguments", strs(&["/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"])),
+        ("KeepAlive", b(true)),
+        ("StandardOutPath", s("/dev/null")),
+        ("StandardErrorPath", s("/dev/null")),
+    ])
+}
+
+fn install_mac_desktop_agent(root: &Path) -> Result<()> {
+    let _ = remove(root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist"));
+    let sys_agent_path = root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist");
+    if let Some(parent) = sys_agent_path.parent() {
+        mkdir_all(parent, 0o755)?;
+    }
+    let bytes = marshal_xml(&mac_desktop_agent_spec())?;
+    write_file_atomic(&sys_agent_path, &bytes)?;
+    chmod(&sys_agent_path, 0o444)
+}
+
+/// Set software cursor + 8-bit BGRA framebuffer keys without discarding unrelated preferences
+/// already present in each dictionary.
+pub(crate) fn ensure_mac_framebuffer_prefs(root: &Path) -> Result<()> {
+    for p in [
+        "Library/Preferences/.GlobalPreferences.plist",
+        "private/var/empty/Library/Preferences/.GlobalPreferences.plist",
+        "Library/Preferences/com.apple.windowserver.plist",
+    ] {
+        let dst = root.join(p);
+        if let Some(parent) = dst.parent() {
+            mkdir_all(parent, 0o755)?;
+        }
+        let mut d = Dictionary::new();
+        match read_file(&dst) {
+            Ok(raw) => {
+                let existing = unmarshal(&raw).map_err(|err| err.wrap(format!("decode {p}")))?;
+                let existing_dict =
+                    existing.into_dictionary().ok_or_else(|| errorf!("decode {p}: expected dictionary"))?;
+                d = existing_dict;
+            }
+            Err(err) if err.is_not_exist() => {}
+            Err(err) => return Err(err.wrap(format!("read {p}"))),
+        }
+        d.insert("CAUseSWCursor".into(), b(true));
+        d.insert("CAEnableDeepFramebuffer".into(), b(false));
+        d.insert("CADeviceUseCIF10".into(), b(false));
+        let bytes = marshal_binary(&Value::Dictionary(d))?;
+        write_file_atomic(&dst, &bytes)?;
+        let _ = chmod(&dst, 0o644);
     }
     Ok(())
 }
@@ -939,6 +1262,10 @@ pub fn seal_mac_system_files(root: &Path) -> Result<()> {
 /// Initialize the extracted macOS Data layout and local Aqua account.
 #[allow(clippy::too_many_lines)]
 pub fn prepare_macos_data(root: &Path) -> Result<()> {
+    // Android app processes inherit umask 0077 from Zygote; clear it while creating guest
+    // directories and files so non-root macOS daemons and user "darwin" can traverse them.
+    let _umask = UmaskGuard::set(0);
+
     let tmpl = root.join("System/Library/Templates/Data");
     for sub in ["private", "Library", "Users"] {
         let src = tmpl.join(sub);
@@ -948,6 +1275,7 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     }
 
     for dir in [
+        ".resolve",
         "System/Volumes/Data",
         "System/Volumes/Preboot/Cryptexes/OS",
         "System/Volumes/VM",
@@ -979,14 +1307,37 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     ] {
         mkdir_all(root.join(dir), 0o755)?;
     }
-    for dir in ["", "System", "System/Library", "System/Library/xpc", "Library"] {
+    // launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged.
+    for dir in [
+        "",
+        ".resolve",
+        "System",
+        "System/Library",
+        "System/Library/xpc",
+        "Library",
+        "private",
+        "private/var",
+        "private/var/db",
+        "Users",
+    ] {
         let _ = chmod(root.join(dir), 0o755);
     }
     for dir in ["private/tmp", "private/var/tmp"] {
         let _ = chmod(root.join(dir), 0o1777);
     }
-    write_file(root.join("private/var/db/.AppleSetupDone"), b"", 0o644)?;
-    let tz = root.join("private/var/db/timezone/localtime");
+    // APFS Data-volume resolver symlink checked by SetupAssistantFramework when probing
+    // /.resolve/33/private/var/db/.AppleSetupDone; without it loginwindow loops SetupAssistant.
+    let resolve33 = root.join(".resolve/33");
+    let _ = remove(&resolve33);
+    symlink("..", &resolve33)?;
+    let setup_done = root.join("private/var/db/.AppleSetupDone");
+    write_file(&setup_done, b"", 0o644)?;
+    let _ = chmod(&setup_done, 0o644);
+    let tz_dir = root.join("private/var/db/timezone");
+    let tz_zoneinfo = tz_dir.join("zoneinfo");
+    let _ = remove(&tz_zoneinfo);
+    let _ = symlink("/usr/share/zoneinfo.default", &tz_zoneinfo);
+    let tz = tz_dir.join("localtime");
     let _ = remove(&tz);
     let _ = symlink("/usr/share/zoneinfo/UTC", tz);
 
@@ -1052,7 +1403,9 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
         ("ShadowHashData", Value::Array(vec![Value::Data(shadow_bytes)])),
         ("accountPolicyData", Value::Array(vec![Value::Data(account_policy.as_bytes().to_vec())])),
     ]);
-    write_plist_if_missing(&root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist"), &user_rec)?;
+    let darwin_plist = root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist");
+    write_plist_if_missing(&darwin_plist, &user_rec)?;
+    let _ = chmod(&darwin_plist, 0o600);
 
     let prefs_dir = root.join("Users/darwin/Library/Preferences");
     let lw = dict([
@@ -1111,7 +1464,9 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
         ("persistent-apps", Value::Array(tiles.collect())),
         ("persistent-others", Value::Array(Vec::new())),
     ]);
-    write_plist_if_missing(&prefs_dir.join("com.apple.dock.plist"), &dock)?;
+    let dock_plist = prefs_dir.join("com.apple.dock.plist");
+    write_plist_if_missing(&dock_plist, &dock)?;
+    let _ = chmod(&dock_plist, 0o600);
 
     let ff_dir = root.join("Library/Preferences/FeatureFlags/Domain");
     let disabled = || dict([("Enabled", b(false))]);
@@ -1126,14 +1481,10 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     )?;
     write_xml_plist(ff_dir.join("NeptuneWallpaper.plist"), &dict([("one", disabled())]))?;
 
-    let sw_cursor = dict([("CAUseSWCursor", b(true))]);
-    for path in [
-        "Library/Preferences/.GlobalPreferences.plist",
-        "private/var/empty/Library/Preferences/.GlobalPreferences.plist",
-        "Library/Preferences/com.apple.windowserver.plist",
-    ] {
-        write_plist(root.join(path), &sw_cursor)?;
-    }
+    // Software cursor + 8-bit BGRA framebuffer: without CAEnableDeepFramebuffer=false and
+    // CADeviceUseCIF10=false, macOS WindowServer composites into 2-plane 10-bit 'b3a8',
+    // which ikernel's single-plane framebuffer presenter rejects.
+    ensure_mac_framebuffer_prefs(root)?;
 
     let icns_src = root.join("System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns");
     if exists(&icns_src) {
@@ -1144,25 +1495,140 @@ pub fn prepare_macos_data(root: &Path) -> Result<()> {
     }
 
     let wp_src = root.join("System/Library/Wallpapers/.default/DefaultAerial.jpg");
-    if exists(&wp_src) {
-        let _ = prescale_wallpaper(&wp_src, &root.join("Library/Application Support/iDroid/wallpaper.jpg"), 2340, 1080);
+    let wp_dst = root.join("Library/Application Support/iDroid/wallpaper.jpg");
+    if exists(&wp_src) && prescale_wallpaper(&wp_src, &wp_dst, 2340, 1080).is_ok() {
+        let _ = chmod(&wp_dst, 0o644);
     }
 
     let desktop_script = root.join("Library/Application Support/iDroid/desktop-init.rb");
-    write_file(desktop_script, MAC_DESKTOP_INIT_RUBY.as_bytes(), 0o755)?;
-    let desktop_agent = dict([
-        ("Label", s("dev.idroid.macos.desktop")),
-        ("LimitLoadToSessionType", strs(&["Aqua"])),
-        ("ProcessType", s("Interactive")),
-        ("ProgramArguments", strs(&["/usr/bin/ruby", "/Library/Application Support/iDroid/desktop-init.rb"])),
-        ("RunAtLoad", b(true)),
-        ("StandardOutPath", s("/dev/null")),
-        ("StandardErrorPath", s("/dev/null")),
-    ]);
-    write_xml_plist(root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist"), &desktop_agent)?;
+    write_file(&desktop_script, MAC_DESKTOP_INIT_RUBY.as_bytes(), 0o755)?;
+    let _ = chmod(&desktop_script, 0o755);
 
-    prune_mac_launchd(root)?;
+    // Remove postfixsetup shell script job from the Data volume template (not needed in guest).
+    let _ = remove(root.join("Library/LaunchDaemons/com.apple.postfixsetup.plist"));
+
+    // 6. Prune unavailable hardware/cloud Apple daemons and user LaunchAgents offline,
+    // install the desktop backdrop agent atomically, and seal System backing files.
+    apply_mac_launchd_pruning(root)?;
     seal_mac_system_files(root)
+}
+
+/// Upgrade an existing macOS root prepared by an older fwprep in place (restoring Data
+/// directory permissions clobbered by Android's umask 0077, ensuring `/.resolve/33`,
+/// writing shallow-framebuffer preferences, and pruning LaunchAgents).
+pub fn repair_macos_data(root: &Path) -> Result<()> {
+    let _umask = UmaskGuard::set(0);
+
+    fn restore_template_dir_modes(src: &Path, dst_base: &Path, root_src: &Path) {
+        let Ok(entries) = fs::read_dir(src) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(root_src) {
+                let dst = dst_base.join(rel);
+                if stat(&dst).is_ok_and(|st| st.is_dir()) {
+                    if let Ok(tinfo) = fs::symlink_metadata(&path) {
+                        let _ = chmod(&dst, (tinfo.permissions().mode() & 0o777) | 0o700);
+                    }
+                }
+            }
+            restore_template_dir_modes(&path, dst_base, root_src);
+        }
+    }
+
+    let tmpl = root.join("System/Library/Templates/Data");
+    for sub in ["private", "Library", "Users"] {
+        let src = tmpl.join(sub);
+        if stat(&src).is_ok_and(|info| info.is_dir()) {
+            let dst = root.join(sub);
+            if stat(&dst).is_ok_and(|st| st.is_dir()) {
+                if let Ok(tinfo) = fs::symlink_metadata(&src) {
+                    let _ = chmod(&dst, (tinfo.permissions().mode() & 0o777) | 0o700);
+                }
+            }
+            restore_template_dir_modes(&src, &dst, &src);
+        }
+    }
+
+    for d in [
+        ".resolve",
+        "private",
+        "private/etc",
+        "private/var",
+        "private/var/db",
+        "private/var/db/timezone",
+        "private/var/run",
+        "private/var/folders",
+        "private/var/empty",
+        "private/var/empty/Library",
+        "private/var/empty/Library/Preferences",
+        "private/var/log",
+        "private/var/db/com.apple.xpc.launchd",
+        "Library",
+        "Library/Keychains",
+        "Library/LaunchAgents",
+        "Library/LaunchDaemons",
+        "Library/Preferences",
+        "Library/Preferences/FeatureFlags",
+        "Library/Preferences/FeatureFlags/Domain",
+        "Library/Application Support",
+        "Library/Application Support/iDroid",
+        "Users",
+        "Users/Shared",
+        "Users/darwin",
+        "Users/darwin/Desktop",
+        "Users/darwin/Documents",
+        "Users/darwin/Downloads",
+        "Users/darwin/Library",
+        "Users/darwin/Library/Preferences",
+        "Users/darwin/Library/Caches",
+    ] {
+        let p = root.join(d);
+        if mkdir_all(&p, 0o755).is_ok() {
+            let _ = chmod(&p, 0o755);
+        }
+    }
+    for d in ["private/tmp", "private/var/tmp"] {
+        let _ = chmod(root.join(d), 0o1777);
+    }
+    let resolve33 = root.join(".resolve/33");
+    let _ = remove(&resolve33);
+    symlink("..", &resolve33)?;
+    let tz_zoneinfo = root.join("private/var/db/timezone/zoneinfo");
+    if !lexists(&tz_zoneinfo) {
+        let _ = symlink("/usr/share/zoneinfo.default", &tz_zoneinfo);
+    }
+    let setup_done = root.join("private/var/db/.AppleSetupDone");
+    if !exists(&setup_done) {
+        let _ = write_file(&setup_done, b"", 0o644);
+    }
+    let _ = chmod(&setup_done, 0o644);
+
+    ensure_mac_framebuffer_prefs(root)?;
+    for p in [
+        "Library/Preferences/FeatureFlags/Domain/MenuBar.plist",
+        "Library/Preferences/FeatureFlags/Domain/IconServices.plist",
+        "Library/Preferences/FeatureFlags/Domain/NeptuneWallpaper.plist",
+        "Library/Application Support/iDroid/wallpaper.jpg",
+        "Users/darwin/Library/Preferences/loginwindow.plist",
+        "Users/darwin/Library/Preferences/com.apple.loginwindow.plist",
+        "Users/darwin/Library/Preferences/com.apple.SetupAssistant.plist",
+    ] {
+        let _ = chmod(root.join(p), 0o644);
+    }
+    let _ = chmod(root.join("Library/Application Support/iDroid/desktop-init.rb"), 0o755);
+    let _ = chmod(root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist"), 0o600);
+    let _ = chmod(root.join("Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600);
+
+    let _ = remove(root.join("Library/LaunchDaemons/com.apple.postfixsetup.plist"));
+
+    if exists(root.join("System/Library/xpc/launchd.plist")) {
+        apply_mac_launchd_pruning(root)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1298,6 +1764,7 @@ mod tests {
 
     #[test]
     fn prepare_macos_data_seeds_prunes_and_seals_idempotently() {
+        let _umask_lock = crate::util::testutil::lock_umask();
         let tmp = TempDir::new();
         let root = tmp.path();
 
@@ -1373,7 +1840,8 @@ mod tests {
         assert!(exists(root.join("private/var/db/dslocal/nodes/Default/users/darwin.plist")));
         assert!(exists(root.join("private/var/db/.AppleSetupDone")));
         assert!(exists(root.join("Library/Application Support/iDroid/desktop-init.rb")));
-        assert!(exists(root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist")));
+        assert!(exists(root.join("System/Library/LaunchAgents/dev.idroid.macos.desktop.plist")));
+        assert!(!exists(root.join("Library/LaunchAgents/dev.idroid.macos.desktop.plist")));
 
         // Pruned launchd cache & directories.
         let pruned = unmarshal(&read_file(root.join("System/Library/xpc/launchd.plist")).unwrap()).unwrap();
@@ -1406,9 +1874,9 @@ mod tests {
             read_file(root.join("System/Library/LaunchDaemons/com.apple.mobileactivationd.plist")).unwrap(),
             b"<raw-activationd-plist/>"
         );
-        // Disabled agent moved aside.
+        // Disabled agent omitted from rebuilt LaunchAgents (original preserved in LaunchAgents.orig).
         assert!(!exists(root.join("System/Library/LaunchAgents/com.apple.wifid.plist")));
-        assert!(exists(root.join("System/Library/LaunchAgents.disabled/com.apple.wifid.plist")));
+        assert!(exists(root.join("System/Library/LaunchAgents.orig/com.apple.wifid.plist")));
 
         // Sealed System file has write bits stripped; Data/Library remains writable.
         let sys_mode = fs::metadata(root.join("usr/sbin/syslogd")).unwrap().permissions().mode() & 0o777;

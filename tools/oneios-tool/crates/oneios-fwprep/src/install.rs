@@ -1,1 +1,310 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Full firmware installation pipeline (`install.go`): unpacks the System volume and optional OS
+//! cryptex (from downloaded members or directly from a local IPSW via stdin/Unix socket), prepares
+//! the dyld shared cache, generates the IOKit registry, and prepares the Data volume.
+
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use crate::cache::{host_options, prepare_cache};
+use crate::data::prepare_data;
+use crate::flags::FlagSet;
+use crate::image::{extract, open_image, open_image_source, Image};
+use crate::localfd::receive_firmware_fd;
+use crate::localipsw::{open_local_ipsw, IpswMember, LocalIpsw};
+use crate::macos::prepare_macos_data;
+use crate::registry::install_registry;
+use crate::util::{errno_text, errorf, mkdir_all, remove, remove_all, symlink, write_file, Error, Result};
+
+// The IPSW and the members of it the app downloads, with their sizes unpacked: as in
+// FirmwareDownload.java, which changes with them (it has the device tree's packed size).
+pub const IPSW_SIZE: u64 = 11_435_790_353;
+pub const SYSTEM_IMAGE: &str = "141-10327-223.dmg.aea";
+pub const SYSTEM_SIZE: u64 = 8_388_608_000;
+pub const CRYPTEX_IMAGE: &str = "141-09773-235.dmg.aea";
+pub const CRYPTEX_SIZE: u64 = 2_415_919_104;
+pub const DEVICE_TREE: &str = "DeviceTree.d27ap.im4p";
+pub const DEVICE_TREE_DIR: &str = "Firmware/all_flash/";
+pub const DEVICE_TREE_SIZE: u64 = 51_568;
+
+pub const PHONE_DEVICE: &str = "iPhone14,7";
+pub const MAC_DEVICE: &str = "MacBookAir10,1";
+
+/// A device's firmware: its IPSW and the members of it `install` reads. A watch has no OS
+/// cryptex: its shared cache is on the System volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareSet {
+    pub ipsw_size: u64,
+    pub system_image: &'static str,
+    pub system_size: u64,
+    pub cryptex_image: &'static str,
+    pub cryptex_size: u64,
+    pub device_tree: &'static str,
+    pub device_tree_size: u64,
+}
+
+pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
+    match device {
+        PHONE_DEVICE => Some(FirmwareSet {
+            ipsw_size: IPSW_SIZE,
+            system_image: SYSTEM_IMAGE,
+            system_size: SYSTEM_SIZE,
+            cryptex_image: CRYPTEX_IMAGE,
+            cryptex_size: CRYPTEX_SIZE,
+            device_tree: DEVICE_TREE,
+            device_tree_size: DEVICE_TREE_SIZE,
+        }),
+        "Watch7,1" => Some(FirmwareSet {
+            ipsw_size: 5_578_255_034,
+            system_image: "141-08453-168.dmg.aea",
+            system_size: 5_033_164_800,
+            cryptex_image: "",
+            cryptex_size: 0,
+            device_tree: "DeviceTree.n207sap.im4p",
+            device_tree_size: 39_613,
+        }),
+        // MacBook Air (M1): macOS 27.2.1 (26B131).
+        MAC_DEVICE => Some(FirmwareSet {
+            ipsw_size: 25_595_954_706,
+            system_image: "141-12228-174.dmg.aea",
+            system_size: 11_274_289_152,
+            cryptex_image: "141-12293-176.dmg.aea",
+            cryptex_size: 2_415_919_104,
+            device_tree: "DeviceTree.j313ap.im4p",
+            device_tree_size: 43_208,
+        }),
+        // iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
+        "iPad14,1" => Some(FirmwareSet {
+            ipsw_size: 11_076_975_641,
+            system_image: "141-10472-224.dmg.aea",
+            system_size: 8_053_063_680,
+            cryptex_image: "141-09336-234.dmg.aea",
+            cryptex_size: 2_415_919_104,
+            device_tree: "DeviceTree.j310ap.im4p",
+            device_tree_size: 40_079,
+        }),
+        _ => None,
+    }
+}
+
+impl FirmwareSet {
+    /// The ZIP members `install` reads from the firmware's IPSW, device tree first; the
+    /// images are read in place, so they must be stored, not compressed.
+    pub fn members<'a>(&self, tree_member_name: &'a str) -> Vec<IpswMember<'a>> {
+        let mut out = vec![IpswMember { name: tree_member_name, size: self.device_tree_size, stored: false }];
+        if !self.cryptex_image.is_empty() {
+            out.push(IpswMember { name: self.cryptex_image, size: self.cryptex_size, stored: true });
+        }
+        out.push(IpswMember { name: self.system_image, size: self.system_size, stored: true });
+        out
+    }
+}
+
+fn dup_stdin() -> Result<File> {
+    // SAFETY: duplicating fd 0 with F_DUPFD_CLOEXEC returns a new owned descriptor or -1 on error.
+    let raw = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(errorf!("dup stdin: {}", errno_text(&io::Error::last_os_error())));
+    }
+    // SAFETY: `raw` is a fresh open descriptor owned exclusively by us.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(raw) }))
+}
+
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Make a root ikernel boots out of the downloaded members (or a local IPSW), in `root`.
+pub fn install(args: &[String]) -> Result<()> {
+    let mut flags = FlagSet::new("install");
+    flags.string("firmware", "", "directory of the downloaded members");
+    flags.string("root", "", "the root to make");
+    flags.string("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk");
+    flags.bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor");
+    flags.string("local-ipsw-socket", "", "private Unix socket for IPSW descriptor");
+    flags.bool("keep", false, "keep the images afterwards");
+    flags.string("device", PHONE_DEVICE, "the device the firmware is for");
+    flags.parse(args)?;
+
+    let firmware = flags.get_str("firmware");
+    let root_str = flags.get_str("root");
+    let ikernel = flags.get_str("ikernel");
+    let local = flags.get_bool("local-ipsw");
+    let socket = flags.get_str("local-ipsw-socket");
+    let keep = flags.get_bool("keep");
+    let device = flags.get_str("device");
+
+    if firmware.is_empty() || root_str.is_empty() || ikernel.is_empty() {
+        return Err(Error::Usage);
+    }
+    let Some(fw) = firmware_for(&device) else {
+        return Err(errorf!("no firmware known for {device}"));
+    };
+
+    let firmware_dir = Path::new(&firmware);
+    let root = Path::new(&root_str);
+    let img_path = |name: &str| firmware_dir.join(name);
+
+    let mut local_archive: Option<LocalIpsw> = None;
+    let mut _local_tree_cleanup = RemoveOnDrop(None);
+
+    if local {
+        mkdir_all(firmware_dir, 0o700)?;
+        let source = if !socket.is_empty() { receive_firmware_fd(&socket)? } else { dup_stdin()? };
+        let tree_member_name = format!("{DEVICE_TREE_DIR}{}", fw.device_tree);
+        let members = fw.members(&tree_member_name);
+        let archive = open_local_ipsw(source, fw.ipsw_size, &members)?;
+        let tree = archive.tree()?;
+        // Keep the tiny device tree separate; large AEA members are never copied.
+        let local_tree = PathBuf::from(format!("{}.local", img_path(fw.device_tree).display()));
+        write_file(&local_tree, &tree, 0o600)?;
+        _local_tree_cleanup = RemoveOnDrop(Some(local_tree));
+        local_archive = Some(archive);
+    }
+
+    let open = |name: &str| -> Result<Image> {
+        let path = img_path(name);
+        if let Some(archive) = &local_archive {
+            let (reader, size) = archive.section(name)?;
+            open_image_source(&path, reader, size)
+        } else {
+            open_image(&path)
+        }
+    };
+
+    remove_all(root)?;
+
+    // The System volume, with what restore leaves of the Data volume under private/var.
+    step("system");
+    {
+        let im = open(fw.system_image)?;
+        // The volume's root has a .file (a placeholder of the APFS driver's) no root has.
+        extract(&im, "", root, Some(&|rel| rel == ".file"), Some(&progress_bytes))
+            .map_err(|err| err.wrap("system volume"))?;
+    }
+
+    // The OS cryptex, where the System volume's System/Cryptexes/OS points, and the shared
+    // cache in it; without one the cache is on the System volume.
+    let mut cache_dir = root.join("System/Library/Caches/com.apple.dyld");
+    if !fw.cryptex_image.is_empty() {
+        step("cryptex");
+        let im = open(fw.cryptex_image)?;
+        if device == MAC_DEVICE {
+            let cryptex_root = root.join("System/Volumes/Preboot/Cryptexes/OS");
+            extract(&im, "", &cryptex_root, None, Some(&progress_bytes)).map_err(|err| err.wrap("OS cryptex"))?;
+            drop(im);
+            let link_dir = root.join("System/Cryptexes");
+            mkdir_all(&link_dir, 0o755)?;
+            let link = link_dir.join("OS");
+            if fs::symlink_metadata(&link).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                symlink("../Volumes/Preboot/Cryptexes/OS", &link)?;
+            }
+            cache_dir = cryptex_root.join("System/Library/dyld");
+        } else {
+            let cryptex_root = root.join("private/preboot/Cryptexes/OS");
+            extract(&im, "", &cryptex_root, None, Some(&progress_bytes)).map_err(|err| err.wrap("OS cryptex"))?;
+            drop(im);
+            cache_dir = cryptex_root.join("System/Library/Caches/com.apple.dyld");
+        }
+    }
+
+    step("cache");
+    prepare_cache(&cache_dir, host_options(), &|done, total| println!("progress {done} {total}"))
+        .map_err(|err| err.wrap("shared cache"))?;
+
+    step("registry");
+    let tree_path = if local {
+        PathBuf::from(format!("{}.local", img_path(fw.device_tree).display()))
+    } else {
+        img_path(fw.device_tree)
+    };
+    install_registry(root, &tree_path).map_err(|err| err.wrap("registry"))?;
+
+    step("data");
+    if device == MAC_DEVICE {
+        prepare_macos_data(root).map_err(|err| err.wrap("macOS data volume"))?;
+    } else {
+        prepare_data(root, &ikernel, false).map_err(|err| err.wrap("data volume"))?;
+    }
+
+    // What scripts/demo.sh marks a root it installed with.
+    for marker in [".system-volume", "private/var/.data-volume"] {
+        write_file(root.join(marker), &[], 0o644)?;
+    }
+    if !keep && !local {
+        for name in [fw.system_image, fw.cryptex_image] {
+            if name.is_empty() {
+                continue;
+            }
+            let p = img_path(name);
+            let _ = remove(&p);
+            let _ = remove(format!("{}.key", p.display()));
+        }
+    }
+    step("done");
+    Ok(())
+}
+
+pub fn step(name: &str) {
+    println!("step {name}");
+}
+
+pub fn progress_bytes(files: i64, bytes: i64) {
+    println!("progress {bytes} {files}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_firmware_table_and_members() {
+        let phone = firmware_for(PHONE_DEVICE).unwrap();
+        let tree_name = format!("{DEVICE_TREE_DIR}{}", phone.device_tree);
+        let members = phone.members(&tree_name);
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0].name, "Firmware/all_flash/DeviceTree.d27ap.im4p");
+        assert!(!members[0].stored);
+        assert_eq!(members[1].name, CRYPTEX_IMAGE);
+        assert!(members[1].stored);
+        assert_eq!(members[2].name, SYSTEM_IMAGE);
+        assert!(members[2].stored);
+
+        let watch = firmware_for("Watch7,1").unwrap();
+        let watch_tree = format!("{DEVICE_TREE_DIR}{}", watch.device_tree);
+        let watch_members = watch.members(&watch_tree);
+        assert_eq!(watch_members.len(), 2);
+        assert_eq!(watch_members[0].name, "Firmware/all_flash/DeviceTree.n207sap.im4p");
+        assert_eq!(watch_members[1].name, "141-08453-168.dmg.aea");
+
+        assert!(firmware_for(MAC_DEVICE).is_some());
+        assert!(firmware_for("iPad14,1").is_some());
+        assert!(firmware_for("Unknown1,1").is_none());
+    }
+
+    #[test]
+    fn test_install_usage_and_unknown_device() {
+        assert!(matches!(install(&[]), Err(Error::Usage)));
+        let err = install(&[
+            "-firmware".into(),
+            "/tmp/fw".into(),
+            "-root".into(),
+            "/tmp/root".into(),
+            "-ikernel".into(),
+            "/tmp/ikernel".into(),
+            "-device".into(),
+            "NoSuch1,1".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no firmware known for NoSuch1,1");
+    }
+}

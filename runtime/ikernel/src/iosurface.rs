@@ -72,6 +72,42 @@ const kStRegistryId: u64 = 0x0;
 const kStSeed: u64 = 0xc;
 const kStUseCount: u64 = 0x18;
 const kStDisplayable: u64 = 0x2d;
+// IOSurfaceColorAndSpatialKeys (132 bytes) read directly from state_page + 0x34 by
+// IOSurfaceClientGetBulkAttachments and updated/cleared via selector 27 / trap 9.
+const kStBulkAttachments: u64 = 0x34;
+const kBulkAttachmentsSize: usize = 132;
+const kBulkSetStructMin: usize = 0x9c; // 156 bytes (iOS 27 sends 0xa0 = 160)
+const kBulkSetSizeOff: usize = 0x88; // u64 payload size (<= 132)
+const kBulkSetMaskOff: usize = 0x90; // u64 dirty bitmask
+const kBulkSetIdOff: usize = 0x98; // u32 IOSurfaceID
+
+// (offset, len) inside IOSurfaceColorAndSpatialKeys for dirty_mask bit 0..=21, matching
+// IOSurface.framework _getDirtyMask (iOS 27.2.1 24B156). Bit 14 (offset 100) carries
+// CAMetalLayer.premultiplied = NO; bits 6..7 (offsets 59..60) carry color primaries / transfer.
+const kBulkAttachmentFields: [(usize, usize); 22] = [
+    (0, 32),   // bit 0  (0x000001)
+    (32, 16),  // bit 1  (0x000002)
+    (48, 8),   // bit 2  (0x000004)
+    (56, 1),   // bit 3  (0x000008)
+    (57, 1),   // bit 4  (0x000010)
+    (58, 1),   // bit 5  (0x000020)
+    (59, 1),   // bit 6  (0x000040): color primaries
+    (60, 1),   // bit 7  (0x000080): transfer function
+    (61, 1),   // bit 8  (0x000100)
+    (62, 1),   // bit 9  (0x000200)
+    (63, 1),   // bit 10 (0x000400)
+    (64, 24),  // bit 11 (0x000800)
+    (88, 4),   // bit 12 (0x001000)
+    (92, 8),   // bit 13 (0x002000)
+    (100, 1),  // bit 14 (0x004000): non-premultiplied alpha
+    (104, 8),  // bit 15 (0x008000)
+    (112, 4),  // bit 16 (0x010000)
+    (101, 1),  // bit 17 (0x020000)
+    (102, 1),  // bit 18 (0x040000)
+    (116, 12), // bit 19 (0x080000)
+    (128, 2),  // bit 20 (0x100000)
+    (130, 2),  // bit 21 (0x200000)
+];
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 const kStOnGpu: u64 = kStatePage - 8;
@@ -877,6 +913,31 @@ fn word(l: &Local, off: u64) -> &'static AtomicU32 {
     unsafe { &*((l.addr + off) as *const AtomicU32) }
 }
 
+fn apply_bulk_attachments(base: u64, src: Option<&[u8]>, size: usize, mask: u64) {
+    // Serialize concurrent cross-process masked updates on the shared state page when the shm
+    // table is initialized (unit tests may exercise synthetic state pages without shm::init).
+    // SAFETY: g is set once before fork; reading the pointer is sound.
+    let _h = unsafe { (!(*g.get()).is_null()).then(|| shm::Hold::new(&table().lock)) };
+    // SAFETY: base + kStBulkAttachments..+kBulkAttachmentsSize lies inside the caller's live
+    // 4 KiB state page, and every (off, len) entry satisfies off + len <= kBulkAttachmentsSize.
+    unsafe {
+        let dst = (base + kStBulkAttachments) as *mut u8;
+        for (bit, &(off, len)) in kBulkAttachmentFields.iter().enumerate() {
+            if (mask & (1u64 << bit)) == 0 {
+                continue;
+            }
+            if let Some(bytes) = src {
+                if off + len <= size && off + len <= bytes.len() {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), dst.add(off), len);
+                }
+            } else {
+                core::ptr::write_bytes(dst.add(off), 0, len);
+            }
+        }
+    }
+    core::sync::atomic::fence(Ordering::Release);
+}
+
 fn lookup(id: u32, out: &mut Vec<u8>) -> i32 {
     let p;
     let in_ram;
@@ -996,7 +1057,7 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
 pub fn method(
     selector: u32,
     in_: &[u64],
-    _struct_in: &[u8],
+    struct_in: &[u8],
     props: Option<&Props>,
     out: &mut Vec<u64>,
     struct_out: &mut Vec<u8>,
@@ -1059,6 +1120,7 @@ pub fn method(
                 (*((l.addr + kStUseCount) as *const AtomicU64)).store(0, Ordering::Release);
                 word(&l, kStOnGpu).store(0, Ordering::Release);
                 (*((l.addr + kStDisplayable) as *const AtomicU8)).store(1, Ordering::Release);
+                core::ptr::write_bytes((l.addr + kStBulkAttachments) as *mut u8, 0, kBulkAttachmentsSize);
             }
             word(&l, kStSeed).store(1, Ordering::SeqCst);
             reply(&p, id, &l, struct_out);
@@ -1127,9 +1189,27 @@ pub fn method(
             out[0] = ipc::kobject_port(Kobj::kIoSurface, in_[0]) as u64;
             0
         }
+        27 => {
+            // IOSurfaceClientSetBulkAttachments: masked write into state_page + 0x34 (132 bytes).
+            if struct_in.len() < kBulkSetStructMin {
+                return kIOReturnBadArgument;
+            }
+            let size = u64::from_le_bytes(struct_in[kBulkSetSizeOff..kBulkSetSizeOff + 8].try_into().unwrap()) as usize;
+            let mask = u64::from_le_bytes(struct_in[kBulkSetMaskOff..kBulkSetMaskOff + 8].try_into().unwrap());
+            let id = u32::from_le_bytes(struct_in[kBulkSetIdOff..kBulkSetIdOff + 4].try_into().unwrap());
+            if size > kBulkAttachmentsSize {
+                return kIOReturnBadArgument;
+            }
+            let mut l = Local::default();
+            if !local(id, &mut l) {
+                return kIOReturnNotFound;
+            }
+            apply_bulk_attachments(l.addr, Some(&struct_in[..size]), size, mask);
+            0
+        }
         // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
         // state, ownership, timestamps, accelerator binding, notifications.
-        5 | 9 | 11 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 27 | 31 | 33 | 43 | 44 | 50 | 52 | 54 => 0,
+        5 | 9 | 11 | 12 | 17 | 18 | 19 | 20 | 21 | 22 | 24 | 31 | 33 | 43 | 44 | 50 | 52 | 54 => 0,
         _ => kIOReturnUnsupported,
     }
 }
@@ -1220,7 +1300,19 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             drop_global(id);
             0
         }
-        8 | 9 => 0, // remove bridged values / bulk attachments
+        8 => 0, // remove bridged values
+        9 => {
+            // IOSurfaceClientRemoveBulkAttachments(id, mask): masked zero in state_page + 0x34.
+            if p.len() < 2 {
+                return kIOReturnBadArgument as u32 as u64;
+            }
+            let mut l = Local::default();
+            if !local(id, &mut l) {
+                return not_found;
+            }
+            apply_bulk_attachments(l.addr, None, kBulkAttachmentsSize, p[1]);
+            0
+        }
         _ => {
             ilog!(kMissing, "IOSurface trap %u", index as c_uint);
             kIOReturnUnsupported as u32 as u64
@@ -1712,6 +1804,66 @@ mod tests {
             assert_eq!(libc::pread(fd, after.as_mut_ptr().cast(), len, 0), len as isize);
             libc::close(fd);
             assert!(after.iter().all(|&b| b == 0), "punched surface range must read back all zeros");
+        }
+    }
+
+    #[test]
+    fn bulk_attachments_set_and_remove_update_state_page_fields() {
+        let mut page = vec![0u8; kStatePage as usize];
+        let base = page.as_mut_ptr() as u64;
+        let id = 0x7fff_ff02u32;
+        {
+            let _hold = local_hold();
+            locals().insert(id, Local { id, addr: base, len: kStatePage, refs: 1, in_ram: false, ram_at: 0 });
+        }
+
+        let make_req = |payload: &[u8; kBulkAttachmentsSize], size: u64, mask: u64, sid: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; 0xa0];
+            buf[..kBulkAttachmentsSize].copy_from_slice(payload);
+            buf[kBulkSetSizeOff..kBulkSetSizeOff + 8].copy_from_slice(&size.to_le_bytes());
+            buf[kBulkSetMaskOff..kBulkSetMaskOff + 8].copy_from_slice(&mask.to_le_bytes());
+            buf[kBulkSetIdOff..kBulkSetIdOff + 4].copy_from_slice(&sid.to_le_bytes());
+            buf
+        };
+
+        let mut oscal = Vec::new();
+        let mut sout = Vec::new();
+
+        // CAMetalLayer.premultiplied = NO sets bit 14 (0x4000), byte 100 = 1.
+        let mut keys = [0u8; kBulkAttachmentsSize];
+        keys[100] = 1;
+        keys[59] = 0xaa; // unmasked byte must not be copied
+        let req = make_req(&keys, kBulkAttachmentsSize as u64, 0x4000, id);
+        assert_eq!(method(27, &[], &req, None, &mut oscal, &mut sout), 0);
+        assert_eq!(page[kStBulkAttachments as usize + 100], 1);
+        assert_eq!(page[kStBulkAttachments as usize + 59], 0);
+
+        // drawable_set_colorspace sets bits 6..7 (0xc0), bytes 59..60 = [2, 2], preserving byte 100.
+        let mut cs_keys = [0u8; kBulkAttachmentsSize];
+        cs_keys[59] = 2;
+        cs_keys[60] = 2;
+        let req_cs = make_req(&cs_keys, kBulkAttachmentsSize as u64, 0xc0, id);
+        assert_eq!(method(27, &[], &req_cs, None, &mut oscal, &mut sout), 0);
+        assert_eq!(page[kStBulkAttachments as usize + 59], 2);
+        assert_eq!(page[kStBulkAttachments as usize + 60], 2);
+        assert_eq!(page[kStBulkAttachments as usize + 100], 1);
+
+        // Validation errors.
+        assert_eq!(method(27, &[], &[0u8; 16], None, &mut oscal, &mut sout), kIOReturnBadArgument);
+        let bad_size = make_req(&keys, 133, 0x4000, id);
+        assert_eq!(method(27, &[], &bad_size, None, &mut oscal, &mut sout), kIOReturnBadArgument);
+        let bad_id = make_req(&keys, kBulkAttachmentsSize as u64, 0x4000, id + 1);
+        assert_eq!(method(27, &[], &bad_id, None, &mut oscal, &mut sout), kIOReturnNotFound);
+
+        // Trap 9 clears only masked bit 14, preserving color space bits 6..7.
+        assert_eq!(trap(9, &[id as u64, 0x4000]), 0);
+        assert_eq!(page[kStBulkAttachments as usize + 100], 0);
+        assert_eq!(page[kStBulkAttachments as usize + 59], 2);
+        assert_eq!(page[kStBulkAttachments as usize + 60], 2);
+
+        {
+            let _hold = local_hold();
+            locals().remove(&id);
         }
     }
 }

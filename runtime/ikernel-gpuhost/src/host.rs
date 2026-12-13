@@ -16,8 +16,8 @@ use crate::display_out::DisplayOut;
 use crate::frame_hint::FrameHint;
 use crate::gpulink;
 use crate::rgfx::{
-    block_grant, block_release, bytes, bytes_mut, get, get32, message, object_destroy, rgfx_context_base,
-    rgfx_context_slots_give, rgfx_context_slots_take, rgfx_context_units_for, rgfx_id_chunk_grant, rgfx_id_chunks_hand,
+    block_grant, block_release, bytes, get, get32, message, object_destroy, rgfx_context_base, rgfx_context_slots_give,
+    rgfx_context_slots_take, rgfx_context_units_for, rgfx_id_chunk_grant, rgfx_id_chunks_hand,
     rgfx_port_ids_in_context, rgfx_queue_flags_granted, rgfx_queue_flags_sent, rgfx_queue_publish, rgfx_region_spans,
     rgfx_shared_event_import_message, rgfx_shared_event_name_message, rgfx_shared_event_unname_message,
     rgfx_submit_admitted, rgfx_submit_batch_size, rgfx_submit_destroys_behind, rgfx_submit_is_pipeline_create,
@@ -604,7 +604,6 @@ struct SurfaceBlock {
     ram_offset: u64,
     length: u64,
     holds: BTreeMap<u64, i32>,
-    poster: bool,
     making: bool,
     releasing: bool,
     quarantined: bool,
@@ -2541,9 +2540,9 @@ impl Host {
                         *cl.submits_noted.entry(type_).or_insert(0) += 1;
                     }
                 }
-                let mut msg = struct_in.to_vec();
+                let msg = struct_in.to_vec();
                 if type_ == RGFX_CMD_TEXTURE_FROM_IOSURFACE && msg.len() >= SIZEOF_RgfxTextureFromIOSurface {
-                    self.prepare_surface_texture(c, context, &mut msg);
+                    self.prepare_surface_texture(context, &msg);
                 }
                 let mut reply = Vec::new();
                 let mut seqno = 0u64;
@@ -2971,53 +2970,24 @@ impl Host {
 
     // ---- Surfaces in place --------------------------------------------------------------------------------------
 
-    fn prepare_surface_texture(&self, c: &Arc<ClientShared>, context: u32, msg: &mut [u8]) {
+    fn prepare_surface_texture(&self, context: u32, msg: &[u8]) {
         let iosurface_id = get32(msg, RgfxTextureFromIOSurface_iosurface_id);
         let desc = bytes(msg, RgfxTextureFromIOSurface_desc);
         let usage = get32(desc, RgfxTextureDescriptor_usage);
-        let width = get32(desc, RgfxTextureDescriptor_width);
-        let height = get32(desc, RgfxTextureDescriptor_height);
-        let swizzle = get32(desc, RgfxTextureDescriptor_swizzle);
-        let pixel_format = get32(desc, RgfxTextureDescriptor_pixel_format);
-
-        const K_SHADER_READ: u32 = 1;
-        const K_RENDER_TARGET: u32 = 4;
         // When `RGFX_FEATURE_SURFACE_ORDER` is negotiated, every command buffer carries GPU timeline waits
         // (`RGFX_OP_SURFACE_ORDER`) for all cross-queue RAW/WAR/WAW IOSurface hazards without stalling the reader's
         // CPU thread here. Fall back to a CPU writer wait (matching unknown and composite read usages too) only on
         // devices that do not offer `SURFACE_ORDER`.
+        //
+        // Note: do NOT rewrite full-screen poster texture swizzle to `K_RGB_ONE` (iDroid #592). MercuryPosterExtension
+        // shares one non-premultiplied BGRA8_sRGB IOSurface between its opaque background layer (level -2000) and its
+        // Depth-Effect foreground CAPortalLayer (level +1000, above the Lock Screen clock at TIME4 = 0). Forcing
+        // alpha = 1.0 makes the level +1000 portal completely paint over the Lock Screen clock; the underlying
+        // double-blending bug is fixed properly by persisting IOSurface bulk attachments (selector 27 / trap 9) in
+        // ikernel/src/iosurface.rs so backboardd observes CAMetalLayer.premultiplied = NO.
         if surface_texture_needs_cpu_writer_wait(self.started().taken, usage) {
             self.wait_for_surface_writers(context, iosurface_id);
         }
-        let Some(ref display_out) = self.started().display_out else { return };
-        if width != display_out.width() || height != display_out.height() {
-            return;
-        }
-        const K_BGRA8: u32 = 80;
-        const K_BGRA8_SRGB: u32 = 81;
-        const K_RGBA: u32 = 0x0504_0302;
-        const K_RGB_ONE: u32 = 0x0104_0302;
-        if swizzle != K_RGBA {
-            return;
-        }
-        if c.draws_poster && usage == K_RENDER_TARGET && pixel_format == K_BGRA8_SRGB {
-            let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(b) = surf.surfaces.get_mut(&iosurface_id) {
-                b.poster = true;
-            }
-            return;
-        }
-        if !c.compositor || usage != K_SHADER_READ || pixel_format != K_BGRA8 {
-            return;
-        }
-        {
-            let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !surf.surfaces.get(&iosurface_id).is_some_and(|b| b.poster) {
-                return;
-            }
-        }
-        set(bytes_mut(msg, RgfxTextureFromIOSurface_desc), RgfxTextureDescriptor_swizzle, K_RGB_ONE as u64);
-        self.verbose(&format!("opaque poster view of surface {iosurface_id}"));
     }
 
     fn wait_for_surface_writers(&self, context: u32, surface: u32) {
@@ -4623,6 +4593,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rgfx::bytes_mut;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     fn quiet(_: &str) {}
@@ -5988,5 +5959,23 @@ mod tests {
         assert!(!surface_texture_needs_cpu_writer_wait(RGFX_FEATURE_SURFACE_ORDER, 0));
         assert!(!surface_texture_needs_cpu_writer_wait(RGFX_FEATURE_SURFACE_ORDER, 1));
         assert!(!surface_texture_needs_cpu_writer_wait(RGFX_FEATURE_SURFACE_ORDER, 1 | 4));
+    }
+
+    #[test]
+    fn prepare_surface_texture_preserves_poster_alpha_swizzle() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_ORDER, false);
+        const K_BGRA8: u32 = 80;
+        const K_RGBA: u32 = 0x0504_0302;
+        let mut msg = message(RGFX_CMD_TEXTURE_FROM_IOSURFACE, SIZEOF_RgfxTextureFromIOSurface);
+        set(&mut msg, RgfxTextureFromIOSurface_iosurface_id, 42);
+        let desc = bytes_mut(&mut msg, RgfxTextureFromIOSurface_desc);
+        set(desc, RgfxTextureDescriptor_usage, 1); // K_SHADER_READ
+        set(desc, RgfxTextureDescriptor_width, 1440);
+        set(desc, RgfxTextureDescriptor_height, 3120);
+        set(desc, RgfxTextureDescriptor_pixel_format, K_BGRA8 as u64);
+        set(desc, RgfxTextureDescriptor_swizzle, K_RGBA as u64);
+
+        h.host.prepare_surface_texture(1, &msg);
+        assert_eq!(get32(bytes(&msg, RgfxTextureFromIOSurface_desc), RgfxTextureDescriptor_swizzle), K_RGBA);
     }
 }

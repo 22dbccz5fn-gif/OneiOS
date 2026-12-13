@@ -23,12 +23,14 @@ config/tests.rs,session.rs,session/bridges.rs}`, `runtime/native/`, `docs/booter
    `IDBT`) and torch (`IDTR` to `bin/oneios-camera`, `IDTS` back) connected on inotify + the listener's `PATH.lock`;
    audio (`IDAU` + frame-aligned PCM to `bin/oneios-audio`) and volume (`IDVL` scales the PCM) on their lines; `IDPW`
    wired to `onebridges::brightness` (backlight + touch IC power, restored on stop, woken on power key).
+5. Zero-copy GPU scanout receiver (`scanout_link.rs`, `display.rs` KMS dma-buf import + atomic `IN_FENCE_FD`/out-fence
+   flip): listens on `@oneios-scanout` (`SOCK_SEQPACKET`) before `ikernel-gpuhost` starts; handles `HELLO`/`BUFFER`/
+   `FRAME`/`FORGET` and replies `READY`/`RELEASED` with release fence; caches imported framebuffers per buffer id
+   (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier, AB24 -> XB24 fallback), logs each buffer's modifier, supports
+   mailbox skip on `EBUSY` and deferred destroy on `FORGET`/disconnect/stop.
 
 ## In progress / next
 
-- The GPU host's scanout link, receiving side (`runtime/ikernel-gpuhost/PROTOCOL.md`): listen on `@oneios-scanout`
-  before the GPU host starts, import each dma-buf (`kms::import_framebuffer`: PRIME_FD_TO_HANDLE + ADDFB2 with the
-  modifier; not written yet in display.rs's private `kms`), flip with an atomic commit carrying `IN_FENCE_FD`.
 - docs/architecture.md and docs/native-runtime.md still describe the earlier native-runtime plan, not this mode.
 
 ## Test commands

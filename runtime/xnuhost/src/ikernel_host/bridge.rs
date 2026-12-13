@@ -14,6 +14,7 @@ use xh_core::{loge, logi};
 use super::childlog::Event;
 use super::devices::{self, Battery, Volume};
 use super::panel::Panel;
+use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
 use super::touch::Reader;
 use super::unixlink::{self, Watch};
@@ -27,6 +28,10 @@ pub struct Paths {
     pub scratch: String,
     pub battery_socket: String,
     pub torch_socket: String,
+    /// GPU host zero-copy scanout link (`@oneios-scanout`; empty to disable in tests)
+    pub scanout_socket: String,
+    /// Panel refresh rate in Hz (reported in scanout `READY` as `refresh_mhz`)
+    pub panel_hz: u32,
 }
 
 pub struct Bridge {
@@ -39,6 +44,7 @@ pub struct Bridge {
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
     audio: Arc<Mutex<Option<AudioHelper>>>,
+    scanout: Mutex<Option<ScanoutReceiver>>,
     watch_stop: Mutex<Option<OwnedFd>>,
 }
 
@@ -71,13 +77,21 @@ impl Bridge {
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
             audio: Arc::new(Mutex::new(None)),
+            scanout: Mutex::new(None),
             watch_stop: Mutex::new(None),
         })
     }
 
-    /// The device readers (backlight/touch IC, touch and side keys never grabbed, motion sensors) and the watch on
-    /// the scratch folder. Before ikernel starts, so its sockets are not missed.
+    /// The device readers (backlight/touch IC, touch and side keys never grabbed, motion sensors), the zero-copy
+    /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
+    /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        if !self.paths.scanout_socket.is_empty() {
+            match ScanoutReceiver::start_drm(&self.paths.scanout_socket, self.paths.panel_hz) {
+                Ok(rx) => *self.scanout.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
+                Err(e) => loge!("ikernel: scanout: cannot listen on {}: {}", self.paths.scanout_socket, e),
+            }
+        }
         let mut bo = bright::Options::from_env();
         bo.no_als = true;
         *self.bright.lock().unwrap_or_else(|e| e.into_inner()) = Bright::open(&bo);
@@ -170,6 +184,9 @@ impl Bridge {
 
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
+        if let Some(mut s) = self.scanout.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            s.stop();
+        }
         if let Some(stop) = self.watch_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let one: u64 = 1;
             // SAFETY: writes 8 bytes to our eventfd (the watch thread then ends; the descriptor closes here).

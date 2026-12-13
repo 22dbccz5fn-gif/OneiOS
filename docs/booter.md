@@ -2800,9 +2800,19 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
 - Audio and volume: at `ikernel: audio link on ADDR` xnuhost connects, reads `IDAU`, starts `bin/oneios-audio` (One
   UI's audioserver through AAudio) and writes the PCM to it, 16-bit mono (doubled) or stereo; other sizes are read and
   dropped with one line. At `ikernel: volume link on PATH` it reads `IDVL` (0..1) and scales the PCM by it.
+- Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
+  `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
+  Replies `READY` (`SHOWING` + panel `refresh_mhz`) to `HELLO`; imports each `BUFFER` dma-buf once via
+  `PRIME_FD_TO_HANDLE` + `ADDFB2` (with modifier when non-linear, AB24 -> XB24 fallback, modifier logged once per
+  buffer) and caches it by 64-bit buffer id; flips each `FRAME` via non-blocking atomic KMS with plane `IN_FENCE_FD`
+  and CRTC/connector out-fence (`display::flip_dma_buf`), releasing the replaced frame via `RELEASED` carrying the
+  replacing commit's out-fence (or mailbox-skipping an older pending frame on `EBUSY` with its own acquire fence);
+  destroys framebuffers and closes dma-buf fds on `FORGET`, disconnect, or stop (after restoring the dumb framebuffer).
+  No pixel is read, written, or copied on the CPU.
 
-Tests: `cargo test -p xnuhost --lib ikernel` (the codecs, the settings, the command line, the CPU list and affinity,
-the child's limits and log pipe, the stop states, the process tree and
+Tests: `cargo test -p xnuhost --lib ikernel` and `cargo test -p xnuhost --lib display::scanout_kms_tests` (the codecs,
+the settings, the command line, the CPU list and affinity, the child's limits and log pipe, the stop states, the
+process tree, the scanout link protocol/mailbox/fence lifecycle, the KMS `IN_FENCE_FD` flip arrays, and
 `config::tests::ikernel_engine_has_no_ram_block_and_no_caps`).
 
 ## 3. What each XNU subsystem gets from the host

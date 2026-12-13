@@ -12,6 +12,7 @@ pub mod options;
 pub mod panel;
 pub mod realtime;
 pub mod run;
+pub mod scanout_link;
 pub mod sensors;
 pub mod strips;
 pub mod supervisor;

@@ -139,6 +139,8 @@ pub fn main(config: &Config) -> i32 {
         scratch: s.scratch.clone(),
         battery_socket: s.battery_socket(),
         torch_socket: s.torch_socket(),
+        scanout_socket: SCANOUT_SOCKET.to_owned(),
+        panel_hz: panel.hz,
     };
     let bridge = Bridge::new(cpus.len(), paths);
     bridge.start_devices();

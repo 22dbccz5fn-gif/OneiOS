@@ -1304,7 +1304,9 @@ mod kms {
         xh_core::ioctl::iowr(b'd', nr, size)
     }
     pub const SET_CLIENT_CAP: u32 = iow(0x0d, std::mem::size_of::<SetClientCap>());
+    const GEM_CLOSE: u32 = iow(0x09, std::mem::size_of::<GemClose>());
     const PRIME_HANDLE_TO_FD: u32 = iowr(0x2d, std::mem::size_of::<PrimeHandle>());
+    const PRIME_FD_TO_HANDLE: u32 = iowr(0x2e, std::mem::size_of::<PrimeHandle>());
     pub const SET_MASTER: u32 = io(b'd', 0x1e);
     pub const DROP_MASTER: u32 = io(b'd', 0x1f);
     pub const GETRESOURCES: u32 = iowr(0xa0, std::mem::size_of::<CardRes>());
@@ -1315,12 +1317,14 @@ mod kms {
     pub const SETPROPERTY: u32 = iowr(0xab, std::mem::size_of::<ConnectorSetProperty>());
     pub const GETPROPBLOB: u32 = iowr(0xac, std::mem::size_of::<GetBlob>());
     pub const ADDFB: u32 = iowr(0xae, std::mem::size_of::<FbCmd>());
+    const RMFB: u32 = iowr(0xaf, std::mem::size_of::<u32>());
     pub const PAGE_FLIP: u32 = iowr(0xb0, std::mem::size_of::<PageFlip>());
     pub const DIRTYFB: u32 = iowr(0xb1, std::mem::size_of::<FbDirty>());
     pub const CREATE_DUMB: u32 = iowr(0xb2, std::mem::size_of::<CreateDumb>());
     pub const MAP_DUMB: u32 = iowr(0xb3, std::mem::size_of::<MapDumb>());
     pub const GETPLANERESOURCES: u32 = iowr(0xb5, std::mem::size_of::<PlaneRes>());
     pub const GETPLANE: u32 = iowr(0xb6, std::mem::size_of::<GetPlane>());
+    const ADDFB2: u32 = iowr(0xb8, std::mem::size_of::<FbCmd2>());
     pub const OBJ_GETPROPERTIES: u32 = iowr(0xb9, std::mem::size_of::<ObjGetProperties>());
     pub const ATOMIC: u32 = iowr(0xbc, std::mem::size_of::<Atomic>());
     pub const CREATEPROPBLOB: u32 = iowr(0xbd, std::mem::size_of::<CreateBlob>());
@@ -1334,6 +1338,11 @@ mod kms {
     pub const PLANE_TYPE_PRIMARY: u64 = 1;
     /// `DRM_FORMAT_XRGB8888` (`"XR24"`), the format created by `DRM_IOCTL_MODE_ADDFB` with `bpp = 32, depth = 24`.
     pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+    /// `DRM_FORMAT_ABGR8888` (`"AB24"`, bytes R, G, B, A) and `DRM_FORMAT_XBGR8888` (`"XB24"`, same memory layout).
+    pub const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+    pub const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+    pub const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+    pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
     pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
     pub const ATOMIC_NONBLOCK: u32 = 0x0200;
     pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
@@ -1646,6 +1655,25 @@ mod kms {
     pub struct DestroyBlob {
         pub blob_id: u32,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct GemClose {
+        pub handle: u32,
+        pub pad: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct FbCmd2 {
+        pub fb_id: u32,
+        pub width: u32,
+        pub height: u32,
+        pub pixel_format: u32,
+        pub flags: u32,
+        pub handles: [u32; 4],
+        pub pitches: [u32; 4],
+        pub offsets: [u32; 4],
+        pub modifier: [u64; 4],
+    }
     // drm_mode.h's sizes
     const _: () = assert!(std::mem::size_of::<CardRes>() == 64 && std::mem::size_of::<ModeInfo>() == 68);
     const _: () = assert!(std::mem::size_of::<Connector>() == 80 && std::mem::size_of::<Encoder>() == 20);
@@ -1659,6 +1687,7 @@ mod kms {
     const _: () = assert!(std::mem::size_of::<GetBlob>() == 16);
     const _: () = assert!(std::mem::size_of::<CreateBlob>() == 16 && std::mem::size_of::<DestroyBlob>() == 4);
     const _: () = assert!(std::mem::size_of::<PropEnum>() == 40);
+    const _: () = assert!(std::mem::size_of::<GemClose>() == 8 && std::mem::size_of::<FbCmd2>() == 104);
     #[cfg(target_pointer_width = "64")]
     const _: () = assert!(std::mem::size_of::<ObjGetProperties>() == 32);
 
@@ -2573,6 +2602,217 @@ mod kms {
         }
         // SAFETY: PRIME_HANDLE_TO_FD returned a new DMA-BUF descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(prime.fd) })
+    }
+
+    /// A DMA-BUF imported into DRM (`PRIME_FD_TO_HANDLE` + `ADDFB2`), cached per buffer id by the scanout link.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ImportedFb {
+        pub fb_id: u32,
+        pub handle: u32,
+        pub fourcc: u32,
+        pub modifier: u64,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_addfb2(
+        raw: RawFd,
+        handle: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+        pixel_format: u32,
+        modifier: u64,
+    ) -> std::io::Result<u32> {
+        let has_mod = modifier != DRM_FORMAT_MOD_LINEAR;
+        let mut cmd = FbCmd2 {
+            fb_id: 0,
+            width,
+            height,
+            pixel_format,
+            flags: if has_mod { DRM_MODE_FB_MODIFIERS } else { 0 },
+            handles: [handle, 0, 0, 0],
+            pitches: [stride, 0, 0, 0],
+            offsets: [offset, 0, 0, 0],
+            modifier: [if has_mod { modifier } else { 0 }, 0, 0, 0],
+        };
+        if !call(raw, ADDFB2, &mut cmd) {
+            return Err(std::io::Error::last_os_error());
+        }
+        if cmd.fb_id == 0 {
+            return Err(std::io::Error::other("DRM ADDFB2 returned fb_id 0"));
+        }
+        Ok(cmd.fb_id)
+    }
+
+    /// Imports a DMA-BUF fd as a DRM framebuffer (`PRIME_FD_TO_HANDLE` + `ADDFB2` with modifier when non-linear).
+    /// Falls back from `DRM_FORMAT_ABGR8888` to `DRM_FORMAT_XBGR8888` if the driver rejects AB24.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_framebuffer(
+        raw: RawFd,
+        dmabuf_fd: RawFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+        fourcc: u32,
+        modifier: u64,
+    ) -> std::io::Result<ImportedFb> {
+        let mut prime = PrimeHandle { handle: 0, flags: 0, fd: dmabuf_fd };
+        if !call(raw, PRIME_FD_TO_HANDLE, &mut prime) {
+            return Err(std::io::Error::last_os_error());
+        }
+        let handle = prime.handle;
+        let mut actual_fourcc = fourcc;
+        let fb_res = try_addfb2(raw, handle, width, height, stride, offset, fourcc, modifier).or_else(|e| {
+            if fourcc == DRM_FORMAT_ABGR8888 {
+                actual_fourcc = DRM_FORMAT_XBGR8888;
+                try_addfb2(raw, handle, width, height, stride, offset, DRM_FORMAT_XBGR8888, modifier).map_err(|_| e)
+            } else {
+                Err(e)
+            }
+        });
+        match fb_res {
+            Ok(fb_id) => Ok(ImportedFb { fb_id, handle, fourcc: actual_fourcc, modifier }),
+            Err(e) => {
+                let mut close = GemClose { handle, pad: 0 };
+                let _ = call(raw, GEM_CLOSE, &mut close);
+                Err(e)
+            }
+        }
+    }
+
+    /// Destroys an imported DRM framebuffer (`RMFB`) and closes its GEM handle (`GEM_CLOSE`).
+    pub fn destroy_framebuffer(raw: RawFd, fb_id: u32, handle: u32) {
+        if fb_id != 0 {
+            let mut id = fb_id;
+            let _ = call(raw, RMFB, &mut id);
+        }
+        if handle != 0 {
+            let mut close = GemClose { handle, pad: 0 };
+            let _ = call(raw, GEM_CLOSE, &mut close);
+        }
+    }
+
+    /// Resolves the `IN_FENCE_FD` property ID for one plane, if the driver exposes it.
+    pub fn plane_in_fence_prop(raw: RawFd, plane: u32) -> Option<u32> {
+        let props = object_props(raw, plane, OBJECT_PLANE);
+        find_prop_opt(&props, "IN_FENCE_FD").map(|(id, _)| id)
+    }
+
+    /// Flat stack-allocated arrays for an atomic flip that optionally carries `IN_FENCE_FD` on the primary (and
+    /// dual-SSPP split) plane(s) plus the CRTC/connector out-fence pointer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct InFenceFlipArrays {
+        pub count_objs: usize,
+        pub objs: [u32; 3],
+        pub count_props: [u32; 3],
+        pub props: [u32; 5],
+        pub values: [u64; 5],
+    }
+
+    /// Builds atomic flip arrays with optional plane `IN_FENCE_FD` (only attached when `in_fence_fd >= 0` and the
+    /// plane exposes `IN_FENCE_FD`) and the target's out-fence / active property.
+    pub fn build_in_fence_flip_arrays(
+        target: AtomicTarget,
+        fb: u32,
+        in_fence_fd: Option<RawFd>,
+        in_fence_props: (Option<u32>, Option<u32>),
+        fence_ptr: u64,
+    ) -> InFenceFlipArrays {
+        let mut out =
+            InFenceFlipArrays { count_objs: 0, objs: [0; 3], count_props: [0; 3], props: [0; 5], values: [0; 5] };
+        let mut p_idx = 0usize;
+        let valid_in = in_fence_fd.filter(|&fd| fd >= 0);
+
+        // Primary (or left-half) plane
+        out.objs[out.count_objs] = target.plane;
+        out.props[p_idx] = target.fb_prop;
+        out.values[p_idx] = fb as u64;
+        p_idx += 1;
+        let mut c0 = 1u32;
+        if let (Some(fd), Some(prop)) = (valid_in, in_fence_props.0) {
+            out.props[p_idx] = prop;
+            out.values[p_idx] = fd as i64 as u64;
+            p_idx += 1;
+            c0 += 1;
+        }
+        out.count_props[out.count_objs] = c0;
+        out.count_objs += 1;
+
+        // Optional right-half physical SSPP plane (Qualcomm 2-LM src_split)
+        if let Some((r_plane, r_fb_prop)) = target.split_plane {
+            out.objs[out.count_objs] = r_plane;
+            out.props[p_idx] = r_fb_prop;
+            out.values[p_idx] = fb as u64;
+            p_idx += 1;
+            let mut c1 = 1u32;
+            if let (Some(fd), Some(r_prop)) = (valid_in, in_fence_props.1) {
+                out.props[p_idx] = r_prop;
+                out.values[p_idx] = fd as i64 as u64;
+                p_idx += 1;
+                c1 += 1;
+            }
+            out.count_props[out.count_objs] = c1;
+            out.count_objs += 1;
+        }
+
+        // Completion fence / active property
+        let (fence_obj, fence_prop, fence_val) = match target.fence {
+            AtomicFenceKind::CrtcSdeOutputFence { crtc, prop } => (crtc, prop, fence_ptr),
+            AtomicFenceKind::ConnRetireFence { connector, prop } => (connector, prop, fence_ptr),
+            AtomicFenceKind::CrtcOutFence { crtc, prop } => (crtc, prop, fence_ptr),
+            AtomicFenceKind::PageFlipEvent { crtc, active_prop } => (crtc, active_prop, 1),
+        };
+        out.objs[out.count_objs] = fence_obj;
+        out.props[p_idx] = fence_prop;
+        out.values[p_idx] = fence_val;
+        out.count_props[out.count_objs] = 1;
+        out.count_objs += 1;
+        out
+    }
+
+    /// Submits a non-blocking atomic flip for an imported DMA-BUF framebuffer with an optional acquire `IN_FENCE_FD`
+    /// and returns the commit's out-fence `sync_file` when the target provides one.
+    pub fn atomic_flip_in_fence(
+        raw: RawFd,
+        target: AtomicTarget,
+        fb: u32,
+        in_fence_fd: Option<RawFd>,
+        in_fence_props: (Option<u32>, Option<u32>),
+    ) -> Result<Option<OwnedFd>, std::io::Error> {
+        let mut fence_slot: i64 = -1;
+        let wants_fence = target.uses_fence();
+        let fence_ptr = if wants_fence { (&mut fence_slot as *mut i64) as u64 } else { 0 };
+        let mut arrays = build_in_fence_flip_arrays(target, fb, in_fence_fd, in_fence_props, fence_ptr);
+        let flags = match target.fence {
+            AtomicFenceKind::CrtcSdeOutputFence { .. } | AtomicFenceKind::ConnRetireFence { .. } => {
+                ATOMIC_ALLOW_MODESET | ATOMIC_NONBLOCK
+            }
+            AtomicFenceKind::CrtcOutFence { .. } | AtomicFenceKind::PageFlipEvent { .. } => ATOMIC_NONBLOCK,
+        };
+        let mut req = Atomic {
+            flags,
+            count_objs: arrays.count_objs as u32,
+            objs_ptr: arrays.objs.as_mut_ptr() as u64,
+            count_props_ptr: arrays.count_props.as_mut_ptr() as u64,
+            props_ptr: arrays.props.as_mut_ptr() as u64,
+            prop_values_ptr: arrays.values.as_mut_ptr() as u64,
+            reserved: 0,
+            user_data: 0,
+        };
+        if !call(raw, ATOMIC, &mut req) {
+            return Err(std::io::Error::last_os_error());
+        }
+        if !wants_fence {
+            return Ok(None);
+        }
+        let fd = fence_slot as i32;
+        if fd < 0 {
+            return Ok(None);
+        }
+        // SAFETY: `fd` is a newly created sync_file descriptor returned by `DRM_IOCTL_MODE_ATOMIC`.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
     /// Enables `UNIVERSAL_PLANES` + `ATOMIC`, locates the active primary plane and completion fence after a legacy
@@ -4427,6 +4667,110 @@ fn copy_frame(src: &Frame, dst: &Frame, (x, y, w, h): Rect) -> bool {
     true
 }
 
+/// Re-exported imported DMA-BUF framebuffer handle for zero-copy KMS scanout (`ikernel_host::scanout_link`).
+pub use kms::ImportedFb;
+
+type InFenceCacheEntry = (u32, (Option<u32>, Option<u32>));
+
+/// Cached `(primary_plane_id, left_in_fence_prop, right_in_fence_prop)` probed once for zero-copy dma-buf flips.
+static IN_FENCE_CACHE: Mutex<Option<InFenceCacheEntry>> = Mutex::new(None);
+
+fn resolve_in_fence_props(raw: RawFd, target: kms::AtomicTarget) -> (Option<u32>, Option<u32>) {
+    let mut cache = IN_FENCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((plane, props)) = *cache {
+        if plane == target.plane {
+            return props;
+        }
+    }
+    let left = kms::plane_in_fence_prop(raw, target.plane);
+    let right = target.split_plane.and_then(|(rp, _)| kms::plane_in_fence_prop(raw, rp));
+    let props = (left, right);
+    *cache = Some((target.plane, props));
+    props
+}
+
+/// True when the DRM backend is open, active, and supports atomic flips (for zero-copy DMA-BUF scanout).
+pub fn drm_atomic_ready() -> bool {
+    let Some(d) = DISPLAY.get() else { return false };
+    let Some(m) = d.drm.as_ref() else { return false };
+    let drm = lock_drm(m);
+    !drm.closed && drm.present == Present::Atomic && drm.atomic.is_some()
+}
+
+/// Imports a DMA-BUF fd as a DRM framebuffer on the active DRM device (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
+#[allow(clippy::too_many_arguments)]
+pub fn import_dma_buf(
+    dmabuf_fd: RawFd,
+    width: u32,
+    height: u32,
+    stride: u32,
+    offset: u32,
+    fourcc: u32,
+    modifier: u64,
+) -> std::io::Result<ImportedFb> {
+    let d = DISPLAY.get().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "display not init"))?;
+    let m =
+        d.drm.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM backend inactive"))?;
+    let drm = lock_drm(m);
+    if drm.closed {
+        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DRM closed"));
+    }
+    kms::import_framebuffer(drm.fd.as_raw_fd(), dmabuf_fd, width, height, stride, offset, fourcc, modifier)
+}
+
+/// Removes an imported DMA-BUF framebuffer and closes its GEM handle.
+pub fn destroy_dma_buf(fb: ImportedFb) {
+    let Some(d) = DISPLAY.get() else { return };
+    let Some(m) = d.drm.as_ref() else { return };
+    let drm = lock_drm(m);
+    if drm.closed {
+        return;
+    }
+    kms::destroy_framebuffer(drm.fd.as_raw_fd(), fb.fb_id, fb.handle);
+}
+
+/// Flips an imported DMA-BUF framebuffer onto the active DRM atomic plane(s) with an optional acquire `IN_FENCE_FD`,
+/// returning the commit's out-fence `sync_file` when provided by KMS. Never touches pixel memory on the CPU.
+pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>> {
+    let d = DISPLAY.get().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "display not init"))?;
+    let m =
+        d.drm.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM backend inactive"))?;
+    let drm = lock_drm(m);
+    if drm.closed {
+        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DRM closed"));
+    }
+    if drm.present != Present::Atomic {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM atomic flip inactive"));
+    }
+    let Some(target) = drm.atomic else {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "missing atomic target"));
+    };
+    let raw = drm.fd.as_raw_fd();
+    let in_fence_props = resolve_in_fence_props(raw, target);
+    let out = kms::atomic_flip_in_fence(raw, target, fb_id, in_fence_fd, in_fence_props)?;
+    crate::input::frame_shown();
+    Ok(out)
+}
+
+/// Restores the DRM plane(s) back to the active dumb framebuffer so imported DMA-BUF framebuffers can be removed
+/// cleanly when a scanout connection closes or the session stops. Returns the replacing commit's out-fence, if any.
+pub fn restore_dumb_fb() -> Option<OwnedFd> {
+    let d = DISPLAY.get()?;
+    let m = d.drm.as_ref()?;
+    let drm = lock_drm(m);
+    if drm.closed || drm.present != Present::Atomic {
+        return None;
+    }
+    let target = drm.atomic?;
+    let fb = drm.bufs.get(drm.chain.front)?.fb;
+    kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, fb, None, (None, None)).ok().flatten()
+}
+
+/// Whether a `sync_file` fence has signaled with success status (`SYNC_FILE_INFO`).
+pub fn fence_completed(fd: RawFd) -> bool {
+    kms::fence_completed(fd)
+}
+
 /// drm: a frame of the guest's, written by `write(view, rect)` straight into the panel's next buffer (B,G,R,X 8-bit,
 /// `view` of the guest frame's size; `rect`: what to copy, `damage` and what that buffer missed) and put on the panel.
 /// Some(whether the copy went); None: not the DRM back end, or a frame that needs fitting, so the caller supplies
@@ -5376,6 +5720,7 @@ pub fn close() {
         c.drop_helper();
     }
     done.answer();
+    *IN_FENCE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Some(drm) = d.drm.as_ref() {
         let pending_job = d.drm_job.lock().unwrap_or_else(|e| e.into_inner()).close();
         d.drm_job_posted.notify_all();
@@ -5412,3 +5757,47 @@ pub fn close() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scanout_kms_tests {
+    use super::kms::{self, AtomicFenceKind, AtomicTarget};
+
+    #[test]
+    fn in_fence_flip_arrays_single_and_split_planes() {
+        let single = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: None,
+            fence: AtomicFenceKind::CrtcOutFence { crtc: 41, prop: 99 },
+        };
+        // Without acquire fence: only FB_ID and OUT_FENCE_PTR.
+        let a0 = kms::build_in_fence_flip_arrays(single, 77, None, (Some(55), None), 0x1234);
+        assert_eq!(a0.count_objs, 2);
+        assert_eq!(&a0.objs[..2], &[31, 41]);
+        assert_eq!(&a0.count_props[..2], &[1, 1]);
+        assert_eq!(&a0.props[..2], &[10, 99]);
+        assert_eq!(&a0.values[..2], &[77, 0x1234]);
+
+        // With acquire fence fd=12: FB_ID + IN_FENCE_FD on plane 31, OUT_FENCE_PTR on CRTC 41.
+        let a1 = kms::build_in_fence_flip_arrays(single, 77, Some(12), (Some(55), None), 0x1234);
+        assert_eq!(a1.count_objs, 2);
+        assert_eq!(&a1.objs[..2], &[31, 41]);
+        assert_eq!(&a1.count_props[..2], &[2, 1]);
+        assert_eq!(&a1.props[..3], &[10, 55, 99]);
+        assert_eq!(&a1.values[..3], &[77, 12, 0x1234]);
+
+        // Dual-SSPP split planes with Qualcomm output_fence and acquire fence on both planes.
+        let split = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: Some((32, 20)),
+            fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
+        };
+        let a2 = kms::build_in_fence_flip_arrays(split, 91, Some(15), (Some(55), Some(66)), 0x5678);
+        assert_eq!(a2.count_objs, 3);
+        assert_eq!(a2.objs, [31, 32, 41]);
+        assert_eq!(a2.count_props, [2, 2, 1]);
+        assert_eq!(a2.props, [10, 55, 20, 66, 88]);
+        assert_eq!(a2.values, [91, 15, 91, 15, 0x5678]);
+    }
+}

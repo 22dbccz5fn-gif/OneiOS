@@ -63,3 +63,47 @@ impl ReadAt for Section {
         self.source.read_exact_at(buf, self.off + off)
     }
 }
+
+/// Sequential reads over a positional source, bounded by its declared size.
+pub struct ReadAtStream<'a> {
+    source: &'a dyn ReadAt,
+    offset: u64,
+    size: u64,
+}
+
+impl<'a> ReadAtStream<'a> {
+    pub fn new(source: &'a dyn ReadAt, size: u64) -> Self {
+        Self { source, offset: 0, size }
+    }
+}
+
+impl io::Read for ReadAtStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = (buf.len() as u64).min(self.size - self.offset) as usize;
+        if count != 0 {
+            self.source.read_exact_at(&mut buf[..count], self.offset)?;
+            self.offset += count as u64;
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn section_and_stream_bounds() {
+        let data: Arc<dyn ReadAt> = Arc::new(b"0123456789".to_vec());
+        let sec = Section { source: data, off: 2, size: 5 };
+        let mut buf = [0u8; 3];
+        sec.read_exact_at(&mut buf, 1).unwrap();
+        assert_eq!(&buf, b"345");
+        assert_eq!(sec.read_exact_at(&mut buf, 3).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let mut stream = ReadAtStream::new(&sec, sec.size);
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        assert_eq!(&out, b"23456");
+    }
+}

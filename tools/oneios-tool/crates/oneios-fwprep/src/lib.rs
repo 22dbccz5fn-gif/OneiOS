@@ -15,6 +15,7 @@ pub mod image;
 pub mod install;
 pub mod launchd;
 pub mod localfd;
+pub mod localipsw;
 pub mod macos;
 pub mod registry;
 pub mod registry_migrate;

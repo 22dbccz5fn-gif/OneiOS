@@ -2,10 +2,11 @@
 
 ## A. AEA and small modules
 
-The library declares the modules for the parallel port. Next, compile the existing AEA draft and port the local IPSW, identity, and command entry points.
+The library declares the modules for the parallel port.
 The macOS watermark uses the image crate with JPEG support.
-The descriptor receiver accepts one SCM_RIGHTS file over the private Unix socket and closes rejected descriptors.
-With workspace membership enabled, the offline check reaches fwprep and reports unresolved items in the concurrent data and launchd ports.
+Done: `flags.rs`, `plistx.rs`, `util.rs`, `readat.rs` (`ReadAt`, `Section`, `ReadAtStream`), `localfd.rs` (`receive_firmware_fd` with SCM_RIGHTS round-trip and bad-marker tests), and `localipsw.rs` (`open_local_ipsw`, `parse_local_ipsw`, `IpswMember`, `LocalIpsw::section`, `LocalIpsw::tree`, ZIP64 and CRC tests).
+Next: wire and complete `aea/` (`decrypt.rs`, `reader.rs`, tests), port `identity.rs`, and wire `main.go` dispatch in `lib.rs`.
+Workspace offline check reaches `oneios-fwprep` and is currently blocked only by concurrent WIP errors in sibling B/C/D modules (`data.rs`, `launchd.rs`, `macos.rs`); slice A unit tests pass cleanly in the `out/agents/fwprep-a/files/check/` snapshot (7/7 passed).
 
 ## B. Cache and registry
 

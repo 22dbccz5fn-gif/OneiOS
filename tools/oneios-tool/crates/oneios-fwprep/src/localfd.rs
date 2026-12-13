@@ -111,3 +111,103 @@ pub fn receive_firmware_fd(path: impl AsRef<Path>) -> Result<File> {
     }
     Ok(File::from(fd))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::testutil::TempDir;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn send_fd(stream: &UnixStream, marker: u8, fds: &[libc::c_int]) -> io::Result<()> {
+        let mut byte = marker;
+        let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };
+        let mut control = [mem::MaybeUninit::<libc::cmsghdr>::uninit(); 8];
+        // SAFETY: zero-initialized msghdr with valid iovec and control buffer.
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        if !fds.is_empty() {
+            let payload_len = mem::size_of_val(fds) as libc::c_uint;
+            msg.msg_control = control.as_mut_ptr().cast();
+            // SAFETY: computing CMSG buffer size for `fds`.
+            msg.msg_controllen = unsafe { libc::CMSG_SPACE(payload_len) } as _;
+            // SAFETY: control buffer is large enough and properly aligned.
+            unsafe {
+                let hdr = libc::CMSG_FIRSTHDR(&msg);
+                (*hdr).cmsg_level = libc::SOL_SOCKET;
+                (*hdr).cmsg_type = libc::SCM_RIGHTS;
+                (*hdr).cmsg_len = libc::CMSG_LEN(payload_len) as _;
+                let dst = libc::CMSG_DATA(hdr).cast::<libc::c_int>();
+                for (i, &fd) in fds.iter().enumerate() {
+                    dst.add(i).write_unaligned(fd);
+                }
+            }
+        }
+        // SAFETY: msg references live buffers for sendmsg.
+        let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+        if sent < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn receive_firmware_fd_round_trip() {
+        let dir = TempDir::new();
+        let sock = dir.join("fd.sock");
+        let input_path = dir.join("input");
+        let mut f = File::create(&input_path).unwrap();
+        f.write_all(b"firmware").unwrap();
+        let f = File::open(&input_path).unwrap();
+
+        let sock_rx = sock.clone();
+        let handle = std::thread::spawn(move || receive_firmware_fd(&sock_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("connect to firmware fd socket: {e}"),
+            }
+        };
+        send_fd(&stream, 1, &[f.as_raw_fd()]).unwrap();
+        let mut received = handle.join().unwrap().unwrap();
+        received.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = [0u8; 8];
+        received.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"firmware");
+        assert!(!sock.exists(), "socket should be unlinked");
+    }
+
+    #[test]
+    fn receive_firmware_fd_rejects_bad_marker() {
+        let dir = TempDir::new();
+        let sock = dir.join("bad.sock");
+        let input_path = dir.join("input");
+        let f = File::create(&input_path).unwrap();
+
+        let sock_rx = sock.clone();
+        let handle = std::thread::spawn(move || receive_firmware_fd(&sock_rx));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stream = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("connect to firmware fd socket: {e}"),
+            }
+        };
+        send_fd(&stream, 2, &[f.as_raw_fd()]).unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.to_string(), "invalid firmware descriptor message");
+    }
+}

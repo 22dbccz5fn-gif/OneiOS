@@ -31,18 +31,18 @@ realtime threads for the threads iOS marks realtime.
 
 | Part | Paths owned | Handoff note | State |
 |---|---|---|---|
-| Base: shared contract, trap entry, small core files (`main`, `build.rs`, `entry.S`, `global`, `sys`, `lock`, `log`, `path`, `macho`, `commpage`, `identity`, `isa_compat`) | `runtime/ikernel/` contract files (AGENT-BRIEF.md) | `base.md` | In progress |
-| Driver bridge: `xnuhost --mode ikernel`, full resources, realtime | `runtime/xnuhost/src/ikernel_host/`, hooks in xnuhost, `runtime/native/`, `docs/booter.md`, `docs/architecture.md`, `docs/native-runtime.md`, `CLAUDE.md` + `oneos/interface.md` (realtime rule) | `bridge.md` | In progress |
-| Build and phone tooling | `tools/oneios-tool/` (not `crates/oneios-fwprep`), `docs/building.md`, `docs/references.md`, `.gitmodules`, `external/ikernel-oneios` | `tooling.md` | In progress |
-| GPU host port (`gpu/host`, 3,413 lines) + zero-copy presentation | `runtime/ikernel-gpuhost/` | `gpuhost.md` | In progress |
-| fwprep port (Go, 8,669 lines) | `tools/oneios-tool/crates/oneios-fwprep/` | `fwprep.md` | In progress |
-| G1 BSD core | `bsd.rs`, `bsd_lock.rs`, `bsd_fd.rs`, `bsd_sysctl.rs`, `bsd_proc.rs`, `bsd_misc.rs` | `g1.md` | In progress (2026-12-13) |
-| G2 BSD fs/net | `bsd_fs.rs`, `bsd_net.rs`, `bsd_if.rs` | `g2.md` | In progress (2026-12-13) |
-| G3 Mach IPC | `ipc.rs`, `mach.rs`, `mig.rs` | `g3.md` | In progress (2026-12-13) |
-| G4 memory/process | `memobj.rs`, `shm.rs`, `proc.rs`, `vm.rs` | `g4.md` | In progress (2026-12-13) |
-| G5 events/threads/host link | `kevent.rs`, `threads.rs`, `hostlink.rs` | `g5.md` | In progress (2026-12-13) |
-| G6 IOKit/graphics/devices | `iokit.rs`, `iosurface.rs`, `gpu.rs`, `battery.rs`, `torch.rs` | `g6.md` | In progress (2026-12-13) |
-| G7 image/traps/signals | `loader.rs`, `darwin.rs`, `trap.rs`, `signals.rs`, `codesign.rs` | `g7.md` | In progress (2026-12-13) |
+| Base: shared contract, trap entry, small core files (`main`, `build.rs`, `entry.S`, `global`, `sys`, `lock`, `log`, `path`, `macho`, `commpage`, `identity`, `isa_compat`) | `runtime/ikernel/` contract files (AGENT-BRIEF.md) | `base.md` | Done (`3bf37771`) |
+| Driver bridge: `xnuhost --mode ikernel`, full resources, realtime, zero-copy scanout, GPU `--driver` | `runtime/xnuhost/src/ikernel_host/`, `display.rs`, `docs/booter.md`, `docs/architecture.md`, `docs/native-runtime.md`, `oneos/interface.md` | `bridge.md` | Done (host-tested) |
+| Build and phone tooling | `tools/oneios-tool/` (not `crates/oneios-fwprep`), `docs/building.md`, `docs/references.md`, `.gitmodules`, `external/ikernel-oneios` (`3bf37771`) | `tooling.md` | Done (host-tested) |
+| GPU host port (`gpu/host`) + zero-copy presentation | `runtime/ikernel-gpuhost/` | `gpuhost.md` | Done (`3bf37771`) |
+| fwprep port (Go -> Rust) | `tools/oneios-tool/crates/oneios-fwprep/` | `fwprep.md` | Done (`3bf37771`) |
+| G1 BSD core | `bsd.rs`, `bsd_lock.rs`, `bsd_fd.rs`, `bsd_sysctl.rs`, `bsd_proc.rs`, `bsd_misc.rs` | `g1.md` | Done (`3bf37771`) |
+| G2 BSD fs/net | `bsd_fs.rs`, `bsd_net.rs`, `bsd_if.rs` | `g2.md` | Done (`3bf37771`) |
+| G3 Mach IPC | `ipc.rs`, `mach.rs`, `mig.rs` | `g3.md` | Done (`3bf37771`) |
+| G4 memory/process | `memobj.rs`, `shm.rs`, `proc.rs`, `vm.rs` | `g4.md` | Done (`3bf37771`) |
+| G5 events/threads/host link | `kevent.rs`, `threads.rs`, `hostlink.rs` | `g5.md` | Done (`3bf37771`) |
+| G6 IOKit/graphics/devices | `iokit.rs`, `iosurface.rs`, `gpu.rs`, `battery.rs`, `torch.rs` | `g6.md` | Done (`3bf37771`) |
+| G7 image/traps/signals | `loader.rs`, `darwin.rs`, `trap.rs`, `signals.rs`, `codesign.rs` | `g7.md` | Done (`3bf37771`) |
 
 G1-G7 paths are under `runtime/ikernel/src/`. Not ported to Rust on purpose: reims-vgpu, metal2vulkan, Mesa (pinned
 source plus iDroid's 56 GPU patches, built by oneios-tool); iDroid's Android app (replaced by the xnuhost bridge);

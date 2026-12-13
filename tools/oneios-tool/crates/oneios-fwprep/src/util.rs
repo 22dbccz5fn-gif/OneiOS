@@ -317,6 +317,9 @@ pub fn quote(s: &str) -> String {
     out
 }
 
+/// `util.go`: the progress tick interval (`time.After(time.Second)`).
+pub const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Go's `%x` of bytes.
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

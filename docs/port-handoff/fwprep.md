@@ -2,11 +2,17 @@
 
 ## A. AEA and small modules
 
-The library declares the modules for the parallel port.
+Slice A is complete.
 The macOS watermark uses the image crate with JPEG support.
-Done: `flags.rs`, `plistx.rs`, `util.rs`, `readat.rs` (`ReadAt`, `Section`, `ReadAtStream`), `localfd.rs` (`receive_firmware_fd` with SCM_RIGHTS round-trip and bad-marker tests), `localipsw.rs` (`open_local_ipsw`, `parse_local_ipsw`, `IpswMember`, `LocalIpsw::section`, `LocalIpsw::tree`, ZIP64 and CRC tests), `aea/` (`Metadata`, `read_metadata`, `info`, `fetch_fcs_key`, `decrypt`/`decrypt_file`, `Reader`, `Compression`; LZFSE/LZVN/LZBITMAP/LZMA/ZLIB codecs, SHA-256/Murmur64 checksums, multi-threaded cluster decrypt + padding verification, concurrent LRU single-flight `Reader`), and `identity.rs` (`IDENTITY_FILE`, `PHONE_MODEL`, `panel_for_model`, `write_identity`).
-Next: wire `main.go` CLI/library dispatch in `lib.rs`.
-Full workspace `cargo test -p oneios-fwprep --offline` passes (57/57 tests).
+Done:
+- `flags.rs` (`FlagSet`), `plistx.rs` (binary/XML plist helpers), `util.rs` (`Error`, `Result`, `TICK_INTERVAL`, file/atomic helpers), `readat.rs` (`ReadAt`, `Section`, `ReadAtStream`).
+- `localfd.rs` (`receive_firmware_fd`: SCM_RIGHTS single-fd handoff over private Unix socket, rejecting invalid messages and closing extra descriptors).
+- `localipsw.rs` (`open_local_ipsw`, `parse_local_ipsw`, `IpswMember`, `LocalIpsw::section`, `LocalIpsw::tree`, ZIP64 and CRC verification).
+- `aea/` (`Metadata`, `read_metadata`, `info`, `fetch_fcs_key`, `FcsDial`, `DEFAULT_DIAL`, `decrypt`/`decrypt_file`, `Reader`, `Compression`; LZFSE/LZVN/LZBITMAP/LZMA/ZLIB codecs, SHA-256/Murmur64 checksums, multi-threaded cluster decrypt + padding verification, concurrent LRU single-flight `ReadAt` reader).
+- `identity.rs` (`IDENTITY_FILE`, `PHONE_MODEL`, `panel_for_model`, `write_identity` using `registry::DtNode::prop`).
+- `lib.rs` (`USAGE`, `dispatch`, `run`, `main_args` matching `main.go` subcommand dispatch and exit codes 0/1/2).
+
+Checks: `cd tools/oneios-tool && cargo test -p oneios-fwprep --offline` passes (58/58 tests, 0 warnings); `rustfmt --edition 2021 --check` passes on all slice A files. Not booted on phone (host-tested only).
 
 ## B. Cache and registry
 

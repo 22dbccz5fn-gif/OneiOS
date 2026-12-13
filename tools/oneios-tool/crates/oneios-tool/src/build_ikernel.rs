@@ -49,6 +49,16 @@ pub enum Target {
 const EVERY: [Target; 6] = [Target::Ref, Target::Rust, Target::Fwprep, Target::Guest, Target::Gpu, Target::Gpuhost];
 const RUST_PORTS: [Target; 2] = [Target::Rust, Target::Gpuhost];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum GpuPart {
+    Sources,
+    Lib,
+    Host,
+    Record,
+    Driver,
+    Bundle,
+}
+
 #[derive(ClapArgs, Debug, Default)]
 pub struct Args {
     /// What to build (default: rust gpuhost)
@@ -57,6 +67,9 @@ pub struct Args {
     /// Leave a target out (repeatable)
     #[arg(long, value_enum)]
     skip: Vec<Target>,
+    /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
+    #[arg(long, value_enum, value_delimiter = ',')]
+    gpu_parts: Vec<GpuPart>,
     /// The output folder (default: out/ikernel)
     #[arg(long, value_name = "DIR")]
     out: Option<PathBuf>,
@@ -113,6 +126,7 @@ pub(crate) struct Ctx {
     pub cache: PathBuf,
     pub jobs: usize,
     pub src_override: Option<PathBuf>,
+    pub gpu_parts: Vec<GpuPart>,
     source: Mutex<Option<PathBuf>>,
 }
 
@@ -178,13 +192,14 @@ pub(crate) fn check_source(root: &Path) -> Result<String> {
 }
 
 impl Ctx {
-    fn new(root: &Path, out: PathBuf, jobs: usize, src_override: Option<PathBuf>) -> Self {
+    fn new(root: &Path, out: PathBuf, jobs: usize, src_override: Option<PathBuf>, gpu_parts: Vec<GpuPart>) -> Self {
         Self {
             root: root.to_path_buf(),
             out,
             cache: root.join("out/ikernel-cache"),
             jobs,
             src_override,
+            gpu_parts,
             source: Mutex::new(None),
         }
     }
@@ -354,14 +369,76 @@ pub(crate) fn copy_into_place(source: &Path, destination: &Path, mode: u32) -> R
     Ok(())
 }
 
+/// The NDK (OneiOS's pinned one, `build_runtime::android_ndk`) and its LLVM prebuilt `bin/` directory.
+pub(crate) fn ndk_bin() -> Result<(PathBuf, PathBuf)> {
+    crate::build_runtime::android_ndk().map_err(|e| e.to_string())
+}
+
 /// The NDK (OneiOS's pinned one, `build_runtime::android_ndk`) and its clang for an API level.
 pub(crate) fn ndk_clang(api: &str, cxx: bool) -> Result<(PathBuf, PathBuf)> {
-    let (ndk, tools) = crate::build_runtime::android_ndk().map_err(|e| e.to_string())?;
+    let (ndk, tools) = ndk_bin()?;
     let clang = tools.join(format!("aarch64-linux-android{api}-clang{}", if cxx { "++" } else { "" }));
     if !clang.is_file() {
         return Err(format!("no {} in the NDK", clang.display()));
     }
     Ok((ndk, clang))
+}
+
+/// Locate `codesign_allocate` for OneiOS's iOS signing (`oneios_ios::sign`).
+pub(crate) fn ios_allocator(root: &Path) -> Result<PathBuf> {
+    oneios_ios::sign::allocator(root).or_else(|error| {
+        if let Some(ld) = std::env::var_os("IOS_LD").filter(|value| !value.is_empty()) {
+            let candidate = PathBuf::from(ld).with_file_name("codesign_allocate");
+            if oneios_ios::is_executable(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        if cfg!(target_os = "macos") {
+            let output = Command::new("xcrun")
+                .args(["--sdk", "iphoneos", "--find", "codesign_allocate"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if output.status.success() {
+                return Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()));
+            }
+        }
+        Err(error.to_string())
+    })
+}
+
+/// Run `work` over `items` with at most `jobs` threads in parallel, returning the first error if any fails.
+pub(crate) fn run_parallel<T: Sync, F: Fn(&T) -> Result<()> + Sync>(items: &[T], jobs: usize, work: F) -> Result<()> {
+    let workers = jobs.max(1).min(items.len().max(1));
+    if workers == 1 || items.len() <= 1 {
+        for item in items {
+            work(item)?;
+        }
+        return Ok(());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if first_error.lock().unwrap().is_some() {
+                    break;
+                }
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(idx) else { break };
+                if let Err(err) = work(item) {
+                    let mut slot = first_error.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    match first_error.into_inner().unwrap() {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------- ref: the C++ reference
@@ -472,7 +549,7 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
         return stage_runtime_from_dir(Path::new(&dir), out);
     }
-    let ctx = Ctx::new(root, out.to_path_buf(), jobs()?, None);
+    let ctx = Ctx::new(root, out.to_path_buf(), jobs()?, None, Vec::new());
     let engine = build_port(&ctx, "ikernel")?;
     let gpuhost = build_port(&ctx, "ikernel-gpuhost")?;
     for (built, bin) in [(&engine, "ikernel"), (&gpuhost, "ikernel-gpuhost")] {
@@ -572,7 +649,7 @@ pub fn main(args: Args, root: &Path) -> i32 {
             return 2;
         }
     };
-    let ctx = Ctx::new(root, out, jobs, args.src);
+    let ctx = Ctx::new(root, out, jobs, args.src, args.gpu_parts);
     let mut outcomes = Vec::new();
     for target in targets {
         let _prefix = job::step_prefix(name(target));

@@ -121,7 +121,18 @@ sync_bounded() {
     sb=$!; sn=0
     while [ $sn -lt 25 ] && [ -d "$P/$sb" ]; do sleep 0.2; sn=$((sn + 1)); done
 }
+# Unlinks any copied host Wi-Fi credential files staged for ikernel's net_uplink so saved
+# credentials never persist on disk across returns, early exits, or failsafe reboots.
+scrub_ikernel_wifi_creds() {
+    rm -f "$S/data/ikernel-scratch/WifiConfigStore.xml" \
+          "$S/data/ikernel-scratch/WifiConfigStore-legacy.xml" \
+          "$S/data/ikernel-scratch/wpa_supplicant.conf" \
+          "$S/data/ikernel-scratch/host-wifi-snapshot" 2>/dev/null
+    return 0
+}
 do_reboot() { # <reason word>
+    # Never leave copied Wi-Fi credentials on disk across a reboot.
+    scrub_ikernel_wifi_creds
     # Nothing of the session's on the screen while the phone restarts.
     bootui_end
     sync_bounded
@@ -734,6 +745,13 @@ if [ -n "$left" ]; then
         left=$(session_left)
         pass=$((pass + 1))
     done
+fi
+# Always delete any copied host Wi-Fi credentials (even if xnuhost exited early or was SIGKILL'd)
+# and clean up any leftover ikernel policy-routing rule/table (table 208, pref 16015).
+scrub_ikernel_wifi_creds
+if [ -z "$T" ] && [ "$(cat "$BASE/engine" 2>/dev/null)" = ikernel ] && command -v ip >/dev/null 2>&1; then
+    ip -4 rule del from all lookup 208 pref 16015 2>/dev/null || true
+    ip -4 route flush table 208 2>/dev/null || true
 fi
 
 # The display helper (OneiOS's runtime/display; oneios_switch.sh starts it on

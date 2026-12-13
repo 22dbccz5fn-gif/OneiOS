@@ -843,6 +843,15 @@ takeover_memory() {
     esac
     rm -f "$CTL/base/swappiness"
     v=$(takeover_conf takeover-swappiness)
+    sw_from="takeover-swappiness=$v"
+    if [ -z "$v" ] && [ "${ONEIOS_ENGINE:-${ENGINE:-xnu}}" = ikernel ]; then
+        # Zero-swap default for engine=ikernel: prevents Samsung's aggressive default vm.swappiness (130-160) from
+        # swapping iOS/ikernel anonymous pages to zram (especially on kernels where cgroup v2 memory.swap.max is not
+        # exposed). Explicit takeover-swappiness=keep or takeover-swappiness=N in xnuhost.conf always wins, and
+        # oneios_return.sh restores One UI's saved value from control/base/swappiness on every return.
+        v=0
+        sw_from="engine=ikernel zero-swap default"
+    fi
     case "${v:-keep}" in
         keep) return 0 ;;
         *[!0-9]*) echo "Android takeover: takeover-swappiness=$v is not keep or 0-200: vm.swappiness left as it is"; return 0 ;;
@@ -853,10 +862,66 @@ takeover_memory() {
     if ! { printf '%s\n' "$old" 2>/dev/null > "$CTL/base/swappiness.tmp" && mv -f "$CTL/base/swappiness.tmp" "$CTL/base/swappiness"; }; then
         echo "Android takeover: vm.swappiness $old could not be saved: left as it is"
     elif echo "$v" 2>/dev/null > "$P/sys/vm/swappiness"; then
-        echo "Android takeover: vm.swappiness $old -> $(cat "$P/sys/vm/swappiness" 2>/dev/null) for the session (takeover-swappiness=$v; control/base/swappiness: the return writes $old back)"
+        echo "Android takeover: vm.swappiness $old -> $(cat "$P/sys/vm/swappiness" 2>/dev/null) for the session ($sw_from; control/base/swappiness: the return writes $old back)"
     else
         rm -f "$CTL/base/swappiness"
         echo "Android takeover: vm.swappiness $old could not be written: left as it is"
+    fi
+}
+# Places the calling shell (which execs xnuhost) into /sys/fs/cgroup/oneios_session with zero-swap enforcement
+# (memory.swap.max=0 when exposed by the memory controller), uncapped memory.max, all online CPUs in cpuset (v2 and
+# Android v1 /dev/cpuset), and root /dev/cpuctl so Android's background/restricted cpuctl group never caps
+# cpu.uclamp.max or cpu.shares. Never touches the launcher, return watcher, or /sys/power.
+inner_cgroup_setup() {
+    CG="$T/sys/fs/cgroup/oneios_session"
+    if [ -f "$T/sys/fs/cgroup/cgroup.controllers" ] && mkdir -p "$CG" 2>/dev/null && echo $$ 2>/dev/null > "$CG/cgroup.procs"; then
+        echo "oneios inner: cgroup /sys/fs/cgroup/oneios_session"
+        if [ -f "$CG/memory.swap.max" ]; then
+            if echo 0 2>/dev/null > "$CG/memory.swap.max"; then
+                echo "oneios inner: cgroup memory.swap.max=$(cat "$CG/memory.swap.max" 2>/dev/null) (zero-swap enforced)"
+            else
+                echo "oneios inner: cgroup memory.swap.max not written (left at $(cat "$CG/memory.swap.max" 2>/dev/null))"
+            fi
+        else
+            echo "oneios inner: cgroup /sys/fs/cgroup/oneios_session has no memory.swap.max (memory controller not exposed)"
+        fi
+        # Clear any stale RAM ceiling left on an existing oneios_session directory; iOS gets all available RAM.
+        if [ -f "$CG/memory.max" ] && [ "$(cat "$CG/memory.max" 2>/dev/null)" != max ]; then
+            if echo max 2>/dev/null > "$CG/memory.max"; then
+                echo "oneios inner: cgroup memory.max=$(cat "$CG/memory.max" 2>/dev/null) (uncapped)"
+            fi
+        fi
+        if [ -f "$CG/cpuset.cpus" ]; then
+            _online=$(cat "$T/sys/devices/system/cpu/online" 2>/dev/null)
+            _eff=$(cat "$CG/cpuset.cpus.effective" 2>/dev/null)
+            _cur=$(cat "$CG/cpuset.cpus" 2>/dev/null)
+            if [ -n "$_online" ] && { [ -n "$_cur" ] && [ "$_cur" != "$_online" ] || [ -n "$_eff" ] && [ "$_eff" != "$_online" ]; }; then
+                echo "$_online" 2>/dev/null > "$CG/cpuset.cpus"
+                _eff=$(cat "$CG/cpuset.cpus.effective" 2>/dev/null)
+                _cur=$(cat "$CG/cpuset.cpus" 2>/dev/null)
+            fi
+            echo "oneios inner: cgroup cpuset.cpus=${_cur:-inherited} (effective ${_eff:-none})"
+        fi
+    else
+        echo "oneios inner: no cgroup of its own (/sys/fs/cgroup/oneios_session); the return ends the session by its mount namespace"
+    fi
+    # Every core for the guest's vCPUs / iOS threads. Android's v1 cpusets (/dev/cpuset) still
+    # apply under the v2 group above: this shell kept the cpuset of the root
+    # shell the app started (top-app while the app was in front, background
+    # once it was not), and background and system-background allow the
+    # A520s only, where xnuhost's cpu-pin cannot put a vCPU on the X4 or an
+    # A720 (sched_setaffinity is limited to the cpuset). The cpuset's root has
+    # every core, as for the watcher and the key readers (out_of_the_way).
+    # xnuhost logs the cpuset it runs in ("cpu: xnuhost's cpuset ...").
+    if [ -w "$T/dev/cpuset/cgroup.procs" ] && echo $$ 2>/dev/null > "$T/dev/cpuset/cgroup.procs"; then
+        echo "oneios inner: cpuset / (cpus $(cat "$T/dev/cpuset/cpus" 2>/dev/null))"
+    else
+        echo "oneios inner: cpuset kept: $(cat "$P/$$/cpuset" 2>/dev/null) (cpus $(grep Cpus_allowed_list "$P/$$/status" 2>/dev/null | awk '{print $2}'))"
+    fi
+    # Move out of any Android v1 cpuctl group (e.g. background/restricted, which may cap cpu.uclamp.max or cpu.shares)
+    # into the cpuctl root, matching out_of_the_way(). Leaves cgroup v2 (/sys/fs/cgroup/oneios_session) untouched.
+    if [ -w "$T/dev/cpuctl/cgroup.procs" ] && echo $$ 2>/dev/null > "$T/dev/cpuctl/cgroup.procs"; then
+        echo "oneios inner: cpuctl / (uclamp.max $(cat "$T/dev/cpuctl/cpu.uclamp.max" 2>/dev/null || echo -))"
     fi
 }
 takeover_checks() { # <xnuhost to ask>
@@ -1372,25 +1437,7 @@ case "$MODE" in
         # cgroup v2 (its root has cgroup.controllers) the return has the mount
         # namespace alone, as before.
         at "the session's cgroup"
-        CG=/sys/fs/cgroup/oneios_session
-        if [ -f /sys/fs/cgroup/cgroup.controllers ] && mkdir -p "$CG" 2>/dev/null && echo $$ > "$CG/cgroup.procs" 2>/dev/null; then
-            echo "oneios inner: cgroup $CG"
-        else
-            echo "oneios inner: no cgroup of its own ($CG); the return ends the session by its mount namespace"
-        fi
-        # Every core for the guest's vCPUs. Android's v1 cpusets (/dev/cpuset) still
-        # apply under the v2 group above: this shell kept the cpuset of the root
-        # shell the app started (top-app while the app was in front, background
-        # once it was not), and background and system-background allow the
-        # A520s only, where xnuhost's cpu-pin cannot put a vCPU on the X4 or an
-        # A720 (sched_setaffinity is limited to the cpuset). The cpuset's root has
-        # every core, as for the watcher and the key readers (out_of_the_way).
-        # xnuhost logs the cpuset it runs in ("cpu: xnuhost's cpuset ...").
-        if [ -w /dev/cpuset/cgroup.procs ] && echo $$ > /dev/cpuset/cgroup.procs 2>/dev/null; then
-            echo "oneios inner: cpuset / (cpus $(cat /dev/cpuset/cpus 2>/dev/null))"
-        else
-            echo "oneios inner: cpuset kept: $(cat /proc/$$/cpuset 2>/dev/null) (cpus $(grep Cpus_allowed_list /proc/$$/status 2>/dev/null | awk '{print $2}'))"
-        fi
+        inner_cgroup_setup
         # The switch is exempt from the OOM killer (-1000) and xnuhost would
         # inherit that: with memory gone the kernel would then end One UI's
         # daemons, or panic. The guest is what goes first; its end is a return.
@@ -1538,6 +1585,11 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         mkdir -p "$CTL/base"
         takeover_memory
+        exit 0 ;;
+    --cgroup-setup)
+        # The tests' way in: the session cgroup, zero-swap, cpuset and cpuctl setup against a fake sysfs/dev.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        inner_cgroup_setup
         exit 0 ;;
     --feed)
         # One UI's system_server opened Samsung's software watchdog (100 s) and

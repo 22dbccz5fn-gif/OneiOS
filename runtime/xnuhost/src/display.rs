@@ -2560,15 +2560,22 @@ mod kms {
         Ok(())
     }
 
-    /// Sanity-checks a no-op `ATOMIC_TEST_ONLY` commit on `target.plane` (and `target.split_plane`, if any) with
-    /// `FB_ID = fb`. Does not pass a fence pointer since `TEST_ONLY` must not allocate sync_file descriptors.
-    pub fn test_atomic_flip(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<(), String> {
-        let (count, mut objs, mut counts, mut props, mut vals) = match target.split_plane {
+    /// Builds the `FB_ID` object/property arrays for an `ATOMIC_TEST_ONLY` check across `target.plane` (and
+    /// `target.split_plane` when dual-SSPP `LM_SPLIT` is active). Does not attach a fence pointer since `TEST_ONLY`
+    /// must not allocate sync_file descriptors.
+    pub fn build_test_only_flip_arrays(target: AtomicTarget, fb: u32) -> (u32, [u32; 2], [u32; 2], [u32; 2], [u64; 2]) {
+        match target.split_plane {
             Some((r_plane, r_fb_prop)) => {
                 (2u32, [target.plane, r_plane], [1u32, 1u32], [target.fb_prop, r_fb_prop], [fb as u64, fb as u64])
             }
             None => (1u32, [target.plane, 0], [1u32, 0], [target.fb_prop, 0], [fb as u64, 0]),
-        };
+        }
+    }
+
+    /// Runs `DRM_MODE_ATOMIC_TEST_ONLY` across `target.plane` (and `target.split_plane`, if any) with `FB_ID = fb`,
+    /// returning the raw OS error on rejection so callers can distinguish `EBUSY` from permanent modifier rejection.
+    pub fn test_atomic_flip_io(raw: RawFd, target: AtomicTarget, fb: u32) -> std::io::Result<()> {
+        let (count, mut objs, mut counts, mut props, mut vals) = build_test_only_flip_arrays(target, fb);
         let mut test = Atomic {
             flags: ATOMIC_TEST_ONLY,
             count_objs: count,
@@ -2580,9 +2587,15 @@ mod kms {
             user_data: 0,
         };
         if !call(raw, ATOMIC, &mut test) {
-            return Err(format!("ATOMIC(TEST_ONLY) plane {}: {}", target.plane, std::io::Error::last_os_error()));
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Sanity-checks a no-op `ATOMIC_TEST_ONLY` commit on `target.plane` (and `target.split_plane`, if any) with
+    /// `FB_ID = fb`. Does not pass a fence pointer since `TEST_ONLY` must not allocate sync_file descriptors.
+    pub fn test_atomic_flip(raw: RawFd, target: AtomicTarget, fb: u32) -> Result<(), String> {
+        test_atomic_flip_io(raw, target, fb).map_err(|e| format!("ATOMIC(TEST_ONLY) plane {}: {e}", target.plane))
     }
 
     #[repr(C)]
@@ -4689,6 +4702,86 @@ type InFenceCacheEntry = (u32, (Option<u32>, Option<u32>));
 /// Cached `(primary_plane_id, left_in_fence_prop, right_in_fence_prop)` probed once for zero-copy dma-buf flips.
 static IN_FENCE_CACHE: Mutex<Option<InFenceCacheEntry>> = Mutex::new(None);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModifierCacheKey {
+    plane: u32,
+    split_plane: Option<u32>,
+    modifier: u64,
+}
+
+#[derive(Debug)]
+enum ModifierCheck {
+    /// Linear modifier or previously accepted by cached `ATOMIC_TEST_ONLY`.
+    Allowed,
+    /// First time this non-linear modifier passed `ATOMIC_TEST_ONLY` across the active plane(s); log once.
+    NewlyAccepted,
+    /// Previously rejected by cached `ATOMIC_TEST_ONLY` (already logged).
+    CachedRejected,
+    /// First time this non-linear modifier failed `ATOMIC_TEST_ONLY` (cached now); log once.
+    NewlyRejected(std::io::Error),
+    /// Transient `EBUSY` (not cached so the next import can retry).
+    Busy(std::io::Error),
+}
+
+/// Per-modifier `DRM_MODE_ATOMIC_TEST_ONLY` pass/fail cache keyed by active plane configuration (including dual-SSPP
+/// split planes `L` and `R`). Non-linear modifiers (e.g. Qualcomm UBWC `0x0500_0000_0000_0001`) are validated once
+/// before any commit so unsupported modifiers fail cleanly back to linear (`0x0`) without ever producing a black frame.
+#[derive(Default)]
+struct ModifierTestCache {
+    entries: Vec<(ModifierCacheKey, bool)>,
+}
+
+impl ModifierTestCache {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn key(target: kms::AtomicTarget, modifier: u64) -> ModifierCacheKey {
+        ModifierCacheKey { plane: target.plane, split_plane: target.split_plane.map(|(rp, _)| rp), modifier }
+    }
+
+    fn cached(&self, target: kms::AtomicTarget, modifier: u64) -> Option<bool> {
+        if modifier == kms::DRM_FORMAT_MOD_LINEAR {
+            return Some(true);
+        }
+        let key = Self::key(target, modifier);
+        self.entries.iter().find(|(k, _)| *k == key).map(|(_, ok)| *ok)
+    }
+
+    fn validate_with<F>(&mut self, target: kms::AtomicTarget, modifier: u64, probe: F) -> ModifierCheck
+    where
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        if modifier == kms::DRM_FORMAT_MOD_LINEAR {
+            return ModifierCheck::Allowed;
+        }
+        let key = Self::key(target, modifier);
+        if let Some((_, accepted)) = self.entries.iter().find(|(k, _)| *k == key) {
+            return if *accepted { ModifierCheck::Allowed } else { ModifierCheck::CachedRejected };
+        }
+        match probe() {
+            Ok(()) => {
+                self.entries.push((key, true));
+                ModifierCheck::NewlyAccepted
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => ModifierCheck::Busy(e),
+            Err(e) => {
+                self.entries.push((key, false));
+                ModifierCheck::NewlyRejected(e)
+            }
+        }
+    }
+}
+
+static MODIFIER_TEST_CACHE: Mutex<ModifierTestCache> = Mutex::new(ModifierTestCache::new());
+
+fn plane_desc(target: kms::AtomicTarget) -> String {
+    match target.split_plane {
+        Some((rp, _)) => format!("split planes L={}+R={}", target.plane, rp),
+        None => format!("plane {}", target.plane),
+    }
+}
+
 fn resolve_in_fence_props(raw: RawFd, target: kms::AtomicTarget) -> (Option<u32>, Option<u32>) {
     let mut cache = IN_FENCE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((plane, props)) = *cache {
@@ -4727,6 +4820,9 @@ pub fn drm_atomic_ready() -> bool {
 }
 
 /// Imports a DMA-BUF fd as a DRM framebuffer on the active DRM device (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
+/// For non-linear modifiers (e.g. Qualcomm UBWC `0x0500_0000_0000_0001`) under atomic KMS, validates the framebuffer
+/// with `DRM_MODE_ATOMIC_TEST_ONLY` across the active plane(s) (both `L` and `R` when dual-SSPP split is enabled),
+/// caching pass/fail per modifier and logging once.
 #[allow(clippy::too_many_arguments)]
 pub fn import_dma_buf(
     dmabuf_fd: RawFd,
@@ -4744,7 +4840,63 @@ pub fn import_dma_buf(
     if drm.closed {
         return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DRM closed"));
     }
-    kms::import_framebuffer(drm.fd.as_raw_fd(), dmabuf_fd, width, height, stride, offset, fourcc, modifier)
+    let raw = drm.fd.as_raw_fd();
+    let atomic_target = (drm.present == Present::Atomic).then_some(drm.atomic).flatten();
+    if modifier != kms::DRM_FORMAT_MOD_LINEAR {
+        if let Some(target) = atomic_target {
+            let cache = MODIFIER_TEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.cached(target, modifier) == Some(false) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("DRM modifier {modifier:#018x} rejected by cached KMS ATOMIC_TEST_ONLY"),
+                ));
+            }
+        }
+    }
+    let fb = kms::import_framebuffer(raw, dmabuf_fd, width, height, stride, offset, fourcc, modifier)?;
+    if modifier != kms::DRM_FORMAT_MOD_LINEAR {
+        if let Some(target) = atomic_target {
+            let check = {
+                let mut cache = MODIFIER_TEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.validate_with(target, modifier, || kms::test_atomic_flip_io(raw, target, fb.fb_id))
+            };
+            match check {
+                ModifierCheck::Allowed => {}
+                ModifierCheck::NewlyAccepted => {
+                    logi!(
+                        "display: KMS ATOMIC_TEST_ONLY accepted modifier {:#018x} on {}",
+                        modifier,
+                        plane_desc(target)
+                    );
+                }
+                ModifierCheck::CachedRejected => {
+                    kms::destroy_framebuffer(raw, fb.fb_id, fb.handle);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!("DRM modifier {modifier:#018x} rejected by cached KMS ATOMIC_TEST_ONLY"),
+                    ));
+                }
+                ModifierCheck::NewlyRejected(e) => {
+                    kms::destroy_framebuffer(raw, fb.fb_id, fb.handle);
+                    loge!(
+                        "display: KMS ATOMIC_TEST_ONLY rejected modifier {:#018x} on {} ({}): falling back to linear",
+                        modifier,
+                        plane_desc(target),
+                        e
+                    );
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        format!("DRM modifier {modifier:#018x} rejected by KMS ATOMIC_TEST_ONLY: {e}"),
+                    ));
+                }
+                ModifierCheck::Busy(e) => {
+                    kms::destroy_framebuffer(raw, fb.fb_id, fb.handle);
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(fb)
 }
 
 /// Removes an imported DMA-BUF framebuffer and closes its GEM handle.
@@ -4781,18 +4933,83 @@ pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<O
     Ok(out)
 }
 
-/// Restores the DRM plane(s) back to the active dumb framebuffer so imported DMA-BUF framebuffers can be removed
-/// cleanly when a scanout connection closes or the session stops. Returns the replacing commit's out-fence, if any.
-pub fn restore_dumb_fb() -> Option<OwnedFd> {
+/// Zeroes a KMS dumb buffer to solid black (`0x00`, BGRX/XRGB) in parallel strips across worker threads so lock/blank
+/// transitions never perform single-threaded full-frame CPU pixel writes.
+fn clear_dumb_buf_parallel(buf: &DrmBuf) {
+    let total = buf.len as usize;
+    if buf.map.is_null() || total == 0 {
+        return;
+    }
+    let threads = 4usize.min((total / 65_536).max(1));
+    if threads <= 1 {
+        // SAFETY: `buf.map` covers `total` writable bytes of the active dumb buffer mapping.
+        unsafe { std::ptr::write_bytes(buf.map, 0, total) };
+        return;
+    }
+    let base = buf.map as usize;
+    let chunk = (total / threads) & !63usize;
+    std::thread::scope(|s| {
+        for i in 0..threads {
+            let start = i * chunk;
+            let len = if i + 1 == threads { total - start } else { chunk };
+            if len == 0 {
+                continue;
+            }
+            s.spawn(move || {
+                // SAFETY: disjoint `[start..start + len)` slice within `buf.map[..total]`.
+                unsafe { std::ptr::write_bytes((base + start) as *mut u8, 0, len) };
+            });
+        }
+    });
+}
+
+/// Clears an inactive KMS dumb buffer to solid black and flips both atomic plane(s) to it cleanly, retrying once after
+/// waiting (bounded 25 ms via `poll`) on `wait_fence` if KMS returns `EBUSY` while a previous scanout flip is still
+/// latching. Used on display-off (`IDPW(false)`) and scanout teardown so neither lock nor unlock flashes a stale frame.
+pub fn blank_dumb_fb(wait_fence: Option<RawFd>) -> Option<OwnedFd> {
     let d = DISPLAY.get()?;
     let m = d.drm.as_ref()?;
+    let (raw, target, fb) = {
+        let mut drm = lock_drm(m);
+        if drm.closed || drm.present != Present::Atomic {
+            return None;
+        }
+        let target = drm.atomic?;
+        if drm.bufs.is_empty() {
+            return None;
+        }
+        let idx = if drm.bufs.len() > 1 { (drm.chain.front + 1) % drm.bufs.len() } else { 0 };
+        clear_dumb_buf_parallel(&drm.bufs[idx]);
+        drm.chain.front = idx;
+        drm.damage_epoch = drm.damage_epoch.wrapping_add(1);
+        let fb = drm.bufs[idx].fb;
+        let raw = drm.fd.as_raw_fd();
+        match kms::atomic_flip_in_fence(raw, target, fb, None, (None, None)) {
+            Ok(out) => return out,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => (raw, target, fb),
+            Err(_) => return None,
+        }
+    };
+    // Previous commit was still latching; wait briefly (up to 25 ms) for its out-fence without polling, then retry once.
+    if let Some(fence_fd) = wait_fence {
+        if fence_fd >= 0 {
+            let mut pfd = libc::pollfd { fd: fence_fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid pollfd on an open sync_file fd.
+            unsafe { libc::poll(&mut pfd, 1, 25) };
+        }
+    }
     let drm = lock_drm(m);
     if drm.closed || drm.present != Present::Atomic {
         return None;
     }
-    let target = drm.atomic?;
-    let fb = drm.bufs.get(drm.chain.front)?.fb;
-    kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, fb, None, (None, None)).ok().flatten()
+    kms::atomic_flip_in_fence(raw, target, fb, None, (None, None)).ok().flatten()
+}
+
+/// Restores the DRM plane(s) back to a clean solid-black dumb framebuffer so imported DMA-BUF framebuffers can be
+/// removed cleanly when a scanout connection closes or the session stops. Returns the replacing commit's out-fence, if
+/// any.
+pub fn restore_dumb_fb() -> Option<OwnedFd> {
+    blank_dumb_fb(None)
 }
 
 /// Whether a `sync_file` fence has signaled with success status (`SYNC_FILE_INFO`).
@@ -5844,5 +6061,146 @@ mod scanout_kms_tests {
 
         let none = vec![(10, 0, "FB_ID".to_string()), (11, 0, "CRTC_ID".to_string())];
         assert_eq!(kms::find_in_fence_prop(&none), None);
+    }
+
+    #[test]
+    fn clear_dumb_buf_parallel_zeroes_small_and_large_buffers_completely() {
+        let mut small = vec![0xA5u8; 4096];
+        let small_buf = super::DrmBuf { fb: 1, map: small.as_mut_ptr(), handle: 1, len: small.len() as u64 };
+        super::clear_dumb_buf_parallel(&small_buf);
+        assert!(small.iter().all(|&b| b == 0));
+
+        // Unaligned large buffer spanning 4 parallel strips (1 MiB + 137 tail bytes).
+        let mut large = vec![0x5Au8; 1024 * 1024 + 137];
+        let large_buf = super::DrmBuf { fb: 2, map: large.as_mut_ptr(), handle: 2, len: large.len() as u64 };
+        super::clear_dumb_buf_parallel(&large_buf);
+        assert!(large.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_only_flip_arrays_cover_single_and_split_planes() {
+        let single = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: None,
+            fence: AtomicFenceKind::CrtcOutFence { crtc: 41, prop: 99 },
+        };
+        let (count, objs, counts, props, vals) = kms::build_test_only_flip_arrays(single, 77);
+        assert_eq!(count, 1);
+        assert_eq!(objs[0], 31);
+        assert_eq!(counts[0], 1);
+        assert_eq!(props[0], 10);
+        assert_eq!(vals[0], 77);
+
+        let split = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: Some((32, 20)),
+            fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
+        };
+        let (count, objs, counts, props, vals) = kms::build_test_only_flip_arrays(split, 91);
+        assert_eq!(count, 2);
+        assert_eq!(objs, [31, 32]);
+        assert_eq!(counts, [1, 1]);
+        assert_eq!(props, [10, 20]);
+        assert_eq!(vals, [91, 91]);
+    }
+
+    #[test]
+    fn modifier_test_only_cache_accepts_rejects_and_skips_linear() {
+        const UBWC: u64 = 0x0500_0000_0000_0001;
+        const BAD_MOD: u64 = 0x0500_0000_0000_0002;
+        const BUSY_MOD: u64 = 0x0500_0000_0000_0003;
+
+        let split = AtomicTarget {
+            plane: 31,
+            fb_prop: 10,
+            split_plane: Some((32, 20)),
+            fence: AtomicFenceKind::CrtcSdeOutputFence { crtc: 41, prop: 88 },
+        };
+        let single = AtomicTarget { split_plane: None, ..split };
+        let mut cache = super::ModifierTestCache::new();
+        let mut probes = 0usize;
+
+        // Linear modifier (0) never runs TEST_ONLY.
+        assert!(matches!(
+            cache.validate_with(split, kms::DRM_FORMAT_MOD_LINEAR, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::Allowed
+        ));
+        assert_eq!(probes, 0);
+        assert_eq!(cache.cached(split, kms::DRM_FORMAT_MOD_LINEAR), Some(true));
+
+        // First UBWC buffer runs TEST_ONLY once and caches acceptance.
+        assert!(matches!(
+            cache.validate_with(split, UBWC, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::NewlyAccepted
+        ));
+        assert_eq!(probes, 1);
+        assert_eq!(cache.cached(split, UBWC), Some(true));
+
+        // Subsequent UBWC buffers hit cache without repeating TEST_ONLY.
+        assert!(matches!(
+            cache.validate_with(split, UBWC, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::Allowed
+        ));
+        assert_eq!(probes, 1);
+
+        // Rejected modifier caches failure so subsequent imports fast-fail without calling TEST_ONLY again.
+        assert!(matches!(
+            cache.validate_with(split, BAD_MOD, || {
+                probes += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            }),
+            super::ModifierCheck::NewlyRejected(_)
+        ));
+        assert_eq!(probes, 2);
+        assert_eq!(cache.cached(split, BAD_MOD), Some(false));
+        assert!(matches!(
+            cache.validate_with(split, BAD_MOD, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::CachedRejected
+        ));
+        assert_eq!(probes, 2);
+
+        // Transient EBUSY must NOT poison the cache.
+        assert!(matches!(
+            cache.validate_with(split, BUSY_MOD, || {
+                probes += 1;
+                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+            }),
+            super::ModifierCheck::Busy(_)
+        ));
+        assert_eq!(cache.cached(split, BUSY_MOD), None);
+        assert!(matches!(
+            cache.validate_with(split, BUSY_MOD, || {
+                probes += 1;
+                Ok(())
+            }),
+            super::ModifierCheck::NewlyAccepted
+        ));
+        assert_eq!(probes, 4);
+
+        // Distinct plane layout (single vs dual-SSPP split) caches independently.
+        assert_eq!(cache.cached(single, UBWC), None);
+        assert!(matches!(
+            cache.validate_with(single, UBWC, || {
+                probes += 1;
+                Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+            }),
+            super::ModifierCheck::NewlyRejected(_)
+        ));
+        assert_eq!(cache.cached(single, UBWC), Some(false));
+        assert_eq!(cache.cached(split, UBWC), Some(true));
     }
 }

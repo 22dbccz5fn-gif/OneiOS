@@ -246,6 +246,7 @@ fn prepare_source(ctx: &Ctx, idroid_src: &Path, gpu_src_root: &Path, pin: &Sourc
     let stamp_path = dir.join(".git/oneios-gpu-stamp");
     let want_stamp = source_stamp(&pin.commit, &patch_dir, &overlay_dir)?;
     let mut patches = sorted_patch_files(&patch_dir)?;
+    // OneiOS overlays run after the iDroid series. Their bytes and filenames also invalidate the source stamp.
     patches.extend(sorted_patch_files(&overlay_dir)?);
     let has_patches = (patch_dir.is_dir() && patch_dir.join("prepare.sh").is_file()) || !patches.is_empty();
 
@@ -1220,6 +1221,34 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reims_android_overlays_are_numbered_mail_patches() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let directory = repo.join("runtime/ikernel-gpuhost/patches/reims-vgpu");
+        let patches = sorted_patch_files(&directory).unwrap();
+        for (offset, name) in [
+            "0003-android-use-kms-screen-refresh.patch",
+            "0004-android-wake-control-ring-producers.patch",
+            "0005-android-prefer-compositor-queue-workers.patch",
+            "0006-android-pace-poster-command-buffer-parts.patch",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let patch = &patches[offset + 2];
+            assert_eq!(patch.file_name().unwrap(), name);
+            let body = fs::read_to_string(patch).unwrap();
+            assert!(body.contains("\nSubject: [PATCH] "));
+            let checked =
+                Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(patch).output().unwrap();
+            assert!(
+                checked.status.success() && !checked.stdout.is_empty(),
+                "{name}: {}",
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
 
     #[test]
     fn sources_lock_parses_pins_and_rejects_malformed_lines() {

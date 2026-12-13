@@ -8,9 +8,10 @@
 //! - `BUFFER` ("OSBF") + dma-buf fd -> imported once via `PRIME_FD_TO_HANDLE` + `ADDFB2` (with modifier when
 //!   non-linear) and cached by 64-bit buffer id; modifier logged once per imported buffer.
 //! - `FRAME` ("OSFR") + optional acquire sync_file fd -> atomic KMS flip with `IN_FENCE_FD` and out-fence; previous
-//!   on-screen frame released immediately via `RELEASED` ("OSRL") carrying the replacing commit's out-fence. If KMS
-//!   returns `EBUSY`, a newer `FRAME` supersedes the pending one (mailbox) and releases the skipped frame with its own
-//!   acquire fence.
+//!   on-screen frame released immediately via `RELEASED` ("OSRL") carrying `prev`'s own `output_fence` on Qualcomm
+//!   `msm_drm` CRTC `output_fence` (command-mode `PP_DONE`), or the replacing commit's out-fence on standard video-mode
+//!   DRM drivers. If KMS returns `EBUSY`, a newer `FRAME` supersedes the pending one (mailbox) and releases the skipped
+//!   frame with its own acquire fence.
 //! - `FORGET` ("OSFG") -> removes buffer from cache and destroys its DRM framebuffer once off the screen, closing its
 //!   dma-buf fd.
 //!
@@ -404,18 +405,156 @@ pub trait ScanoutBackend: Send + 'static {
     fn destroy_buffer(&mut self, fb: ImportedFb);
     fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>>;
     fn restore(&mut self) -> Option<OwnedFd>;
+    /// Restores the panel to a clean blank framebuffer, optionally waiting briefly on `wait_fence` if KMS reports
+    /// `EBUSY` while a previous flip is still latching. Defaults to [`Self::restore`].
+    fn restore_with_fence(&mut self, _wait_fence: Option<RawFd>) -> Option<OwnedFd> {
+        self.restore()
+    }
     fn fence_completed(&self, fd: RawFd) -> bool;
+    /// True when each commit's `out_fence` signals when THAT commit's buffer finishes being read by the display
+    /// controller (Qualcomm `msm_drm` CRTC `output_fence` / `CrtcSdeOutputFence`, which signals at `ctl_done_irq` /
+    /// `PP_DONE`). When true, replacing `prev` releases `prev` with `prev.out_fence` instead of waiting on Commit N's
+    /// `out_fence` (~2 VBlanks later). Standard video-mode DRM (`OUT_FENCE_PTR`) returns false.
+    fn out_fence_releases_self(&self) -> bool {
+        false
+    }
+}
+
+/// Read-only probe checking whether `/dev/dri/card*` exposes Qualcomm `msm_drm`'s CRTC `"output_fence"` property
+/// (matching `display.rs`'s `pick_atomic_fence` selection of `AtomicFenceKind::CrtcSdeOutputFence`).
+fn probe_sde_output_fence() -> bool {
+    use xh_core::ioctl::{ioctl, iow, iowr};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct SetClientCap {
+        capability: u64,
+        value: u64,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct CardRes {
+        fb_id_ptr: u64,
+        crtc_id_ptr: u64,
+        connector_id_ptr: u64,
+        encoder_id_ptr: u64,
+        count_fbs: u32,
+        count_crtcs: u32,
+        count_connectors: u32,
+        count_encoders: u32,
+        min_width: u32,
+        max_width: u32,
+        min_height: u32,
+        max_height: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ObjGetProperties {
+        props_ptr: u64,
+        prop_values_ptr: u64,
+        count_props: u32,
+        obj_id: u32,
+        obj_type: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct GetProperty {
+        values_ptr: u64,
+        enum_blob_ptr: u64,
+        prop_id: u32,
+        flags: u32,
+        name: [u8; 32],
+        count_values: u32,
+        count_enum_blobs: u32,
+    }
+
+    const DRM_SET_CLIENT_CAP: u32 = iow(b'd', 0x0d, std::mem::size_of::<SetClientCap>());
+    const DRM_GETRESOURCES: u32 = iowr(b'd', 0xa0, std::mem::size_of::<CardRes>());
+    const DRM_GETPROPERTY: u32 = iowr(b'd', 0xaa, std::mem::size_of::<GetProperty>());
+    const DRM_OBJ_GETPROPERTIES: u32 = iowr(b'd', 0xb9, std::mem::size_of::<ObjGetProperties>());
+    const CLIENT_CAP_ATOMIC: u64 = 3;
+    const OBJECT_CRTC: u32 = 0xcccc_cccc;
+
+    if !display::drm_atomic_ready() {
+        return false;
+    }
+
+    for idx in 0..4 {
+        let Ok(path) = std::ffi::CString::new(format!("/dev/dri/card{idx}")) else { continue };
+        // SAFETY: read-only cloexec open on DRM card node; does not acquire DRM master.
+        let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if raw < 0 {
+            continue;
+        }
+        // SAFETY: fresh descriptor owned here and closed on drop.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut cap = SetClientCap { capability: CLIENT_CAP_ATOMIC, value: 1 };
+        // SAFETY: valid SetClientCap struct for DRM_IOCTL_SET_CLIENT_CAP.
+        if unsafe { ioctl(fd.as_raw_fd(), DRM_SET_CLIENT_CAP, &mut cap) }.is_err() {
+            continue;
+        }
+        let mut res = CardRes::default();
+        // SAFETY: zeroed CardRes to query counts.
+        if unsafe { ioctl(fd.as_raw_fd(), DRM_GETRESOURCES, &mut res) }.is_err() || res.count_crtcs == 0 {
+            continue;
+        }
+        let mut crtcs = vec![0u32; (res.count_crtcs as usize).min(32)];
+        let mut fbs = vec![0u32; (res.count_fbs as usize).min(64)];
+        let mut conns = vec![0u32; (res.count_connectors as usize).min(32)];
+        let mut encs = vec![0u32; (res.count_encoders as usize).min(32)];
+        res.crtc_id_ptr = crtcs.as_mut_ptr() as u64;
+        res.count_crtcs = crtcs.len() as u32;
+        res.fb_id_ptr = fbs.as_mut_ptr() as u64;
+        res.count_fbs = fbs.len() as u32;
+        res.connector_id_ptr = conns.as_mut_ptr() as u64;
+        res.count_connectors = conns.len() as u32;
+        res.encoder_id_ptr = encs.as_mut_ptr() as u64;
+        res.count_encoders = encs.len() as u32;
+        // SAFETY: pointers in `res` reference live vectors for the duration of the ioctl.
+        if unsafe { ioctl(fd.as_raw_fd(), DRM_GETRESOURCES, &mut res) }.is_err() {
+            continue;
+        }
+        for &crtc_id in crtcs.iter().take(res.count_crtcs as usize) {
+            let mut obj = ObjGetProperties { obj_id: crtc_id, obj_type: OBJECT_CRTC, ..Default::default() };
+            // SAFETY: count query for CRTC properties.
+            if unsafe { ioctl(fd.as_raw_fd(), DRM_OBJ_GETPROPERTIES, &mut obj) }.is_err() || obj.count_props == 0 {
+                continue;
+            }
+            let n = (obj.count_props as usize).min(128);
+            let mut prop_ids = vec![0u32; n];
+            let mut prop_vals = vec![0u64; n];
+            obj.props_ptr = prop_ids.as_mut_ptr() as u64;
+            obj.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+            obj.count_props = n as u32;
+            // SAFETY: pointers in `obj` reference live vectors of length `n`.
+            if unsafe { ioctl(fd.as_raw_fd(), DRM_OBJ_GETPROPERTIES, &mut obj) }.is_err() {
+                continue;
+            }
+            for &prop_id in prop_ids.iter().take(obj.count_props as usize) {
+                let mut gp = GetProperty { prop_id, ..Default::default() };
+                // SAFETY: valid GetProperty struct querying only the property name (count_* = 0).
+                if unsafe { ioctl(fd.as_raw_fd(), DRM_GETPROPERTY, &mut gp) }.is_ok() {
+                    let end = gp.name.iter().position(|&b| b == 0).unwrap_or(gp.name.len());
+                    if &gp.name[..end] == b"output_fence" {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Real DRM/KMS backend backed by `crate::display`.
 pub struct DrmScanoutBackend {
     refresh_mhz: u32,
     kgsl: Option<Arc<KgslBoost>>,
+    sde_output_fence: bool,
 }
 
 impl DrmScanoutBackend {
     pub fn new(panel_hz: u32, kgsl: Option<Arc<KgslBoost>>) -> Self {
-        Self { refresh_mhz: panel_hz.saturating_mul(1000), kgsl }
+        Self { refresh_mhz: panel_hz.saturating_mul(1000), kgsl, sde_output_fence: probe_sde_output_fence() }
     }
 }
 
@@ -457,8 +596,76 @@ impl ScanoutBackend for DrmScanoutBackend {
         display::restore_dumb_fb()
     }
 
+    fn restore_with_fence(&mut self, wait_fence: Option<RawFd>) -> Option<OwnedFd> {
+        display::blank_dumb_fb(wait_fence)
+    }
+
     fn fence_completed(&self, fd: RawFd) -> bool {
         display::fence_completed(fd)
+    }
+
+    fn out_fence_releases_self(&self) -> bool {
+        self.sde_output_fence
+    }
+}
+
+/// Favors `xh-ik-scanout` under normal CFS (`SCHED_OTHER`, `nice -8`, `uclamp.min = 768`, never realtime) so KMS
+/// atomic flip commits and `RELEASED` replies wake immediately on Big/Prime cores instead of stalling on idle
+/// E-cores. Best-effort: ignored on hosts without uclamp or `CAP_SYS_NICE`.
+fn boost_scanout_thread() {
+    // SAFETY: gettid and setpriority of this thread only (stays SCHED_OTHER).
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -8) };
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
+    const FLAGS: u64 = 0x08 | 0x10 | 0x20;
+    const SCANOUT_UCLAMP_MIN: u32 = 768;
+    let set = loop {
+        if crate::task::sched_setattr_uclamp(0, FLAGS, SCANOUT_UCLAMP_MIN, 0) == 0 {
+            break Ok(());
+        }
+        let e = xh_core::sys::errno();
+        if e != libc::EINTR {
+            break Err(e);
+        }
+    };
+    // The readback, said once a thread start (one line a session): what the kernel actually gave this thread.
+    let got = read_this_thread_sched();
+    let line = scanout_sched_line(set, got, -8, SCANOUT_UCLAMP_MIN);
+    logi!("{}", line);
+}
+
+/// (policy, nice, uclamp.min) of the calling thread, from `sched_getattr`.
+fn read_this_thread_sched() -> Option<(u32, i32, u32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Attr {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+        util_min: u32,
+        util_max: u32,
+    }
+    let mut a = Attr::default();
+    // SAFETY: sched_getattr of the calling thread (0) fills at most size_of::<Attr>() bytes of `a`.
+    let r = unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &mut a as *mut Attr, std::mem::size_of::<Attr>(), 0) };
+    (r == 0).then_some((a.policy, a.nice, a.util_min))
+}
+
+/// The scanout thread's boost line: ok when the policy is SCHED_OTHER (0) and nice and uclamp.min took.
+fn scanout_sched_line(set: Result<(), i32>, got: Option<(u32, i32, u32)>, nice: i32, uclamp: u32) -> String {
+    match (set, got) {
+        (_, Some((policy, n, u))) if policy == 0 && n == nice && u == uclamp => {
+            format!("ikernel: scanout: thread sched ok: SCHED_OTHER nice {n} uclamp.min {u}")
+        }
+        (set, Some((policy, n, u))) => format!(
+            "ikernel: scanout: thread sched off: policy {policy} nice {n} (want {nice}) uclamp.min {u} (want {uclamp}){}",
+            set.err().map(|e| format!(", sched_setattr errno {e}")).unwrap_or_default()
+        ),
+        (_, None) => "ikernel: scanout: thread sched unreadable (sched_getattr failed)".to_owned(),
     }
 }
 
@@ -474,6 +681,10 @@ struct ShownFrame {
     buffer: u64,
     seq: u32,
     shown_ns: u64,
+    /// Cloned copy of this frame's own commit out-fence when `backend.out_fence_releases_self()` is true
+    /// (Qualcomm `CrtcSdeOutputFence` / `PP_DONE`), so replacing `prev` releases `prev` with its own fence
+    /// instead of stalling 2 VBlanks on Commit N's `out_fence` (and survives `last_out_fence` clearing on `EBUSY`).
+    out_fence: Option<OwnedFd>,
 }
 
 struct PendingFrame {
@@ -518,6 +729,30 @@ impl ScanoutStats {
     }
 }
 
+struct ReadySignal {
+    reported: bool,
+    on_ready: Box<dyn FnMut() + Send>,
+}
+
+impl ReadySignal {
+    fn new(on_ready: Box<dyn FnMut() + Send>) -> Self {
+        Self { reported: false, on_ready }
+    }
+
+    fn default_session() -> Self {
+        Self::new(Box::new(|| {
+            crate::session::guest_frame(true);
+        }))
+    }
+
+    fn notify_once(&mut self) {
+        if !self.reported {
+            self.reported = true;
+            (self.on_ready)();
+        }
+    }
+}
+
 struct Connection {
     fd: OwnedFd,
     hello_done: bool,
@@ -529,6 +764,9 @@ struct Connection {
     on_screen: Option<ShownFrame>,
     pending: Option<PendingFrame>,
     last_out_fence: Option<OwnedFd>,
+    /// Out-fence of the blank/restore KMS commit issued on lock (`showing: true -> false`).
+    /// While unsignaled, the first post-unlock frame waits in `pending` until this blank boundary retires.
+    blank_fence: Option<OwnedFd>,
     waiting_busy: bool,
     flip_err_logged: bool,
     stats: ScanoutStats,
@@ -548,6 +786,7 @@ impl Connection {
             on_screen: None,
             pending: None,
             last_out_fence: None,
+            blank_fence: None,
             waiting_busy: false,
             flip_err_logged: false,
             stats: ScanoutStats::default(),
@@ -587,26 +826,48 @@ impl Connection {
         if let Some(p) = self.pending.take() {
             let _ = self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref());
         }
+        let wait_fence = self.last_out_fence.as_ref().map(|f| f.as_raw_fd());
         if let Some(shown) = self.on_screen.take() {
-            let restore_fence = backend.restore();
+            let restore_fence = backend.restore_with_fence(wait_fence);
             self.kms_owner.store(false, Ordering::Release);
+            self.blank_fence = restore_fence.as_ref().and_then(|f| f.try_clone().ok());
             let _ = self.send_released(shown.buffer, shown.seq, shown.shown_ns, restore_fence.as_ref());
             if let Some(fbuf) = self.forgotten_active.remove(&shown.buffer) {
                 self.retiring.push(RetiringBuffer { buf: fbuf, fence: restore_fence });
             }
         } else {
             self.kms_owner.store(false, Ordering::Release);
+            if self.blank_fence.as_ref().is_some_and(|f| backend.fence_completed(f.as_raw_fd())) {
+                self.blank_fence = None;
+            }
         }
+        self.reap_retiring(backend);
         self.last_out_fence = None;
         self.waiting_busy = false;
     }
 
-    fn try_commit_pending(&mut self, backend: &mut dyn ScanoutBackend, showing: bool) -> std::io::Result<()> {
+    fn try_commit_pending(
+        &mut self,
+        backend: &mut dyn ScanoutBackend,
+        showing: bool,
+        ready: &mut ReadySignal,
+    ) -> std::io::Result<()> {
         let Some(p) = self.pending.take() else { return Ok(()) };
         if !showing {
             self.stats.dropped += 1;
             self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())?;
             return Ok(());
+        }
+        if let Some(ref bf) = self.blank_fence {
+            if backend.fence_completed(bf.as_raw_fd()) {
+                self.blank_fence = None;
+                self.reap_retiring(backend);
+            } else {
+                // Wait for the blank/retire boundary before latching the first post-unlock frame so there is
+                // zero stale-frame flash on unlock.
+                self.pending = Some(p);
+                return Ok(());
+            }
         }
         let fb_id = match self.buffers.get(&p.buffer).or_else(|| self.forgotten_active.get(&p.buffer)) {
             Some(c) => c.fb.fb_id,
@@ -617,6 +878,10 @@ impl Connection {
             }
         };
         let had_acquire = p.acquire_fence.is_some();
+        // Claim KMS ownership before the atomic flip ioctl so `panel.rs` cannot contend for KMS planes mid-commit.
+        if self.on_screen.is_none() {
+            self.kms_owner.store(true, Ordering::Release);
+        }
         match backend.flip(fb_id, p.acquire_fence.as_ref().map(|f| f.as_raw_fd())) {
             Ok(out_fence) => {
                 // Close acquire fence after commit (dropped with `p`).
@@ -626,36 +891,66 @@ impl Connection {
                 let now_ns = xh_core::time::monotonic_ns();
                 self.stats.flipped += 1;
                 self.kms_owner.store(true, Ordering::Release);
-                let prev = self.on_screen.replace(ShownFrame { buffer: p.buffer, seq: p.seq, shown_ns: now_ns });
+                ready.notify_once();
+                let self_release = backend.out_fence_releases_self();
+                let shown_out_fence =
+                    if self_release { out_fence.as_ref().and_then(|f| f.try_clone().ok()) } else { None };
+                let prev = self.on_screen.replace(ShownFrame {
+                    buffer: p.buffer,
+                    seq: p.seq,
+                    shown_ns: now_ns,
+                    out_fence: shown_out_fence,
+                });
                 if prev.is_none() && self.stats.flipped == 1 {
                     logi!(
-                        "ikernel: scanout: first flip committed (fb={}, acquire_fence={}, out_fence={})",
+                        "ikernel: scanout: first flip committed (fb={}, acquire_fence={}, out_fence={}, release_fence={})",
                         fb_id,
                         if had_acquire { "yes" } else { "no" },
-                        if out_fence.is_some() { "yes" } else { "no" }
+                        if out_fence.is_some() { "yes" } else { "no" },
+                        if self_release { "prev(sde_output_fence)" } else { "next(drm_out_fence)" }
                     );
                 }
-                if let Some(prev) = &prev {
+                self.last_out_fence = out_fence;
+                if let Some(prev) = prev {
+                    // On Qualcomm command-mode `CrtcSdeOutputFence`, each commit's output_fence signals at THAT
+                    // frame's `PP_DONE` (~6.65 ms after commit), so `prev` is safe to reuse as soon as `prev.out_fence`
+                    // signals (falling back to `last_out_fence` only if dup failed). Standard video-mode DRM drivers
+                    // scan out `prev` until Commit N latches, so they release `prev` with Commit N's `last_out_fence`.
                     if let Some(fbuf) = self.forgotten_active.remove(&prev.buffer) {
-                        let retire_fence = out_fence.as_ref().and_then(|f| f.try_clone().ok());
+                        let retire_fence = if self_release {
+                            prev.out_fence.as_ref().or(self.last_out_fence.as_ref())
+                        } else {
+                            self.last_out_fence.as_ref()
+                        }
+                        .and_then(|f| f.try_clone().ok());
                         self.retiring.push(RetiringBuffer { buf: fbuf, fence: retire_fence });
                     }
-                }
-                self.last_out_fence = out_fence;
-                self.reap_retiring(backend);
-                if let Some(prev) = prev {
-                    self.send_released(prev.buffer, prev.seq, prev.shown_ns, self.last_out_fence.as_ref())?;
+                    self.reap_retiring(backend);
+                    let release_fence = if self_release {
+                        prev.out_fence.as_ref().or(self.last_out_fence.as_ref())
+                    } else {
+                        self.last_out_fence.as_ref()
+                    };
+                    self.send_released(prev.buffer, prev.seq, prev.shown_ns, release_fence)?;
+                } else {
+                    self.reap_retiring(backend);
                 }
                 self.stats.maybe_log();
                 Ok(())
             }
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                if self.on_screen.is_none() {
+                    self.kms_owner.store(false, Ordering::Release);
+                }
                 self.stats.ebusy += 1;
                 self.pending = Some(p);
                 self.waiting_busy = true;
                 Ok(())
             }
             Err(e) => {
+                if self.on_screen.is_none() {
+                    self.kms_owner.store(false, Ordering::Release);
+                }
                 if !self.flip_err_logged {
                     loge!("ikernel: scanout: atomic flip failed ({}): releasing frames", e);
                     self.flip_err_logged = true;
@@ -672,6 +967,7 @@ impl Connection {
         fd: Option<OwnedFd>,
         backend: &mut dyn ScanoutBackend,
         showing_allowed: bool,
+        ready: &mut ReadySignal,
     ) -> Result<(), String> {
         let showing = showing_allowed && backend.showing();
         if !self.hello_done {
@@ -769,6 +1065,13 @@ impl Connection {
                     }
                     .to_string());
                 }
+                if !showing {
+                    // Reject/release frames arriving while the panel is blanked without queueing or flipping to KMS.
+                    self.stats.dropped += 1;
+                    self.send_released(pkt.buffer, pkt.seq, 0, fd.as_ref())
+                        .map_err(|e| format!("send blanked RELEASED: {e}"))?;
+                    return Ok(());
+                }
                 // Mailbox: if an older frame is still waiting to commit, skip and release it immediately with its
                 // own acquire fence so the GPU host never overwrites an in-progress draw.
                 if let Some(old) =
@@ -779,7 +1082,7 @@ impl Connection {
                         .map_err(|e| format!("send mailbox RELEASED: {e}"))?;
                 }
                 if !self.waiting_busy {
-                    self.try_commit_pending(backend, showing).map_err(|e| format!("commit frame: {e}"))?;
+                    self.try_commit_pending(backend, showing, ready).map_err(|e| format!("commit frame: {e}"))?;
                 }
                 Ok(())
             }
@@ -853,6 +1156,7 @@ pub struct ScanoutReceiver {
     showing: Arc<AtomicBool>,
     kms_owner: Arc<AtomicBool>,
     listening: Option<Arc<AtomicBool>>,
+    kgsl_hook: Option<Arc<KgslBoost>>,
     stop: OwnedFd,
     wake: OwnedFd,
     thread: Option<JoinHandle<()>>,
@@ -886,11 +1190,30 @@ impl ScanoutReceiver {
     /// starts the receiver thread on the DRM KMS backend.
     pub fn start_drm(addr: &str, panel_hz: u32, kgsl: Option<Arc<KgslBoost>>) -> std::io::Result<Self> {
         let listening = drm_listening_flag();
-        let mut rx =
-            Self::start_with_backend_owner(addr, Box::new(DrmScanoutBackend::new(panel_hz, kgsl)), drm_kms_owner())?;
+        let mut rx = Self::start_with_backend_owner(
+            addr,
+            Box::new(DrmScanoutBackend::new(panel_hz, kgsl.clone())),
+            drm_kms_owner(),
+        )?;
         listening.store(true, Ordering::Release);
         rx.listening = Some(listening);
+        if let Some(k) = kgsl {
+            rx.attach_kgsl_power_hook(k);
+        }
         Ok(rx)
+    }
+
+    /// Subscribes this receiver to `KgslBoost`'s `IDPW` display-power events so lock (`false`) blanks KMS to solid
+    /// black and releases held frames cleanly, and unlock (`true`) resumes scanout cleanly without stale-frame flashes.
+    pub fn attach_kgsl_power_hook(&mut self, kgsl: Arc<KgslBoost>) {
+        if let Ok(wake_fd) = self.wake.try_clone() {
+            let showing = self.showing.clone();
+            kgsl.set_display_power_hook(Box::new(move |on| {
+                showing.store(on, Ordering::Release);
+                signal_eventfd(wake_fd.as_raw_fd());
+            }));
+            self.kgsl_hook = Some(kgsl);
+        }
     }
 
     /// Starts the receiver on `addr` using a custom `ScanoutBackend` (for unit tests).
@@ -903,6 +1226,29 @@ impl ScanoutReceiver {
         addr: &str,
         backend: Box<dyn ScanoutBackend>,
         kms_owner: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
+        Self::start_with_backend_owner_ready(addr, backend, kms_owner, ReadySignal::default_session())
+    }
+
+    #[cfg(test)]
+    fn start_with_backend_and_ready(
+        addr: &str,
+        backend: Box<dyn ScanoutBackend>,
+        on_first_flip: Box<dyn FnMut() + Send>,
+    ) -> std::io::Result<Self> {
+        Self::start_with_backend_owner_ready(
+            addr,
+            backend,
+            Arc::new(AtomicBool::new(false)),
+            ReadySignal::new(on_first_flip),
+        )
+    }
+
+    fn start_with_backend_owner_ready(
+        addr: &str,
+        backend: Box<dyn ScanoutBackend>,
+        kms_owner: Arc<AtomicBool>,
+        ready: ReadySignal,
     ) -> std::io::Result<Self> {
         let listen = listen_seqpacket(addr)?;
         let stop = make_eventfd()?;
@@ -917,10 +1263,10 @@ impl ScanoutReceiver {
 
         let thread = std::thread::Builder::new().name("xh-ik-scanout".into()).spawn(move || {
             logi!("ikernel: scanout: listening on {}", addr_owned);
-            receiver_main(listen, stop_rx, wake_rx, showing_rx, owner_rx, backend);
+            receiver_main(listen, stop_rx, wake_rx, showing_rx, owner_rx, backend, ready);
         })?;
 
-        Ok(Self { showing, kms_owner, listening: None, stop, wake, thread: Some(thread), unlink_path })
+        Ok(Self { showing, kms_owner, listening: None, kgsl_hook: None, stop, wake, thread: Some(thread), unlink_path })
     }
 
     /// Returns the shared atomic flag indicating whether this receiver currently holds a DMA-BUF on KMS.
@@ -937,6 +1283,9 @@ impl ScanoutReceiver {
     /// Stops the receiver thread, sends `READY` without `SHOWING` if connected, releases held frames, restores the
     /// panel framebuffer, and joins the thread. Twice is harmless.
     pub fn stop(&mut self) {
+        if let Some(k) = self.kgsl_hook.take() {
+            k.clear_display_power_hook();
+        }
         self.showing.store(false, Ordering::Release);
         if let Some(listening) = self.listening.take() {
             listening.store(false, Ordering::Release);
@@ -974,6 +1323,27 @@ fn accept_nonblock(listen_fd: RawFd) -> std::io::Result<Option<OwnedFd>> {
     Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
 }
 
+fn drain_socket_packets(
+    c: &mut Connection,
+    backend: &mut dyn ScanoutBackend,
+    showing_allowed: bool,
+    ready: &mut ReadySignal,
+) -> Option<String> {
+    loop {
+        match recv_packet(c.fd.as_raw_fd()) {
+            RecvPacket::WouldBlock => return None,
+            RecvPacket::Eof => return Some("peer closed".into()),
+            RecvPacket::Proto(e) => return Some(format!("protocol error: {e}")),
+            RecvPacket::Io(e) => return Some(format!("read error: {e}")),
+            RecvPacket::Msg(pkt, fd) => {
+                if let Err(why) = c.handle_packet(pkt, fd, backend, showing_allowed, ready) {
+                    return Some(why);
+                }
+            }
+        }
+    }
+}
+
 fn receiver_main(
     listen: OwnedFd,
     stop: OwnedFd,
@@ -981,20 +1351,41 @@ fn receiver_main(
     showing_flag: Arc<AtomicBool>,
     kms_owner: Arc<AtomicBool>,
     mut backend: Box<dyn ScanoutBackend>,
+    mut ready: ReadySignal,
 ) {
+    boost_scanout_thread();
     let mut conn: Option<Connection> = None;
 
     loop {
+        // If a blank/retire boundary finished since the previous iteration, clear it and commit any waiting frame.
+        if let Some(c) = conn.as_mut() {
+            if c.blank_fence.as_ref().is_some_and(|f| backend.fence_completed(f.as_raw_fd())) {
+                c.blank_fence = None;
+                c.reap_retiring(&mut *backend);
+                let show = showing_flag.load(Ordering::Acquire) && backend.showing();
+                if show && c.pending.is_some() && !c.waiting_busy {
+                    if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
+                        logi!("ikernel: scanout: connection ended (commit after blank: {})", e);
+                        if let Some(old) = conn.take() {
+                            old.teardown(&mut *backend, false);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut fds = [
             libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: listen.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: -1, events: 0, revents: 0 },
             libc::pollfd { fd: -1, events: 0, revents: 0 },
+            libc::pollfd { fd: -1, events: 0, revents: 0 },
         ];
         let mut nfds = 3usize;
         let mut conn_slot = None;
         let mut fence_slot = None;
+        let mut blank_fence_slot = None;
         let mut timeout_ms = -1i32;
 
         if let Some(c) = conn.as_mut() {
@@ -1014,6 +1405,13 @@ fn receiver_main(
                     }
                 } else {
                     timeout_ms = 8;
+                }
+            }
+            if c.pending.is_some() {
+                if let Some(bf) = c.blank_fence.as_ref() {
+                    blank_fence_slot = Some(nfds);
+                    fds[nfds] = libc::pollfd { fd: bf.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    nfds += 1;
                 }
             }
         }
@@ -1037,18 +1435,40 @@ fn receiver_main(
         if fds[1].revents != 0 {
             drain_eventfd(wake.as_raw_fd());
             let show = showing_flag.load(Ordering::Acquire) && backend.showing();
+            let mut drop_conn = None;
             if let Some(c) = conn.as_mut() {
                 if c.hello_done && c.last_sent_showing != Some(show) {
                     if !show {
                         c.release_all_held(&mut *backend);
+                    } else {
+                        // Drain any pre-unlock packets already sitting in the socket as blanked so stale pre-lock
+                        // frames cannot sneak onto KMS across the wake boundary before READY(SHOWING) is sent.
+                        drop_conn = drain_socket_packets(c, &mut *backend, false, &mut ready);
+                        if drop_conn.is_none() {
+                            // Clean unlock resume: never carry over a pre-lock out-fence or EBUSY retry state into
+                            // the first post-unlock frame commit.
+                            c.last_out_fence = None;
+                            c.waiting_busy = false;
+                            c.flip_err_logged = false;
+                            if c.blank_fence.as_ref().is_some_and(|f| backend.fence_completed(f.as_raw_fd())) {
+                                c.blank_fence = None;
+                                c.reap_retiring(&mut *backend);
+                            }
+                        }
                     }
-                    if let Err(e) = c.send_ready(show, backend.refresh_mhz()) {
-                        logi!("ikernel: scanout: connection ended on READY ({})", e);
-                        if let Some(old) = conn.take() {
-                            old.teardown(&mut *backend, false);
+                    if drop_conn.is_none() {
+                        if let Err(e) = c.send_ready(show, backend.refresh_mhz()) {
+                            drop_conn = Some(format!("READY: {e}"));
                         }
                     }
                 }
+            }
+            if let Some(why) = drop_conn {
+                logi!("ikernel: scanout: connection ended ({})", why);
+                if let Some(old) = conn.take() {
+                    old.teardown(&mut *backend, false);
+                }
+                continue;
             }
         }
 
@@ -1072,29 +1492,7 @@ fn receiver_main(
                 let mut drop_conn: Option<String> = None;
                 if let Some(c) = conn.as_mut() {
                     let showing_allowed = showing_flag.load(Ordering::Acquire);
-                    loop {
-                        match recv_packet(c.fd.as_raw_fd()) {
-                            RecvPacket::WouldBlock => break,
-                            RecvPacket::Eof => {
-                                drop_conn = Some("peer closed".into());
-                                break;
-                            }
-                            RecvPacket::Proto(e) => {
-                                drop_conn = Some(format!("protocol error: {e}"));
-                                break;
-                            }
-                            RecvPacket::Io(e) => {
-                                drop_conn = Some(format!("read error: {e}"));
-                                break;
-                            }
-                            RecvPacket::Msg(pkt, fd) => {
-                                if let Err(why) = c.handle_packet(pkt, fd, &mut *backend, showing_allowed) {
-                                    drop_conn = Some(why);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    drop_conn = drain_socket_packets(c, &mut *backend, showing_allowed, &mut ready);
                 }
                 if let Some(why) = drop_conn {
                     logi!("ikernel: scanout: connection ended ({})", why);
@@ -1106,11 +1504,33 @@ fn receiver_main(
             }
         }
 
+        // Blank/retire boundary fence signaled while the first post-unlock frame waited in `pending`.
+        if blank_fence_slot.is_some_and(|idx| fds[idx].revents != 0) {
+            let mut drop_conn = None;
+            if let Some(c) = conn.as_mut() {
+                c.blank_fence = None;
+                c.reap_retiring(&mut *backend);
+                let show = showing_flag.load(Ordering::Acquire) && backend.showing();
+                if show && c.pending.is_some() && !c.waiting_busy {
+                    if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
+                        drop_conn = Some(format!("commit after blank failed: {e}"));
+                    }
+                }
+            }
+            if let Some(why) = drop_conn {
+                logi!("ikernel: scanout: connection ended ({})", why);
+                if let Some(old) = conn.take() {
+                    old.teardown(&mut *backend, false);
+                }
+                continue;
+            }
+        }
+
         // Out-fence signaled (or fallback timeout elapsed) while a pending frame waited after EBUSY.
         let (retry_busy, fence_ready) = match fence_slot {
             Some(idx) => {
-                let ready = fds[idx].revents != 0;
-                (ready, ready)
+                let ready_ev = fds[idx].revents != 0;
+                (ready_ev, ready_ev)
             }
             None => (r == 0 && conn.as_ref().is_some_and(|c| c.waiting_busy), false),
         };
@@ -1122,7 +1542,7 @@ fn receiver_main(
                 }
                 c.waiting_busy = false;
                 let show = showing_flag.load(Ordering::Acquire) && backend.showing();
-                if let Err(e) = c.try_commit_pending(&mut *backend, show) {
+                if let Err(e) = c.try_commit_pending(&mut *backend, show, &mut ready) {
                     drop_conn = Some(format!("commit retry failed: {e}"));
                 }
             }
@@ -1144,7 +1564,24 @@ fn receiver_main(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanout_thread_sched_readback_line() {
+        assert_eq!(
+            scanout_sched_line(Ok(()), Some((0, -8, 768)), -8, 768),
+            "ikernel: scanout: thread sched ok: SCHED_OTHER nice -8 uclamp.min 768"
+        );
+        assert_eq!(
+            scanout_sched_line(Err(1), Some((0, -8, 0)), -8, 768),
+            "ikernel: scanout: thread sched off: policy 0 nice -8 (want -8) uclamp.min 0 (want 768), sched_setattr errno 1"
+        );
+        assert!(scanout_sched_line(Ok(()), Some((1, -8, 768)), -8, 768).contains("thread sched off: policy 1"));
+        assert!(scanout_sched_line(Ok(()), None, -8, 768).contains("unreadable"));
+        // This test thread: the readback works and reports SCHED_OTHER.
+        assert_eq!(read_this_thread_sched().map(|(p, _, _)| p), Some(0));
+    }
     use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     fn dummy_fd() -> OwnedFd {
         // An eventfd acts as a valid kernel fd for SCM_RIGHTS and poll(POLLIN) tests.
@@ -1175,6 +1612,8 @@ mod tests {
     struct FakeState {
         next_fb: u32,
         fail_import_for_modifier: Option<u64>,
+        fail_flips_left: usize,
+        failed_flip_count: usize,
         ebusy_flips_left: usize,
         ebusy_count: usize,
         fence_completed_checks: usize,
@@ -1183,18 +1622,27 @@ mod tests {
         flipped: Vec<(u32, bool)>,
         restored: usize,
         out_fences_to_signal: Vec<OwnedFd>,
+        restore_fences_to_signal: Vec<OwnedFd>,
     }
 
     struct FakeBackend {
         showing: bool,
         refresh_mhz: u32,
+        out_fence_releases_self: bool,
         state: Arc<(Mutex<FakeState>, Condvar)>,
     }
 
     impl FakeBackend {
         fn new(refresh_mhz: u32) -> (Box<Self>, Arc<(Mutex<FakeState>, Condvar)>) {
+            Self::with_self_release(refresh_mhz, false)
+        }
+
+        fn with_self_release(
+            refresh_mhz: u32,
+            out_fence_releases_self: bool,
+        ) -> (Box<Self>, Arc<(Mutex<FakeState>, Condvar)>) {
             let state = Arc::new((Mutex::new(FakeState { next_fb: 100, ..Default::default() }), Condvar::new()));
-            (Box::new(Self { showing: true, refresh_mhz, state: state.clone() }), state)
+            (Box::new(Self { showing: true, refresh_mhz, out_fence_releases_self, state: state.clone() }), state)
         }
     }
 
@@ -1237,9 +1685,16 @@ mod tests {
 
         fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>> {
             let mut s = self.state.0.lock().unwrap();
+            if s.fail_flips_left > 0 {
+                s.fail_flips_left -= 1;
+                s.failed_flip_count += 1;
+                self.state.1.notify_all();
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
             if s.ebusy_flips_left > 0 {
                 s.ebusy_flips_left -= 1;
                 s.ebusy_count += 1;
+                self.state.1.notify_all();
                 return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
             }
             s.flipped.push((fb_id, in_fence_fd.is_some()));
@@ -1252,8 +1707,9 @@ mod tests {
         fn restore(&mut self) -> Option<OwnedFd> {
             let mut s = self.state.0.lock().unwrap();
             s.restored += 1;
+            let out = if let Some(preset) = s.restore_fences_to_signal.pop() { preset } else { dummy_fd() };
             self.state.1.notify_all();
-            Some(dummy_fd())
+            Some(out)
         }
 
         fn fence_completed(&self, fd: RawFd) -> bool {
@@ -1261,6 +1717,10 @@ mod tests {
             let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             // SAFETY: non-blocking poll check on test eventfd.
             unsafe { libc::poll(&mut p, 1, 0) > 0 && (p.revents & libc::POLLIN) != 0 }
+        }
+
+        fn out_fence_releases_self(&self) -> bool {
+            self.out_fence_releases_self
         }
     }
 
@@ -1709,5 +2169,542 @@ mod tests {
 
         rx.stop();
         assert!(!kms_owner.load(Ordering::Acquire));
+    }
+
+    fn fd_is_signaled(fd: RawFd) -> bool {
+        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: non-blocking poll check on test eventfd.
+        unsafe { libc::poll(&mut p, 1, 0) > 0 && (p.revents & libc::POLLIN) != 0 }
+    }
+
+    #[test]
+    fn sde_output_fence_releases_prev_with_prev_fence_and_survives_ebusy() {
+        let sock = format!("@oneios-scanout-test-sde-release-{}", std::process::id());
+        let (backend, state) = FakeBackend::with_self_release(120_000, true);
+        let fence1 = dummy_fd(); // Frame 1 PP_DONE already signaled
+        let fence2 = unsignaled_fd(); // Frame 2 PP_DONE still in flight
+        let fence2_tx = fence2.try_clone().unwrap();
+        let fence3 = unsignaled_fd(); // Frame 3 PP_DONE still in flight
+        {
+            let mut s = state.0.lock().unwrap();
+            // `out_fences_to_signal.pop()` is LIFO, so push in reverse commit order: 3, 2, 1.
+            s.out_fences_to_signal.push(fence3);
+            s.out_fences_to_signal.push(fence2);
+            s.out_fences_to_signal.push(fence1);
+        }
+        let mut rx = ScanoutReceiver::start_with_backend(&sock, backend).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let _ = recv_blocking(client.as_raw_fd()); // READY
+
+        for buf_id in [1u64, 2, 3] {
+            let dmabuf = dummy_fd();
+            send_packet(
+                client.as_raw_fd(),
+                &Packet {
+                    magic: MAGIC_BUFFER,
+                    version: PROTOCOL_VERSION,
+                    buffer: buf_id,
+                    width: 1440,
+                    height: 3120,
+                    stride: 5888,
+                    fourcc: 0x3432_4241,
+                    ..Default::default()
+                },
+                Some(dmabuf.as_raw_fd()),
+            )
+            .unwrap();
+        }
+
+        // Frame 1 commits with already-signaled `fence1`.
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        // Frame 2 commits with unsignaled `fence2` -> RELEASED(Frame 1) must carry `fence1` (signaled!), NOT `fence2`.
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 2, seq: 2, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (rel1, rel1_fd) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel1.magic, rel1.buffer, rel1.seq, rel1.flags), (MAGIC_RELEASED, 1, 1, FLAG_RELEASE_FENCE));
+        let rel1_fd = rel1_fd.expect("Frame 1 release must carry prev.out_fence");
+        assert!(
+            fd_is_signaled(rel1_fd.as_raw_fd()),
+            "CrtcSdeOutputFence must release prev with prev.out_fence (already signaled), not Commit N's unsignaled fence"
+        );
+
+        // Force EBUSY on Frame 3: receiver must still wait on `last_out_fence` (`fence2`), clear `last_out_fence`,
+        // then commit Frame 3 (with unsignaled `fence3`) and release Frame 2 with its own now-signaled `fence2`!
+        {
+            let mut s = state.0.lock().unwrap();
+            s.ebusy_flips_left = 1;
+        }
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 3, seq: 3, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            while s.ebusy_count == 0 {
+                s = state.1.wait(s).unwrap();
+            }
+        }
+        signal_eventfd(fence2_tx.as_raw_fd());
+        let (rel2, rel2_fd) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel2.magic, rel2.buffer, rel2.seq, rel2.flags), (MAGIC_RELEASED, 2, 2, FLAG_RELEASE_FENCE));
+        let rel2_fd = rel2_fd.expect("Frame 2 release after EBUSY must carry prev.out_fence");
+        assert!(
+            fd_is_signaled(rel2_fd.as_raw_fd()),
+            "Frame 2 release must carry Frame 2's signaled fence2 even after EBUSY cleared last_out_fence"
+        );
+
+        rx.stop();
+    }
+
+    #[test]
+    fn non_command_mode_drm_releases_prev_with_replacing_commits_out_fence() {
+        let sock = format!("@oneios-scanout-test-video-release-{}", std::process::id());
+        let (backend, state) = FakeBackend::with_self_release(60_000, false);
+        let fence1 = dummy_fd(); // Frame 1 signaled
+        let fence2 = unsignaled_fd(); // Frame 2 unsignaled
+        let fence2_tx = fence2.try_clone().unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            s.out_fences_to_signal.push(fence2);
+            s.out_fences_to_signal.push(fence1);
+        }
+        let mut rx = ScanoutReceiver::start_with_backend(&sock, backend).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let _ = recv_blocking(client.as_raw_fd()); // READY
+
+        for buf_id in [1u64, 2] {
+            let dmabuf = dummy_fd();
+            send_packet(
+                client.as_raw_fd(),
+                &Packet {
+                    magic: MAGIC_BUFFER,
+                    version: PROTOCOL_VERSION,
+                    buffer: buf_id,
+                    width: 1440,
+                    height: 3120,
+                    stride: 5888,
+                    fourcc: 0x3432_4241,
+                    ..Default::default()
+                },
+                Some(dmabuf.as_raw_fd()),
+            )
+            .unwrap();
+        }
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 2, seq: 2, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (rel1, rel1_fd) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel1.magic, rel1.buffer, rel1.seq, rel1.flags), (MAGIC_RELEASED, 1, 1, FLAG_RELEASE_FENCE));
+        let rel1_fd = rel1_fd.expect("Frame 1 release must carry Commit 2 out_fence");
+        assert!(
+            !fd_is_signaled(rel1_fd.as_raw_fd()),
+            "standard video-mode DRM must keep prev held until Commit N's out_fence signals"
+        );
+        signal_eventfd(fence2_tx.as_raw_fd());
+        assert!(fd_is_signaled(rel1_fd.as_raw_fd()), "signaling Commit 2's out_fence must signal Frame 1's release fd");
+
+        rx.stop();
+    }
+
+    #[test]
+    fn lock_and_unlock_blank_releases_held_frames_and_resumes_cleanly() {
+        let sock = format!("@oneios-scanout-test-lock-unlock-{}", std::process::id());
+        let (backend, state) = FakeBackend::with_self_release(120_000, true);
+        let owner = Arc::new(AtomicBool::new(false));
+        let mut rx = ScanoutReceiver::start_with_backend_owner(&sock, backend, owner.clone()).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        // Handshake -> READY(showing=true, 120000 mHz).
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((ready.magic, ready.flags, ready.refresh_mhz), (MAGIC_READY, FLAG_SHOWING, 120_000));
+
+        let dmabuf = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 7,
+                width: 1440,
+                height: 3120,
+                stride: 5888,
+                fourcc: 0x3432_4241,
+                ..Default::default()
+            },
+            Some(dmabuf.as_raw_fd()),
+        )
+        .unwrap();
+
+        // Pre-lock frame flips cleanly and claims KMS ownership.
+        let acq1 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 7,
+                seq: 1,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(acq1.as_raw_fd()),
+        )
+        .unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.is_empty()).unwrap();
+            s = guard;
+            assert_eq!(s.flipped.len(), 1);
+        }
+        assert!(owner.load(Ordering::Acquire));
+
+        // Lock (`set_showing(false)`): releases held frame 1, blanks KMS (`restore`), clears kms_owner, sends READY(0).
+        rx.set_showing(false);
+        let (rel1, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel1.magic, rel1.buffer, rel1.seq), (MAGIC_RELEASED, 7, 1));
+        let (off_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((off_ready.magic, off_ready.flags), (MAGIC_READY, 0));
+        assert!(!owner.load(Ordering::Acquire));
+        assert_eq!(state.0.lock().unwrap().restored, 1);
+
+        // Stale frame arriving while locked is dropped immediately with its acquire fence and never flipped.
+        let stale_acq = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 7,
+                seq: 2,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(stale_acq.as_raw_fd()),
+        )
+        .unwrap();
+        let (rel2, rel2_fd) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel2.magic, rel2.buffer, rel2.seq, rel2.flags), (MAGIC_RELEASED, 7, 2, FLAG_RELEASE_FENCE));
+        assert!(rel2_fd.is_some());
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 1);
+
+        // Unlock (`set_showing(true)`): sends READY(SHOWING), accepts first unlock frame cleanly and reclaims KMS.
+        rx.set_showing(true);
+        let (on_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((on_ready.magic, on_ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        let acq3 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 7,
+                seq: 3,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(acq3.as_raw_fd()),
+        )
+        .unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.len() < 2).unwrap();
+            s = guard;
+            assert_eq!(s.flipped.len(), 2);
+            assert!(s.flipped[1].1, "unlock frame must preserve acquire fence");
+        }
+        assert!(owner.load(Ordering::Acquire));
+
+        rx.stop();
+    }
+
+    #[test]
+    fn first_successful_flip_signals_ready_exactly_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sock = format!("@oneios-scanout-test-ready-once-{}", std::process::id());
+        let (backend, state) = FakeBackend::new(120_000);
+        let ready_hits = Arc::new(AtomicUsize::new(0));
+        let ready_hits_cb = ready_hits.clone();
+        let mut rx = ScanoutReceiver::start_with_backend_and_ready(
+            &sock,
+            backend,
+            Box::new(move || {
+                ready_hits_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        // HELLO + BUFFER alone must NOT signal guest ready.
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!(ready.magic, MAGIC_READY);
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+
+        let d1 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 1,
+                width: 1440,
+                height: 3120,
+                stride: 5888,
+                fourcc: 0x3432_4241,
+                ..Default::default()
+            },
+            Some(d1.as_raw_fd()),
+        )
+        .unwrap();
+        {
+            let mut s = state.0.lock().unwrap();
+            let (guard, _) =
+                state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.imported.is_empty()).unwrap();
+            s = guard;
+            assert_eq!(s.imported.len(), 1);
+            // Force the first flip to fail (EINVAL) and verify ready does NOT fire.
+            s.fail_flips_left = 1;
+        }
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (rel_fail, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel_fail.magic, rel_fail.buffer, rel_fail.seq, rel_fail.time_ns), (MAGIC_RELEASED, 1, 1, 0));
+        assert_eq!(state.0.lock().unwrap().failed_flip_count, 1);
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 0, "failed flip must never signal guest ready");
+
+        // Frame on unknown buffer must NOT signal ready either.
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 999, seq: 2, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (rel_missing, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel_missing.magic, rel_missing.buffer, rel_missing.seq), (MAGIC_RELEASED, 999, 2));
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 0);
+
+        // First successful flip signals guest ready once.
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 3, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.is_empty()).unwrap();
+            assert_eq!(guard.flipped.len(), 1);
+        }
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 1, "first successful flip must signal guest ready");
+
+        // Second and third successful flips must NOT signal ready again.
+        for seq in [4u32, 5u32] {
+            send_packet(
+                client.as_raw_fd(),
+                &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq, ..Default::default() },
+                None,
+            )
+            .unwrap();
+            let (rel, _) = recv_blocking(client.as_raw_fd());
+            assert_eq!(rel.magic, MAGIC_RELEASED);
+        }
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 3);
+        assert_eq!(ready_hits.load(Ordering::SeqCst), 1, "ready signal must fire at most once");
+
+        rx.stop();
+    }
+
+    #[test]
+    fn blank_retire_boundary_drops_stale_frame_and_holds_unlock_until_blank_retires() {
+        let sock = format!("@oneios-scanout-test-blank-boundary-{}", std::process::id());
+        let (backend, state) = FakeBackend::with_self_release(120_000, true);
+        let owner = Arc::new(AtomicBool::new(false));
+        let restore_fence = unsignaled_fd();
+        let restore_fence_tx = restore_fence.try_clone().unwrap();
+        state.0.lock().unwrap().restore_fences_to_signal.push(restore_fence);
+
+        let mut rx = ScanoutReceiver::start_with_backend_owner(&sock, backend, owner.clone()).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((ready.magic, ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        let dmabuf = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                width: 1440,
+                height: 3120,
+                stride: 5888,
+                fourcc: 0x3432_4241,
+                ..Default::default()
+            },
+            Some(dmabuf.as_raw_fd()),
+        )
+        .unwrap();
+
+        // Pre-lock frame flips cleanly.
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 5, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.is_empty()).unwrap();
+            assert_eq!(guard.flipped.len(), 1);
+        }
+        assert!(owner.load(Ordering::Acquire));
+
+        // Blank (`true -> false`): releases Frame 1 and keeps unsignaled `restore_fence` as blank/retire boundary.
+        rx.set_showing(false);
+        let (rel1, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel1.magic, rel1.buffer, rel1.seq), (MAGIC_RELEASED, 5, 1));
+        let (off_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((off_ready.magic, off_ready.flags), (MAGIC_READY, 0));
+        assert!(!owner.load(Ordering::Acquire));
+
+        // Stale frame arriving while blanked is rejected/released without flipping.
+        let stale_acq = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                seq: 2,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(stale_acq.as_raw_fd()),
+        )
+        .unwrap();
+        let (rel2, rel2_fd) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel2.magic, rel2.buffer, rel2.seq, rel2.time_ns), (MAGIC_RELEASED, 5, 2, 0));
+        assert!(rel2_fd.is_some());
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 1);
+
+        // Wake (`false -> true`) while blank/retire fence is STILL unsignaled.
+        rx.set_showing(true);
+        let (on_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((on_ready.magic, on_ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        // First post-unlock frame (seq=3) parks waiting for the blank boundary; a newer frame (seq=4) supersedes it
+        // cleanly via mailbox while neither flips until the blank/retire fence signals.
+        let acq3 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                seq: 3,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(acq3.as_raw_fd()),
+        )
+        .unwrap();
+        let acq4 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_FRAME,
+                version: PROTOCOL_VERSION,
+                buffer: 5,
+                seq: 4,
+                flags: FLAG_ACQUIRE_FENCE,
+                ..Default::default()
+            },
+            Some(acq4.as_raw_fd()),
+        )
+        .unwrap();
+        // Receiving RELEASED for seq=3 proves both seq=3 and seq=4 were processed by the receiver thread while
+        // `restore_fence` is still unsignaled, and neither was flipped yet!
+        let (rel3, rel3_fd) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel3.magic, rel3.buffer, rel3.seq, rel3.time_ns), (MAGIC_RELEASED, 5, 3, 0));
+        assert!(rel3_fd.is_some());
+        assert_eq!(
+            state.0.lock().unwrap().flipped.len(),
+            1,
+            "post-unlock frame must wait for blank/retire fence before flipping to KMS"
+        );
+        assert!(!owner.load(Ordering::Acquire));
+
+        // Signal blank/retire boundary -> fresh post-unlock frame (seq=4) latches immediately!
+        signal_eventfd(restore_fence_tx.as_raw_fd());
+        {
+            let s = state.0.lock().unwrap();
+            let (guard, _) = state.1.wait_timeout_while(s, Duration::from_secs(2), |st| st.flipped.len() < 2).unwrap();
+            assert_eq!(guard.flipped.len(), 2);
+            assert!(guard.flipped[1].1);
+        }
+        assert!(owner.load(Ordering::Acquire));
+
+        rx.stop();
     }
 }

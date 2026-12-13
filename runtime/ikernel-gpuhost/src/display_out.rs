@@ -29,11 +29,52 @@ use crate::ndk::{
 };
 use crate::rvg;
 use crate::scanout::{self, Layout, Scanout};
-use crate::scanout_window::ScanoutWindow;
+use crate::scanout_window::{gralloc_modifier, scanout_usage, ScanoutWindow};
 
 /// 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images in flight at once
 /// (`app/jni/display.c` caches up to `kBuffers = 16`).
 const K_RELAY_IMAGES: i32 = 8;
+
+/// Minimum scanout ring depth when running against OneiOS's direct gralloc `ScanoutWindow` (which allocates 6 buffers):
+/// matching the scanout ring to at least 6 avoids artificial `wait_slot` stalls during 120 Hz bursts.
+fn scanout_ring_images(requested: usize) -> usize {
+    requested.clamp(6, 8)
+}
+
+/// Favors a display-output host thread under normal CFS (`SCHED_OTHER`, `nice -8`, `uclamp.min = 768`, never realtime)
+/// so scanout/relay release packets wake immediately on Big/Prime cores.
+fn boost_display_thread() {
+    #[repr(C)]
+    struct SchedAttr {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+        util_min: u32,
+        util_max: u32,
+    }
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -8) };
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
+    let attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        policy: 0,
+        flags: 0x08 | 0x10 | 0x20,
+        nice: 0,
+        priority: 0,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
+        util_min: 768,
+        util_max: 0,
+    };
+    unsafe {
+        let _ = libc::syscall(libc::SYS_sched_setattr, 0i32, &raw const attr, 0u32);
+    }
+}
 
 /// Wrapper for an `AImage*` held by `scanout::Scanout` until xnuhost returns `RELEASED`.
 struct ScanoutImage {
@@ -170,7 +211,7 @@ impl DisplayOut {
     }
 
     /// Starts the `--scanout` backend (`PROTOCOL.md`, zero-copy dma-buf handoff to xnuhost).
-    pub fn start_scanout(config: scanout::Config, say: fn(&str)) -> Option<Arc<Self>> {
+    pub fn start_scanout(mut config: scanout::Config, say: fn(&str)) -> Option<Arc<Self>> {
         let ndk = match ndk::get() {
             Ok(n) => n,
             Err(e) => {
@@ -184,8 +225,13 @@ impl DisplayOut {
         }
         let width = config.width;
         let height = config.height;
-        let images = config.images.clamp(2, 8) as i32;
-        let modifier = config.modifier;
+        config.images = scanout_ring_images(config.images);
+        let images = config.images as i32;
+        let modifier = if std::env::var_os("IKERNEL_SCANOUT_UBWC").as_deref() == Some("0".as_ref()) {
+            Some(scanout::DRM_FORMAT_MOD_LINEAR)
+        } else {
+            config.modifier
+        };
         let scanout = Scanout::new(config, say);
         let last_swap_ns = Arc::new(AtomicU64::new(0));
         // Prefer a direct gralloc ANativeWindow (`ScanoutWindow`) over `AImageReader`: on Samsung One UI,
@@ -274,6 +320,28 @@ impl DisplayOut {
         }
     }
 
+    /// Reads the nominal KMS mode from READY before Reims constructs its HostScreen.
+    #[cfg(target_os = "android")]
+    pub fn startup_refresh_mhz(&self) -> u32 {
+        let Backend::Scanout { scanout, .. } = &self.backend else { return 0 };
+        if scanout.refresh_mhz() == 0 {
+            scanout.wait_showing(Duration::from_millis(250));
+        }
+        crate::scanout_window::ready_refresh_mhz(scanout)
+    }
+
+    /// Waits up to `timeout` for the scanout link to become `showing` (zero-polling condvar wait) so the very first
+    /// post-unlock present never races with `IDPW(1)` -> `READY(SHOWING)` and falls back to glitched CPU `IDFB`.
+    pub fn wait_showing_if_scanout(&self, timeout: Duration) -> bool {
+        match &self.backend {
+            Backend::Relay { .. } => self.showing(),
+            Backend::Scanout { scanout, .. } => {
+                scanout.ensure_link();
+                scanout.showing() || scanout.wait_showing(timeout)
+            }
+        }
+    }
+
     /// A second's count, for the log: a present asked of the display, and (for scanout) the swap timestamp.
     pub fn note_presented(&self, swap_ns: u64) {
         match &self.backend {
@@ -291,6 +359,10 @@ impl DisplayOut {
 
     fn make_reader(self: &Arc<Self>, max_images: i32) -> Option<(*mut AImageReader, *mut ANativeWindow)> {
         let usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+        let usage = match &self.backend {
+            Backend::Scanout { modifier, .. } => scanout_usage(usage, *modifier),
+            Backend::Relay { .. } => usage,
+        };
         let mut reader: *mut AImageReader = std::ptr::null_mut();
         let result = unsafe {
             (self.ndk.image_reader_new_with_usage)(
@@ -397,6 +469,15 @@ impl DisplayOut {
             (self.ndk.ahb_get_id)(buffer, &mut id);
             (self.ndk.ahb_describe)(buffer, &mut desc);
         }
+        let Some(modifier) = gralloc_modifier(desc.usage, handle_ubwc, modifier) else {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            s.dmabuf_failures += 1;
+            if s.dmabuf_failures == 1 {
+                (self.say)("the scanout: image reader returned an incompatible gralloc layout");
+            }
+            unsafe { (self.ndk.image_delete_async)(image, fence) };
+            return;
+        };
         let layout = Layout {
             id,
             width: desc.width,
@@ -404,7 +485,7 @@ impl DisplayOut {
             stride: desc.stride.saturating_mul(4),
             offset: 0,
             fourcc: scanout::DRM_FORMAT_ABGR8888,
-            modifier: scanout::modifier_for(desc.usage, handle_ubwc, modifier),
+            modifier,
         };
         let acquire = if fence >= 0 { Some(unsafe { OwnedFd::from_raw_fd(fence) }) } else { None };
         let swap_ns = last_swap_ns.swap(0, Ordering::AcqRel);
@@ -509,6 +590,7 @@ impl DisplayOut {
 
     /// The relay, for as long as it lives, again and again: the app may come and go (`display_out.hpp::link_loop`).
     fn relay_loop(self: Arc<Self>) {
+        boost_display_thread();
         let Backend::Relay { ref relay, ref lock, ref image_released } = self.backend else { return };
         loop {
             let mut sv: [RawFd; 2] = [-1, -1];
@@ -759,5 +841,14 @@ mod tests {
             libc::close(sv[0]);
             libc::close(sv[1]);
         }
+    }
+
+    #[test]
+    fn scanout_ring_images_matches_six_buffer_direct_window() {
+        assert_eq!(scanout_ring_images(2), 6);
+        assert_eq!(scanout_ring_images(4), 6);
+        assert_eq!(scanout_ring_images(6), 6);
+        assert_eq!(scanout_ring_images(8), 8);
+        assert_eq!(scanout_ring_images(12), 8);
     }
 }

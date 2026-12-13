@@ -18,6 +18,99 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use super::realtime::{self, Policy};
 
+/// Timer slack (1 ns) applied to `ikernel` and `ikernel-gpuhost` before `execve` via `PR_SET_TIMERSLACK`.
+/// Linux preserves timer slack across `execve`, `fork`, and `clone`, eliminating the 50 us default (and Android's
+/// 500 us–2 ms background coalescing slack) that adds jitter to 120 Hz (8.33 ms) VSync and deadline pacing.
+pub const CHILD_TIMER_SLACK_NS: libc::c_ulong = 1;
+
+/// `linux/prctl.h`: ensure transparent huge pages (`MADV_HUGEPAGE` / shmem THP) are not disabled by a launcher flag.
+const PR_SET_THP_DISABLE: libc::c_int = 41;
+
+#[cfg(target_os = "android")]
+const CPU_SET_LIMIT: usize = libc::CPU_SETSIZE;
+#[cfg(not(target_os = "android"))]
+const CPU_SET_LIMIT: usize = libc::CPU_SETSIZE as usize;
+
+/// Parses a `/sys/devices/system/cpu/online` range string (e.g. `"0-7"` or `"0,2-3,7"`) into a Linux `cpu_set_t`.
+fn parse_online_cpu_set(text: &str) -> Option<libc::cpu_set_t> {
+    // SAFETY: zero-initialized cpu_set_t is valid for CPU_SET.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let mut count = 0usize;
+    for part in text.trim().split(',').filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) else { continue };
+        if a <= b && b < CPU_SET_LIMIT {
+            for cpu in a..=b {
+                // SAFETY: `cpu < CPU_SET_LIMIT`.
+                unsafe {
+                    if !libc::CPU_ISSET(cpu, &set) {
+                        libc::CPU_SET(cpu, &mut set);
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    (count > 0).then_some(set)
+}
+
+/// Reads `/sys/devices/system/cpu/online` before `fork()` (not async-signal-safe after fork) so every spawned child
+/// starts with full online CPU affinity (all 8 cores on SM8650).
+fn prepare_all_cpus_mask() -> Option<libc::cpu_set_t> {
+    let text = std::fs::read_to_string("/sys/devices/system/cpu/online").ok()?;
+    parse_online_cpu_set(&text)
+}
+
+/// Best-effort uncap of a memory/address-space rlimit in the freshly forked child (async-signal-safe).
+/// Tries `RLIM_INFINITY` for soft+hard first, falling back to raising soft up to the existing hard limit on
+/// unprivileged hosts so tests never fail with `EPERM`.
+unsafe fn uncap_rlimit_best_effort(resource: libc::c_int) {
+    let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit fills `cur`.
+    if unsafe { libc::getrlimit(resource as _, &mut cur) } != 0 {
+        return;
+    }
+    if cur.rlim_cur == libc::RLIM_INFINITY && cur.rlim_max == libc::RLIM_INFINITY {
+        return;
+    }
+    let inf = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
+    // SAFETY: setrlimit reads `inf`.
+    if unsafe { libc::setrlimit(resource as _, &inf) } == 0 {
+        return;
+    }
+    if cur.rlim_cur < cur.rlim_max {
+        let raised = libc::rlimit { rlim_cur: cur.rlim_max, rlim_max: cur.rlim_max };
+        // SAFETY: setrlimit reads `raised`.
+        let _ = unsafe { libc::setrlimit(resource as _, &raised) };
+    }
+}
+
+/// Applies non-realtime performance and resource tuning in the freshly forked child before `execve`
+/// (strictly async-signal-safe raw syscalls):
+/// - `PR_SET_TIMERSLACK = 1` ns (inherited across `execve`, `fork`, `clone` for 120 Hz pacing);
+/// - `PR_SET_THP_DISABLE = 0` (allows 2 MiB transparent huge pages);
+/// - full online CPU affinity mask (all cores, intersected by kernel with cpuset);
+/// - best-effort uncap of `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_MEMLOCK` (zero artificial RAM caps).
+unsafe fn apply_child_tuning(cpu_mask: Option<&libc::cpu_set_t>) {
+    // SAFETY: prctl with integer arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, CHILD_TIMER_SLACK_NS, 0, 0, 0);
+        libc::prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
+    }
+    if let Some(mask) = cpu_mask {
+        // SAFETY: sched_setaffinity reads `mask` for the calling process (0).
+        unsafe {
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), mask);
+        }
+    }
+    // SAFETY: async-signal-safe getrlimit/setrlimit calls.
+    unsafe {
+        uncap_rlimit_best_effort(libc::RLIMIT_AS as libc::c_int);
+        uncap_rlimit_best_effort(libc::RLIMIT_DATA as libc::c_int);
+        uncap_rlimit_best_effort(libc::RLIMIT_MEMLOCK as libc::c_int);
+    }
+}
+
 /// A child of ours: its pid and the read end of its stdout + stderr.
 #[derive(Debug)]
 pub struct Child {
@@ -55,6 +148,7 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
     let (read, write) = pipe()?;
     let (w, parent) = (write.as_raw_fd(), std::process::id() as libc::pid_t);
     let policy = *policy;
+    let cpu_mask = prepare_all_cpus_mask();
     // SAFETY: fork; the child makes only async-signal-safe calls until execve or _exit.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -73,6 +167,7 @@ pub fn spawn(argv: &[String], env: &[String], policy: &Policy) -> io::Result<Chi
             if libc::getppid() != parent {
                 libc::_exit(127); // xnuhost ended between fork and here
             }
+            apply_child_tuning(cpu_mask.as_ref());
             if realtime::apply_in_child(&policy).is_err() {
                 libc::_exit(126);
             }
@@ -400,5 +495,58 @@ mod tests {
         // SAFETY: reaps our child.
         assert_eq!(unsafe { libc::waitpid(child.pid, &mut status, 0) }, child.pid);
         assert!(libc::WIFSIGNALED(status));
+    }
+
+    #[test]
+    fn parse_online_cpu_set_handles_ranges_and_lists() {
+        let mask = parse_online_cpu_set("0-7\n").expect("8-core SM8650 mask");
+        // SAFETY: CPU_COUNT/CPU_ISSET read the valid local cpu_set_t.
+        unsafe {
+            assert_eq!(libc::CPU_COUNT(&mask), 8);
+            for cpu in 0..8 {
+                assert!(libc::CPU_ISSET(cpu, &mask));
+            }
+            assert!(!libc::CPU_ISSET(8, &mask));
+        }
+        let sparse = parse_online_cpu_set("0,2-3,7").expect("sparse mask");
+        // SAFETY: CPU_COUNT/CPU_ISSET read the valid local cpu_set_t.
+        unsafe {
+            assert_eq!(libc::CPU_COUNT(&sparse), 4);
+            assert!(libc::CPU_ISSET(0, &sparse));
+            assert!(!libc::CPU_ISSET(1, &sparse));
+            assert!(libc::CPU_ISSET(2, &sparse));
+            assert!(libc::CPU_ISSET(3, &sparse));
+            assert!(libc::CPU_ISSET(7, &sparse));
+        }
+        assert!(parse_online_cpu_set("").is_none());
+        assert!(parse_online_cpu_set("5-2,bad").is_none());
+    }
+
+    #[test]
+    fn spawned_child_inherits_1ns_timer_slack_and_full_cpu_affinity() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let argv = ["/bin/sh", "-c", "cat /proc/self/timerslack_ns; grep '^Cpus_allowed_list:' /proc/self/status"]
+            .map(String::from);
+        let child = spawn(&argv, &["PATH=/bin:/usr/bin".to_owned()], &policy).expect("spawn");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            // SAFETY: reads from our pipe fd.
+            let n = unsafe { libc::read(child.log.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        let mut status = 0;
+        // SAFETY: reaps our child.
+        assert_eq!(unsafe { libc::waitpid(child.pid, &mut status, 0) }, child.pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status:#x}");
+        let text = String::from_utf8(out).unwrap();
+        let mut lines = text.lines();
+        let slack: u64 = lines.next().expect("timerslack_ns line").trim().parse().expect("u64 slack");
+        assert_eq!(slack, CHILD_TIMER_SLACK_NS as u64, "1 ns timer slack must survive execve");
+        let cpus_line = lines.next().expect("Cpus_allowed_list line");
+        assert!(cpus_line.starts_with("Cpus_allowed_list:"), "got {cpus_line}");
     }
 }

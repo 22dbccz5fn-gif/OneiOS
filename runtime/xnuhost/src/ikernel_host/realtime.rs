@@ -16,6 +16,19 @@
 //!   [`GUARD_PRIORITY`], above the band, and blocks in one poll; it is the only realtime thread of xnuhost's own;
 //! - with `ikernel-realtime=0`, `RLIMIT_RTPRIO` is 0: no thread of iOS can be realtime, and the guard stays CFS;
 //! - never on the side keys, never `/sys/power`, never a reboot: unchanged.
+//!
+//! Without `CAP_SYS_NICE` the `ikernel` and `ikernel-gpuhost` trees may still lower their nice to [`NICE_FLOOR`]
+//! (`RLIMIT_NICE`), but this kernel refuses every `uclamp` change of their own (Boot #17:
+//! `sched_setattr(uclamp.min=0) failed for launchd: errno 1`; CapEff `000001ffff7fffff`, bit 23 gone, against
+//! xnuhost's `000001ffffffffff`). The capability stays dropped in both children: with `CAP_SYS_NICE` retained,
+//! `RLIMIT_RTPRIO` (`BAND_MAX = 40`) would no longer bound the tree and a runaway guest thread could claim
+//! `SCHED_FIFO` above [`GUARD_PRIORITY`] (50), breaking the safe-return guarantee. Instead, root `xnuhost` keeps
+//! `CAP_SYS_NICE` and mirrors `uclamp.min` onto `SCHED_OTHER` threads (`KEEP_POLICY`, never realtime) in
+//! `kgsl_boost.rs`'s `UiClamp`: 768 on compositor/shell/hot GPU display threads (`backboardd`, `SpringBoard`,
+//! `reims-vgpu.wind`, `m2v-submit`, `m2v-complete`, `gpu-service`, `scanout-link`, `display-link`, or `nice <= -8`)
+//! and 512 on interactive apps, `MercuryPosterEx`/`PosterBoard`, `ikernel-gpuhost` Vulkan/Metal threads, `CommCenter`,
+//! or `nice <= -4`, restoring to 0 on idle, display off, and stop. [`uclamp_mirror_nice_reachable`] checks that the
+//! nice tiers it reads are ones the children can set themselves.
 
 /// The band iOS's realtime threads get: SCHED_FIFO 1..=40.
 pub const BAND_MIN: u32 = 1;
@@ -29,7 +42,29 @@ pub const RTTIME_HARD_US: u64 = 1_000_000;
 /// RLIMIT_NICE: iOS's threads may raise themselves to nice -8 (Android's URGENT_DISPLAY), as a foreground app's.
 pub const NICE_FLOOR: i32 = -8;
 /// linux/capability.h
-const CAP_SYS_NICE: u32 = 23;
+pub const CAP_SYS_NICE_BIT: u32 = 23;
+const CAP_SYS_NICE: u32 = CAP_SYS_NICE_BIT;
+
+/// Reports whether a `/proc/<pid>/status` snapshot (or bare hex `CapEff` value) has `CAP_SYS_NICE` (bit 23) set.
+pub fn cap_eff_has_sys_nice(status_or_hex: &str) -> Option<bool> {
+    let hex = status_or_hex
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .map(str::trim)
+        .unwrap_or_else(|| status_or_hex.trim());
+    if hex.is_empty() {
+        return None;
+    }
+    let mask = u64::from_str_radix(hex, 16).ok()?;
+    Some((mask & (1u64 << CAP_SYS_NICE_BIT)) != 0)
+}
+
+/// Whether a nice value xnuhost mirrors into `uclamp.min` is one the ikernel tree can give itself under `policy`
+/// (`RLIMIT_NICE` = 20 - the lowest nice, no `CAP_SYS_NICE`): otherwise the mirror would wait for a tier that never
+/// comes.
+pub fn uclamp_mirror_nice_reachable(policy: &Policy, nice: i32) -> bool {
+    (-20..=19).contains(&nice) && i64::from(20 - nice) <= policy.nice_limit as i64
+}
 
 // Android libc does not expose this resource ID. Match the NDK's asm-generic/resource.h.
 #[cfg(target_os = "android")]
@@ -256,6 +291,23 @@ mod tests {
     }
 
     #[test]
+    fn ui_tiers_reachable_without_cap_sys_nice_in_both_modes() {
+        // ikernel's UI tiers (proc.rs UiSchedTier: -8 compositor/shell, -4 apps) must be settable by the tree itself,
+        // with the band granted or not, since xnuhost's uclamp mirror keys on them.
+        for p in [
+            Policy::decide(true, Some(Throttle { runtime_us: 950_000, period_us: 1_000_000 })),
+            Policy::decide(false, None),
+        ] {
+            assert!(uclamp_mirror_nice_reachable(&p, -8));
+            assert!(uclamp_mirror_nice_reachable(&p, -4));
+            assert!(uclamp_mirror_nice_reachable(&p, 0));
+            assert!(!uclamp_mirror_nice_reachable(&p, -9), "below the floor needs CAP_SYS_NICE");
+            assert!(!uclamp_mirror_nice_reachable(&p, -21));
+        }
+        assert_eq!(NICE_FLOOR, -8);
+    }
+
+    #[test]
     fn throttle_is_read_not_written() {
         let dir = std::env::temp_dir().join(format!("xnuhost-rt-{}", std::process::id()));
         let k = dir.join("proc/sys/kernel");
@@ -300,12 +352,30 @@ mod tests {
             let param = libc::sched_param { sched_priority: p.rtprio as i32 + 1 };
             // SAFETY: sched_setscheduler on this process.
             let above = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) } == 0;
+            // Verify bit 23 (CAP_SYS_NICE) is cleared in CapEff via /proc/self/status.
+            let cap_cleared = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| cap_eff_has_sys_nice(&s))
+                .is_none_or(|has| !has);
             // SAFETY: _exit in the forked child.
-            unsafe { libc::_exit(if ok && rtprio_ok && rttime_ok && nice_ok && !above { 0 } else { 1 }) };
+            unsafe {
+                libc::_exit(if ok && rtprio_ok && rttime_ok && nice_ok && !above && cap_cleared { 0 } else { 1 })
+            };
         }
         let mut status = 0;
         // SAFETY: waits for our child.
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "status {status:#x}");
+    }
+
+    #[test]
+    fn cap_eff_parses_boot17_xnuhost_and_ikernel_masks() {
+        // Boot #17 live masks: xnuhost kept CAP_SYS_NICE (bit 23), ikernel dropped it.
+        assert_eq!(cap_eff_has_sys_nice("000001ffffffffff"), Some(true));
+        assert_eq!(cap_eff_has_sys_nice("000001ffff7fffff"), Some(false));
+        assert_eq!(cap_eff_has_sys_nice("Name:\tikernel\nCapEff:\t000001ffff7fffff\n"), Some(false));
+        assert_eq!(cap_eff_has_sys_nice("Name:\txnuhost\nCapEff:\t000001ffffffffff\n"), Some(true));
+        assert_eq!(cap_eff_has_sys_nice(""), None);
+        assert_eq!(cap_eff_has_sys_nice("not-hex"), None);
     }
 }

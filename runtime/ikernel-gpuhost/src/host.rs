@@ -9,7 +9,7 @@ use std::ffi::{c_uint, c_void, CString};
 use std::fmt::Write as _;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::display_out::DisplayOut;
@@ -71,6 +71,45 @@ const K_PRODUCER: usize = RgfxRingHeader_producer.0;
 const K_CONSUMER: usize = RgfxRingHeader_consumer.0;
 const K_CONSUMER_IDLE: usize = RgfxRingHeader_consumer_idle.0;
 const K_ARMED: usize = RgfxRingHeader_armed.0;
+// Reims' native control-ring wake extension. Value 1 remains reserved for wire SUBMIT_ROOM.
+const K_PRODUCER_WAITING: usize = 0x10;
+const K_FUTEX_ROOM_WAITING: u32 = 2;
+const K_QUEUE_COMPOSITOR: u32 = 0x4f49_0001;
+const K_QUEUE_POSTER: u32 = 0x4f49_0002;
+
+fn native_queue_priority(enabled: bool, compositor: bool, draws_poster: bool, name: &str, guest: u32) -> u32 {
+    if enabled && (compositor || name.split_once(' ').is_some_and(|(_, comm)| comm == "SpringBoard")) {
+        K_QUEUE_COMPOSITOR
+    } else if enabled && draws_poster {
+        K_QUEUE_POSTER
+    } else if matches!(guest, K_QUEUE_COMPOSITOR | K_QUEUE_POSTER) {
+        0
+    } else {
+        guest
+    }
+}
+
+#[cfg(target_os = "android")]
+fn configure_reims(rvg: &Rvg, refresh_mhz: u32) -> bool {
+    // The loader uses RTLD_LOCAL. Resolve the optional entry point from the exact DSO it opened.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(rvg.graphics_device_create as *const c_void, &mut info) == 0 || info.dli_fname.is_null() {
+            return false;
+        }
+        let handle = libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if handle.is_null() {
+            return false;
+        }
+        let setter = libc::dlsym(handle, c"rvg_android_set_kms_refresh_mhz".as_ptr());
+        if !setter.is_null() {
+            let set_refresh: unsafe extern "C" fn(u32) = std::mem::transmute(setter);
+            set_refresh(refresh_mhz);
+        }
+        libc::dlclose(handle);
+        !setter.is_null()
+    }
+}
 
 /// The record ikernel reads a device from (`kernel/gpu.cpp`).
 #[repr(C)]
@@ -238,8 +277,67 @@ pub fn pipeline_refusal_key(type_: u32, msg: &[u8]) -> Option<u64> {
 
 // ---- GpuPerf ----------------------------------------------------------------------------------------------------
 
+/// Applies normal-CFS `uclamp.min` to `tid` via `SYS_sched_setattr` (`SCHED_FLAG_KEEP_POLICY |
+/// SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN`). Strictly `SCHED_OTHER`, NEVER realtime.
+fn sched_setattr_uclamp(tid: i32, util_min: u32) {
+    #[repr(C)]
+    struct SchedAttr {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+        util_min: u32,
+        util_max: u32,
+    }
+    // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
+    let attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        policy: 0,
+        flags: 0x08 | 0x10 | 0x20,
+        nice: 0,
+        priority: 0,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
+        util_min,
+        util_max: 0,
+    };
+    unsafe {
+        let _ = libc::syscall(libc::SYS_sched_setattr, tid, &raw const attr, 0u32);
+    }
+}
+
+/// Whether a `/proc/self/task/<tid>/comm` name belongs to a hot per-frame GPU/display thread that should run with
+/// `nice -8` + `uclamp.min = 768` on Big/Prime cores. Never matches `"reims-vgpu.grap"` (the background shader compile
+/// pool `"reims-vgpu.graphics-compile-0..3"`, truncated to 15 bytes by Linux).
+fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
+    comm.starts_with(b"reims-vgpu.wind")
+        || comm.starts_with(b"m2v-submit")
+        || comm.starts_with(b"m2v-complete")
+        || comm.starts_with(b"gpu-service")
+        || comm.starts_with(b"scanout-link")
+        || comm.starts_with(b"display-link")
+}
+
+/// Normal-CFS `(nice, uclamp_min, pin_p_cores)` profile for a `gpulink` connection thread based on the guest client.
+fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i32, u32, bool) {
+    if compositor {
+        (-8, 768, true)
+    } else if name.contains("SpringBoard") {
+        (-6, 640, true)
+    } else if draws_poster {
+        (4, 0, false)
+    } else {
+        (0, 0, false)
+    }
+}
+
 /// The big.LITTLE placement of this process's render/display threads: a thread that wakes per frame gets the render
-/// priority, and on a heterogeneous CPU the performance cores.
+/// priority (`SCHED_OTHER` nice + `uclamp.min`, never realtime), and on a heterogeneous CPU the performance cores.
 struct GpuPerf {
     has_p_cores: AtomicBool,
     p_mask: Mutex<libc::cpu_set_t>,
@@ -340,9 +438,10 @@ impl GpuPerf {
         }
     }
 
-    fn boost_tid(&self, tid: i32, nice_val: i32, pin_p: bool) {
+    fn boost_tid(&self, tid: i32, nice_val: i32, uclamp_min: u32, pin_p: bool) {
         unsafe {
             libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice_val);
+            sched_setattr_uclamp(tid, uclamp_min);
             if pin_p && self.has_p_cores.load(Ordering::Acquire) {
                 let mask = *self.p_mask.lock().unwrap_or_else(|e| e.into_inner());
                 libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mask);
@@ -364,11 +463,8 @@ impl GpuPerf {
             }
             let Ok(tid) = name.parse::<i32>() else { continue };
             let Ok(comm) = std::fs::read(format!("/proc/self/task/{tid}/comm")) else { continue };
-            if comm.starts_with(b"reims-vgpu.wind")
-                || comm.starts_with(b"m2v-submit")
-                || comm.starts_with(b"m2v-complete")
-            {
-                self.boost_tid(tid, -8, true);
+            if is_hot_gpu_thread_comm(&comm) {
+                self.boost_tid(tid, -8, 768, true);
             }
         }
     }
@@ -749,6 +845,7 @@ pub struct Host {
     config: HostConfig,
     say: fn(&str),
     batch_features: u64,
+    deadline_submit: bool,
     started: OnceLock<Started>,
 
     irq_lock: Mutex<u64>,
@@ -788,6 +885,7 @@ impl Host {
             config,
             say: say_fn,
             batch_features,
+            deadline_submit: std::env::var_os("IKERNEL_GPU_DEADLINE_SUBMIT").as_deref() != Some("0".as_ref()),
             started: OnceLock::new(),
             irq_lock: Mutex::new(0),
             irq_changed: Condvar::new(),
@@ -843,6 +941,13 @@ impl Host {
                 return false;
             }
         };
+        #[cfg(target_os = "android")]
+        if !configure_reims(rvg, display.as_ref().map_or(0, |d| d.startup_refresh_mhz())) {
+            self.say(
+                "no graphics device: rebuild libreims_vgpu.so with the OneiOS Android screen and control-ring patches",
+            );
+            return false;
+        }
         let cb = RvgGraphicsCallbacks {
             ctx: Arc::as_ptr(self) as *mut c_void,
             raise_interrupt: Some(Self::raise_trampoline),
@@ -1123,7 +1228,7 @@ impl Host {
 
     fn service_loop(self: Arc<Self>, mut consumed: u64) {
         let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
-        self.perf.boost_tid(tid, -8, true);
+        self.perf.boost_tid(tid, -8, 768, true);
         self.perf.apply_placement();
 
         let data = RGFX_CONTROL_RING_DATA_SIZE;
@@ -1286,6 +1391,47 @@ impl Host {
 
     // ---- Control ring posting -----------------------------------------------------------------------------------
 
+    /// Publishes pending control records before waiting, so the consumer can advance with no host lock held.
+    fn publish_posts(&self, posting: &PostState) {
+        let s = self.started();
+        unsafe { store64(s.ring0_submit().add(K_PRODUCER), posting.produced) };
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == RGFX_CONSUMER_ASLEEP {
+            s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
+        }
+    }
+
+    fn post_room<'a>(&'a self, mut posting: MutexGuard<'a, PostState>, size: u64) -> (MutexGuard<'a, PostState>, u64) {
+        let ring = self.started().ring0_submit();
+        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        loop {
+            let consumed = unsafe { load64(ring.add(K_CONSUMER)) };
+            let left = data - (posting.produced % data);
+            let pad = if left < size { left } else { 0 };
+            if data - posting.produced.wrapping_sub(consumed) >= pad + size {
+                return (posting, pad);
+            }
+            // Keep the marker armed until every blocked writer has returned from its futex.
+            let waiting = unsafe { &*ring.add(K_PRODUCER_WAITING).cast::<AtomicU32>() };
+            waiting.fetch_add(K_FUTEX_ROOM_WAITING, Ordering::SeqCst);
+            self.publish_posts(&posting);
+            drop(posting);
+            // The atomic compare in FUTEX_WAIT closes the race with progress before we block.
+            // Reims wakes all waiters directly on advance, independently of completion delivery.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    ring.add(K_CONSUMER).cast::<u32>(),
+                    libc::FUTEX_WAIT,
+                    consumed as u32,
+                    std::ptr::null::<libc::timespec>(),
+                );
+            }
+            waiting.fetch_sub(K_FUTEX_ROOM_WAITING, Ordering::SeqCst);
+            posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn post_with<G: FnMut() -> bool>(
         &self,
         mut msg: Vec<u8>,
@@ -1298,24 +1444,14 @@ impl Host {
         let data = RGFX_CONTROL_RING_DATA_SIZE;
         let seqno;
         {
-            let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
             let h_type = get32(&msg, RgfxMsgHeader_type);
+            let len = msg.len();
+            let (mut posting, pad) = self.post_room(posting, len as u64);
             posting.seqno += 1;
             seqno = posting.seqno;
-            let len = msg.len();
             set(&mut msg, RgfxMsgHeader_size, len as u64);
             set(&mut msg, RgfxMsgHeader_seqno, seqno);
-
-            let left = data - (posting.produced % data);
-            let pad = if left < len as u64 { left } else { 0 };
-            let mut spins = 0;
-            while data - (posting.produced - unsafe { load64(s.ring0_submit().add(K_CONSUMER)) }) < pad + len as u64 {
-                if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
-                    s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-                }
-                std::thread::sleep(Duration::from_micros(if spins < 100 { 50 } else { 1000 }));
-                spins += 1;
-            }
             if pad != 0 {
                 let mut words = [0u8; 8];
                 words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
@@ -1342,11 +1478,7 @@ impl Host {
                 st.waiters
                     .insert(seqno, Waiter { type_: reply_type, reply: Vec::new(), done: false, sent_type: h_type });
             }
-            unsafe { store64(s.ring0_submit().add(K_PRODUCER), posting.produced) };
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
-                s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-            }
+            self.publish_posts(&posting);
         }
         if let Some(o) = out_seqno {
             *o = seqno;
@@ -1390,7 +1522,7 @@ impl Host {
     }
 
     /// Posts `count` whole messages lying back to back in `messages`, each header's type and size set, which no one
-    /// waits for, on the control ring in their order under one hold of it, and rings its doorbell once after them.
+    /// waits for, in order. Publish once per batch when there is room and release the lock when the ring fills.
     fn post_run(&self, mut messages: &[u8], count: u32) {
         let s = self.started();
         let data = RGFX_CONTROL_RING_DATA_SIZE;
@@ -1398,21 +1530,10 @@ impl Host {
         for _ in 0..count {
             let h_type = get32(messages, RgfxMsgHeader_type);
             let h_size = get32(messages, RgfxMsgHeader_size) as usize;
+            let pad;
+            (posting, pad) = self.post_room(posting, h_size as u64);
             posting.seqno += 1;
             let seqno = posting.seqno;
-            let left = data - (posting.produced % data);
-            let pad = if left < h_size as u64 { left } else { 0 };
-            let mut spins = 0;
-            while data - (posting.produced - unsafe { load64(s.ring0_submit().add(K_CONSUMER)) }) < pad + h_size as u64
-            {
-                unsafe { store64(s.ring0_submit().add(K_PRODUCER), posting.produced) };
-                std::sync::atomic::fence(Ordering::SeqCst);
-                if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
-                    s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-                }
-                std::thread::sleep(Duration::from_micros(if spins < 100 { 50 } else { 1000 }));
-                spins += 1;
-            }
             if pad != 0 {
                 let mut words = [0u8; 8];
                 words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
@@ -1438,11 +1559,7 @@ impl Host {
             posting.produced += h_size as u64;
             messages = &messages[h_size..];
         }
-        unsafe { store64(s.ring0_submit().add(K_PRODUCER), posting.produced) };
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if unsafe { load32(s.ring0_submit().add(K_CONSUMER_IDLE)) } == 1 {
-            s.write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-        }
+        self.publish_posts(&posting);
     }
 
     // ---- Size cache ---------------------------------------------------------------------------------------------
@@ -1478,9 +1595,17 @@ impl Host {
     /// One connection, to its end. Closes `fd` on return.
     pub fn serve(&self, fd: RawFd) {
         let mut client: Option<Arc<ClientShared>> = None;
+        let mut thread_boosted = false;
         let mut packet = vec![0u8; gpulink::REQUEST_SIZE + gpulink::STRUCT_MAX];
         let mut struct_out = Vec::new();
         let s = self.started();
+        let boost_for_client = |c: &ClientShared| {
+            let (nice, uclamp, pin) = client_thread_profile(c.compositor, c.draws_poster, &c.name);
+            if nice != 0 || uclamp != 0 || pin {
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+                self.perf.boost_tid(tid, nice, uclamp, pin);
+            }
+        };
 
         loop {
             let n = loop {
@@ -1534,6 +1659,10 @@ impl Host {
                         rp.result = K_IO_RETURN_BAD_ARGUMENT;
                     } else {
                         let c = self.new_client(fd);
+                        if !thread_boosted {
+                            boost_for_client(&c);
+                            thread_boosted = true;
+                        }
                         rp.client = c.id;
                         rp.key = c.key;
                         pass_fd = s.region_fd;
@@ -1544,6 +1673,10 @@ impl Host {
                     if client.is_some() {
                         rp.result = K_IO_RETURN_NOT_OPEN;
                     } else if let Some(c) = self.attach(rq.client, rq.key) {
+                        if !thread_boosted {
+                            boost_for_client(&c);
+                            thread_boosted = true;
+                        }
                         client = Some(c);
                     } else {
                         rp.result = K_IO_RETURN_NOT_OPEN;
@@ -1572,6 +1705,11 @@ impl Host {
                     rp.result = self.display_signal(rq.input[0], rq.input[1]);
                 }
                 gpulink::PRESENT => {
+                    if !thread_boosted {
+                        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+                        self.perf.boost_tid(tid, -8, 768, true);
+                        thread_boosted = true;
+                    }
                     rp.scalars_out = 1;
                     let since_ns = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
                     let period_ns = if rq.scalars_in > 2 { rq.input[2] } else { 0 };
@@ -2158,7 +2296,8 @@ impl Host {
                 let complete_offset = inp[2];
                 let submit_data_size = inp[3] as u32;
                 let complete_data_size = inp[4] as u32;
-                let priority = inp[5] as u32;
+                let priority =
+                    native_queue_priority(self.deadline_submit, c.compositor, c.draws_poster, &c.name, inp[5] as u32);
                 let msg_len = if granted != 0 {
                     SIZEOF_RgfxQueueCreate + SIZEOF_RgfxQueueCreateFlags
                 } else {
@@ -3290,6 +3429,9 @@ impl Host {
         let complete_offset = offset + K_DISPLAY_BLOCK / 2;
         let mut open = message(RGFX_CMD_QUEUE_CREATE, SIZEOF_RgfxQueueCreate);
         set(&mut open, RgfxQueueCreate_obj_id, obj_id);
+        if self.deadline_submit {
+            set(&mut open, RgfxQueueCreate_priority, K_QUEUE_COMPOSITOR as u64);
+        }
         set(&mut open, RgfxQueueCreate_submit_offset, offset);
         set(&mut open, RgfxQueueCreate_complete_offset, complete_offset);
         set(&mut open, RgfxQueueCreate_submit_data_size, K_DISPLAY_RING as u64);
@@ -3432,7 +3574,7 @@ impl Host {
     fn present(&self, fd: RawFd, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64) -> i32 {
         *copied = 0;
         let Some(ref display_out) = self.started().display_out else { return K_IO_RETURN_UNSUPPORTED };
-        if surface != 0 && !display_out.showing() {
+        if surface != 0 && !display_out.showing() && !display_out.wait_showing_if_scanout(Duration::from_millis(50)) {
             self.present_none(Some("the app shows nothing"), 0);
             return K_IO_RETURN_UNSUPPORTED;
         }
@@ -5639,5 +5781,79 @@ mod tests {
 
         drop(client_fd);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn native_priority_marks_compositor_poster_and_rollback() {
+        assert_eq!(native_queue_priority(true, true, false, "92 backboardd", 1), K_QUEUE_COMPOSITOR);
+        assert_eq!(native_queue_priority(true, false, false, "93 SpringBoard", 1), K_QUEUE_COMPOSITOR);
+        assert_eq!(native_queue_priority(true, false, true, "94 MercuryPosterEx", 1), K_QUEUE_POSTER);
+        assert_eq!(native_queue_priority(true, false, false, "95 SpringBoardHelper", 1), 1);
+        assert_eq!(native_queue_priority(false, true, false, "92 backboardd", 1), 1);
+    }
+
+    #[test]
+    fn full_control_batch_unlocks_posting_until_consumer_advances() {
+        let h = TestHarness::new(0, false);
+        let ring = h.host.started().ring0_submit();
+        let wait = Duration::from_secs(2);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let ring_addr = ring as usize;
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            let ring = ring_addr as *mut u8;
+            if unsafe { load32(ring.add(K_PRODUCER_WAITING)) } != 0 {
+                let _ = waiting_tx.send(());
+            }
+        }));
+
+        let writer = Arc::clone(&h.host);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let batch = std::thread::spawn(move || {
+            let size = RGFX_CONTROL_RING_DATA_SIZE as usize / 4;
+            let mut entry = message(RGFX_CMD_OBJECT_DESTROY, size);
+            set(&mut entry, RgfxMsgHeader_size, size as u64);
+            let entries = entry.repeat(5);
+            writer.post_run(&entries, 5);
+            done_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(wait).unwrap();
+
+        let competitor = Arc::clone(&h.host);
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let observer = std::thread::spawn(move || {
+            let posting = competitor.post_lock.lock().unwrap();
+            acquired_tx.send(posting.produced).unwrap();
+        });
+        let pending = acquired_rx.recv_timeout(wait);
+        let mut seen = Vec::new();
+        h.dev.drain_control(|_, seqno, _| seen.push(seqno));
+        unsafe {
+            libc::syscall(libc::SYS_futex, ring.add(K_CONSUMER).cast::<u32>(), libc::FUTEX_WAKE, i32::MAX);
+        }
+        assert_eq!(pending, Ok(RGFX_CONTROL_RING_DATA_SIZE));
+        done_rx.recv_timeout(wait).unwrap();
+        h.dev.drain_control(|_, seqno, _| seen.push(seqno));
+        assert_eq!(seen, [1, 2, 3, 4, 5]);
+        assert_eq!(unsafe { load32(ring.add(K_PRODUCER_WAITING)) }, 0);
+        batch.join().unwrap();
+        observer.join().unwrap();
+    }
+
+    #[test]
+    fn gpu_perf_thread_classification_boosts_compositor_and_display_only() {
+        assert!(is_hot_gpu_thread_comm(b"reims-vgpu.wind\n"));
+        assert!(is_hot_gpu_thread_comm(b"m2v-submit\n"));
+        assert!(is_hot_gpu_thread_comm(b"m2v-complete\n"));
+        assert!(is_hot_gpu_thread_comm(b"gpu-service\n"));
+        assert!(is_hot_gpu_thread_comm(b"scanout-link\n"));
+        assert!(is_hot_gpu_thread_comm(b"display-link\n"));
+        // Shader compiler pool shares "reims-vgpu.grap" prefix and must stay unboosted.
+        assert!(!is_hot_gpu_thread_comm(b"reims-vgpu.grap\n"));
+        assert!(!is_hot_gpu_thread_comm(b"worker-0\n"));
+
+        assert_eq!(client_thread_profile(true, false, "9825 backboardd"), (-8, 768, true));
+        assert_eq!(client_thread_profile(false, false, "9802 SpringBoard"), (-6, 640, true));
+        assert_eq!(client_thread_profile(false, true, "19093 MercuryPosterEx"), (4, 0, false));
+        assert_eq!(client_thread_profile(false, false, "15231 iconservicesage"), (0, 0, false));
     }
 }

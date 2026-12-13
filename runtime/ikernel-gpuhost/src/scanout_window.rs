@@ -27,10 +27,43 @@ use crate::ndk::{
 };
 use crate::scanout::{self, Image, Layout, Scanout};
 
+/// READY carries the nominal mode rate. A missing rate is left unset for the Reims default.
+pub(crate) fn ready_refresh_mhz(scanout: &Scanout) -> u32 {
+    match scanout.refresh_mhz() {
+        0 => 0,
+        mhz => mhz.clamp(30_000, 240_000),
+    }
+}
+
+/// A request or override alone cannot establish that gralloc produced a Qualcomm UBWC layout.
+pub(crate) fn gralloc_modifier(usage: u64, confirmed_ubwc: Option<bool>, request: Option<u64>) -> Option<u64> {
+    match confirmed_ubwc {
+        Some(true) if request != Some(scanout::DRM_FORMAT_MOD_LINEAR) => Some(scanout::DRM_FORMAT_MOD_QCOM_COMPRESSED),
+        Some(true) => None,
+        None if usage & scanout::USAGE_QCOM_UBWC != 0 => None,
+        _ => Some(scanout::DRM_FORMAT_MOD_LINEAR),
+    }
+}
+
+/// Qualcomm gralloc disables UBWC on buffers requested with CPU access. The host never maps these buffers.
+pub(crate) fn scanout_usage(usage: u64, request: Option<u64>) -> u64 {
+    if request == Some(scanout::DRM_FORMAT_MOD_LINEAR) {
+        const CPU_READ_RARELY: u64 = 2;
+        (usage & !scanout::USAGE_QCOM_UBWC) | CPU_READ_RARELY
+    } else {
+        usage
+    }
+}
+
 const ANDROID_NATIVE_WINDOW_MAGIC: c_int =
     ((b'_' as c_int) << 24) | ((b'w' as c_int) << 16) | ((b'n' as c_int) << 8) | (b'd' as c_int);
 
-const MIN_UNDEQUEUED_BUFFERS: c_int = 1;
+/// Android's `libvulkan.so` WSI computes `VkSurfaceCapabilitiesKHR::minImageCount = MIN_UNDEQUEUED_BUFFERS + 1`,
+/// and `reims-vgpu` (`WINDOW_SPARE_IMAGES = 0` on Android, `FIFO_IMAGES = 3`) creates a swapchain of
+/// `max(minImageCount, 3)` buffers. With `1`, Vulkan allocates only 3 buffers (stalling `vkAcquireNextImageKHR` at
+/// 120 Hz whenever KMS holds 2 frames + GPU renders 1). Setting `4` negotiates 5 swapchain buffers (or 6 when a
+/// spare image is requested, bounded by `MAX_BUFFER_COUNT = 8`), keeping 120 Hz presentation stall-free.
+const MIN_UNDEQUEUED_BUFFERS: c_int = 4;
 const MAX_BUFFER_COUNT: c_int = 8;
 const CONSUMER_USAGE: u64 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
 const DEFAULT_USAGE: u64 = CONSUMER_USAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
@@ -181,7 +214,7 @@ impl SlotAllocator for GrallocAllocator {
             height,
             layers: 1,
             format,
-            usage: usage | DEFAULT_USAGE,
+            usage: scanout_usage(usage | DEFAULT_USAGE, modifier_override),
             stride: 0,
             rfu0: 0,
             rfu1: 0,
@@ -214,6 +247,13 @@ impl SlotAllocator for GrallocAllocator {
         if id == 0 {
             id = anwb as usize as u64;
         }
+        let Some(modifier) = gralloc_modifier(desc.usage, handle_ubwc, modifier_override) else {
+            unsafe { release(ahb) };
+            if modifier_override != Some(scanout::DRM_FORMAT_MOD_LINEAR) {
+                return self.alloc_slot(width, height, format, usage, Some(scanout::DRM_FORMAT_MOD_LINEAR));
+            }
+            return Err("gralloc did not return a verifiable linear layout".into());
+        };
         let layout = Layout {
             id,
             width: desc.width,
@@ -221,7 +261,7 @@ impl SlotAllocator for GrallocAllocator {
             stride: desc.stride.saturating_mul(4),
             offset: 0,
             fourcc: scanout::DRM_FORMAT_ABGR8888,
-            modifier: scanout::modifier_for(desc.usage, handle_ubwc, modifier_override),
+            modifier,
         };
         Ok(BufferSlot { ahb, anwb, dmabuf, layout, in_use: false })
     }
@@ -616,7 +656,7 @@ unsafe extern "C" fn anw_perform(
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let requested = a0;
             st.target_count = if requested == 0 {
-                inner.scanout.images().clamp(2, MAX_BUFFER_COUNT as usize)
+                inner.scanout.images().max((MIN_UNDEQUEUED_BUFFERS + 1) as usize).clamp(2, MAX_BUFFER_COUNT as usize)
             } else {
                 requested.clamp(2, MAX_BUFFER_COUNT as usize)
             };
@@ -654,7 +694,7 @@ unsafe extern "C" fn anw_perform(
             if a0 == 0 {
                 return -libc::EINVAL;
             }
-            let mhz = inner.scanout.refresh_mhz();
+            let mhz = ready_refresh_mhz(&inner.scanout);
             let ns: i64 = if mhz > 0 { (1_000_000_000_000u64 / u64::from(mhz)) as i64 } else { 8_333_333 };
             *(a0 as *mut i64) = ns;
             0
@@ -881,6 +921,18 @@ mod tests {
     fn silent(_: &str) {}
 
     #[test]
+    fn ubwc_requires_handle_confirmation_and_linear_rollback_changes_allocation_usage() {
+        let ubwc = scanout::DRM_FORMAT_MOD_QCOM_COMPRESSED;
+        let linear = scanout::DRM_FORMAT_MOD_LINEAR;
+        assert_eq!(gralloc_modifier(DEFAULT_USAGE, Some(true), None), Some(ubwc));
+        assert_eq!(gralloc_modifier(DEFAULT_USAGE, Some(false), Some(ubwc)), Some(linear));
+        assert_eq!(gralloc_modifier(DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC, None, Some(ubwc)), None);
+        assert_eq!(gralloc_modifier(DEFAULT_USAGE, Some(true), Some(linear)), None);
+        assert_eq!(scanout_usage(DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC, Some(linear)), DEFAULT_USAGE | 2);
+        assert_eq!(scanout_usage(DEFAULT_USAGE, None), DEFAULT_USAGE);
+    }
+
+    #[test]
     fn raw_native_window_matches_aosp_64bit_vtable_offsets() {
         assert_eq!(offset_of!(AndroidNativeBase, inc_ref), 0x28);
         assert_eq!(offset_of!(AndroidNativeBase, dec_ref), 0x30);
@@ -932,7 +984,7 @@ mod tests {
             assert_eq!(anw_query(raw, NATIVE_WINDOW_HEIGHT, &mut val), 0);
             assert_eq!(val, 3120);
             assert_eq!(anw_query(raw, NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS, &mut val), 0);
-            assert_eq!(val, 1);
+            assert_eq!(val, MIN_UNDEQUEUED_BUFFERS);
 
             let mut usage64: u64 = 0;
             assert_eq!(
@@ -987,13 +1039,14 @@ mod tests {
                 address: scanout::Address::Fd(sv[0]),
                 width: 1440,
                 height: 3120,
-                refresh_mhz: 120_000,
+                refresh_mhz: 0,
                 images: 2,
                 modifier: None,
             },
             silent,
         );
         scanout.ensure_link();
+        assert_eq!(ready_refresh_mhz(&scanout), 0);
         // Read HELLO and send READY(showing=true).
         let mut buf = [0u8; scanout::PACKET_SIZE];
         let n = unsafe { libc::recv(peer.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
@@ -1007,6 +1060,7 @@ mod tests {
             enc.len()
         );
         assert!(scanout.wait_showing(Duration::from_secs(1)));
+        assert_eq!(ready_refresh_mhz(&scanout), 120_000);
 
         let freed = Arc::new(AtomicUsize::new(0));
         let win = ScanoutWindow::with_allocator(
@@ -1058,5 +1112,84 @@ mod tests {
             assert_eq!(anw_dequeue_buffer(raw, &mut b3, &mut f3), 0);
             assert_eq!(b3, b1);
         }
+    }
+
+    #[test]
+    fn min_undequeued_buffers_negotiates_five_to_six_inflight_images_at_120hz() {
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let peer = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let scanout = Scanout::new(
+            scanout::Config {
+                address: scanout::Address::Fd(sv[0]),
+                width: 1440,
+                height: 3120,
+                refresh_mhz: 120_000,
+                images: 4,
+                modifier: None,
+            },
+            silent,
+        );
+        let freed = Arc::new(AtomicUsize::new(0));
+        let win = ScanoutWindow::with_allocator(
+            Box::new(FakeAllocator { next_id: AtomicU64::new(1), freed: freed.clone() }),
+            1440,
+            3120,
+            4,
+            scanout.clone(),
+            None,
+            Arc::new(AtomicU64::new(0)),
+            silent,
+        );
+        let raw = win.as_native_window() as *mut RawANativeWindow;
+
+        unsafe {
+            let mut min_undeq: c_int = 0;
+            let mut max_bufs: c_int = 0;
+            assert_eq!(anw_query(raw, NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS, &mut min_undeq), 0);
+            assert_eq!(anw_query(raw, NATIVE_WINDOW_MAX_BUFFER_COUNT, &mut max_bufs), 0);
+            // Android libvulkan computes minImageCount = min_undequeued + 1; verify it negotiates 5..=6 images.
+            let min_image_count = min_undeq + 1;
+            assert!(
+                (5..=6).contains(&min_image_count),
+                "expected 5..=6 negotiated swapchain images, got {min_image_count}"
+            );
+            assert!(max_bufs >= 6);
+
+            // Negotiating 6 buffers works cleanly (pre-dequeue all 6, cancel all 6, then hold 5 in flight + 1 free).
+            assert_eq!(anw_perform(raw, NATIVE_WINDOW_SET_BUFFER_COUNT, 6, 0, 0, 0), 0);
+            let mut bufs = Vec::new();
+            for _ in 0..6 {
+                let mut b: *mut c_void = std::ptr::null_mut();
+                let mut f: c_int = -1;
+                assert_eq!(anw_dequeue_buffer(raw, &mut b, &mut f), 0);
+                assert!(!b.is_null());
+                bufs.push(b);
+            }
+            // All 6 slots are distinct.
+            for i in 0..bufs.len() {
+                for j in (i + 1)..bufs.len() {
+                    assert_ne!(bufs[i], bufs[j]);
+                }
+            }
+            for b in bufs {
+                assert_eq!(anw_cancel_buffer(raw, b, -1), 0);
+            }
+
+            // Refresh cycle duration reports 120 Hz (~8.333 ms).
+            let mut cycle_ns: i64 = 0;
+            assert_eq!(
+                anw_perform(raw, NATIVE_WINDOW_GET_REFRESH_CYCLE_DURATION, &mut cycle_ns as *mut i64 as usize, 0, 0, 0),
+                0
+            );
+            assert_eq!(cycle_ns, 8_333_333);
+        }
+        drop(win);
+        drop(peer);
+        let _ = scanout;
+        assert_eq!(freed.load(Ordering::Relaxed), 6);
     }
 }

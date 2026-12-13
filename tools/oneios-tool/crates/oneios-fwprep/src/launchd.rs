@@ -1,1 +1,738 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use plist::{Dictionary, Value};
+
+use crate::flags::FlagSet;
+use crate::plistx::{b, dict, marshal_binary, s, str_field, strs, unmarshal};
+use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
+
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v11\n";
+
+pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
+    // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing.
+    "com.apple.fairplayd.H2",
+    "com.apple.watchdogd",
+    "com.apple.DumpPanic",
+    "com.apple.dt.remotepairingdeviced",
+    // Apple Watch / Vision / companion sync (includes crash-looping replicatord).
+    "com.apple.nanoprefsyncd.2",
+    "com.apple.wcd",
+    "com.apple.pairedsyncd",
+    "com.apple.bulletindistributord",
+    "com.apple.brook.brookcompaniond",
+    "com.apple.nanophone",
+    "com.apple.magicswitchd.companion",
+    "com.apple.companioninferenceserviced",
+    "com.apple.replicatord",
+    "com.apple.nanotimekitcompaniond",
+    "com.apple.watchpresenced",
+    "com.apple.visioncompaniond",
+    // Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): heard
+    // talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird, pruned below, which
+    // without Bluetooth spins itself), reconnecting without pause while it is missing, and holds
+    // launchd and itself busy and the interface stalled.
+    "com.apple.accessibility.heard",
+    // Hardware / firmware / accessory / UWB / NFC / camera ISP updaters absent on Android.
+    "com.apple.iomfb_bics_daemon",
+    "com.apple.iomfb_fdr_loader",
+    "com.apple.mtmergeprops",
+    "com.apple.batterytrapd",
+    "com.apple.peakpowermanagerd",
+    "com.apple.accessoryupdaterd",
+    "com.apple.driverkitd",
+    "com.apple.appleh13camerad",
+    "com.apple.dietappleh13camerad",
+    "com.apple.uarpassetmanagerd",
+    "com.apple.uarpd",
+    "com.apple.uarphidd",
+    "com.apple.uarppersonalizationd",
+    "com.apple.usbsmartcardreaderd",
+    "com.apple.retimerd",
+    "com.apple.ioupsd",
+    "com.apple.wifiFirmwareLoader",
+    "com.apple.corerepaird",
+    "com.apple.sensorkitd",
+    "com.apple.SensorKitALSHelper",
+    "com.apple.facemetricsd",
+    "com.apple.nearbyd",
+    "com.apple.wirelessinsightsd",
+    "com.apple.accessoryd",
+    "com.apple.caraccessoryd",
+    "com.apple.dockaccessoryd",
+    "com.apple.nfcd",
+    // OTA / crash reporters / daemons that immediately brk on unsupported host features.
+    "com.apple.OTACrashCopier",
+    "com.apple.mobile.softwareupdated",
+    "com.apple.DumpBasebandCrash",
+    "com.apple.terminusd",
+    // Pure telemetry, analytics, and diagnostic uploaders.
+    "com.apple.osanalytics.osanalyticshelper",
+    "com.apple.osanalytics.osanalyticshelper.agent",
+    "com.apple.analyticsagent",
+    "com.apple.audioanalyticsd",
+    "com.apple.ecosystemanalyticsd",
+    "com.apple.geoanalyticsd",
+    "com.apple.inputanalyticsd",
+    "com.apple.wifianalyticsd",
+    "com.apple.cloudtelemetryd",
+    "com.apple.hangtelemetryd",
+    "com.apple.libsqlite3.dbtelemetryd",
+    "com.apple.usbctelemetryd",
+    "com.apple.rtcreportingd",
+    "com.apple.diagnosticspushd",
+    "com.apple.logd_reporter",
+    "com.apple.signpost.signpost_reporter",
+    "com.apple.systemstats.microstackshot_periodic",
+    "com.apple.nand.aspcarry",
+    "com.apple.proactiveeventtrackerd",
+    "com.apple.Maps.geocorrectiond",
+    "com.apple.ap.adprivacyd",
+    // Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
+    "com.apple.biomed",
+    "com.apple.contextstored",
+    "com.apple.coreduetd",
+    "com.apple.duetexpertd",
+    "com.apple.suggestd",
+    "com.apple.siriknowledged",
+    "com.apple.modelcatalogd",
+    "com.apple.modelmanagerd",
+    "com.apple.visualintelligenced",
+    "com.apple.spotlightknowledged",
+    "com.apple.spotlightknowledged.updater",
+    "com.apple.parsecd",
+    "com.apple.triald",
+    "com.apple.fitcore",
+    "com.apple.fitcore.session",
+    "com.apple.activityawardsd",
+    "com.apple.activitysharingd",
+    // HomeKit / Thread.
+    "com.apple.homed",
+    "com.apple.ThreadCommissionerService",
+    // Siri / Speech / AI / MicroLocation / AppIntents.
+    "com.apple.sirittsd",
+    "com.apple.corespeechd",
+    "com.apple.generativeexperiencesd",
+    "com.apple.siriactionsd",
+    "com.apple.ospredictiond",
+    "com.apple.intelligentroutingd",
+    "com.apple.milod",
+    "com.apple.linkd",
+    // Cellular / Telephony / FaceTime / iMessage / Voicemail.
+    "com.apple.CommCenter",
+    "com.apple.CommCenterMobileHelper",
+    "com.apple.telephonyutilities.callservicesd",
+    "com.apple.callverificationd",
+    "com.apple.voicemail.vmd",
+    "com.apple.identityservicesd",
+    "com.apple.imagent",
+    "com.apple.transparencyd",
+    "com.apple.StatusKitAgent",
+    "com.apple.sociallayerd",
+    "com.apple.cmfsyncagent",
+    // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
+    "com.apple.cloudd",
+    "com.apple.apsd",
+    "com.apple.syncdefaultsd",
+    "com.apple.backupd",
+    "com.apple.appleaccountd",
+    "com.apple.appleidsetupd",
+    "com.apple.akd",
+    "com.apple.cdpd",
+    "com.apple.ind",
+    "com.apple.followupd",
+    "com.apple.ndoagent",
+    "com.apple.devicecheckd",
+    "com.apple.adid",
+    "com.apple.amsengagementd",
+    "com.apple.amsaccountsd",
+    "com.apple.appstored",
+    "com.apple.itunesstored",
+    "com.apple.bookassetd",
+    "com.apple.jetpackassetd",
+    "com.apple.watchlistd",
+    "com.apple.videosubscriptionsd",
+    "com.apple.gamed",
+    "com.apple.gamepolicyd",
+    "com.apple.passd",
+    "com.apple.financed",
+    "com.apple.seserviced",
+    "com.apple.frauddefensed",
+    // Routine / Find My / Maps Push / Health.
+    "com.apple.routined",
+    "com.apple.Maps.mapspushd",
+    "com.apple.findmy.findmylocated",
+    "com.apple.icloud.findmydeviced",
+    "com.apple.icloud.searchpartyd",
+    "com.apple.healthd",
+    // Screen Time / Family Controls / MDM / Device Configuration.
+    "com.apple.ScreenTimeAgent",
+    "com.apple.ScreenTimeSettingsAgent",
+    "com.apple.UsageTrackingAgent",
+    "com.apple.FamilyControlsAgent",
+    "com.apple.ManagedSettingsAgent",
+    "com.apple.familycircled",
+    "com.apple.askpermissiond",
+    "com.apple.dmd",
+    "com.apple.deviceconfigurationd",
+    "com.apple.DeviceConfigurationAgent",
+    "com.apple.appmanagedfeaturesd",
+    // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
+    "com.apple.rapportd",
+    "com.apple.cloudpaird",
+    "com.apple.coreservices.useractivityd",
+    "com.apple.carkitd",
+    "com.apple.deviceaccessd",
+    "com.apple.bluetoothuserd",
+    "com.apple.wifip2pd",
+    "com.apple.MobileInternetSharing",
+    "com.apple.mobileassetd",
+    "com.apple.analyticsd",
+    "com.apple.privacyaccountingd",
+    "com.apple.batteryintelligenced",
+    "com.apple.powerexperienced",
+    "com.apple.ctkd",
+    "com.apple.remoted",
+    "com.apple.centaurid",
+    "com.apple.networkserviceproxy",
+    "com.apple.symptomsd",
+    "com.apple.pfd",
+    "com.apple.mediaanalysisd",
+    // Widgets / Spotlight / Accessibility / Background indexers.
+    "com.apple.searchd",
+    "com.apple.AccessibilityUIServer",
+    "com.apple.accessibility.axassetsd",
+    "com.apple.corespotlightservice",
+    "com.apple.spotlight.IndexAgent",
+    "com.apple.siriappintentsd",
+    "com.apple.remoteappintentsd",
+    "com.apple.contacts.postersyncd",
+    "com.apple.contacts.donation-agent",
+    "com.apple.assetsd.nebulad",
+];
+
+pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
+    "com.apple.videocodecd",
+    "com.apple.nanoregistryd",
+    "com.apple.nanoregistrylaunchd",
+    "com.apple.dasd",
+    "com.apple.assistantd",
+    "com.apple.chronod",
+    "com.apple.locationd",
+    "com.apple.mobile.lockdown",
+    "com.apple.sharingd",
+    "com.apple.donotdisturbd",
+    "com.apple.liveactivitiesd",
+    "com.apple.photoanalysisd",
+];
+
+const LAUNCHD_EAGER_LABELS: &[&str] = &["com.apple.chronod"];
+
+pub(crate) const LAUNCHD_CORE_KEEP_LABELS: &[&str] = &[
+    "com.apple.SpringBoard",
+    "com.apple.backboardd",
+    "com.apple.runningboardd",
+    "com.apple.logd",
+    "com.apple.UserEventAgent-System",
+    "com.apple.containermanagerd",
+    "com.apple.configd",
+    "com.apple.distnoted.xpc.daemon",
+    "com.apple.fseventsd",
+    "com.apple.mobile.keybagd",
+    "com.apple.mobile.usermanagerd",
+    "com.apple.MobileFileIntegrity",
+    "com.apple.powerd",
+    "com.apple.powerexceptionsd",
+    "com.apple.timed",
+    "com.apple.syslogd",
+    "com.apple.securityd",
+    "com.apple.tccd",
+    "com.apple.trustd",
+    "com.apple.notifyd",
+    "com.apple.cfprefsd.xpc.daemon.system",
+    "com.apple.lsd",
+    "com.apple.mDNSResponder.reloaded",
+    "com.apple.audiomxd",
+    "com.apple.iconservices.iconservicesagent",
+    "com.apple.pluginkit.pkd",
+    "com.apple.fonts.fontservicesd",
+    "com.apple.filesystems.apfs_iosd",
+    "com.apple.ClarityBoard",
+    "com.apple.checkerboard",
+    "com.apple.devicerecoveryassistant",
+    "com.apple.dhcp6d",
+    "com.apple.sntpd",
+    "com.apple.bluetoothd",
+    "com.apple.wifid",
+    "com.apple.WirelessRadioManager",
+    "com.apple.PerfPowerServices",
+    "com.apple.seld",
+    "com.apple.aonsensed",
+    "dev.idroid.installd",
+];
+
+const WATCH_KEEP_LABELS: &[&str] = &["com.apple.Carousel"];
+
+const WATCH_OWN_LABELS: &[&str] = &[
+    "com.apple.nanoprefsyncd.2",
+    "com.apple.wcd",
+    "com.apple.pairedsyncd",
+    "com.apple.bulletindistributord",
+    "com.apple.nanophone",
+    "com.apple.companioninferenceserviced",
+    "com.apple.nanotimekitcompaniond",
+    "com.apple.watchpresenced",
+];
+
+const WATCH_DISABLED_LABELS: &[&str] = &["com.apple.healthlited", "com.apple.locationd"];
+
+pub(crate) const LAUNCHD_DISABLED_APP_EXTENSIONS: &[&str] = &[];
+
+pub fn prune_launchd_cache(root: &Path) -> Result<()> {
+    let xpc_dir = root.join("System/Library/xpc");
+    let cache_path = xpc_dir.join("launchd.plist");
+    let orig_path = xpc_dir.join("launchd.plist.orig");
+    let stamp_path = xpc_dir.join(".launchd.pruned");
+    if fs::metadata(&cache_path).is_err_and(|err| err.kind() == ErrorKind::NotFound) {
+        return Ok(());
+    }
+    match fs::metadata(&orig_path) {
+        Ok(_) => {
+            if read_file(&stamp_path).is_ok_and(|raw| raw == LAUNCHD_PRUNE_VERSION) {
+                return Ok(());
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let raw = read_file(&cache_path).map_err(|err| err.wrap("read launchd.plist"))?;
+            let tmp = xpc_dir.join("launchd.plist.orig.tmp");
+            write_file(&tmp, &raw, 0o644).map_err(|err| err.wrap("backup launchd.plist"))?;
+            if let Err(err) = rename(&tmp, &orig_path) {
+                let _ = remove(tmp);
+                return Err(err.wrap("commit launchd.plist.orig"));
+            }
+        }
+        Err(err) => return Err(path_err("stat", &orig_path)(err)),
+    }
+
+    let raw = read_file(&orig_path).map_err(|err| err.wrap("read launchd.plist.orig"))?;
+    let mut doc = parse_launchd_doc(&raw)?;
+    let watch = is_watch(root);
+    prune_launchd_doc_for(&mut doc, watch);
+    if !watch {
+        if let Some(daemons) = doc.get_mut("LaunchDaemons").and_then(Value::as_dictionary_mut) {
+            own_jobs(root, daemons);
+        }
+    }
+    write_launchd_doc(&cache_path, doc)?;
+    write_file_atomic(stamp_path, LAUNCHD_PRUNE_VERSION)
+}
+
+pub fn product_name(root: &Path) -> String {
+    read_file(root.join("System/Library/CoreServices/SystemVersion.plist"))
+        .and_then(|raw| unmarshal(&raw))
+        .map(|version| str_field(&version, "ProductName"))
+        .unwrap_or_default()
+}
+
+pub fn is_watch(root: &Path) -> bool {
+    product_name(root) == "Watch OS"
+}
+
+pub fn is_mac(root: &Path) -> bool {
+    product_name(root) == "macOS"
+}
+
+pub fn disabled_labels(watch: bool) -> Vec<&'static str> {
+    if !watch {
+        return LAUNCHD_DISABLED_LABELS.to_vec();
+    }
+    LAUNCHD_DISABLED_LABELS
+        .iter()
+        .copied()
+        .filter(|label| !WATCH_OWN_LABELS.contains(label))
+        .chain(WATCH_DISABLED_LABELS.iter().copied())
+        .collect()
+}
+
+pub fn prune_launchd_doc(doc: &mut Dictionary) {
+    prune_launchd_doc_for(doc, false);
+}
+
+pub fn prune_launchd_doc_for(doc: &mut Dictionary, watch: bool) {
+    if let Some(daemons) = doc.get_mut("LaunchDaemons").and_then(Value::as_dictionary_mut) {
+        let disabled: HashSet<_> = disabled_labels(watch).into_iter().collect();
+        let mut remove = Vec::new();
+        for (key, job) in daemons.iter_mut().filter_map(|(key, val)| Some((key, val.as_dictionary_mut()?))) {
+            let label = job.get("Label").and_then(Value::as_string).unwrap_or_default();
+            if LAUNCHD_CORE_KEEP_LABELS.contains(&label)
+                || LAUNCHD_EAGER_LABELS.contains(&label)
+                || (watch && WATCH_KEEP_LABELS.contains(&label))
+            {
+                continue;
+            }
+            if disabled.contains(label) {
+                remove.push(key.clone());
+                continue;
+            }
+            // Keep MachServices so user-facing services can start on demand.
+            job.remove("RunAtLoad");
+            job.remove("KeepAlive");
+            job.remove("LaunchEvents");
+        }
+        for key in remove {
+            daemons.remove(&key);
+        }
+    }
+    if let Some(extensions) = doc.get_mut("AppExtensions").and_then(Value::as_dictionary_mut) {
+        for key in LAUNCHD_DISABLED_APP_EXTENSIONS {
+            extensions.remove(key);
+        }
+    }
+}
+
+const INSTALLER_JOB_KEY: &str = "/System/Library/LaunchDaemons/dev.idroid.installd.plist";
+const DNS_JOB_KEY: &str = "/System/Library/LaunchDaemons/dev.idroid.dns.plist";
+const MDNS_JOB_KEY: &str = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist";
+
+fn installer_job() -> Value {
+    dict([
+        ("Label", s("dev.idroid.installd")),
+        ("ProgramArguments", strs(&["/usr/libexec/idroid-installd"])),
+        ("UserName", s("root")),
+        ("RunAtLoad", b(true)),
+        ("KeepAlive", b(true)),
+        ("ProcessType", s("Background")),
+    ])
+}
+
+fn parse_launchd_doc(raw: &[u8]) -> Result<Dictionary> {
+    unmarshal(raw)
+        .and_then(|val| val.into_dictionary().ok_or_else(|| errorf!("expected a dictionary")))
+        .map_err(|err| err.wrap("unmarshal launchd.plist"))
+}
+
+fn write_launchd_doc(path: &Path, doc: Dictionary) -> Result<()> {
+    let out = marshal_binary(&Value::Dictionary(doc)).map_err(|err| err.wrap("marshal launchd.plist"))?;
+    write_file_atomic(path, &out).map_err(|err| err.wrap("write launchd.plist"))
+}
+
+pub fn ensure_own_jobs(root: &Path) -> Result<()> {
+    if is_watch(root) {
+        return Ok(());
+    }
+    let cache_path = root.join("System/Library/xpc/launchd.plist");
+    let raw = match read_file(&cache_path) {
+        Ok(raw) => raw,
+        Err(err) if err.is_not_exist() => return Ok(()),
+        Err(err) => return Err(err.wrap("read launchd.plist")),
+    };
+    let mut doc = parse_launchd_doc(&raw)?;
+    let daemons = doc
+        .get_mut("LaunchDaemons")
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("launchd.plist has no LaunchDaemons"))?;
+    if own_jobs(root, daemons) {
+        write_launchd_doc(&cache_path, doc)?;
+    }
+    Ok(())
+}
+
+fn own_jobs(root: &Path, daemons: &mut Dictionary) -> bool {
+    let installer = installer_job();
+    let mut changed = daemons.get(INSTALLER_JOB_KEY) != Some(&installer);
+    daemons.insert(INSTALLER_JOB_KEY.into(), installer);
+    let old_dns_job = daemons.get(DNS_JOB_KEY).cloned();
+    let Some(services) = daemons
+        .get_mut(MDNS_JOB_KEY)
+        .and_then(Value::as_dictionary_mut)
+        .and_then(|mdns| mdns.get_mut("MachServices"))
+        .and_then(Value::as_dictionary_mut)
+    else {
+        return changed;
+    };
+    const SERVICE: &str = "com.apple.dnssd.service";
+    match fs::metadata(root.join("usr/libexec/idroid-dns")) {
+        Ok(_) => {
+            let job = dict([
+                ("Label", s("dev.idroid.dns")),
+                ("ProgramArguments", strs(&["/usr/libexec/idroid-dns"])),
+                ("UserName", s("mobile")),
+                ("MachServices", dict([(SERVICE, b(true))])),
+                ("RunAtLoad", b(true)),
+                ("KeepAlive", b(true)),
+            ]);
+            let removed = services.remove(SERVICE).is_some();
+            changed |= removed || old_dns_job.as_ref() != Some(&job);
+            daemons.insert(DNS_JOB_KEY.into(), job);
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound && old_dns_job.is_some() => {
+            services.insert(SERVICE.into(), b(true));
+            daemons.remove(DNS_JOB_KEY);
+            changed = true;
+        }
+        Err(_) => {}
+    }
+    changed
+}
+
+pub fn job_cmd(args: &[String]) -> Result<()> {
+    let mut flags = FlagSet::new("job");
+    flags.string("root", "", "the root");
+    flags.parse(args)?;
+    let root = flags.get_str("root");
+    if root.is_empty() || flags.narg() != 0 {
+        return Err(Error::Usage);
+    }
+    let root = Path::new(&root);
+    if is_mac(root) {
+        return crate::cache::refresh_mac_cache_patches(root);
+    }
+    crate::data::disable_daemons(&root.join("private/var/db/com.apple.xpc.launchd"), is_watch(root))?;
+    prune_launchd_cache(root)?;
+    crate::cache::refresh_watch_cache_patches(root)?;
+    ensure_own_jobs(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::disable_daemons;
+    use crate::plistx::{marshal_xml_indent, write_plist};
+    use crate::util::testutil::TempDir;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn test_ensure_own_jobs() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        fs::create_dir_all(&xpc).unwrap();
+        let cache = xpc.join("launchd.plist");
+        let firmware = dict([("Label", s("com.apple.lsd")), ("Program", s("/usr/libexec/lsd"))]);
+        write_plist(
+            &cache,
+            &dict([("LaunchDaemons", dict([("/System/Library/LaunchDaemons/com.apple.lsd.plist", firmware.clone())]))]),
+        )
+        .unwrap();
+
+        ensure_own_jobs(root).unwrap();
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let lds = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
+        assert_eq!(lds.get(INSTALLER_JOB_KEY), Some(&installer_job()));
+        assert_eq!(lds.get("/System/Library/LaunchDaemons/com.apple.lsd.plist"), Some(&firmware));
+
+        // Once there, the cache is left as it is.
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        let f = fs::OpenOptions::new().write(true).open(&cache).unwrap();
+        f.set_times(fs::FileTimes::new().set_accessed(earlier).set_modified(earlier)).unwrap();
+        drop(f);
+        let before = fs::metadata(&cache).unwrap().modified().unwrap();
+        ensure_own_jobs(root).unwrap();
+        let after = fs::metadata(&cache).unwrap().modified().unwrap();
+        assert_eq!(after, before, "the cache was written again");
+    }
+
+    #[test]
+    fn test_ensure_own_jobs_no_cache() {
+        let dir = TempDir::new();
+        ensure_own_jobs(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn test_dns_job() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let cache = root.join("System/Library/xpc/launchd.plist");
+        let daemon = root.join("usr/libexec/idroid-dns");
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::create_dir_all(daemon.parent().unwrap()).unwrap();
+        const SERVICE: &str = "com.apple.dnssd.service";
+        const CONTROL: &str = "com.apple.mDNSResponder.control";
+        let mdns = dict([("MachServices", dict([(SERVICE, b(true)), (CONTROL, b(true))]))]);
+        write_plist(&cache, &dict([("LaunchDaemons", dict([(MDNS_JOB_KEY, mdns)]))])).unwrap();
+        write_file(&daemon, &[], 0o755).unwrap();
+
+        for installed in [true, true, false] {
+            if !installed {
+                fs::remove_file(&daemon).unwrap();
+            }
+            ensure_own_jobs(root).unwrap();
+            let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+            let jobs = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
+            let services = jobs
+                .get(MDNS_JOB_KEY)
+                .and_then(Value::as_dictionary)
+                .unwrap()
+                .get("MachServices")
+                .and_then(Value::as_dictionary)
+                .unwrap();
+            let job = jobs.get(DNS_JOB_KEY).and_then(Value::as_dictionary);
+            assert_eq!(job.is_some(), installed);
+            assert_eq!(services.get(CONTROL).and_then(Value::as_boolean), Some(true));
+            assert_eq!(services.get(SERVICE).and_then(Value::as_boolean) == Some(true), !installed);
+            if installed {
+                let job = job.unwrap();
+                assert_eq!(
+                    job.get("MachServices")
+                        .and_then(Value::as_dictionary)
+                        .and_then(|m| m.get(SERVICE))
+                        .and_then(Value::as_boolean),
+                    Some(true)
+                );
+                assert_eq!(job.get("RunAtLoad").and_then(Value::as_boolean), Some(true));
+                assert_eq!(job.get("KeepAlive").and_then(Value::as_boolean), Some(true));
+            }
+        }
+    }
+
+    #[test]
+    fn test_prune_keeps_own_jobs() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        fs::create_dir_all(&xpc).unwrap();
+        let cache = xpc.join("launchd.plist");
+        write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+        prune_launchd_cache(root).unwrap();
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let jobs = doc.as_dictionary().unwrap().get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
+        assert!(jobs.contains_key(INSTALLER_JOB_KEY));
+    }
+
+    #[test]
+    fn test_job_reprune_old_root() {
+        for stamp in ["p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", ""] {
+            reprune_old_root(stamp);
+        }
+    }
+
+    fn reprune_old_root(stamp: &str) {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        const CHRONOD_KEY: &str = "/System/Library/LaunchDaemons/com.apple.chronod.plist";
+        const PHOTO_KEY: &str = "/System/Library/LaunchDaemons/com.apple.photoanalysisd.plist";
+        let photo_services = dict([("com.example.photos", b(true))]);
+        const POSTER: &str = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex";
+        let cache = xpc.join("launchd.plist");
+        write_plist(
+            xpc.join("launchd.plist.orig"),
+            &dict([
+                (
+                    "LaunchDaemons",
+                    dict([
+                        (
+                            CHRONOD_KEY,
+                            dict([
+                                ("Label", s("com.apple.chronod")),
+                                ("RunAtLoad", b(true)),
+                                ("MachServices", dict([("com.apple.chronoservices", b(true))])),
+                            ]),
+                        ),
+                        (
+                            PHOTO_KEY,
+                            dict([
+                                ("Label", s("com.apple.photoanalysisd")),
+                                ("MachServices", photo_services.clone()),
+                                ("RunAtLoad", b(true)),
+                                ("KeepAlive", b(true)),
+                                ("LaunchEvents", dict([])),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("AppExtensions", dict([(POSTER, dict([]))])),
+            ]),
+        )
+        .unwrap();
+        write_plist(&cache, &dict([("LaunchDaemons", dict([])), ("AppExtensions", dict([]))])).unwrap();
+        if !stamp.is_empty() {
+            fs::write(xpc.join(".launchd.pruned"), stamp).unwrap();
+        }
+        write_plist(
+            db.join("disabled.plist"),
+            &dict([("com.apple.chronod", b(true)), ("com.apple.photoanalysisd", b(true))]),
+        )
+        .unwrap();
+
+        job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+        let doc = unmarshal(&fs::read(&cache).unwrap()).unwrap();
+        let doc_dict = doc.as_dictionary().unwrap();
+        let jobs = doc_dict.get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
+        let chronod = jobs.get(CHRONOD_KEY).and_then(Value::as_dictionary).unwrap();
+        assert_eq!(chronod.get("RunAtLoad").and_then(Value::as_boolean), Some(true));
+        assert!(chronod.contains_key("MachServices"));
+        assert_eq!(
+            jobs.get(PHOTO_KEY),
+            Some(&dict([("Label", s("com.apple.photoanalysisd")), ("MachServices", photo_services)]))
+        );
+        assert!(jobs.contains_key(INSTALLER_JOB_KEY));
+        let appex = doc_dict.get("AppExtensions").and_then(Value::as_dictionary).unwrap();
+        assert!(appex.contains_key(POSTER));
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap();
+        let disabled_dict = disabled.as_dictionary().unwrap();
+        assert!(!disabled_dict.contains_key("com.apple.chronod"));
+        assert!(!disabled_dict.contains_key("com.apple.photoanalysisd"));
+        assert_eq!(fs::read(xpc.join(".launchd.pruned")).unwrap(), LAUNCHD_PRUNE_VERSION);
+    }
+
+    #[test]
+    fn test_disable_daemons_preserves_existing_on_failure() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new();
+        let db = dir.join("com.apple.xpc.launchd");
+        fs::create_dir_all(&db).unwrap();
+        let path = db.join("disabled.plist");
+        write_plist(&path, &dict([("com.apple.chronod", b(true)), ("com.example.kept", b(true))])).unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore<'a>(&'a Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(&db);
+
+        assert!(disable_daemons(&db, false).is_err(), "expected error writing into read-only directory");
+        let after = fs::read(&path).unwrap();
+        assert_eq!(after, before);
+        assert!(fs::metadata(db.join("disabled.migrated")).is_err_and(|e| e.kind() == ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn test_locationd_is_the_phones_alone() {
+        for watch in [false, true] {
+            let dir = TempDir::new();
+            let db = dir.join("com.apple.xpc.launchd");
+            disable_daemons(&db, watch).unwrap();
+            let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap();
+            let off = disabled.as_dictionary().unwrap().contains_key("com.apple.locationd");
+            assert_eq!(off, watch, "watch={watch}: locationd disabled={off}");
+        }
+    }
+
+    #[test]
+    fn test_sharingd_serves_the_share_sheet() {
+        assert!(!LAUNCHD_DISABLED_LABELS.contains(&"com.apple.sharingd"));
+        let dir = TempDir::new();
+        let db = dir.join("com.apple.xpc.launchd");
+        fs::create_dir_all(&db).unwrap();
+        let old = marshal_xml_indent(&dict([("com.apple.sharingd", b(true))])).unwrap();
+        fs::write(db.join("disabled.plist"), old).unwrap();
+        disable_daemons(&db, false).unwrap();
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap();
+        assert!(!disabled.as_dictionary().unwrap().contains_key("com.apple.sharingd"));
+    }
+}

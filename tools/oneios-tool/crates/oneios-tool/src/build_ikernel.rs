@@ -6,21 +6,22 @@
 //!
 //! | target | what | output |
 //! |---|---|---|
-//! | `ref` | iDroid's C++ ikernel at the pinned commit (the gitlink of `external/ikernel-oneios`), NDK CMake + Ninja | `bin/ikernel-ref` |
+//! | `ref` | iDroid's C++ ikernel at the pinned commit (`IDROID_COMMIT`), NDK CMake + Ninja | `bin/ikernel-ref` |
 //! | `rust` | the Rust port, `runtime/ikernel` (its own workspace), cargo for aarch64-linux-android | `bin/ikernel` |
-//! | `fwprep` | iDroid's fwprep (Go with cgo), for Android and for this computer | `bin/fwprep`, `host/fwprep` |
-//! | `guest` | iDroid's iOS-side programs (guest/dns, guest/audio, guest/installer, tests/guest, tests/abi) with OneiOS's iOS toolchain, signed | `guest/` (laid out as in the iOS root) |
+//! | `fwprep` | the Rust port `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go fwprep with `--fwprep-ref`), for Android and this computer | `bin/fwprep`, `host/fwprep` |
+//! | `guest` | iDroid's iOS-side helpers (`guest/audio`, `guest/camera`, `guest/clipboard`, `guest/dns`, `guest/installer`) and `tests/guest` + `tests/abi` with OneiOS's iOS toolchain, ad-hoc signed | `guest/` (laid out as in the iOS root) |
 //! | `gpu` | reims-vgpu + metal2vulkan (+ libadrenotools and Mesa's Turnip) at gpu/sources.lock with iDroid's gpu/patches; gpu-host, its library, the Metal bundle | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
 //! | `gpuhost` | the Rust port of gpu-host, `runtime/ikernel-gpuhost` | `bin/ikernel-gpuhost` |
 //!
 //! The default is `rust gpuhost`. Explicit `all` selects every target; `--skip T` leaves one out.
-//! The pinned source is read with `git archive`
-//! from the submodule's object store (its working copy, which other work may have on another branch, is not
-//! used) into `out/ikernel-cache/src/<commit>`; the build caches are in `out/ikernel-cache`. Every step uses all
+//! The pinned source is read with `git archive` from the first object store that has `IDROID_COMMIT`
+//! (`IDROID_REF`, `out/ref/idroid`, else a one-commit shallow fetch into `out/ikernel-cache/idroid.git`; no
+//! working copy's branch or edits count) into `out/ikernel-cache/src/<commit>`; the build caches are in `out/ikernel-cache`. Every step uses all
 //! CPUs (`JOBS` / `--jobs` limit them) and prints the common progress records.
 
 use clap::{Args as ClapArgs, ValueEnum};
 use oneios_common::job;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -29,7 +30,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 const TARGET: &str = "aarch64-linux-android";
-pub(crate) const SUBMODULE: &str = "external/ikernel-oneios";
 /// The NDK API levels iDroid builds with: ikernel (scripts/build.sh) and fwprep (scripts/build-fwprep.sh).
 const IKERNEL_API: &str = "33";
 const FWPREP_API: &str = "29";
@@ -59,6 +59,16 @@ pub enum GpuPart {
     Bundle,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum GuestPart {
+    Audio,
+    Camera,
+    Clipboard,
+    Dns,
+    Installer,
+    Tests,
+}
+
 #[derive(ClapArgs, Debug, Default)]
 pub struct Args {
     /// What to build (default: rust gpuhost)
@@ -70,6 +80,12 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle; default: all)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
+    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,installer,tests; default: all)
+    #[arg(long, value_enum, value_delimiter = ',')]
+    guest_parts: Vec<GuestPart>,
+    /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
+    #[arg(long)]
+    fwprep_ref: bool,
     /// The output folder (default: out/ikernel)
     #[arg(long, value_name = "DIR")]
     out: Option<PathBuf>,
@@ -127,6 +143,8 @@ pub(crate) struct Ctx {
     pub jobs: usize,
     pub src_override: Option<PathBuf>,
     pub gpu_parts: Vec<GpuPart>,
+    pub guest_parts: Vec<GuestPart>,
+    pub fwprep_ref: bool,
     source: Mutex<Option<PathBuf>>,
 }
 
@@ -146,19 +164,66 @@ fn jobs() -> Result<usize> {
     }
 }
 
-/// The commit the checkout pins iDroid at: the gitlink of `external/ikernel-oneios` in HEAD (the working copy's
-/// own branch does not count).
-pub(crate) fn pinned_commit(root: &Path) -> Result<String> {
-    let out = Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", &format!("HEAD:{SUBMODULE}")])
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("this checkout has no gitlink {SUBMODULE} in HEAD"));
+/// The iDroid commit the port is made from (tiann/iDroid, GPL-3.0-or-later): the one source of truth since the
+/// `external/ikernel-oneios` gitlink was retired (docs/references.md, "Native runtime reference pin").
+pub(crate) const IDROID_COMMIT: &str = "3bf37771725bf09e4e95c1e4a2e5e5575ac6e889";
+pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
+
+/// The git object stores that may hold [`IDROID_COMMIT`], in order: `IDROID_REF` (a clone named by the
+/// environment), the shared read-only reference clone `out/ref/idroid`, the build cache's own fetch.
+fn object_stores(root: &Path, cache: &Path) -> Vec<PathBuf> {
+    let mut stores = Vec::new();
+    if let Some(dir) = std::env::var_os("IDROID_REF").filter(|v| !v.is_empty()) {
+        stores.push(PathBuf::from(dir));
     }
-    Ok(commit)
+    stores.push(root.join("out/ref/idroid"));
+    stores.push(cache.join("idroid.git"));
+    stores
+}
+
+fn has_commit(store: &Path, commit: &str) -> bool {
+    store.exists()
+        && Command::new("git")
+            .arg("-C")
+            .arg(store)
+            .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+/// The object store that holds the pinned commit, if one does (no network).
+pub(crate) fn find_source(root: &Path, cache: &Path) -> Option<PathBuf> {
+    object_stores(root, cache).into_iter().find(|store| has_commit(store, IDROID_COMMIT))
+}
+
+/// The object store with the pinned commit: one that has it, or `out/ikernel-cache/idroid.git` after a shallow
+/// fetch of that one commit from [`IDROID_URL`].
+pub(crate) fn fetch_source(root: &Path, cache: &Path) -> Result<PathBuf> {
+    if let Some(store) = find_source(root, cache) {
+        return Ok(store);
+    }
+    let store = cache.join("idroid.git");
+    job::step(&format!("fetch iDroid {} from {IDROID_URL}", &IDROID_COMMIT[..12]));
+    if !store.join("HEAD").is_file() {
+        fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
+        logged(
+            Command::new("git").arg("-C").arg(&store).args(["init", "-q", "--bare"]),
+            &cache.join("logs/idroid-fetch.log"),
+            "git init (iDroid)",
+            |_| {},
+        )?;
+    }
+    logged(
+        Command::new("git").arg("-C").arg(&store).args(["fetch", "-q", "--depth", "1", IDROID_URL, IDROID_COMMIT]),
+        &cache.join("logs/idroid-fetch.log"),
+        "git fetch (iDroid)",
+        |_| {},
+    )?;
+    if !has_commit(&store, IDROID_COMMIT) {
+        return Err(format!("{} has no {IDROID_COMMIT} after the fetch", store.display()));
+    }
+    Ok(store)
 }
 
 /// Whether the Rust ikernel and ikernel-gpuhost crates (and GPL license) exist in the checkout.
@@ -172,27 +237,16 @@ pub(crate) fn check_rust_ports(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the submodule's object store has the pinned commit.
-pub(crate) fn check_source(root: &Path) -> Result<String> {
-    let commit = pinned_commit(root)?;
-    let ok = Command::new("git")
-        .arg("-C")
-        .arg(root.join(SUBMODULE))
-        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        return Err(format!(
-            "the submodule {SUBMODULE} does not have the pinned iDroid commit {}: git submodule update --init --checkout -- {SUBMODULE}, or pass --src DIR",
-            &commit[..12]
-        ));
-    }
-    Ok(commit)
-}
-
 impl Ctx {
-    fn new(root: &Path, out: PathBuf, jobs: usize, src_override: Option<PathBuf>, gpu_parts: Vec<GpuPart>) -> Self {
+    fn new(
+        root: &Path,
+        out: PathBuf,
+        jobs: usize,
+        src_override: Option<PathBuf>,
+        gpu_parts: Vec<GpuPart>,
+        guest_parts: Vec<GuestPart>,
+        fwprep_ref: bool,
+    ) -> Self {
         Self {
             root: root.to_path_buf(),
             out,
@@ -200,11 +254,14 @@ impl Ctx {
             jobs,
             src_override,
             gpu_parts,
+            guest_parts,
+            fwprep_ref,
             source: Mutex::new(None),
         }
     }
 
-    /// iDroid's source: `--src`, or the pinned commit unpacked once into the cache.
+    /// iDroid's source: `--src`, or the pinned commit unpacked once into the cache (`git archive` from an object
+    /// store, so no working copy's branch or local edits count).
     pub(crate) fn source(&self) -> Result<PathBuf> {
         let mut held = self.source.lock().unwrap();
         if let Some(dir) = held.as_ref() {
@@ -221,17 +278,18 @@ impl Ctx {
                 std::path::absolute(dir).map_err(|e| e.to_string())?
             }
             None => {
-                let commit = check_source(&self.root)?;
+                let commit = IDROID_COMMIT;
                 let dir = self.cache.join("src").join(&commit[..12]);
                 if !dir.join(".oneios-complete").is_file() {
+                    let store = fetch_source(&self.root, &self.cache)?;
                     job::step(&format!("unpack iDroid {}", &commit[..12]));
                     let tmp = dir.with_extension("tmp");
                     let _ = fs::remove_dir_all(&tmp);
                     fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
                     let mut archive = Command::new("git")
                         .arg("-C")
-                        .arg(self.root.join(SUBMODULE))
-                        .args(["archive", "--format=tar", &commit])
+                        .arg(&store)
+                        .args(["archive", "--format=tar", commit])
                         .stdout(Stdio::piped())
                         .spawn()
                         .map_err(|e| format!("git archive: {e}"))?;
@@ -443,10 +501,28 @@ pub(crate) fn run_parallel<T: Sync, F: Fn(&T) -> Result<()> + Sync>(items: &[T],
 
 // ---------------------------------------------------------------- ref: the C++ reference
 
+/// Wipe a cached CMake build directory if its recorded source path differs from `src`, preventing
+/// CMakeCache source-directory mismatch errors when switching between the pinned tree and `--src`.
+fn reset_cmake_if_source_changed(build: &Path, src: &Path) -> Result<bool> {
+    let marker = build.join(".oneios-src");
+    let want = src.to_string_lossy();
+    let changed = build.join("CMakeCache.txt").is_file()
+        && fs::read_to_string(&marker).ok().as_deref().map(str::trim) != Some(want.as_ref());
+    if changed {
+        fs::remove_dir_all(build).map_err(|e| format!("{}: {e}", build.display()))?;
+    }
+    Ok(changed)
+}
+
 fn build_ref(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     let src = ctx.source()?;
     let (ndk, _) = ndk_clang(IKERNEL_API, true)?;
+    let toolchain = ndk.join("build/cmake/android.toolchain.cmake");
+    if !toolchain.is_file() {
+        return Err(format!("missing NDK CMake toolchain at {}", toolchain.display()));
+    }
     let build = ctx.cache.join("ref-build");
+    reset_cmake_if_source_changed(&build, &src)?;
     job::step("configure ikernel-ref (CMake)");
     logged(
         Command::new("cmake")
@@ -455,12 +531,14 @@ fn build_ref(ctx: &Ctx) -> Result<Vec<PathBuf>> {
             .arg("-B")
             .arg(&build)
             .args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=RelWithDebInfo"])
-            .arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", ndk.join("build/cmake/android.toolchain.cmake").display()))
+            .arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", toolchain.display()))
             .args(["-DANDROID_ABI=arm64-v8a", &format!("-DANDROID_PLATFORM=android-{IKERNEL_API}")]),
         &ctx.cache.join("logs/ref-configure.log"),
         "cmake (ikernel-ref)",
         |_| {},
     )?;
+    fs::write(build.join(".oneios-src"), format!("{}\n", src.display()))
+        .map_err(|e| format!("{}: {e}", build.join(".oneios-src").display()))?;
     job::step("compile ikernel-ref (Ninja)");
     logged(
         Command::new("cmake").arg("--build").arg(&build).arg("-j").arg(ctx.jobs.to_string()),
@@ -468,8 +546,12 @@ fn build_ref(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         "ninja (ikernel-ref)",
         ninja_progress("compile ikernel-ref"),
     )?;
+    let built = build.join("ikernel");
+    if !built.is_file() {
+        return Err(format!("ninja finished but did not produce {}", built.display()));
+    }
     let dest = ctx.out.join("bin/ikernel-ref");
-    stage(&build.join("ikernel"), &dest)?;
+    stage(&built, &dest)?;
     Ok(vec![dest])
 }
 
@@ -549,7 +631,7 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
         return stage_runtime_from_dir(Path::new(&dir), out);
     }
-    let ctx = Ctx::new(root, out.to_path_buf(), jobs()?, None, Vec::new());
+    let ctx = Ctx::new(root, out.to_path_buf(), jobs()?, None, Vec::new(), Vec::new(), false);
     let engine = build_port(&ctx, "ikernel")?;
     let gpuhost = build_port(&ctx, "ikernel-gpuhost")?;
     for (built, bin) in [(&engine, "ikernel"), (&gpuhost, "ikernel-gpuhost")] {
@@ -564,10 +646,152 @@ fn build_and_stage_port(ctx: &Ctx, bin: &str) -> Result<Outcome> {
     Ok(Outcome::Built(vec![stage_port(ctx, &built, bin)?]))
 }
 
-// ---------------------------------------------------------------- fwprep (Go)
+// ---------------------------------------------------------------- fwprep (Rust default, Go --fwprep-ref)
 
-fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+fn write_if_changed(path: &Path, content: &str) -> Result<()> {
+    if fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Prepare the Cargo manifest to build the standalone GPL-3.0-or-later `fwprep` executable from
+/// `tools/oneios-tool/crates/oneios-fwprep`. If `oneios-fwprep` declares its own `fwprep` binary,
+/// builds directly from the workspace; otherwise generates a tiny cached GPL-3.0-or-later wrapper
+/// crate seeded from `tools/oneios-tool/Cargo.lock` (so offline builds resolve the exact locked versions
+/// without linking GPL code into the MIT `oneios-tool` binary).
+fn prepare_fwprep_rust_manifest(root: &Path, cache: &Path) -> Result<(PathBuf, PathBuf, bool)> {
+    let crate_dir = root.join("tools/oneios-tool/crates/oneios-fwprep");
+    let crate_toml = crate_dir.join("Cargo.toml");
+    if !crate_toml.is_file() {
+        return Err(format!(
+            "missing {} (pass --fwprep-ref to build iDroid's pinned Go fwprep instead)",
+            crate_toml.display()
+        ));
+    }
+    let toml_text = fs::read_to_string(&crate_toml).map_err(|e| format!("{}: {e}", crate_toml.display()))?;
+    let has_bin = crate_dir.join("src/main.rs").is_file()
+        || (toml_text.contains("[[bin]]") && toml_text.contains("name = \"fwprep\""));
+    if has_bin {
+        let ws = root.join("tools/oneios-tool");
+        return Ok((ws.join("Cargo.toml"), ws, true));
+    }
+
+    let abs_crate = std::path::absolute(&crate_dir).map_err(|e| format!("{}: {e}", crate_dir.display()))?;
+    let wrapper_dir = cache.join("fwprep/rust-bin");
+    let manifest = wrapper_dir.join("Cargo.toml");
+    let main_rs = wrapper_dir.join("src/main.rs");
+
+    let manifest_text = format!(
+        "[package]\n\
+         name = \"oneios-fwprep-bin\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n\
+         license = \"GPL-3.0-or-later\"\n\
+         \n\
+         [[bin]]\n\
+         name = \"fwprep\"\n\
+         path = \"src/main.rs\"\n\
+         \n\
+         [dependencies]\n\
+         oneios-fwprep = {{ path = {:?} }}\n\
+         \n\
+         [profile.release]\n\
+         opt-level = 3\n\
+         lto = \"thin\"\n\
+         strip = \"symbols\"\n",
+        abs_crate.to_string_lossy()
+    );
+    let main_text = "// SPDX-License-Identifier: GPL-3.0-or-later\n\
+                     fn main() {\n\
+                         std::process::exit(oneios_fwprep::main_args());\n\
+                     }\n";
+    write_if_changed(&manifest, &manifest_text)?;
+    write_if_changed(&main_rs, main_text)?;
+
+    let ws_lock = root.join("tools/oneios-tool/Cargo.lock");
+    if ws_lock.is_file() {
+        let lock_bytes = fs::read(&ws_lock).map_err(|e| format!("{}: {e}", ws_lock.display()))?;
+        let lock_hash = oneios_common::hex(&Sha256::digest(&lock_bytes));
+        let stamp_path = wrapper_dir.join(".workspace-lock.sha256");
+        let target_lock = wrapper_dir.join("Cargo.lock");
+        if !target_lock.is_file() || fs::read_to_string(&stamp_path).ok().as_deref() != Some(lock_hash.as_str()) {
+            fs::write(&target_lock, &lock_bytes).map_err(|e| format!("{}: {e}", target_lock.display()))?;
+            fs::write(&stamp_path, &lock_hash).map_err(|e| format!("{}: {e}", stamp_path.display()))?;
+        }
+    }
+
+    Ok((manifest, wrapper_dir, false))
+}
+
+fn build_fwprep_rust(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let (manifest, workdir, is_ws_bin) = prepare_fwprep_rust_manifest(&ctx.root, &ctx.cache)?;
+    let target_dir = ctx.cache.join("cargo/fwprep");
+
+    let build_one_target = |android: bool| -> Result<PathBuf> {
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(&workdir)
+            .args(["build", "--release", "--bin", "fwprep"])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .arg("--jobs")
+            .arg(ctx.jobs.to_string());
+        if is_ws_bin {
+            command.args(["-p", "oneios-fwprep"]);
+            if manifest.with_file_name("Cargo.lock").is_file() {
+                command.arg("--locked");
+            }
+        }
+        let (step, log_name, built) = if android {
+            command.args(["--target", TARGET]);
+            android_cargo_env(&mut command)?;
+            (
+                "compile fwprep for Android (Rust, oneios-fwprep)",
+                "logs/fwprep-rust-android.log",
+                target_dir.join(TARGET).join("release/fwprep"),
+            )
+        } else {
+            (
+                "compile fwprep for this computer (Rust, oneios-fwprep)",
+                "logs/fwprep-rust-host.log",
+                target_dir.join("release/fwprep"),
+            )
+        };
+        job::step(step);
+        logged(&mut command, &ctx.cache.join(log_name), step, cargo_progress(step))?;
+        if !built.is_file() {
+            return Err(format!("cargo finished but did not produce {}", built.display()));
+        }
+        Ok(built)
+    };
+
+    let android_built = build_one_target(true)?;
+    let android_dest = ctx.out.join("bin/fwprep");
+    stage(&android_built, &android_dest)?;
+
+    let host_built = build_one_target(false)?;
+    let host_dest = ctx.out.join("host/fwprep");
+    copy_into_place(&host_built, &host_dest, 0o755)?;
+    Ok(vec![android_dest, host_dest])
+}
+
+fn build_fwprep_go(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    if Command::new("go").arg("version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+        return Err(
+            "go not found on PATH (needed for --fwprep-ref; omit --fwprep-ref to build the default Rust oneios-fwprep)"
+                .into(),
+        );
+    }
     let src = ctx.source()?.join("tools/fwprep");
+    if !src.join("go.mod").is_file() {
+        return Err(format!("missing {}", src.join("go.mod").display()));
+    }
     let (_, clang) = ndk_clang(FWPREP_API, false)?;
     let go_env = |command: &mut Command| {
         command
@@ -579,8 +803,9 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
             .env("GOMAXPROCS", ctx.jobs.to_string());
     };
     let android = ctx.cache.join("fwprep/android/fwprep");
+    let host_cache = ctx.cache.join("fwprep/host/fwprep");
     let host = ctx.out.join("host/fwprep");
-    job::step("compile fwprep for Android (Go)");
+    job::step("compile fwprep for Android (Go, --fwprep-ref)");
     let mut command = Command::new("go");
     go_env(&mut command);
     command
@@ -592,17 +817,26 @@ fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         .arg(".");
     logged(&mut command, &ctx.cache.join("logs/fwprep-android.log"), "go build (fwprep, Android)", |_| {})?;
     stage(&android, &ctx.out.join("bin/fwprep"))?;
-    job::step("compile fwprep for this computer (Go)");
+    job::step("compile fwprep for this computer (Go, --fwprep-ref)");
     let mut command = Command::new("go");
     go_env(&mut command);
     command
         .env_remove("GOOS")
         .env_remove("GOARCH")
         .args(["build", "-p", &ctx.jobs.to_string(), "-o"])
-        .arg(&host)
+        .arg(&host_cache)
         .arg(".");
     logged(&mut command, &ctx.cache.join("logs/fwprep-host.log"), "go build (fwprep, host)", |_| {})?;
+    copy_into_place(&host_cache, &host, 0o755)?;
     Ok(vec![ctx.out.join("bin/fwprep"), host])
+}
+
+fn build_fwprep(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    if ctx.fwprep_ref {
+        build_fwprep_go(ctx)
+    } else {
+        build_fwprep_rust(ctx)
+    }
 }
 
 // ---------------------------------------------------------------- the command
@@ -649,7 +883,7 @@ pub fn main(args: Args, root: &Path) -> i32 {
             return 2;
         }
     };
-    let ctx = Ctx::new(root, out, jobs, args.src, args.gpu_parts);
+    let ctx = Ctx::new(root, out, jobs, args.src, args.gpu_parts, args.guest_parts, args.fwprep_ref);
     let mut outcomes = Vec::new();
     for target in targets {
         let _prefix = job::step_prefix(name(target));
@@ -710,9 +944,24 @@ mod tests {
             #[command(flatten)]
             a: Args,
         }
-        let t = T::try_parse_from(["x", "ref", "rust", "--skip", "gpu", "--out", "o", "--rust-optional"]).unwrap();
+        let t = T::try_parse_from([
+            "x",
+            "ref",
+            "rust",
+            "--skip",
+            "gpu",
+            "--guest-parts",
+            "audio,dns",
+            "--fwprep-ref",
+            "--out",
+            "o",
+            "--rust-optional",
+        ])
+        .unwrap();
         assert_eq!(t.a.targets, [Target::Ref, Target::Rust]);
         assert_eq!(t.a.skip, [Target::Gpu]);
+        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns]);
+        assert!(t.a.fwprep_ref);
         assert_eq!(t.a.out.as_deref(), Some(Path::new("o")));
         assert!(t.a.rust_optional);
         assert!(T::try_parse_from(["x", "kernel"]).is_err());
@@ -725,6 +974,17 @@ mod tests {
         assert!(!failed(&rust_failed, true));
         let ref_failed = vec![(Target::Ref, Outcome::Failed("x".into()))];
         assert!(failed(&ref_failed, true));
+    }
+
+    #[test]
+    fn idroid_pin_is_a_full_commit_and_missing_stores_do_not_count() {
+        assert_eq!(IDROID_COMMIT.len(), 40);
+        assert!(IDROID_COMMIT.bytes().all(|b| b.is_ascii_hexdigit()));
+        let none = std::env::temp_dir().join(format!("oneios-no-idroid-{}", std::process::id()));
+        assert!(!has_commit(&none, IDROID_COMMIT));
+        let stores = object_stores(Path::new("/repo"), Path::new("/repo/out/ikernel-cache"));
+        assert!(stores
+            .ends_with(&[PathBuf::from("/repo/out/ref/idroid"), PathBuf::from("/repo/out/ikernel-cache/idroid.git")]));
     }
 
     #[test]
@@ -822,6 +1082,58 @@ mod tests {
         assert!(check_rust_ports(&dir).is_err());
         fs::write(dir.join("runtime/ikernel-gpuhost/Cargo.toml"), "[package]\n").unwrap();
         check_rust_ports(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_cmake_wipes_only_when_source_dir_changes() {
+        let dir = std::env::temp_dir().join(format!("oneios-ikernel-cmake-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let build = dir.join("ref-build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("CMakeCache.txt"), "# cache\n").unwrap();
+        fs::write(build.join(".oneios-src"), "/src/a\n").unwrap();
+
+        assert!(!reset_cmake_if_source_changed(&build, Path::new("/src/a")).unwrap());
+        assert!(build.join("CMakeCache.txt").is_file());
+
+        assert!(reset_cmake_if_source_changed(&build, Path::new("/src/b")).unwrap());
+        assert!(!build.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_fwprep_rust_manifest_generates_wrapper_and_detects_direct_bin() {
+        let dir = std::env::temp_dir().join(format!("oneios-ikernel-fwprep-manifest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = dir.join("cache");
+        assert!(prepare_fwprep_rust_manifest(&dir, &cache).is_err());
+
+        let crate_dir = dir.join("tools/oneios-tool/crates/oneios-fwprep");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"oneios-fwprep\"\n[lib]\n").unwrap();
+        fs::write(dir.join("tools/oneios-tool/Cargo.lock"), "# lock v1\n").unwrap();
+
+        let (manifest, workdir, is_ws) = prepare_fwprep_rust_manifest(&dir, &cache).unwrap();
+        assert!(!is_ws);
+        assert_eq!(manifest, cache.join("fwprep/rust-bin/Cargo.toml"));
+        assert_eq!(workdir, cache.join("fwprep/rust-bin"));
+        assert!(fs::read_to_string(&manifest).unwrap().contains("GPL-3.0-or-later"));
+        assert!(fs::read_to_string(workdir.join("src/main.rs")).unwrap().contains("oneios_fwprep::main_args()"));
+        assert_eq!(fs::read_to_string(workdir.join("Cargo.lock")).unwrap(), "# lock v1\n");
+
+        // Workspace Cargo.lock updates refresh the seeded lock.
+        fs::write(dir.join("tools/oneios-tool/Cargo.lock"), "# lock v2\n").unwrap();
+        prepare_fwprep_rust_manifest(&dir, &cache).unwrap();
+        assert_eq!(fs::read_to_string(workdir.join("Cargo.lock")).unwrap(), "# lock v2\n");
+
+        // If oneios-fwprep declares its own `fwprep` binary, use the workspace directly.
+        fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"oneios-fwprep\"\n[[bin]]\nname = \"fwprep\"\n")
+            .unwrap();
+        let (ws_manifest, ws_dir, is_ws2) = prepare_fwprep_rust_manifest(&dir, &cache).unwrap();
+        assert!(is_ws2);
+        assert_eq!(ws_manifest, dir.join("tools/oneios-tool/Cargo.toml"));
+        assert_eq!(ws_dir, dir.join("tools/oneios-tool"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

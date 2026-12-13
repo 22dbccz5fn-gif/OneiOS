@@ -415,3 +415,27 @@ fn main() {
     };
     std::process::exit(status);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_wires_ikernel_build_and_phone_diff() {
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "fwprep", "--fwprep-ref"]).is_ok());
+        assert!(Top::try_parse_from(["oneios-tool", "build", "ikernel", "guest", "--guest-parts", "audio,dns"]).is_ok());
+        assert!(Top::try_parse_from([
+            "oneios-tool",
+            "phone",
+            "ikernel",
+            "diff",
+            "--log",
+            "trap,missing",
+            "--raw",
+            "/usr/local/bin/hello",
+            "arg1",
+        ])
+        .is_ok());
+    }
+}

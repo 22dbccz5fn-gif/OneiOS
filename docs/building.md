@@ -34,6 +34,7 @@ $T build runtime out/stage-24B156
 $T build guest all --build 24B156
 $T build guest compat [--out DIR]                     # 4 signed compatibility dylibs, incl. the FairPlay companion (default: out/compat)
 $T build helpers core
+$T build ikernel [rust|gpuhost|fwprep|guest|gpu|ref|all]  # native runtime artifacts (default: rust gpuhost)
 $T build package 0.0.0-dev
 $T build image --help
 $T build all --no-fetch --no-package --no-pack        # standalone runtime instead of a package; no image archive
@@ -515,6 +516,51 @@ failed. `runtime/tests/host.sh` is the shorter set CI runs (CI runs every execut
 `workspace` and `lint` parts and `check-arm64.sh smoke check` when the NDK and `qemu-aarch64` are there (skipped with a
 line otherwise). Other host tests: `userland/tests/host.sh` (the guest helpers' C, built for this machine).
 `scripts/image/tests/run.sh` (the Python image tool's tests) was deleted with that tool on 2026-11-21.
+
+### Native runtime (`build ikernel` and `phone ikernel`)
+
+`oneios-tool build ikernel [TARGET...]` builds the native iOS runtime artifacts into one output folder (default
+`out/ikernel`, override `--out DIR`), sharing caches under `out/ikernel-cache` and using all available CPUs by default
+(`--jobs N` or `JOBS=N` limits them):
+
+```sh
+oneios-tool build ikernel                                        # default: rust + gpuhost -> out/ikernel/bin/{ikernel,ikernel-gpuhost}
+oneios-tool build ikernel all --skip gpu                         # every target except gpu
+oneios-tool build ikernel fwprep                                 # Rust oneios-fwprep -> bin/fwprep (Android) + host/fwprep
+oneios-tool build ikernel fwprep --fwprep-ref                    # iDroid's pinned Go tools/fwprep fallback
+oneios-tool build ikernel guest [--guest-parts audio,dns,...]    # iOS helpers + tests/guest + tests/abi, ad-hoc signed -> guest/
+oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle]
+oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
+```
+
+| Target | What | Output (under `--out`) |
+|---|---|---|
+| `rust` | Rust `runtime/ikernel` (`aarch64-linux-android`, static) | `bin/ikernel` |
+| `gpuhost` | Rust `runtime/ikernel-gpuhost` (`aarch64-linux-android`) | `bin/ikernel-gpuhost` |
+| `fwprep` | Standalone GPL-3.0-or-later `fwprep` from `tools/oneios-tool/crates/oneios-fwprep` (or iDroid's Go `tools/fwprep` with `--fwprep-ref`) | `bin/fwprep`, `host/fwprep` |
+| `guest` | Five iOS guest helpers (`audio`, `camera`, `clipboard`, `dns`, `installer`) plus `tests/guest` and `tests/abi`, compiled with `scripts/ios/ios-clang` and ad-hoc signed with `oneios-ios` (`IOS_METALLIB` or macOS Xcode builds the four Metal shader tests; otherwise those four are skipped with a notice) | `guest/` (root layout: `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/`, `System/Library/MediaCapture/ISP.mediacapture`, `usr/local/share/idroid/clip/Payload/Clip.app/`, `usr/libexec/idroid-{dns,installd}`, `usr/local/bin/*`) |
+| `gpu` | Pinned `reims-vgpu`, `metal2vulkan`, `libadrenotools`, and Mesa Turnip from iDroid's `gpu/sources.lock` + `gpu/patches` (pure Rust rewrite and notice collection; `IDROID_GPU_SRC` overrides the source cache, `TURNIP` + `TURNIP_NOTICES` reuse a prebuilt Turnip) | `gpu/`, `guest/System/Library/Extensions/reims-graphics.bundle` |
+| `ref` | iDroid's C++ `ikernel` at the pinned commit (`IDROID_COMMIT`, NDK API 33 CMake + Ninja; stale CMake caches reset automatically when switching `--src`) | `bin/ikernel-ref` |
+
+Targets that read upstream iDroid sources (`ref`, `guest`, `gpu`, and `fwprep --fwprep-ref`) extract commit
+`3bf37771725bf09e4e95c1e4a2e5e5575ac6e889` via `git archive` from `IDROID_REF`, `out/ref/idroid`, or a one-commit
+shallow bare fetch into `out/ikernel-cache/idroid.git` (`--src DIR` overrides with a local iDroid checkout). Passing
+`--with-ikernel` (or `WITH_IKERNEL=1`) to `build runtime`, `build package`, or `build all` stages `bin/ikernel`,
+`bin/ikernel-gpuhost`, `LICENSE.ikernel`, and the matching `NOTICE` entry (reusing prebuilt binaries from `IKERNEL_DIR`
+when set).
+
+Phone bring-up and line-by-line diffing against the C++ reference (always requires `--serial SERIAL` or
+`ANDROID_SERIAL`, refuses open xnuhost sessions, and isolates processes in `/sys/fs/cgroup/oneios_ikernel`):
+
+```sh
+ANDROID_SERIAL=SERIAL oneios-tool phone ikernel stage out/ikernel
+ANDROID_SERIAL=SERIAL oneios-tool phone ikernel prepare-root [--rust]
+ANDROID_SERIAL=SERIAL oneios-tool phone ikernel diff /usr/local/bin/hello
+ANDROID_SERIAL=SERIAL oneios-tool phone ikernel boot [--gpu] | stop | status | log [--file boot|run|run-ref|prepare]
+```
+
+Status: host-tested only (build planning, CLI wiring, source pins, GPU/guest build pipelines, package layout, and
+`phone ikernel` scripts/diff unit tests pass offline; not yet phone-booted).
 
 ### Shared objects: the link rule and the NEEDED check
 

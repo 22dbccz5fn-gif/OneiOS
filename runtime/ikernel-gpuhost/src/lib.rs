@@ -6,6 +6,8 @@
 pub mod display_link;
 pub mod frame_hint;
 pub mod gpulink;
+pub mod ndk;
 pub mod rgfx;
+pub mod rvg;
 pub mod scanout;
 pub mod wire;

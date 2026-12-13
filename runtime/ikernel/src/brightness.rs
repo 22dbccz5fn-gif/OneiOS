@@ -38,6 +38,11 @@ const STATE_DISPLAY_ON: u8 = 1 << 0;
 const STATE_HAS_PANEL: u8 = 1 << 1;
 const STATE_HAS_ALS: u8 = 1 << 2;
 
+/// Display power states exchanged over `brightness.sock` (`MSG_POWER`) and `hostlink::power_mode`.
+pub const DISPLAY_POWER_OFF: u8 = 0;
+pub const DISPLAY_POWER_ON: u8 = 1;
+pub const DISPLAY_POWER_AOD: u8 = 2;
+
 // ---- brightness & ALS constants (matches drivers/brightness/OneiOSBacklight.cpp & oneios_bl_request.h) -------------
 
 /// Bridge level scale (`0..=65535`).
@@ -67,13 +72,21 @@ pub const kSensorAls: u32 = 6;
 /// `kIOHIDEventTypeAmbientLightSensor`.
 pub const kIOHIDEventTypeAmbientLightSensor: u32 = 12;
 
-// Optional `IOMobileFramebuffer` brightness selectors (non-overlapping with existing `iokit.rs` 4,5,8,12,18,25,28,29,72).
+// Optional `IOMobileFramebuffer` brightness & AOD selectors (non-overlapping with existing `iokit.rs`
+// 4, 5, 8, 12, 18, 25, 28, 29, 72).
+/// iOS 27 (24B156) `IOMobileFramebuffer.framework` `_kern_SetParameter` selector (`0x44` = 68):
+/// `IOConnectCallMethod(conn, 68, [param_id], 1, &values, sizeof(values), ...)`.
+pub const IOMFB_SEL_SET_PARAMETER_24B156: u32 = 68;
+/// Legacy `IOMobileFramebuffer` `set_parameter` selector.
 pub const IOMFB_SEL_SET_PARAMETER: u32 = 76;
 pub const IOMFB_SEL_GET_BRIGHTNESS_CAPABILITIES: u32 = 88;
 pub const IOMFB_SEL_SET_BRIGHTNESS: u32 = 89;
 pub const IOMFB_SEL_GET_BRIGHTNESS: u32 = 90;
 /// `IOMobileFramebuffer` parameter key for display brightness when invoked via `set_parameter`.
 pub const IOMFB_PARAM_BRIGHTNESS: u64 = 1;
+/// `IOMobileFramebuffer` parameter key for Always-On Display power-saving mode (QuartzCore 24B156
+/// `IOMFBDisplay::set_aot_power_saving_mode_enabled` -> `_IOMobileFramebufferSetParameter(fb, 20, 1, &enabled)`).
+pub const IOMFB_PARAM_AOT_POWER_SAVING: u64 = 20;
 
 const CONNECT_TIMEOUT_MS: c_int = 150;
 const READ_TIMEOUT_MS: c_int = 200;
@@ -97,6 +110,10 @@ pub struct Snapshot {
     pub als_clear: u32,
     pub als_ir: u32,
     pub display_on: bool,
+    /// Display power mode (`DISPLAY_POWER_OFF` = 0, `DISPLAY_POWER_ON` = 1, `DISPLAY_POWER_AOD` = 2).
+    pub power_mode: u8,
+    /// Whether QuartzCore's Always-On (`AOTEnable` / `SetParameter(20)`) power-saving state is active.
+    pub aot_enabled: bool,
     pub has_panel: bool,
     pub has_als: bool,
 }
@@ -108,6 +125,8 @@ struct Shared {
     has_panel: bool,
     has_als: bool,
     display_on: bool,
+    power_mode: u8,
+    aot_enabled: bool,
     level_u16: u16,
     linear: bool,
     value_255: u32,
@@ -142,6 +161,8 @@ impl Shared {
             has_panel: true,
             has_als: true,
             display_on: true,
+            power_mode: DISPLAY_POWER_ON,
+            aot_enabled: false,
             level_u16: init_level,
             linear: false,
             value_255: init_val,
@@ -180,6 +201,8 @@ impl Shared {
             als_clear: self.als_clear,
             als_ir: self.als_ir,
             display_on: self.display_on,
+            power_mode: self.power_mode,
+            aot_enabled: self.aot_enabled,
             has_panel: self.has_panel,
             has_als: self.has_als,
         }
@@ -344,7 +367,9 @@ pub fn nits16_to_linear_u16(nits16: i32, cap16: i32, max_nits: u32) -> Option<u1
     if n > top {
         n = top;
     }
-    Some(((n * u64::from(FULL)) / top).min(u64::from(FULL)) as u16)
+    // Any positive luminance (including ultra-low CoreBrightness AOD nits) stays >= 1 so it is
+    // never confused with 0/off; <= 0 returns None above.
+    Some(((n * u64::from(FULL)) / top).clamp(1, u64::from(FULL)) as u16)
 }
 
 /// Converts millinits (`brightness-mil-nits` / `BrightnessMilliNits`) against `max_nits` and optional 16.16 `cap16`
@@ -353,7 +378,7 @@ pub fn millinits_to_linear_u16(millinits: i64, cap16: i32, max_nits: u32) -> Opt
     if millinits <= 0 || max_nits == 0 {
         return None;
     }
-    let nits16 = ((millinits as u128) << 16) / 1_000;
+    let nits16 = (((millinits as u128) << 16) / 1_000).max(1);
     let clamped = i32::try_from(nits16.min(i32::MAX as u128)).unwrap_or(i32::MAX);
     nits16_to_linear_u16(clamped, cap16, max_nits)
 }
@@ -789,6 +814,11 @@ pub fn ensure_synced() {
         (*sh).has_panel = st.has_panel;
         (*sh).has_als = st.has_als;
         (*sh).display_on = st.display_on;
+        if !st.display_on {
+            (*sh).power_mode = DISPLAY_POWER_OFF;
+        } else if (*sh).power_mode == DISPLAY_POWER_OFF {
+            (*sh).power_mode = DISPLAY_POWER_ON;
+        }
         (*sh).max_nits = max_nits;
         (*sh).min_millinits = st.min_millinits.max(((u64::from(min_nits16) * 1_000) >> 16) as u32);
         (*sh).min_nits16 = min_nits16;
@@ -1258,6 +1288,19 @@ pub fn on_set_properties_dict(entries: &[(Vec<u8>, PropVal)]) -> bool {
         handled = true;
     }
 
+    // 2b. QuartzCore 24B156 Always-On Display state (`IOMFBDisplay::set_aot_service_property` -> `AOTEnable`).
+    if let Some(aot_val) = get(b"AOTEnable") {
+        let enabled = match *aot_val {
+            PropVal::Bool(b) => Some(b),
+            PropVal::Number { value, .. } => Some(value != 0),
+            _ => None,
+        };
+        if let Some(enabled) = enabled {
+            on_aot_enabled(enabled, c"AOTEnable");
+            handled = true;
+        }
+    }
+
     // 3. Direct perceived `brightness` (integer 0..255 or 0..65536 or { value = N }).
     if let Some(bval) = get(b"brightness") {
         if let Some(v) = extract_brightness_int(bval) {
@@ -1448,6 +1491,7 @@ pub fn get_property(key: &[u8]) -> Option<Vec<u8>> {
     let table = marketing_table(s.max_nits, s.min_nits16);
     let val = match key {
         b"backlight-control" => PropVal::Bool(true),
+        b"AOTEnable" => PropVal::Bool(s.aot_enabled),
         b"IODisplayParameters" => build_display_parameters(&s),
         b"brightness-nits" | b"IOMFBBrightnessLevel" => PropVal::Number { value: u64::from(s.nits16), bits: 32 },
         b"brightness-nits-cap" => PropVal::Number { value: u64::from(s.cap16 as u32), bits: 32 },
@@ -1482,6 +1526,7 @@ pub fn all_backlight_properties_bin() -> Vec<u8> {
         (b"IOClass".to_vec(), PropVal::String(b"AppleARMBacklight".to_vec())),
         (b"IOProviderClass".to_vec(), PropVal::String(b"AppleARMIODevice".to_vec())),
         (b"backlight-control".to_vec(), PropVal::Bool(true)),
+        (b"AOTEnable".to_vec(), PropVal::Bool(s.aot_enabled)),
         (b"max-nits".to_vec(), PropVal::Number { value: u64::from(s.max_nits), bits: 32 }),
         (
             b"min-nits".to_vec(),
@@ -1515,27 +1560,43 @@ pub fn als_curve_info_bin() -> Vec<u8> {
     encode_bin(&build_als_curve(s.max_nits))
 }
 
-/// Handles `IOMobileFramebufferShim` brightness user-client selectors (`IOConnectCallMethod`).
+fn set_parameter_u64(scalars: &[u64], inband: &[u8]) -> Option<u64> {
+    if inband.len() >= 8 {
+        Some(u64::from_le_bytes(inband[0..8].try_into().ok()?))
+    } else if inband.len() >= 4 {
+        Some(u64::from(u32::from_le_bytes(inband[0..4].try_into().ok()?)))
+    } else {
+        scalars.get(1).copied()
+    }
+}
+
+/// Handles `IOMobileFramebufferShim` brightness & Always-On Display user-client selectors (`IOConnectCallMethod`).
 ///
 /// Returns `Some(ior_return)` when handled here, or `None` for all non-brightness selectors so `iokit.rs`'s existing
 /// `IOMobileFramebufferShim` dispatch continues untouched.
 pub fn on_iomfb_brightness_method(
     selector: u32,
     scalars: &[u64],
-    _inband: &[u8],
+    inband: &[u8],
     oscal: &mut [u64],
     obytes: &mut [u8],
 ) -> Option<i32> {
     match selector {
-        IOMFB_SEL_SET_PARAMETER => {
-            if scalars.len() >= 2 && scalars[0] == IOMFB_PARAM_BRIGHTNESS {
+        IOMFB_SEL_SET_PARAMETER_24B156 | IOMFB_SEL_SET_PARAMETER => {
+            let param = *scalars.first()?;
+            if param == IOMFB_PARAM_BRIGHTNESS {
+                let raw = set_parameter_u64(scalars, inband)?;
                 ensure_synced();
-                let raw = scalars[1];
                 let s = current_snapshot();
                 if let Some(level) = nits16_to_linear_u16((raw as u32) as i32, s.cap16, s.max_nits) {
                     mark_nits_seen();
                     apply_level(level, 0, true, c"IOMFB.set_parameter");
                 }
+                return Some(0);
+            }
+            if param == IOMFB_PARAM_AOT_POWER_SAVING {
+                let raw = set_parameter_u64(scalars, inband)?;
+                on_aot_enabled(raw != 0, c"IOMFB.set_parameter(AOT)");
                 return Some(0);
             }
             None
@@ -1598,19 +1659,104 @@ pub fn on_iomfb_brightness_method(
 ///
 /// Clears the resend-dedup cache (matching `obl_sent_stale` in `OneiOSBacklight.cpp`) so the next level after display
 /// wake is always transmitted to the host.
-pub fn on_display_power(on: bool) {
-    let sh = shared_ptr();
-    // SAFETY: sh points to valid Shared; guarded by shm::Lock.
-    unsafe {
-        let _hold = shm::Hold::new(&(*sh).lock);
-        (*sh).display_on = on;
-        (*sh).sent_valid = false;
-    }
+fn send_power_wire(mode: u8) {
     let mut frame = [0u8; WIRE_FRAME_LEN];
     frame[0..4].copy_from_slice(&WIRE_MAGIC);
     frame[4] = MSG_POWER;
-    frame[8] = u8::from(on);
+    frame[8] = mode.min(DISPLAY_POWER_AOD);
     let _ = send_wire(&frame);
+}
+
+/// Processes QuartzCore's Always-On Display transition (`AOTEnable` property or `_kern_SetParameter` selector 68
+/// parameter 20 `IOMFB_PARAM_AOT_POWER_SAVING`).
+///
+/// When the display is powered on, entering AOT switches both the panel link (`hostlink::power_mode(2)` -> `IDPW`
+/// 1 Hz LTPO) and `brightness.sock` (`MSG_POWER(2)` -> OLED AOD dim) without blanking the panel or sleeping the touch
+/// IC; exiting AOT restores active `DISPLAY_POWER_ON (1)`.
+fn on_aot_enabled(enabled: bool, source: &CStr) {
+    let sh = shared_ptr();
+    // SAFETY: sh points to valid Shared; guarded by shm::Lock.
+    let transition = unsafe {
+        let _hold = shm::Hold::new(&(*sh).lock);
+        let prev_mode = (*sh).power_mode;
+        let prev_aot = (*sh).aot_enabled;
+        (*sh).aot_enabled = enabled;
+        if !(*sh).display_on {
+            // Display is currently powered off (`RequestPowerChange(0)`). Record `aot_enabled` so if
+            // QuartzCore powers the display directly into AOD next (`RequestPowerChange(1)`), we enter AOD
+            // without flashing full brightness first.
+            None
+        } else {
+            let next_mode = if enabled { DISPLAY_POWER_AOD } else { DISPLAY_POWER_ON };
+            if next_mode == prev_mode && prev_aot == enabled {
+                None
+            } else {
+                (*sh).power_mode = next_mode;
+                (*sh).sent_valid = false;
+                Some(next_mode)
+            }
+        }
+    };
+    if let Some(mode) = transition {
+        crate::hostlink::power_mode(mode);
+        send_power_wire(mode);
+        let label = if mode == DISPLAY_POWER_AOD { c"AOD" } else { c"ON" };
+        logf!("ikernel: brightness: %s -> display power %s", source.as_ptr(), label.as_ptr());
+    }
+}
+
+/// Notifies brightness state of an `IOMobileFramebuffer` `RequestPowerChange` transition (selector 12).
+///
+/// `mode` is `DISPLAY_POWER_OFF` (0), `DISPLAY_POWER_ON` (1), or `DISPLAY_POWER_AOD` (2).
+/// Clears the resend-dedup cache (matching `obl_sent_stale` in `OneiOSBacklight.cpp`) so the next level after display
+/// wake is always transmitted to the host.
+pub fn on_display_power_mode(mode: u8) {
+    let req_mode = mode.min(DISPLAY_POWER_AOD);
+    let sh = shared_ptr();
+    // SAFETY: sh points to valid Shared; guarded by shm::Lock.
+    let (effective_mode, sync_hostlink_aod) = unsafe {
+        let _hold = shm::Hold::new(&(*sh).lock);
+        let (eff, sync_aod) = match req_mode {
+            DISPLAY_POWER_OFF => {
+                (*sh).aot_enabled = false;
+                (DISPLAY_POWER_OFF, false)
+            }
+            DISPLAY_POWER_AOD => (DISPLAY_POWER_AOD, false),
+            _ => {
+                // QuartzCore 24B156 keeps `RequestPowerChange(1)` while driving AOD via `AOTEnable` /
+                // `SetParameter(20)`. Preserve AOD if `aot_enabled` is asserted and re-assert `hostlink::power_mode(2)`
+                // so a concurrent `RequestPowerChange(1)` does not knock the host panel out of 1 Hz AOD.
+                if (*sh).aot_enabled {
+                    (DISPLAY_POWER_AOD, true)
+                } else {
+                    (DISPLAY_POWER_ON, false)
+                }
+            }
+        };
+        (*sh).power_mode = eff;
+        (*sh).display_on = eff != DISPLAY_POWER_OFF;
+        (*sh).sent_valid = false;
+        (eff, sync_aod)
+    };
+    if sync_hostlink_aod {
+        crate::hostlink::power_mode(DISPLAY_POWER_AOD);
+    }
+    send_power_wire(effective_mode);
+}
+
+/// Boolean wrapper around [`on_display_power_mode`] (`false` -> `DISPLAY_POWER_OFF`, `true` -> `DISPLAY_POWER_ON`).
+pub fn on_display_power(on: bool) {
+    on_display_power_mode(if on { DISPLAY_POWER_ON } else { DISPLAY_POWER_OFF });
+}
+
+/// Current display power mode (`DISPLAY_POWER_OFF`, `DISPLAY_POWER_ON`, or `DISPLAY_POWER_AOD`).
+pub fn display_power_mode() -> u8 {
+    current_snapshot().power_mode
+}
+
+/// Returns `true` when the display is currently in Always-On Display (`DISPLAY_POWER_AOD`) mode.
+pub fn is_aod_active() -> bool {
+    current_snapshot().power_mode == DISPLAY_POWER_AOD
 }
 
 // ---- Ambient Light Sensor (ALS) state & IOHIDEvent binary builder --------------------------------------------------
@@ -2007,6 +2153,113 @@ mod tests {
         let (lvl, fade) = server.join().unwrap();
         assert_eq!(lvl, 32_767);
         assert_eq!(fade, 500);
+
+        close_conn();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aod_aot_enable_and_set_parameter_68_drive_3_state_power_wire() {
+        let _g = TEST_GUARD.lock().unwrap();
+        reset_test_state();
+
+        // Low CoreBrightness AOD nits (0.5 nits and 1 millinit on 2000-nit panel) stay positive >= 1.
+        assert_eq!(nits16_to_linear_u16(1 << 15, 0, 2_000), Some(16));
+        assert_eq!(nits16_to_linear_u16(1, 0, 2_000), Some(1));
+        assert_eq!(millinits_to_linear_u16(1, 0, 2_000), Some(1));
+        assert_eq!(millinits_to_linear_u16(0, 0, 2_000), None);
+
+        let dir = std::env::temp_dir().join(format!("oneios-ik-guest-aod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("brightness.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut power_modes = Vec::new();
+            let mut req = [0u8; WIRE_FRAME_LEN];
+            while peer.read_exact(&mut req).is_ok() {
+                assert_eq!(&req[0..4], &WIRE_MAGIC);
+                if req[4] == MSG_GET {
+                    let mut st = [0u8; WIRE_FRAME_LEN];
+                    st[0..4].copy_from_slice(&WIRE_MAGIC);
+                    st[4] = MSG_STATE;
+                    st[5] = STATE_DISPLAY_ON | STATE_HAS_PANEL | STATE_HAS_ALS;
+                    st[8..10].copy_from_slice(&32_768u16.to_le_bytes());
+                    st[10..12].copy_from_slice(&2_000u16.to_le_bytes());
+                    st[20..24].copy_from_slice(&500u32.to_le_bytes());
+                    peer.write_all(&st).unwrap();
+                } else if req[4] == MSG_POWER {
+                    power_modes.push(req[8]);
+                    if power_modes.len() == 5 {
+                        break;
+                    }
+                }
+            }
+            power_modes
+        });
+
+        let cs = CString::new(sock_path.display().to_string()).unwrap();
+        set_socket(&cs);
+        ensure_synced();
+        assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
+        assert!(!is_aod_active());
+
+        // 1. QuartzCore 24B156 `_kern_SetParameter` (selector 68, param 20, inband u64 = 1) enters AOD.
+        let mut oscal = [0u64; 2];
+        let mut obytes = [0u8; 16];
+        assert_eq!(
+            on_iomfb_brightness_method(
+                IOMFB_SEL_SET_PARAMETER_24B156,
+                &[IOMFB_PARAM_AOT_POWER_SAVING],
+                &1u64.to_le_bytes(),
+                &mut oscal,
+                &mut obytes,
+            ),
+            Some(0)
+        );
+        assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+        assert!(is_aod_active());
+        assert!(current_snapshot().display_on);
+        assert!(current_snapshot().aot_enabled);
+        assert_eq!(parse_properties(&get_property(b"AOTEnable").unwrap()), Some(PropVal::Bool(true)));
+
+        // Duplicate AOTEnable=true while already in AOD is deduplicated (no extra MSG_POWER frame).
+        let aot_on = encode_bin(&PropVal::Dict(vec![(b"AOTEnable".to_vec(), PropVal::Bool(true))]));
+        assert!(on_set_properties(&aot_on));
+        assert!(is_aod_active());
+
+        // 2. RequestPowerChange(1) while AOTEnable is active preserves AOD (sends MSG_POWER(2)).
+        on_display_power(true);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+
+        // 3. Exiting AOT via `AOTEnable = false` restores active ON (sends MSG_POWER(1)).
+        let aot_off = encode_bin(&PropVal::Dict(vec![(b"AOTEnable".to_vec(), PropVal::Bool(false))]));
+        assert!(on_set_properties(&aot_off));
+        assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
+        assert!(!is_aod_active());
+        assert_eq!(parse_properties(&get_property(b"AOTEnable").unwrap()), Some(PropVal::Bool(false)));
+
+        // 4. Re-enter AOD via AOTEnable=true, then full Off via RequestPowerChange(0) clears aot_enabled.
+        assert!(on_set_properties(&aot_on));
+        assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+        on_display_power_mode(DISPLAY_POWER_OFF);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_OFF);
+        assert!(!current_snapshot().display_on);
+        assert!(!current_snapshot().aot_enabled);
+
+        let wire_modes = server.join().unwrap();
+        assert_eq!(
+            wire_modes,
+            vec![
+                DISPLAY_POWER_AOD, // SetParameter(68, 20, 1)
+                DISPLAY_POWER_AOD, // RequestPowerChange(1) while AOT active
+                DISPLAY_POWER_ON,  // AOTEnable=false
+                DISPLAY_POWER_AOD, // AOTEnable=true
+                DISPLAY_POWER_OFF, // RequestPowerChange(0)
+            ]
+        );
 
         close_conn();
         let _ = std::fs::remove_dir_all(&dir);

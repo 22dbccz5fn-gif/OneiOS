@@ -621,27 +621,63 @@ fn dt_to_nodes(n: &DtNode, id: &mut Ids, kind: DeviceKind) -> RegNode {
     for e in device_added(kind, &name) {
         props.set(e.k, e.v);
     }
-    if kind.is_ios27_oled_phone() && name == "product" {
-        // Hosted OneiOS machine.rs:498: strip Apple SoC exclaves flags absent on Android hosts.
-        props.del("exclaves-enabled");
-        props.del("has-exclaves");
-        // MobileGestalt's HWModelDescriptionForCamera reads /product unique-model to resolve
-        // CMCapture.framework/<TARGET>/AVCaptureSession.plist (stripping trailing "AP").
-        // Real V54AP/V68AP DeviceTrees already include unique-model; guarantee it on stripped trees.
-        if props.get("unique-model").is_none() {
-            let unique = if kind == DeviceKind::PhoneV68 { b"V68AP\0".as_slice() } else { b"V54AP\0".as_slice() };
-            props.set("unique-model", Value::Data(unique.to_vec()));
-        }
-        // Guarantee OLED / Always-On Display and UDID-v2 capabilities (real trees already carry them).
-        for (prop, val) in [
-            ("oled-display", 1u32),
-            ("supports-burnin-mitigation", 1u32),
-            ("always-on-time", 1u32),
-            ("udid-version", 2u32),
-        ] {
-            if props.get(prop).is_none() {
-                props.set(prop, Value::Data(u32(val)));
+    if kind.is_ios27_oled_phone() {
+        match name.as_str() {
+            "product" => {
+                // Hosted OneiOS machine.rs:498: strip Apple SoC exclaves flags absent on Android hosts.
+                props.del("exclaves-enabled");
+                props.del("has-exclaves");
+                // Strip aod-default-disable so MobileGestalt's DeviceDisablesAODByDefault returns false.
+                props.del("aod-default-disable");
+                // MobileGestalt's HWModelDescriptionForCamera reads /product unique-model to resolve
+                // CMCapture.framework/<TARGET>/AVCaptureSession.plist (stripping trailing "AP").
+                // Real V54AP/V68AP DeviceTrees already include unique-model; guarantee it on stripped trees.
+                if props.get("unique-model").is_none() {
+                    let unique =
+                        if kind == DeviceKind::PhoneV68 { b"V68AP\0".as_slice() } else { b"V54AP\0".as_slice() };
+                    props.set("unique-model", Value::Data(unique.to_vec()));
+                }
+                // Guarantee OLED / Always-On Display and UDID-v2 capabilities (real trees already carry them).
+                for (prop, val) in [
+                    ("oled-display", 1u32),
+                    ("supports-burnin-mitigation", 1u32),
+                    ("always-on-time", 1u32),
+                    ("udid-version", 2u32),
+                ] {
+                    if props.get(prop).is_none() {
+                        props.set(prop, Value::Data(u32(val)));
+                    }
+                }
             }
+            "disp0" => {
+                // MobileGestalt 24B156 reads IODeviceTree:/arm-io/disp0 for DeviceSupportsAlwaysOnTime
+                // (`always-on-time`), with DeviceSupportsAlwaysOnDisplay (`always-on-device`) and
+                // DeviceSupportsAlwaysOnDisplayFlipbook (`always-on-device-flipbook`) fallbacks.
+                // Real V54AP DeviceTree carries always-on-time=1; guarantee all three on stripped trees.
+                for prop in ["always-on-time", "always-on-device", "always-on-device-flipbook"] {
+                    if props.get(prop).is_none() {
+                        props.set(prop, Value::Data(u32(1)));
+                    }
+                }
+            }
+            "defaults" => {
+                // MobileGestalt AlwaysOnDisplayMaxMemory reads IODeviceTree:/defaults `aod-max-mem`
+                // (real 24B156 V54AP DeviceTree value: 300).
+                if props.get("aod-max-mem").is_none() {
+                    props.set("aod-max-mem", Value::Data(u32(300)));
+                }
+            }
+            "iopm" => {
+                // MobileGestalt `aot-mode` reads IODeviceTree:/product/iopm (real 24B156 V54AP values:
+                // aot-mode=13, aot-linger-time-ms=0).
+                if props.get("aot-mode").is_none() {
+                    props.set("aot-mode", Value::Data(u32(13)));
+                }
+                if props.get("aot-linger-time-ms").is_none() {
+                    props.set("aot-linger-time-ms", Value::Data(u32(0)));
+                }
+            }
+            _ => {}
         }
     }
     let mut r = RegNode {
@@ -659,6 +695,21 @@ fn dt_to_nodes(n: &DtNode, id: &mut Ids, kind: DeviceKind) -> RegNode {
             continue;
         }
         r.children.push(dt_to_nodes(c, id, kind));
+    }
+    if kind.is_ios27_oled_phone() && r.name == "product" && !r.children.iter().any(|c| c.name == "iopm") {
+        r.children.push(RegNode {
+            name: "iopm".into(),
+            class: "IOService".into(),
+            chain: BASE.iter().map(|s| (*s).into()).collect(),
+            planes: 2,
+            props: VDict(vec![
+                kv("name", Value::Data(b"iopm\0".to_vec())),
+                kv("aot-mode", Value::Data(u32(13))),
+                kv("aot-linger-time-ms", Value::Data(u32(0))),
+            ]),
+            id: id.take(),
+            children: Vec::new(),
+        });
     }
     r
 }
@@ -1015,6 +1066,18 @@ pub fn build_registry_with_identity(dt: &DtNode, camera: bool, profile: &Identit
             chain: BASE.iter().map(|s| (*s).into()).collect(),
             planes: 2,
             props: bb_props,
+            id: id.take(),
+            children: Vec::new(),
+        });
+    }
+    if kind.is_ios27_oled_phone() && find_mut(&mut tree, "defaults").is_none() {
+        // Ensure /defaults exists with aod-max-mem (300, matching 24B156 V54AP) even on stripped test trees.
+        tree.children.push(RegNode {
+            name: "defaults".into(),
+            class: "IOService".into(),
+            chain: BASE.iter().map(|s| (*s).into()).collect(),
+            planes: 2,
+            props: VDict(vec![kv("name", Data(b"defaults\0".to_vec())), kv("aod-max-mem", Data(u32(300)))]),
             id: id.take(),
             children: Vec::new(),
         });
@@ -2008,9 +2071,18 @@ identity-regulatory-model=A3257
         assert_eq!(bb.props.get("device-imei"), Some(&Value::Data(padded32("352099001761481").unwrap())));
         assert_eq!(bb.props.get("baseband-firmware-version"), Some(&Value::Data(b"S928BXXS6EZJ1\0".to_vec())));
 
-        // disp0/IOMobileFramebufferShim carries SupportsAOTPowerSaving for OLED AOD and MUST NOT carry `primary`
-        // (IOMobileFramebuffer.framework's `_isServicingInternalSecondary` treats non-zero `primary` as secondary).
+        // disp0 (DeviceTree node) carries MobileGestalt AOD keys; child IOMobileFramebufferShim carries
+        // SupportsAOTPowerSaving and MUST NOT carry `primary` (IOMobileFramebuffer.framework's
+        // `_isServicingInternalSecondary` treats non-zero `primary` as secondary).
         let disp0 = dt_root.children.iter().find(|c| c.name == "disp0").unwrap();
+        assert_eq!(disp0.props.get("always-on-time"), Some(&Value::Data(u32(1))));
+        assert_eq!(disp0.props.get("always-on-device"), Some(&Value::Data(u32(1))));
+        assert_eq!(disp0.props.get("always-on-device-flipbook"), Some(&Value::Data(u32(1))));
+        let defaults = dt_root.children.iter().find(|c| c.name == "defaults").expect("/defaults missing");
+        assert_eq!(defaults.props.get("aod-max-mem"), Some(&Value::Data(u32(300))));
+        let iopm = product.children.iter().find(|c| c.name == "iopm").expect("/product/iopm missing");
+        assert_eq!(iopm.props.get("aot-mode"), Some(&Value::Data(u32(13))));
+        assert_eq!(iopm.props.get("aot-linger-time-ms"), Some(&Value::Data(u32(0))));
         let shim = disp0.children.iter().find(|c| c.class == "IOMobileFramebufferShim").unwrap();
         assert!(
             shim.props.get("primary").is_none(),
@@ -2153,5 +2225,98 @@ identity-regulatory-model=A3257
         let svcs = &reg.children[0].children;
         assert!(svcs.iter().any(|c| c.class == "AppleSPUHapticsAudioDriver"));
         assert!(svcs.iter().any(|c| c.class == "AppleARMBacklight"));
+        let disp0 = &arm_io.children[0];
+        assert_eq!(disp0.props.get("always-on-time"), Some(&Value::Data(u32(1))));
+        assert_eq!(disp0.props.get("always-on-device"), Some(&Value::Data(u32(1))));
+        assert_eq!(disp0.props.get("always-on-device-flipbook"), Some(&Value::Data(u32(1))));
+        let defaults = dt_root.children.iter().find(|c| c.name == "defaults").expect("/defaults missing");
+        assert_eq!(defaults.props.get("aod-max-mem"), Some(&Value::Data(u32(300))));
+        let iopm = product.children.iter().find(|c| c.name == "iopm").expect("/product/iopm missing");
+        assert_eq!(iopm.props.get("aot-mode"), Some(&Value::Data(u32(13))));
+    }
+
+    #[test]
+    fn test_aod_registry_strips_default_disable_on_oled_and_skips_lcd_ipad() {
+        // V54AP OLED phone strips `aod-default-disable` and preserves explicit real DeviceTree values.
+        let oled_dt = DtNode {
+            props: vec![
+                DtProp { name: "name".into(), value: b"device-tree\0".to_vec(), placeholder: false },
+                DtProp { name: "model".into(), value: b"iPhone18,2\0".to_vec(), placeholder: false },
+            ],
+            children: vec![
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"product\0".to_vec(), placeholder: false },
+                        DtProp { name: "aod-default-disable".into(), value: u32(1), placeholder: false },
+                    ],
+                    children: vec![DtNode {
+                        props: vec![
+                            DtProp { name: "name".into(), value: b"iopm\0".to_vec(), placeholder: false },
+                            DtProp { name: "aot-mode".into(), value: u32(9), placeholder: false },
+                        ],
+                        children: Vec::new(),
+                    }],
+                },
+                DtNode {
+                    props: vec![
+                        DtProp { name: "name".into(), value: b"defaults\0".to_vec(), placeholder: false },
+                        DtProp { name: "aod-max-mem".into(), value: u32(512), placeholder: false },
+                    ],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"disp0\0".to_vec(), placeholder: false }],
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let reg = build_registry(&oled_dt, false);
+        let dt_root = &reg.children[1];
+        let product = dt_root.children.iter().find(|c| c.name == "product").unwrap();
+        assert!(product.props.get("aod-default-disable").is_none(), "OLED phone must clear aod-default-disable");
+        let iopm = product.children.iter().find(|c| c.name == "iopm").unwrap();
+        assert_eq!(iopm.props.get("aot-mode"), Some(&Value::Data(u32(9))), "real DeviceTree aot-mode preserved");
+        assert_eq!(iopm.props.get("aot-linger-time-ms"), Some(&Value::Data(u32(0))));
+        let defaults = dt_root.children.iter().find(|c| c.name == "defaults").unwrap();
+        assert_eq!(
+            defaults.props.get("aod-max-mem"),
+            Some(&Value::Data(u32(512))),
+            "real DeviceTree aod-max-mem preserved"
+        );
+        let disp0 = dt_root.children.iter().find(|c| c.name == "disp0").unwrap();
+        assert_eq!(disp0.props.get("always-on-time"), Some(&Value::Data(u32(1))));
+        let shim = disp0.children.iter().find(|c| c.class == "IOMobileFramebufferShim").unwrap();
+        for forbidden in ["primary", "dfr", "AppleTV", "external"] {
+            assert!(shim.props.get(forbidden).is_none());
+        }
+
+        // Non-OLED LCD iPad must NOT receive OLED AOD flags on disp0, defaults, product, or IOMobileFramebufferShim.
+        let lcd_ipad = DtNode {
+            props: vec![
+                DtProp { name: "name".into(), value: b"device-tree\0".to_vec(), placeholder: false },
+                DtProp { name: "model".into(), value: b"iPad14,1\0".to_vec(), placeholder: false },
+            ],
+            children: vec![
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"product\0".to_vec(), placeholder: false }],
+                    children: Vec::new(),
+                },
+                DtNode {
+                    props: vec![DtProp { name: "name".into(), value: b"disp0\0".to_vec(), placeholder: false }],
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let pad_reg = build_registry(&lcd_ipad, false);
+        let pad_dt = &pad_reg.children[1];
+        let pad_product = pad_dt.children.iter().find(|c| c.name == "product").unwrap();
+        assert!(pad_product.props.get("oled-display").is_none());
+        assert!(pad_product.props.get("always-on-time").is_none());
+        let pad_disp0 = pad_dt.children.iter().find(|c| c.name == "disp0").unwrap();
+        assert!(pad_disp0.props.get("always-on-time").is_none());
+        let pad_shim = pad_disp0.children.iter().find(|c| c.class == "IOMobileFramebufferShim").unwrap();
+        assert!(pad_shim.props.get("SupportsAOTPowerSaving").is_none());
+        assert!(pad_shim.props.get("primary").is_none());
+        assert!(pad_dt.children.iter().all(|c| c.name != "defaults"));
     }
 }

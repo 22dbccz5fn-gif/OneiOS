@@ -137,6 +137,26 @@ fn merge_plist_entries(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Res
     write_plist(path, &Value::Dictionary(map))
 }
 
+fn merge_plist_defaults(path: impl AsRef<Path>, entries: &[(&str, Value)]) -> Result<()> {
+    let path = path.as_ref();
+    let mut map = match read_file(path) {
+        Ok(raw) => unmarshal(&raw).ok().and_then(Value::into_dictionary).unwrap_or_else(Dictionary::new),
+        Err(err) if err.is_not_exist() => Dictionary::new(),
+        Err(err) => return Err(err),
+    };
+    let mut changed = false;
+    for (k, v) in entries {
+        if !map.contains_key(*k) {
+            map.insert((*k).to_string(), v.clone());
+            changed = true;
+        }
+    }
+    if changed || !path.exists() {
+        write_plist(path, &Value::Dictionary(map))?;
+    }
+    Ok(())
+}
+
 /// Removes `SBDontLockEver` from `Managed Preferences/mobile/com.apple.springboard.plist` (deleting the file if no
 /// other keys remain) so SpringBoard accepts physical Power Button lock/wake presses and Always-On Display.
 pub fn clear_dont_lock_ever(v: &Path) -> Result<()> {
@@ -207,6 +227,13 @@ pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
             ("SBDontDimOrLockOnAC", b(true)),
             ("SBDisableIdleSleep", b(true)),
             ("SBMinimumLockscreenIdleTime", int(2_147_483_647)),
+        ],
+    )?;
+    // Seed Always-On Display preferences only when absent so explicit user toggles in
+    // Settings -> Display & Brightness -> Always On Display survive runtime/image updates.
+    merge_plist_defaults(
+        prefs.join("com.apple.springboard.plist"),
+        &[
             ("SBEnableAlwaysOn", b(true)),
             ("SBShowWallpaperInAlwaysOn", b(true)),
             ("SBShowNotificationsInAlwaysOn", b(true)),
@@ -233,6 +260,11 @@ pub fn apply_hosted_ios_prefs(v: &Path) -> Result<()> {
     let ff_domain = sys_prefs.join("FeatureFlags/Domain");
     mkdir_all(&ff_domain, 0o755)?;
     merge_plist_entries(ff_domain.join("CoreLocation.plist"), &[("CLAutoCohort", dict([("Enabled", b(false))]))])?;
+    // Enable Andromeda/M31 so iOS 27 (24B156) DisplayAndBrightnessSettings (`-[DBSSettingsController shouldShowAlwaysOn]`)
+    // and SpringBoard (`-[SBBacklightPlatformProvider _updateAlwaysOnEnabled]`) expose Settings -> Display & Brightness
+    // -> Always On Display and enter Always-On mode on Lock. Hardware capability gating still comes from MobileGestalt's
+    // `DeviceSupportsAlwaysOnTime` (`IODeviceTree:/arm-io/disp0/always-on-time`), keeping non-OLED LCD targets unaffected.
+    merge_plist_entries(ff_domain.join("Andromeda.plist"), &[("M31", dict([("Enabled", b(true))]))])?;
     merge_plist_entries(prefs.join("com.apple.assistant.support.plist"), &[("Offline Dictation Status", dict([]))])?;
     merge_plist_entries(
         prefs.join("com.apple.purplebuddy.notbackedup.plist"),
@@ -812,6 +844,26 @@ mod tests {
         assert_eq!(sbd.get("SBShowNotificationsInAlwaysOn").and_then(Value::as_boolean), Some(true));
         let exc = sbd.get("FBLaunchWatchdogExceptions").and_then(Value::as_dictionary).unwrap();
         assert_eq!(exc.get("com.apple.Preferences").and_then(Value::as_real), Some(100.0));
+
+        // Andromeda/M31 feature flag must be enabled for iOS 27 DisplayAndBrightnessSettings & SpringBoard AOD.
+        let andromeda =
+            unmarshal(&fs::read(v.join("preferences/FeatureFlags/Domain/Andromeda.plist")).unwrap()).unwrap();
+        let m31 = andromeda.as_dictionary().unwrap().get("M31").and_then(Value::as_dictionary).unwrap();
+        assert_eq!(m31.get("Enabled").and_then(Value::as_boolean), Some(true));
+
+        // Explicit user AOD toggles in com.apple.springboard.plist must survive subsequent apply_hosted_ios_prefs runs.
+        merge_plist_entries(
+            v.join("mobile/Library/Preferences/com.apple.springboard.plist"),
+            &[("SBEnableAlwaysOn", b(false)), ("SBShowWallpaperInAlwaysOn", b(false))],
+        )
+        .unwrap();
+        apply_hosted_ios_prefs(&v).unwrap();
+        let sb_after =
+            unmarshal(&fs::read(v.join("mobile/Library/Preferences/com.apple.springboard.plist")).unwrap()).unwrap();
+        let sb_after_d = sb_after.as_dictionary().unwrap();
+        assert_eq!(sb_after_d.get("SBEnableAlwaysOn").and_then(Value::as_boolean), Some(false));
+        assert_eq!(sb_after_d.get("SBShowWallpaperInAlwaysOn").and_then(Value::as_boolean), Some(false));
+        assert_eq!(sb_after_d.get("SBShowNotificationsInAlwaysOn").and_then(Value::as_boolean), Some(true));
 
         for rel in [
             "mobile/Library/Preferences/.GlobalPreferences.plist",

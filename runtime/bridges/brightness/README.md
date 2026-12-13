@@ -108,8 +108,9 @@ xnuhost's evdev reader. The panel's worker writes:
 |---|---|
 | the bridge opens | (the backlight, only if One UI left 0), `2,0`, `2,1` |
 | a level of 0 (any source), the display on | the backlight's floor only: the IC stays awake |
-| iOS's display off (`Bright::display(false, _)`) | `1,0`, `1,1`, then the backlight's floor; the level is kept |
-| iOS's display on (every time, also a repeat) | the level from before the off (when nothing set another), then `2,0`, `2,1` |
+| iOS's display off (`Bright::display(false, _)` / `DisplayPower::Off`) | `1,0`, `1,1`, then the backlight's floor; the level is kept (DT2W `aot_enable,1` stays armed) |
+| iOS's Always-On Display (`Bright::display_aod` / `DisplayPower::Aod`) | OLED/LTPO panels: dim ceiling (`ONEIOS_AOD_DIM_LEVEL`, default `4096`), touch IC stays awake (or wakes from `Off`); non-OLED LCD panels fall back to `Off` |
+| iOS's display on (every time, also a repeat) | the level from before the off/AOD (when nothing set another), then `2,0`, `2,1` |
 | a power-key press (`Bright::key`) | `2,0`, `2,1`, whatever the IC is believed to be (an off that follows sleeps it again) |
 | the bridge closes (SIGTERM) | One UI's value, `2,0`, `2,1` |
 

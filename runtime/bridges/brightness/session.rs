@@ -9,14 +9,63 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-/// Whether iOS's display is currently on (updated by [`Bright::display`]).
+/// Default slider-scale dim ceiling (`0..=FULL`) applied while an OLED panel is in Always-On Display (AOD) mode.
+/// Matches `runtime/xnuhost/src/ikernel_host/bridge.rs` (`AOD_DIM_LEVEL = 4096`, ~0.4% squared luminance; dimmer
+/// CoreBrightness `brightness-nits` requests pass through untouched).
+pub const AOD_DIM_LEVEL_DEFAULT: u32 = 4096;
+
+/// Three-state display power model matching `ikernel` `MSG_POWER` / `hostlink::power_mode`:
+/// `Off` (0: panel at floor, touch IC asleep with DT2W LPM), `On` (1: active brightness, touch IC awake),
+/// `Aod` (2: OLED Always-On dimmed ceiling, touch IC kept awake for instant tap-to-wake; falls back to `Off` on
+/// non-OLED LCD panels).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DisplayPower {
+    Off = 0,
+    #[default]
+    On = 1,
+    Aod = 2,
+}
+
+impl DisplayPower {
+    /// Decodes a wire power-mode byte (`0` = Off, `2` = Aod, anything else = On).
+    pub fn from_wire(raw: u8) -> Self {
+        match raw {
+            0 => Self::Off,
+            2 => Self::Aod,
+            _ => Self::On,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Aod => "aod",
+        }
+    }
+}
+
+/// Whether iOS's display is currently lit (`On` or `Aod`; updated by [`Bright::display`] / [`Bright::display_power`]).
 pub static DISPLAY_ON: AtomicBool = AtomicBool::new(true);
+/// Current three-state display power mode (`DisplayPower as u8`).
+pub static DISPLAY_POWER: AtomicU8 = AtomicU8::new(DisplayPower::On as u8);
 
-/// Returns whether iOS's display is currently on.
+/// Returns whether iOS's display is currently lit (`On` or `Aod`).
 pub fn display_on() -> bool {
     DISPLAY_ON.load(Ordering::Relaxed)
+}
+
+/// Returns the current three-state display power mode (`Off`, `On`, or `Aod`).
+pub fn display_power() -> DisplayPower {
+    DisplayPower::from_wire(DISPLAY_POWER.load(Ordering::Relaxed))
+}
+
+/// Returns whether the display is currently in Always-On Display (`DisplayPower::Aod`) mode.
+pub fn is_aod() -> bool {
+    display_power() == DisplayPower::Aod
 }
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -76,6 +125,16 @@ pub struct Options {
     /// The light comes from elsewhere ([`Bright::als_feed`]: the sensor hub's front sensor, runtime/bridges/sensors), not
     /// from the evdev sensor: its description for the log. The evdev sensor is then not opened.
     pub als_external: Option<String>,
+    /// Explicit OLED Always-On Display override (`ONEIOS_AOD=0|1|auto`). `None` auto-detects OLED / LTPO panels
+    /// (Galaxy S23/S24/S25/S26, Fold5/6/7, Flip5/6/7, and panels advertising OLED/LTPO sysfs nodes) and keeps AOD
+    /// disabled on non-OLED LCD panels so an LCD backlight is never left lit while locked.
+    pub oled_aod: Option<bool>,
+    /// Slider-scale ceiling (`0..=FULL`) applied in OLED AOD mode (`ONEIOS_AOD_DIM_LEVEL`, 0 => [`AOD_DIM_LEVEL_DEFAULT`]).
+    pub aod_dim_level: u32,
+    /// None: /sys/class/lcd/panel (Samsung/Android panel capability sysfs probed read-only for OLED/LTPO detection).
+    pub lcd_dir: Option<PathBuf>,
+    /// Optional model/codename override for OLED detection in host tests (None reads host properties on Android).
+    pub device_model: Option<String>,
     /// Samsung, Treble; Unset: the process's hw-backend
     pub backend: Backend,
     pub trace: Option<TraceFn>,
@@ -89,9 +148,23 @@ fn env_u32(name: &str, fallback: u32) -> u32 {
     }
 }
 
+fn env_opt_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes") {
+        Some(true)
+    } else if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 impl Options {
     /// The phone's paths, with ONEIOS_BRIGHT_MAX, _MIN, _NITS, _START, ONEIOS_ALS_SCALE, ONEIOS_TSP_OFF, ONEIOS_PEN_IC,
-    /// ONEIOS_BRIGHTNESS_HOLD_OFF.
+    /// ONEIOS_BRIGHTNESS_HOLD_OFF, ONEIOS_AOD, ONEIOS_AOD_DIM_LEVEL.
     pub fn from_env() -> Options {
         Options {
             ceiling: env_u32("ONEIOS_BRIGHT_MAX", 0),
@@ -103,6 +176,8 @@ impl Options {
             aot_enable: env_u32("ONEIOS_TOUCH_WAKE_GESTURE", 1) != 0,
             pen_ic: env_u32("ONEIOS_PEN_IC", 0) == 1,
             hold_off: env_u32("ONEIOS_BRIGHTNESS_HOLD_OFF", 0) == 1,
+            oled_aod: env_opt_bool("ONEIOS_AOD"),
+            aod_dim_level: env_u32("ONEIOS_AOD_DIM_LEVEL", 0),
             ..Options::default()
         }
     }
@@ -138,6 +213,10 @@ pub struct Info {
     pub touch_nodes: usize,
     /// Of those, the S Pen's IC (sec_epen; only with pen_ic).
     pub pen_nodes: usize,
+    /// Whether the panel was detected (or explicitly configured) as OLED / LTPO.
+    pub oled_panel: bool,
+    /// Whether Always-On Display (`DisplayPower::Aod`) is active on this panel (false falls back to `Off` on LCD).
+    pub aod_supported: bool,
     /// Samsung or Treble: the form in use.
     pub backend: Backend,
 }
@@ -162,11 +241,17 @@ struct State {
     /// Where the fade is now.
     level: u32,
     started: Instant,
+    /// Temporary external slider-scale cap ([`Bright::set_output_cap`]).
+    output_cap: Option<u32>,
+    /// Always-On Display dim ceiling active while `power == DisplayPower::Aod`.
+    aod_cap: Option<u32>,
     /// What the worker does to the IC next.
     touch_request: TouchRequest,
     /// iOS's display power, as its framebuffer asked.
     display_on: bool,
-    /// The level before the display went off: where it comes back on.
+    /// Three-state display power (`Off`, `On`, `Aod`).
+    power: DisplayPower,
+    /// The level before the display went off or into AOD: where it comes back on.
     lit_level: u32,
     lit_linear: bool,
 }
@@ -193,6 +278,8 @@ struct Panel {
     failures: AtomicU32,
     /// Options.hold_off (ONEIOS_BRIGHTNESS_HOLD_OFF=1).
     hold_off: bool,
+    /// Slider-scale dim ceiling used during OLED Always-On Display (`DisplayPower::Aod`).
+    aod_dim_level: u32,
     state: Mutex<State>,
     wake: Condvar,
     touch: Mutex<Touch>,
@@ -277,6 +364,14 @@ impl Panel {
                     s.pending = false;
                 }
                 value = map(s.level, s.linear, self.floor, self.ceiling);
+                let effective_cap = match (s.output_cap, s.aod_cap) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                if let Some(cap) = effective_cap {
+                    value = value.min(map(cap, false, self.floor, self.ceiling));
+                }
                 more = s.pending;
             }
             drop(s);
@@ -409,10 +504,12 @@ impl Bright {
         let mut file = None;
         let mut panel_error = io::Error::from_raw_os_error(libc::ENOENT);
         let mut bl_power_node: Option<PathBuf> = None;
+        let mut panel_dir: Option<PathBuf> = None;
         match found {
             Ok((node, max)) => {
                 info.node = node.display().to_string();
                 info.max_brightness = max;
+                panel_dir = node.parent().map(Path::to_path_buf);
                 if treble {
                     bl_power_node = Some(node.with_file_name("bl_power"));
                 }
@@ -426,6 +523,10 @@ impl Bright {
             }
             Err(e) => panel_error = e,
         }
+        let (oled_panel, aod_supported, aod_why) = detect_oled_aod(o, panel_dir.as_deref());
+        info.oled_panel = oled_panel;
+        info.aod_supported = aod_supported;
+        let aod_dim_level = if o.aod_dim_level != 0 { o.aod_dim_level.min(FULL) } else { AOD_DIM_LEVEL_DEFAULT };
         if file.is_some() {
             // Samsung's doubled ranges end at the manual maximum; the treble backend takes the class device's range
             // whole.
@@ -442,6 +543,7 @@ impl Bright {
             node: info.node.clone(),
             failures: AtomicU32::new(0),
             hold_off: o.hold_off,
+            aod_dim_level,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
@@ -451,8 +553,11 @@ impl Bright {
                 fade_ms: 0,
                 level: 0,
                 started: Instant::now(),
+                output_cap: None,
+                aod_cap: None,
                 touch_request: TouchRequest::None,
                 display_on: true, // iOS draws from its start; its framebuffer says when it turns off
+                power: DisplayPower::On,
                 lit_level: 0,
                 lit_linear: false,
             }),
@@ -461,6 +566,8 @@ impl Bright {
             touch_sleep: !o.no_touch_off,
             trace: o.trace.clone(),
         });
+        DISPLAY_ON.store(true, Ordering::Relaxed);
+        DISPLAY_POWER.store(DisplayPower::On as u8, Ordering::Relaxed);
         let mut bright = Bright {
             info,
             panel,
@@ -599,14 +706,15 @@ impl Bright {
         }
         if b.info.panel {
             br_info!(
-                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared{}",
+                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared{}; AOD {} ({aod_why}, dim cap {aod_dim_level})",
                 b.info.node,
                 b.info.floor,
                 b.info.ceiling,
                 b.info.max_brightness,
                 b.info.saved,
                 if b.info.saved != 0 { "" } else { ": iOS starts from the start level" },
-                if bl_reapplied { ", re-applied after modeset" } else { "" }
+                if bl_reapplied { ", re-applied after modeset" } else { "" },
+                if b.info.aod_supported { "enabled" } else { "disabled" }
             );
             if let Some((path, prev, res)) = bl_unblanked {
                 match res {
@@ -724,55 +832,148 @@ impl Bright {
         self.panel.wake.notify_one();
     }
 
+    /// Set a temporary slider-scale ceiling without changing the guest brightness target.
+    pub fn set_output_cap(&self, cap: Option<u32>) {
+        let mut s = lock(&self.panel.state);
+        let cap = cap.map(|level| level.min(FULL));
+        if self.info.panel && s.output_cap != cap {
+            s.output_cap = cap;
+            s.pending = true;
+            self.panel.wake.notify_one();
+        }
+    }
+
+    /// Three-state display power transition (`Off`, `On`, `Aod`).
+    ///
+    /// - `Off`: sleeps the touch/pen ICs (unless `ONEIOS_TSP_OFF=0`; hardware DT2W `aot_enable,1` remains active), then
+    ///   drops the panel to its floor while retaining the pre-off brightness level for wake.
+    /// - `Aod`: on OLED / LTPO panels (`info.aod_supported`), caps the panel to `aod_dim_level` (while still honoring
+    ///   even dimmer CoreBrightness `brightness-nits`), preserves the pre-AOD brightness level for wake, and keeps the
+    ///   touch IC awake for instant tap-to-wake and power-button wake. On non-OLED LCD panels, safely falls back to
+    ///   `Off` so an LCD backlight is never left lit while locked.
+    /// - `On`: removes any AOD cap, restores the pre-off / pre-AOD brightness when needed, and wakes the touch/pen ICs.
+    pub fn display_power(&self, mode: DisplayPower, why: Option<&str>) {
+        let requested_aod_blocked = mode == DisplayPower::Aod && !self.info.aod_supported;
+        let effective = if requested_aod_blocked { DisplayPower::Off } else { mode };
+        DISPLAY_POWER.store(effective as u8, Ordering::Relaxed);
+        DISPLAY_ON.store(effective != DisplayPower::Off, Ordering::Relaxed);
+        {
+            let mut s = lock(&self.panel.state);
+            let prev = s.power;
+            s.power = effective;
+            s.display_on = effective != DisplayPower::Off;
+            match effective {
+                DisplayPower::Off => {
+                    s.aod_cap = None;
+                    if prev != DisplayPower::Off {
+                        // Save the active level for wake (preserve pre-AOD lit_level if transitioning Aod -> Off).
+                        if prev == DisplayPower::On || s.lit_level == 0 {
+                            s.lit_level = s.target;
+                            s.lit_linear = s.linear;
+                        }
+                        s.touch_request = TouchRequest::Sleep;
+                        if self.info.panel {
+                            s.from = s.level;
+                            s.target = 0;
+                            s.fade_ms = 0;
+                            s.started = Instant::now();
+                            s.pending = true;
+                        }
+                    }
+                }
+                DisplayPower::Aod => {
+                    if prev == DisplayPower::On {
+                        s.lit_level = s.target;
+                        s.lit_linear = s.linear;
+                    }
+                    if prev == DisplayPower::Off && self.info.panel && s.target == 0 && s.lit_level != 0 {
+                        s.from = s.level;
+                        s.target = s.lit_level;
+                        s.linear = s.lit_linear;
+                    }
+                    let cap_changed = s.aod_cap != Some(self.panel.aod_dim_level);
+                    s.aod_cap = Some(self.panel.aod_dim_level);
+                    if self.info.panel && (cap_changed || prev == DisplayPower::Off) {
+                        s.from = s.level;
+                        s.fade_ms = 0;
+                        s.started = Instant::now();
+                        s.pending = true;
+                    }
+                    // Keep touch IC awake during AOD: wake it if coming from full-off; leave it awake from On.
+                    if prev == DisplayPower::Off {
+                        s.touch_request = TouchRequest::Wake;
+                    }
+                }
+                DisplayPower::On => {
+                    let had_aod_cap = s.aod_cap.take().is_some();
+                    if prev == DisplayPower::Off && self.info.panel && s.target == 0 && s.lit_level != 0 {
+                        s.from = s.level;
+                        s.target = s.lit_level;
+                        s.linear = s.lit_linear;
+                        s.fade_ms = 0;
+                        s.started = Instant::now();
+                        s.pending = true;
+                    } else if prev == DisplayPower::Aod && self.info.panel {
+                        // Restore pre-AOD active brightness if iOS dimmed down to AOD level and hasn't sent a
+                        // fresh active brightness yet; always clear the AOD cap immediately.
+                        if s.lit_level != 0 && s.target <= self.panel.aod_dim_level {
+                            s.target = s.lit_level;
+                            s.linear = s.lit_linear;
+                        }
+                        if had_aod_cap || s.target != s.level {
+                            s.from = s.level;
+                            s.fade_ms = 0;
+                            s.started = Instant::now();
+                            s.pending = true;
+                        }
+                    }
+                    s.touch_request = TouchRequest::Wake;
+                }
+            }
+            self.panel.wake.notify_one();
+        }
+        let reason = why.unwrap_or("?");
+        match effective {
+            DisplayPower::On => br_info!("brightness: iOS's display on ({reason}): the touch IC woken"),
+            DisplayPower::Aod => br_info!(
+                "brightness: iOS's display aod ({reason}): OLED dim cap {}, touch IC awake",
+                self.panel.aod_dim_level
+            ),
+            DisplayPower::Off => {
+                if requested_aod_blocked {
+                    br_info!(
+                        "brightness: iOS's display aod -> off ({reason}): non-OLED/AOD-disabled panel, {}",
+                        if self.panel.touch_sleep {
+                            "the touch IC asleep, the panel at its floor"
+                        } else {
+                            "the panel at its floor (touch-sleep=0)"
+                        }
+                    );
+                } else {
+                    br_info!(
+                        "brightness: iOS's display off ({reason}){}",
+                        if self.panel.touch_sleep {
+                            ": the touch IC asleep, the panel at its floor"
+                        } else {
+                            ": the panel at its floor (touch-sleep=0)"
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    /// Enters Always-On Display (`DisplayPower::Aod`) on OLED panels (or falls back to `Off` on non-OLED LCD panels).
+    pub fn display_aod(&self, why: Option<&str>) {
+        self.display_power(DisplayPower::Aod, why);
+    }
+
     /// iOS's display power (its framebuffer's power request, OB_BRIGHT_POWER). Off: the touch IC sleeps (unless
     /// ONEIOS_TSP_OFF=0), then the panel goes to its floor, the level kept. On (every time): the level from before the
     /// off when nothing has set another, then the IC woken. A level of 0 alone does neither: it is a dim panel, not an
     /// off one.
     pub fn display(&self, on: bool, why: Option<&str>) {
-        DISPLAY_ON.store(on, Ordering::Relaxed);
-        {
-            let mut s = lock(&self.panel.state);
-            let was = s.display_on;
-            s.display_on = on;
-            if !on && was {
-                // Off: the IC sleeps, then the backlight goes to the floor; the level is kept for the way back on.
-                s.lit_level = s.target;
-                s.lit_linear = s.linear;
-                s.touch_request = TouchRequest::Sleep;
-                if self.info.panel {
-                    s.from = s.level;
-                    s.target = 0;
-                    s.fade_ms = 0;
-                    s.started = Instant::now();
-                    s.pending = true;
-                }
-            } else if on {
-                // On (and every repeat of it): the level from before the off, then the IC woken, whatever it was
-                // believed to be.
-                if !was && self.info.panel && s.target == 0 && s.lit_level != 0 {
-                    s.from = s.level;
-                    s.target = s.lit_level;
-                    s.linear = s.lit_linear;
-                    s.fade_ms = 0;
-                    s.started = Instant::now();
-                    s.pending = true;
-                }
-                s.touch_request = TouchRequest::Wake;
-            }
-            self.panel.wake.notify_one();
-        }
-        br_info!(
-            "brightness: iOS's display {} ({}){}",
-            if on { "on" } else { "off" },
-            why.unwrap_or("?"),
-            if on {
-                ": the touch IC woken"
-            } else if self.panel.touch_sleep {
-                ": the touch IC asleep, the panel at its floor"
-            } else {
-                ": the panel at its floor (touch-sleep=0)"
-            }
-        );
+        self.display_power(if on { DisplayPower::On } else { DisplayPower::Off }, why);
     }
 
     /// A press of the power key (xnuhost's evdev reader): the touch IC woken; iOS's display off that may follow sleeps
@@ -855,6 +1056,8 @@ impl Bright {
         if self.info.touch_nodes != 0 || self.info.pen_nodes != 0 {
             self.panel.touch_power(true); // after the backlight; the return finds the ICs awake
         }
+        DISPLAY_POWER.store(DisplayPower::On as u8, Ordering::Relaxed);
+        DISPLAY_ON.store(true, Ordering::Relaxed);
         if let Some(handle) = lock(&self.als_thread).take() {
             let _ = handle.join();
         }
@@ -872,6 +1075,130 @@ impl Drop for Bright {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+// ---- OLED / LTPO AOD detection (read-only) ------------------------------------------------------
+
+/// Known OLED Android model prefixes and codenames that support Always-On Display safely (Samsung Galaxy S/Fold/Flip/A
+/// AMOLED flagships and confirmed DCS OLED ports).
+const OLED_MODEL_PREFIXES: &[&str] = &[
+    // Galaxy S22 / S23 / S24 / S25 / S26 (base, Plus, Ultra)
+    "SM-S901", "SM-S906", "SM-S908", "SM-S911", "SM-S916", "SM-S918", "SM-S921", "SM-S926", "SM-S928", "SM-S931",
+    "SM-S936", "SM-S938", "SM-S941", "SM-S946", "SM-S948", // Galaxy Z Fold5 / Fold6 / Fold7
+    "SM-F946", "SM-F956", "SM-F966", // Galaxy Z Flip5 / Flip6 / Flip7
+    "SM-F731", "SM-F741", "SM-F751", // Galaxy A35 / A55 / A56 AMOLED
+    "SM-A356", "SM-A556", "SM-A566", // Pixel OLED flagships & Xiaomi Mi A3 DCS OLED
+    "Pixel 6", "Pixel 7", "Pixel 8", "Pixel 9", "Pixel 10", "Mi A3",
+];
+
+const OLED_CODENAMES: &[&str] = &[
+    "dm1q",
+    "dm2q",
+    "dm3q", // S23 family
+    "e1q",
+    "e2q",
+    "e3q",
+    "e1s",
+    "e2s",
+    "e3s", // S24 family
+    "pa1q",
+    "pa2q",
+    "pa3q", // S25 family
+    "q5q",
+    "q6q",
+    "q7q", // Fold5/6/7
+    "b5q",
+    "b6q",
+    "b7q",           // Flip5/6/7
+    "laurel_sprout", // Mi A3
+];
+
+fn model_is_known_oled(model: &str, device: &str) -> bool {
+    let m = model.trim();
+    if !m.is_empty() && OLED_MODEL_PREFIXES.iter().any(|p| m.len() >= p.len() && m[..p.len()].eq_ignore_ascii_case(p)) {
+        return true;
+    }
+    let d = device.trim();
+    !d.is_empty() && OLED_CODENAMES.iter().any(|c| d.eq_ignore_ascii_case(c))
+}
+
+fn panel_name_indicates_oled(text: &str) -> Option<bool> {
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("OLED")
+        || upper.contains("AMOLED")
+        || upper.contains("LTPO")
+        || upper.contains("S6E")
+        || upper.contains("AMB")
+        || upper.contains("AMS")
+        || upper.contains("EA8")
+        || upper.contains("NT37")
+        || upper.contains("ANA67")
+        || upper.contains("RM69")
+        || upper.contains("SOFEF")
+        || upper.contains("VTDR")
+    {
+        return Some(true);
+    }
+    if upper.contains("TFT") || upper.contains("IPS") || upper.contains("PLS") || upper.contains("LCD") {
+        return Some(false);
+    }
+    None
+}
+
+/// Probes a panel sysfs directory (e.g. `/sys/class/lcd/panel` or `/sys/class/backlight/panel`) read-only for OLED /
+/// LTPO AOD capability markers.
+fn probe_sysfs_oled(dir: &Path) -> Option<(bool, &'static str)> {
+    // Samsung / Qualcomm LTPO and OLED-only sysfs nodes.
+    for (node, reason) in [
+        ("vrr_lfd", "sysfs vrr_lfd (LTPO)"),
+        ("alpm", "sysfs alpm (OLED AOD)"),
+        ("hlpm", "sysfs hlpm (OLED AOD)"),
+        ("aod_mode", "sysfs aod_mode"),
+        ("oled_pmic", "sysfs oled_pmic"),
+        ("copr", "sysfs copr (OLED)"),
+    ] {
+        if dir.join(node).exists() {
+            return Some((true, reason));
+        }
+    }
+    for name_file in ["lcd_type", "panel_name", "name"] {
+        if let Ok(text) = read_head(&dir.join(name_file), 127) {
+            if let Some(is_oled) = panel_name_indicates_oled(first_line(&text)) {
+                return Some((is_oled, if is_oled { "sysfs panel type OLED" } else { "sysfs panel type LCD" }));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `(oled_panel, aod_supported, reason)` for [`Bright::open`].
+///
+/// Explicit `Options::oled_aod` (`ONEIOS_AOD=0|1`) always wins. In auto mode, known OLED models and panels advertising
+/// OLED / LTPO sysfs markers enable AOD; non-OLED LCD or unknown panels keep AOD disabled so an LCD backlight is never
+/// left lit while locked.
+fn detect_oled_aod(o: &Options, panel_dir: Option<&Path>) -> (bool, bool, &'static str) {
+    if let Some(force) = o.oled_aod {
+        return (force, force, if force { "forced via ONEIOS_AOD=1" } else { "disabled via ONEIOS_AOD=0" });
+    }
+    if let Some(model) = o.device_model.as_deref() {
+        if model_is_known_oled(model, model) {
+            return (true, true, "known OLED model");
+        }
+    } else if let Ok(facts) = hw::host_read("", "") {
+        if model_is_known_oled(&facts.model, &facts.device) {
+            return (true, true, "known OLED host device");
+        }
+    }
+    let lcd_dir = o.lcd_dir.clone().unwrap_or_else(|| PathBuf::from("/sys/class/lcd/panel"));
+    if let Some((is_oled, reason)) = probe_sysfs_oled(&lcd_dir) {
+        return (is_oled, is_oled, reason);
+    }
+    if let Some(pdir) = panel_dir {
+        if let Some((is_oled, reason)) = probe_sysfs_oled(pdir) {
+            return (is_oled, is_oled, reason);
+        }
+    }
+    (false, false, "no OLED/LTPO indicator")
 }
 
 // ---- the files ----------------------------------------------------------------------------------
@@ -1044,6 +1371,7 @@ mod panel_write_tests {
             node: node.into(),
             failures: AtomicU32::new(0),
             hold_off: false,
+            aod_dim_level: AOD_DIM_LEVEL_DEFAULT,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
@@ -1053,8 +1381,11 @@ mod panel_write_tests {
                 fade_ms: 0,
                 level: 0,
                 started: Instant::now(),
+                output_cap: None,
+                aod_cap: None,
                 touch_request: TouchRequest::None,
                 display_on: true,
+                power: DisplayPower::On,
                 lit_level: 0,
                 lit_linear: false,
             }),

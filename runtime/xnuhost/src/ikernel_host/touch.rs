@@ -207,7 +207,7 @@ pub struct Reader {
 
 impl Reader {
     /// Starts the reader; None when no device was found or no thread could be made.
-    pub fn start(panel: Arc<Panel>) -> Option<Reader> {
+    pub fn start(panel: Arc<Panel>, on_power_key: Box<dyn Fn() + Send + Sync>) -> Option<Reader> {
         let devices = open_devices();
         if devices.is_empty() {
             logi!("ikernel: input: no touchscreen or side key under /dev/input");
@@ -224,7 +224,7 @@ impl Reader {
         let stop_raw = stop.as_raw_fd();
         let thread = std::thread::Builder::new()
             .name("xh-ik-input".into())
-            .spawn(move || read_main(devices, stop_raw, panel))
+            .spawn(move || read_main(devices, stop_raw, panel, on_power_key))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
         Some(Reader { stop, thread: Some(thread) })
@@ -246,7 +246,7 @@ impl Drop for Reader {
     }
 }
 
-fn read_main(mut devices: Vec<Device>, stop: RawFd, panel: Arc<Panel>) {
+fn read_main(mut devices: Vec<Device>, stop: RawFd, panel: Arc<Panel>, on_power_key: Box<dyn Fn() + Send + Sync>) {
     let mut events = [InputEvent::default(); 64];
     loop {
         let mut fds: Vec<libc::pollfd> =
@@ -277,6 +277,9 @@ fn read_main(mut devices: Vec<Device>, stop: RawFd, panel: Arc<Panel>) {
             let raw = d.fd.as_raw_fd();
             while let Some(n) = evdev::read(raw, &mut events) {
                 for e in &events[..n] {
+                    if e.kind == EV_KEY && e.code == KEY_POWER && e.value == 1 {
+                        on_power_key();
+                    }
                     let out = match d.touch.as_mut() {
                         Some(t) if e.kind != EV_KEY => t.event(e, &mut || resync(raw)),
                         _ => key_record(e).map(|r| r.to_vec()).unwrap_or_default(),

@@ -16,6 +16,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 pub enum Event {
     Panel(SocketAddr),
     Audio(SocketAddr),
+    /// `ikernel: volume link on PATH` (when audiomxd opens the speaker's volume device)
+    Volume(String),
     GpuHost,
 }
 
@@ -27,6 +29,10 @@ pub fn parse(line: &str) -> Option<Event> {
     }
     if let Some(rest) = line.strip_prefix("ikernel: audio link on ") {
         return addr(rest).map(Event::Audio);
+    }
+    if let Some(rest) = line.strip_prefix("ikernel: volume link on ") {
+        let p = rest.trim();
+        return (p.starts_with('/') && !p.contains(' ')).then(|| Event::Volume(p.to_owned()));
     }
     if line.starts_with("gpu-host: listening on ") {
         return Some(Event::GpuHost);
@@ -117,6 +123,8 @@ mod tests {
             Some(Event::Audio("127.0.0.1:27043".parse().unwrap()))
         );
         assert_eq!(parse("gpu-host: listening on @oneios-ikernel-gpu"), Some(Event::GpuHost));
+        assert_eq!(parse("ikernel: volume link on /img/volume.sock"), Some(Event::Volume("/img/volume.sock".into())));
+        assert_eq!(parse("ikernel: volume link on relative"), None);
         assert_eq!(parse("ikernel: panel link: cannot listen on 127.0.0.1:27042: errno 98"), None);
         assert_eq!(parse("ikernel: panel link on nowhere"), None);
         assert_eq!(parse("launchd: hello"), None);

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use xh_core::{loge, logi};
 
-use super::bridge::Bridge;
+use super::bridge::{Bridge, Paths};
 use super::childlog::{self, Event};
 use super::options::{self, Panel, Resources};
 use super::realtime::{self, Policy, Throttle};
@@ -128,7 +128,13 @@ pub fn main(config: &Config) -> i32 {
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
     let panel = Panel { width, height, hz };
     // the adapters (bridge.rs): the device readers now, each link when its line comes
-    let bridge = Bridge::new(cpus.len());
+    let paths = Paths {
+        bin: format!("{}/bin", config.runtime),
+        scratch: s.scratch.clone(),
+        battery_socket: s.battery_socket(),
+        torch_socket: s.torch_socket(),
+    };
+    let bridge = Bridge::new(cpus.len(), paths);
     bridge.start_devices();
     let b = bridge.clone();
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));

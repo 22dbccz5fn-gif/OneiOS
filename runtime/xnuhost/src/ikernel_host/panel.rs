@@ -7,7 +7,8 @@
 //! - 'IDFB': the RGBA pixels are read into one buffer kept for the session, then written into the panel's next DRM
 //!   buffer by `display::scanout_write`, converted to the panel's B,G,R,X on every thread of the strip pool (never one
 //!   thread per frame). A frame of another size than the panel is drawn at the top left, cut to the panel.
-//! - 'IDPW': the panel's power as iOS sets it; logged (`ikernel: panel power on|off, refresh N Hz`).
+//! - 'IDPW': the panel's power as iOS sets it; logged (`ikernel: panel power on|off, refresh N Hz`) and forwarded to
+//!   `onebridges::brightness` (backlight + touch IC power).
 //! - 'IDSR': a sensor's rate, to the sensors adapter.
 //!
 //! The writers (touch, keys, sensors) share the socket's write half under a lock; a write that cannot finish in
@@ -78,15 +79,21 @@ pub struct Panel {
     ended: (Mutex<u64>, std::sync::Condvar),
     strips: Strips,
     on_rate: Box<dyn Fn(Sensor, u32) + Send + Sync>,
+    on_power: Box<dyn Fn(bool, u32) + Send + Sync>,
 }
 
 impl Panel {
-    pub fn new(cpus: usize, on_rate: Box<dyn Fn(Sensor, u32) + Send + Sync>) -> Arc<Panel> {
+    pub fn new(
+        cpus: usize,
+        on_rate: Box<dyn Fn(Sensor, u32) + Send + Sync>,
+        on_power: Box<dyn Fn(bool, u32) + Send + Sync>,
+    ) -> Arc<Panel> {
         Arc::new(Panel {
             out: Mutex::new(None),
             ended: (Mutex::new(0), std::sync::Condvar::new()),
             strips: Strips::for_cpus("xh-ik-px", cpus),
             on_rate,
+            on_power,
         })
     }
 
@@ -188,6 +195,7 @@ impl Panel {
                 }
                 PanelMsg::Power { on, refresh_hz } => {
                     logi!("ikernel: panel power {}, refresh {} Hz", if on { "on" } else { "off" }, refresh_hz);
+                    (self.on_power)(on, refresh_hz);
                 }
                 PanelMsg::SensorRate { sensor, interval_us } => (self.on_rate)(sensor, interval_us),
             }
@@ -329,7 +337,13 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let rates = Arc::new(Mutex::new(Vec::new()));
         let r2 = rates.clone();
-        let panel = Panel::new(2, Box::new(move |s, us| r2.lock().unwrap().push((s, us))));
+        let powers = Arc::new(Mutex::new(Vec::new()));
+        let p2 = powers.clone();
+        let panel = Panel::new(
+            2,
+            Box::new(move |s, us| r2.lock().unwrap().push((s, us))),
+            Box::new(move |on, hz| p2.lock().unwrap().push((on, hz))),
+        );
         assert!(!panel.send(&wire::key(wire::PAGE_CONSUMER, wire::USAGE_POWER, true)), "no link yet");
         panel.connect(addr);
         let (mut server, _) = l.accept().unwrap();
@@ -352,6 +366,7 @@ mod tests {
         drop(ended);
         assert!(!panel.connected());
         assert_eq!(rates.lock().unwrap().as_slice(), &[(Sensor::Gyro, 10_000)]);
+        assert_eq!(powers.lock().unwrap().as_slice(), &[(true, 120)]);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 pub mod bridge;
 pub mod childlog;
+pub mod devices;
 pub mod options;
 pub mod panel;
 pub mod realtime;
@@ -15,6 +16,7 @@ pub mod sensors;
 pub mod strips;
 pub mod supervisor;
 pub mod touch;
+pub mod unixlink;
 pub mod wire;
 
 /// session.rs's entry for engine=ikernel: the whole session, its exit code.

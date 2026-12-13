@@ -2780,8 +2780,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   written into the panel's next DRM buffer by `display::scanout_write`, converted to B,G,R,X on a persistent strip pool
   (`strips.rs`: one worker per CPU less the caller, at most 3, plus the caller; never one thread per frame). A frame of
   another size is drawn at the top left, cut to the panel. Every 10 s: `ikernel: panel frames N in 10 s (seq S, D not
-  shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|off, refresh N Hz` (logged only; the
-  backlight is not driven from it yet). Writes to the link time out after 100 ms and end it.
+  shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|off, refresh N Hz`, forwarded to
+  `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
+  to the link time out after 100 ms and end it.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
   stamp) and one `IDTC` per slot that changed (finger = slot, x and y 0..1 from the axis ranges); after SYN_DROPPED
@@ -2790,6 +2791,15 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
 - Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
   what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
   g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla.
+- Battery and torch (`devices.rs`, `unixlink.rs`): ikernel makes `battery.sock` and `torch.sock` in its scratch folder
+  with no line. xnuhost watches the folder with inotify from before ikernel starts; when a socket appears it takes a
+  shared `flock` on `PATH.lock` (the listener holds it exclusive from its bind to its `listen()`), then connects: no
+  retry, no timer. Battery: onebridges::battery (nodes or health HAL; it wakes on change) as `IDBT`, the first report
+  at once (ikernel waits up to 2 s for it before launchd). Torch: `IDTR` drives the rear LED through `bin/oneios-camera`
+  (started at the first on), answered by `IDTS` (on/off only, max strength 1); off when the link ends.
+- Audio and volume: at `ikernel: audio link on ADDR` xnuhost connects, reads `IDAU`, starts `bin/oneios-audio` (One
+  UI's audioserver through AAudio) and writes the PCM to it, 16-bit mono (doubled) or stereo; other sizes are read and
+  dropped with one line. At `ikernel: volume link on PATH` it reads `IDVL` (0..1) and scales the PCM by it.
 
 Tests: `cargo test -p xnuhost --lib ikernel` (the codecs, the settings, the command line, the CPU list and affinity,
 the child's limits and log pipe, the stop states, the process tree and

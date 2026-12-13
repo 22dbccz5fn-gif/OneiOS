@@ -19,12 +19,14 @@ config/tests.rs,session.rs,session/bridges.rs}`, `runtime/native/`, `docs/booter
 3. Adapters part 1 (`bridge.rs`, `panel.rs`, `strips.rs`, `touch.rs`, `sensors.rs`): the panel link (IDFB frames into
    `display::scanout_write`, RGBA to B,G,R,X on the persistent strip pool), touch and side keys (no grab), motion
    sensors at the rates iOS asks. `on_event` connects the panel link on its line.
+4. Adapters part 2 (`devices.rs`, `unixlink.rs`, `bridge.rs`, `panel.rs`, `touch.rs`): battery (`onebridges::battery` to
+   `IDBT`) and torch (`IDTR` to `bin/oneios-camera`, `IDTS` back) connected on inotify + the listener's `PATH.lock`;
+   audio (`IDAU` + frame-aligned PCM to `bin/oneios-audio`) and volume (`IDVL` scales the PCM) on their lines; `IDPW`
+   wired to `onebridges::brightness` (backlight + touch IC power, restored on stop, woken on power key).
 
 ## In progress / next
 
-- Adapters part 2: battery (IDBT from `/sys/class/power_supply`), torch (IDTS/IDTR), audio (IDAU + PCM to the
-  speaker) + volume (IDVL). `IDPW` is logged only (not driven to the backlight yet).
-- The GPU host's scanout link, receiving side (runtime/ikernel-gpuhost/PROTOCOL.md): listen on `@oneios-scanout`
+- The GPU host's scanout link, receiving side (`runtime/ikernel-gpuhost/PROTOCOL.md`): listen on `@oneios-scanout`
   before the GPU host starts, import each dma-buf (`kms::import_framebuffer`: PRIME_FD_TO_HANDLE + ADDFB2 with the
   modifier; not written yet in display.rs's private `kms`), flip with an atomic commit carrying `IN_FENCE_FD`.
 - docs/architecture.md and docs/native-runtime.md still describe the earlier native-runtime plan, not this mode.

@@ -7,7 +7,10 @@ use core::mem::{offset_of, size_of, zeroed};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use libc::*;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use crate::bsd_if::NecpRoutes;
 use crate::darwin as d;
@@ -745,6 +748,9 @@ const _: () = assert!(size_of::<DnsProxyResult>() == 40);
 fn parse_resolv_conf_nameserver(line: &[u8]) -> Option<&[u8]> {
     let rest = line.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &line[i..])?;
     let rest = rest.strip_prefix(b"nameserver")?;
+    if !rest.first()?.is_ascii_whitespace() {
+        return None;
+    }
     let rest = rest.iter().position(|b| !b.is_ascii_whitespace()).map(|i| &rest[i..])?;
     let end = rest.iter().position(|b| b.is_ascii_whitespace()).unwrap_or(rest.len()).min(95);
     (end > 0).then_some(&rest[..end])
@@ -787,7 +793,16 @@ fn dns_skip_name(buf: &[u8], mut off: usize) -> usize {
             return off + 1;
         }
         if b & 0xc0 == 0xc0 {
-            return if off + 2 <= buf.len() { off + 2 } else { buf.len() + 1 };
+            if let Some(&low) = buf.get(off + 1) {
+                let target = usize::from(u16::from_be_bytes([b & 0x3f, low]));
+                if (12..off).contains(&target) {
+                    return off + 2;
+                }
+            }
+            break;
+        }
+        if b > 63 {
+            break;
         }
         off += 1 + usize::from(b);
     }
@@ -859,153 +874,144 @@ fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) 
         return DnsOutcome::RetryNext; // SERVFAIL / REFUSED / FORMERR -> try next server
     }
     let an = u16::from_be_bytes([resp[6], resp[7]]);
-    let before = *len;
+    let mut written = 0;
     let mut off = pkt.len();
     for _ in 0..an {
-        if off >= resp.len() || *len + 4 > out.len() {
-            break;
-        }
         off = dns_skip_name(resp, off);
         if off + 10 > resp.len() {
-            break;
+            return DnsOutcome::RetryNext;
         }
         let rtype = u16::from_be_bytes([resp[off], resp[off + 1]]);
         let rclass = u16::from_be_bytes([resp[off + 2], resp[off + 3]]);
         let rdlen = usize::from(u16::from_be_bytes([resp[off + 8], resp[off + 9]]));
         off += 10;
         if off + rdlen > resp.len() {
-            break;
+            return DnsOutcome::RetryNext;
         }
-        if rtype == 1 && rclass == 1 && rdlen == 4 {
-            out[*len..*len + 4].copy_from_slice(&resp[off..off + 4]);
-            *len += 4;
+        if rtype == 1 && rclass == 1 {
+            if rdlen != 4 {
+                return DnsOutcome::RetryNext;
+            }
+            if written + 4 <= out.len() {
+                out[written..written + 4].copy_from_slice(&resp[off..off + 4]);
+                written += 4;
+            }
         }
         off += rdlen;
     }
-    if *len > before {
+    // Only publish addresses after validating the whole answer, even when the caller's buffer filled early.
+    *len = written;
+    if written > 0 {
         DnsOutcome::Answers
     } else {
         DnsOutcome::AuthoritativeEmpty
     }
 }
 
-struct DnsServer {
-    addr: sockaddr_storage,
-    len: socklen_t,
-    family: c_int,
-}
-
-fn push_dns_v4(servers: &mut [DnsServer; 4], nservers: &mut usize, v4: std::net::Ipv4Addr) {
-    if *nservers >= servers.len() || v4.is_unspecified() || v4.is_loopback() {
-        return;
+fn dns_server(token: &[u8]) -> Option<SocketAddr> {
+    let token = core::str::from_utf8(token).ok()?;
+    let (ip, zone) = token.split_once('%').map_or((token, None), |(ip, zone)| (ip, Some(zone)));
+    // The guest's loopback DNS service calls back into resolve4.
+    let ip = ip.parse::<IpAddr>().ok()?.to_canonical();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return None;
     }
-    let target = u32::from_ne_bytes(v4.octets());
-    for s in &servers[..*nservers] {
-        if s.family == AF_INET {
-            // SAFETY: family == AF_INET guarantees sockaddr_in layout.
-            let sa = unsafe { &*ptr::from_ref(&s.addr).cast::<sockaddr_in>() };
-            if sa.sin_addr.s_addr == target {
-                return;
-            }
+    match (ip, zone) {
+        (IpAddr::V4(v4), _) if v4.is_broadcast() => None,
+        (IpAddr::V4(_), Some(_)) => None,
+        (IpAddr::V6(v6), Some(zone)) => {
+            let scope = zone.parse::<u32>().ok().or_else(|| {
+                let iface = CString::new(zone).ok()?;
+                // SAFETY: iface is NUL-terminated.
+                Some(unsafe { if_nametoindex(iface.as_ptr()) })
+            })?;
+            (scope != 0).then(|| SocketAddrV6::new(v6, 53, 0, scope).into())
         }
+        (_, None) => Some(SocketAddr::new(ip, 53)),
     }
-    // SAFETY: writes a valid sockaddr_in into a zeroed sockaddr_storage slot.
-    unsafe {
-        let sa = &mut *ptr::from_mut(&mut servers[*nservers].addr).cast::<sockaddr_in>();
-        sa.sin_family = AF_INET as sa_family_t;
-        sa.sin_port = 53u16.to_be();
-        sa.sin_addr = in_addr { s_addr: target };
-    }
-    servers[*nservers].len = size_of::<sockaddr_in>() as socklen_t;
-    servers[*nservers].family = AF_INET;
-    *nservers += 1;
 }
 
-fn parse_resolv_conf_servers(contents: &[u8], servers: &mut [DnsServer; 4], nservers: &mut usize) {
+fn parse_resolv_conf_servers(contents: &[u8]) -> Vec<SocketAddr> {
+    let mut servers = Vec::with_capacity(4);
     for line in contents.split(|&b| b == b'\n') {
-        if *nservers >= servers.len() {
-            break;
+        if let Some(server) = parse_resolv_conf_nameserver(line).and_then(dns_server) {
+            if !servers.contains(&server) {
+                servers.push(server);
+                if servers.len() == 4 {
+                    break;
+                }
+            }
         }
-        let Some(ip) = parse_resolv_conf_nameserver(line) else {
-            continue;
-        };
-        if let Some(v4) = core::str::from_utf8(ip).ok().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
-            push_dns_v4(servers, nservers, v4);
-            continue;
+    }
+    servers
+}
+
+// The explicit path remains authoritative even between publications. The scratch file is
+// beside .ikernel-shm, which need not exist yet. Never merge either file with standalone DNS.
+fn selected_resolv_conf(explicit: Option<&OsStr>, shm: &Path) -> Option<PathBuf> {
+    if let Some(path) = explicit.map(|p| p.as_bytes().trim_ascii()).filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(OsStr::from_bytes(path)));
+    }
+    // Without --scratch, path::set_root places shm at <root>/../.ikernel-shm. Its sibling
+    // is the legacy standalone file and must not preempt Android DNS policy.
+    if shm.as_os_str().is_empty() || shm.ends_with("../.ikernel-shm") {
+        return None;
+    }
+    let scratch = shm.with_file_name("resolv.conf");
+    scratch.is_file().then_some(scratch)
+}
+
+fn dns_servers(selected: Option<&Path>, root: &Path) -> Vec<SocketAddr> {
+    let read =
+        |path: &Path| std::fs::read(path).map(|contents| parse_resolv_conf_servers(&contents)).unwrap_or_default();
+    if let Some(path) = selected {
+        return read(path);
+    }
+    if !root.as_os_str().is_empty() {
+        let legacy = read(&root.join("../resolv.conf"));
+        if !legacy.is_empty() {
+            return legacy;
         }
-        let mut scope = 0u32;
-        let ip_v6 = if let Some(pct) = ip.iter().position(|&b| b == b'%') {
-            let mut iface = [0u8; 96];
-            let zone = &ip[pct + 1..];
-            if zone.is_empty() || zone.len() >= iface.len() {
+    }
+    read(Path::new("/etc/resolv.conf"))
+}
+
+// Connect each socket to the selected peer. Keep the same deadline across signal interruptions.
+fn dns_exchange(server: SocketAddr, query: &[u8], resp: &mut [u8]) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+    let any = if server.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { IpAddr::V6(Ipv6Addr::UNSPECIFIED) };
+    let socket = UdpSocket::bind((any, 0)).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    socket.connect(server).ok()?;
+    if socket.send(query).ok()? != query.len() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(DNS_TIMEOUT_MS as u64);
+    let mut pfd = pollfd { fd: socket.as_raw_fd(), events: POLLIN, revents: 0 };
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        // SAFETY: pfd refers to the live socket. MSG_TRUNC reports the full datagram length on Linux.
+        unsafe {
+            let ready = poll(&mut pfd, 1, remaining.as_millis() as c_int);
+            if ready < 0 && errno() == EINTR {
                 continue;
             }
-            iface[..zone.len()].copy_from_slice(zone);
-            // SAFETY: `iface` is NUL-terminated.
-            scope = unsafe { if_nametoindex(iface.as_ptr().cast()) };
-            if scope == 0 {
-                continue;
+            if ready <= 0 {
+                return None;
             }
-            &ip[..pct]
-        } else {
-            ip
-        };
-        if let Some(v6) = core::str::from_utf8(ip_v6).ok().and_then(|s| s.parse::<std::net::Ipv6Addr>().ok()) {
-            // SAFETY: writes sockaddr_in6 into a zeroed sockaddr_storage slot.
-            unsafe {
-                let sa6 = &mut *ptr::from_mut(&mut servers[*nservers].addr).cast::<sockaddr_in6>();
-                sa6.sin6_family = AF_INET6 as sa_family_t;
-                sa6.sin6_port = 53u16.to_be();
-                sa6.sin6_addr = in6_addr { s6_addr: v6.octets() };
-                sa6.sin6_scope_id = scope;
-            }
-            servers[*nservers].len = size_of::<sockaddr_in6>() as socklen_t;
-            servers[*nservers].family = AF_INET6;
-            *nservers += 1;
+            let n = usize::try_from(recv(pfd.fd, resp.as_mut_ptr().cast(), resp.len(), MSG_TRUNC)).ok()?;
+            return (n <= resp.len()).then_some(n);
         }
     }
 }
 
-/// Candidate `resolv.conf` paths in priority order: explicit `IDROID_RESOLV_CONF`, takeover `<scratch>/resolv.conf`,
-/// `<root>/../resolv.conf`, and standard `/etc/resolv.conf`. Returns `(paths, has_takeover_resolv)`.
-fn resolv_conf_candidates() -> (Vec<String>, bool) {
-    let mut paths = Vec::with_capacity(4);
-    let mut takeover = false;
-    if let Ok(env_path) = std::env::var("IDROID_RESOLV_CONF") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            if std::path::Path::new(trimmed).is_file() {
-                takeover = true;
-            }
-            paths.push(trimmed.to_owned());
-        }
-    }
-    if let Ok(shm) = path::shm_dir().to_str() {
-        if !shm.is_empty() {
-            let p = format!("{shm}/../resolv.conf");
-            if std::path::Path::new(&p).is_file() {
-                takeover = true;
-            }
-            if !paths.iter().any(|existing| existing == &p) {
-                paths.push(p);
-            }
-        }
-    }
-    if let Ok(root) = path::root().to_str() {
-        if !root.is_empty() {
-            let p = format!("{root}/../resolv.conf");
-            if !paths.iter().any(|existing| existing == &p) {
-                paths.push(p);
-            }
-        }
-    }
-    paths.push("/etc/resolv.conf".to_owned());
-    (paths, takeover)
-}
-
-// Fast RFC 1035 IPv4 A-record resolver reading IDROID_RESOLV_CONF / <scratch>/resolv.conf / /etc/resolv.conf
-// with 1.1.1.1 and 8.8.8.8 fallback and bounded non-blocking poll(2) timeouts so lookups never hang.
-fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], candidates: &[String]) -> Option<usize> {
+fn resolve4_linux_dns(
+    mut name: &[u8],
+    out: &mut [u8],
+    servers: &[SocketAddr],
+    mut exchange: impl FnMut(SocketAddr, &[u8], &mut [u8]) -> Option<usize>,
+) -> Option<usize> {
     // A fully qualified name can have a final dot after its 253 characters.
     if let Some(stripped) = name.strip_suffix(b".") {
         name = stripped;
@@ -1018,96 +1024,39 @@ fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], candidates: &[String]) ->
         return Some(4);
     }
     let host_str = core::str::from_utf8(name).ok();
-    if let Some(v4) = host_str.and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
+    if let Some(v4) = host_str.and_then(|s| s.parse::<Ipv4Addr>().ok()) {
         out[..4].copy_from_slice(&v4.octets());
         return Some(4);
     }
 
-    unsafe {
-        let mut servers: [DnsServer; 4] = [
-            DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-            DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-            DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-            DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-        ];
-        let mut nservers = 0usize;
-        for path in candidates {
-            if nservers >= servers.len() {
-                break;
-            }
-            if let Ok(contents) = std::fs::read(path) {
-                parse_resolv_conf_servers(&contents, &mut servers, &mut nservers);
-                if nservers > 0 {
-                    break;
-                }
-            }
-        }
-        // Always ensure public fallback resolvers exist so Android takeover never fails on missing /etc/resolv.conf.
-        push_dns_v4(&mut servers, &mut nservers, std::net::Ipv4Addr::new(1, 1, 1, 1));
-        push_dns_v4(&mut servers, &mut nservers, std::net::Ipv4Addr::new(8, 8, 8, 8));
-        if nservers == 0 {
-            return None;
-        }
-
-        let mut txid_bytes = [0u8; 2];
-        if !fill_random(&mut txid_bytes) {
-            return None;
-        }
-        let txid = u16::from_ne_bytes(txid_bytes);
-        let mut pkt = [0u8; 512];
-        let qlen = dns_build_query(name, txid, &mut pkt)?;
-
-        for server in &servers[..nservers] {
-            let fd = socket(server.family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-            if fd < 0 {
-                continue;
-            }
-            let mut resp = [0u8; 512];
-            let mut r: ssize_t = -1;
-            if connect(fd, ptr::from_ref(&server.addr).cast(), server.len) == 0
-                && send(fd, pkt.as_ptr().cast(), qlen, MSG_NOSIGNAL) == qlen as ssize_t
-            {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(DNS_TIMEOUT_MS as u64);
-                loop {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let rem_ms = (deadline - now).as_millis().min(DNS_TIMEOUT_MS as u128) as c_int;
-                    let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
-                    let pr = poll(&mut pfd, 1, rem_ms);
-                    if pr < 0 {
-                        if errno() == EINTR {
-                            continue;
-                        }
-                        break;
-                    }
-                    if pr == 0 {
-                        break;
-                    }
-                    r = recv(fd, resp.as_mut_ptr().cast(), resp.len(), MSG_DONTWAIT);
-                    break;
-                }
-            }
-            close(fd);
-            if r >= 12 {
-                let mut written = 0;
-                match dns_parse_response(&pkt[..qlen], &resp[..r as usize], out, &mut written) {
-                    DnsOutcome::Answers | DnsOutcome::AuthoritativeEmpty => return Some(written),
-                    DnsOutcome::RetryNext => {}
-                }
-            }
+    if servers.is_empty() {
+        return None;
+    }
+    let mut txid_bytes = [0u8; 2];
+    if !fill_random(&mut txid_bytes) {
+        return None;
+    }
+    let mut pkt = [0u8; 512];
+    let qlen = dns_build_query(name, u16::from_ne_bytes(txid_bytes), &mut pkt)?;
+    let query = &pkt[..qlen];
+    for &server in servers {
+        let mut resp = [0u8; 512];
+        let Some(n) = exchange(server, query, &mut resp) else { continue };
+        let mut written = 0;
+        match dns_parse_response(query, &resp[..n], out, &mut written) {
+            DnsOutcome::Answers | DnsOutcome::AuthoritativeEmpty => return Some(written),
+            DnsOutcome::RetryNext => {}
         }
     }
     None
 }
 
-unsafe fn resolve4_android_dnsproxyd(name: &[u8], out: &mut [u8], timeout_sec: i64) -> Option<usize> {
+unsafe fn resolve4_android_dnsproxyd(name: &[u8], out: &mut [u8]) -> Option<usize> {
     let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if fd < 0 {
         return None;
     }
-    let tv = timeval { tv_sec: timeout_sec as _, tv_usec: 0 };
+    let tv = timeval { tv_sec: 2, tv_usec: 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr::from_ref(&tv).cast(), size_of::<timeval>() as socklen_t);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr::from_ref(&tv).cast(), size_of::<timeval>() as socklen_t);
     let mut server: sockaddr_un = zeroed();
@@ -1149,21 +1098,22 @@ unsafe fn resolve4_android_dnsproxyd(name: &[u8], out: &mut [u8], timeout_sec: i
     Some(written)
 }
 
-/// `Some(0)` preserves an empty answer from the selected resolver. Only an unavailable resolver falls back.
+// A selected configuration owns the entire lookup, even if its file is empty or its servers time out.
+// In a regular session only an unavailable Android socket allows direct DNS. A negative reply is final.
 fn resolve4_with(
     out: &mut [u8],
-    primary: impl FnOnce(&mut [u8]) -> Option<usize>,
-    secondary: impl FnOnce(&mut [u8]) -> Option<usize>,
+    selected: Option<&Path>,
+    android: impl FnOnce(&mut [u8]) -> Option<usize>,
+    direct: impl FnOnce(&mut [u8], Option<&Path>) -> Option<usize>,
 ) -> usize {
-    primary(out).or_else(|| secondary(out)).unwrap_or(0)
+    if selected.is_none() {
+        if let Some(written) = android(out) {
+            return written;
+        }
+    }
+    direct(out, selected).unwrap_or(0)
 }
 
-// Resolve IPv4 addresses for `net.idroid.resolve4`.
-// In takeover mode (`IDROID_RESOLV_CONF` or `<scratch>/resolv.conf` present), query the live
-// resolv.conf UDP servers directly (because Android `netd` has no active default netId while
-// `system_server` is stopped). Otherwise let a connected Android `dnsproxyd` handle DNS
-// policy, including empty answers. Use the configured UDP resolvers only if that socket
-// could not be opened.
 pub fn resolve4(a: &[u64]) -> Sys {
     if a[5] == 0 || a[5] > 254 {
         return Sys::fail(d::EINVAL_);
@@ -1188,13 +1138,18 @@ pub fn resolve4(a: &[u64]) -> Sys {
             return Sys::fail(d::EFAULT_);
         }
         let out = core::slice::from_raw_parts_mut(gp::<u8>(a[2]), cap);
-        let (candidates, takeover_dns) = resolv_conf_candidates();
-        let direct = |out: &mut [u8]| resolve4_linux_dns(name, out, &candidates);
-        let written = if takeover_dns {
-            resolve4_with(out, direct, |out| resolve4_android_dnsproxyd(name, out, 1))
-        } else {
-            resolve4_with(out, |out| resolve4_android_dnsproxyd(name, out, 2), direct)
-        };
+        let explicit = std::env::var_os("IDROID_RESOLV_CONF");
+        let selected =
+            selected_resolv_conf(explicit.as_deref(), Path::new(OsStr::from_bytes(path::shm_dir().to_bytes())));
+        let written = resolve4_with(
+            out,
+            selected.as_deref(),
+            |out| resolve4_android_dnsproxyd(name, out),
+            |out, selected| {
+                let servers = dns_servers(selected, Path::new(OsStr::from_bytes(path::root().to_bytes())));
+                resolve4_linux_dns(name, out, &servers, dns_exchange)
+            },
+        );
         len_ptr.write_unaligned(written);
         Sys::ok(0)
     }
@@ -4177,11 +4132,13 @@ mod tests {
     #[test]
     fn dns_fallback_respects_empty_answers() {
         let mut out = [0; 4];
-        assert_eq!(resolve4_with(&mut out, |_| Some(0), |_| panic!("empty answer is final")), 0);
+        assert_eq!(resolve4_with(&mut out, None, |_| Some(0), |_, _| panic!("Android negative is final")), 0);
         let written = resolve4_with(
             &mut out,
+            None,
             |_| None,
-            |out| {
+            |out, selected| {
+                assert!(selected.is_none());
                 out.copy_from_slice(&[192, 0, 2, 1]);
                 Some(out.len())
             },
@@ -4191,30 +4148,117 @@ mod tests {
     }
 
     #[test]
-    fn resolv_conf_loader_deduplicates_and_skips_loopback() {
-        let mut servers: [DnsServer; 4] = unsafe {
-            [
-                DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-                DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-                DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-                DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
-            ]
-        };
-        let mut n = 0usize;
-        let raw =
-            b"# takeover\nnameserver 127.0.0.1\nnameserver 192.168.1.1\nnameserver 192.168.1.1\nnameserver 1.1.1.1\n";
-        parse_resolv_conf_servers(raw, &mut servers, &mut n);
-        push_dns_v4(&mut servers, &mut n, std::net::Ipv4Addr::new(1, 1, 1, 1));
-        push_dns_v4(&mut servers, &mut n, std::net::Ipv4Addr::new(8, 8, 8, 8));
-        assert_eq!(n, 3);
-        unsafe {
-            let s0 = &*ptr::from_ref(&servers[0].addr).cast::<sockaddr_in>();
-            let s1 = &*ptr::from_ref(&servers[1].addr).cast::<sockaddr_in>();
-            let s2 = &*ptr::from_ref(&servers[2].addr).cast::<sockaddr_in>();
-            assert_eq!(s0.sin_addr.s_addr.to_ne_bytes(), [192, 168, 1, 1]);
-            assert_eq!(s1.sin_addr.s_addr.to_ne_bytes(), [1, 1, 1, 1]);
-            assert_eq!(s2.sin_addr.s_addr.to_ne_bytes(), [8, 8, 8, 8]);
+    fn dns_takeover_rereads_one_file_and_never_uses_stale_or_public_defaults() {
+        let dir = std::env::temp_dir().join(format!("ikernel-dns-{}", std::process::id()));
+        let root = dir.join("root");
+        let shm = dir.join("scratch/.ikernel-shm");
+        let scratch = dir.join("scratch/resolv.conf");
+        let custom = dir.join("custom.conf");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(shm.parent().unwrap()).unwrap();
+        std::fs::write(dir.join("resolv.conf"), "nameserver 192.0.2.99\n").unwrap();
+        assert_eq!(selected_resolv_conf(None, &shm), None);
+        assert_eq!(selected_resolv_conf(None, &root.join("../.ikernel-shm")), None);
+        assert_eq!(dns_servers(None, &root), ["192.0.2.99:53".parse::<SocketAddr>().unwrap()]);
+        std::fs::write(&scratch, "nameserver 192.0.2.1\n").unwrap();
+        let active = selected_resolv_conf(Some(OsStr::new("  ")), &shm).unwrap();
+        assert_eq!(active, scratch);
+        assert_eq!(dns_servers(Some(&active), &root), ["192.0.2.1:53".parse::<SocketAddr>().unwrap()]);
+        let selected = selected_resolv_conf(Some(custom.as_os_str()), &shm).unwrap();
+        assert_eq!(selected, custom);
+        assert!(dns_servers(Some(&selected), &root).is_empty());
+        std::fs::write(&custom, "# offline\n").unwrap();
+        assert!(dns_servers(Some(&selected), &root).is_empty());
+        std::fs::write(&custom, "nameserver 1.1.1.1\n").unwrap();
+        assert_eq!(dns_servers(Some(&selected), &root), ["1.1.1.1:53".parse::<SocketAddr>().unwrap()]);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(
+            resolve4_with(
+                &mut [0; 4],
+                Some(&active),
+                |_| panic!("no Android fallback"),
+                |_, path| {
+                    assert_eq!(path, Some(active.as_path()));
+                    None
+                }
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn resolv_conf_loader_keeps_unique_unicast_servers_in_order() {
+        let servers = parse_resolv_conf_servers(
+            b"nameserver 127.0.0.1\nnameserver ::1\nnameserver 0.0.0.0\nnameserver ::\n\
+              nameserver 224.0.0.1\nnameserver 255.255.255.255\nnameserver1.1.1.1\nnameserver 192.0.2.1\n\
+              nameserver 192.0.2.1\nnameserver fe80::1%3\nnameserver fe80::1%3\nnameserver 8.8.8.8\n",
+        );
+        assert_eq!(servers, ["192.0.2.1:53", "[fe80::1%3]:53", "8.8.8.8:53"].map(|s| s.parse::<SocketAddr>().unwrap()));
+    }
+
+    #[test]
+    fn dns_retries_only_selected_peers_and_stops_on_nodata_or_nxdomain() {
+        let servers = parse_resolv_conf_servers(b"nameserver 192.0.2.1\nnameserver 192.0.2.2\nnameserver 192.0.2.3\n");
+        for rcode in [0, 3] {
+            let mut attempts = Vec::new();
+            let result = resolve4_linux_dns(b"example.test", &mut [0; 4], &servers, |server, query, resp| {
+                attempts.push(server);
+                if attempts.len() == 1 {
+                    return None;
+                }
+                resp[..query.len()].copy_from_slice(query);
+                resp[2] = 0x81;
+                resp[3] = 0x80 | rcode;
+                Some(query.len())
+            });
+            assert_eq!(result, Some(0));
+            assert_eq!(attempts, servers[..2]);
         }
+    }
+
+    #[test]
+    fn dns_exchange_rejects_an_oversized_datagram_then_uses_the_next_peer() {
+        let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        let server = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut packet = [0u8; 513];
+            let (_, sender) = listener.recv_from(&mut packet).unwrap();
+            packet[2] = 0x81; // Would be accepted as NODATA if the datagram were silently clipped.
+            listener.send_to(&packet, sender).unwrap();
+            let (n, sender) = listener.recv_from(&mut packet).unwrap();
+            packet[2] = 0x81;
+            packet[7] = 1;
+            let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 42];
+            packet[n..n + rr.len()].copy_from_slice(&rr);
+            listener.send_to(&packet[..n + rr.len()], sender).unwrap();
+        });
+        let mut out = [0; 4];
+        let result = resolve4_linux_dns(b"example.test", &mut out, &[server, server], dns_exchange);
+        worker.join().unwrap();
+        assert_eq!(result, Some(4));
+        assert_eq!(out, [192, 0, 2, 42]);
+    }
+
+    #[test]
+    fn dns_short_answer_does_not_publish_partial_data_or_stop_retry() {
+        let servers = parse_resolv_conf_servers(b"nameserver 192.0.2.1\nnameserver 192.0.2.2\n");
+        let mut out = [0; 4];
+        let result = resolve4_linux_dns(b"example.test", &mut out, &servers, |server, query, resp| {
+            let short = server == servers[0];
+            resp[..query.len()].copy_from_slice(query);
+            resp[2] = 0x81;
+            resp[3] = 0x80;
+            resp[7] = if short { 2 } else { 1 };
+            let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, if short { 8 } else { 9 }];
+            let n = query.len() + rr.len();
+            resp[query.len()..n].copy_from_slice(&rr);
+            Some(n)
+        });
+        assert_eq!(result, Some(4));
+        assert_eq!(out, [192, 0, 2, 9]);
     }
 
     #[test]

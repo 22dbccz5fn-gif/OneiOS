@@ -1143,21 +1143,39 @@ fn update_staged(adb: &Adb, items: &[UpdateItem], original_files: &[(String, Str
     Ok(())
 }
 
-pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
-    let panel = adb.root(
-        r#"
-for node in /sys/class/drm/sde-crtc-0/{measured_fps,retire_frame_event} /sys/class/lcd/panel/{vrr,alpm,vrr_lfd}; do
+const PANEL_SAMPLE: &str = r#"
+crtc=/sys/class/drm/sde-crtc-0
+panel=/sys/class/lcd/panel
+for node in "$crtc/measured_fps" "$crtc/retire_frame_event" "$panel/vrr" "$panel/alpm" "$panel/vrr_lfd"; do
     [ -r "$node" ] || continue
     echo "${node##*/}:"
-    case "$node" in
-        */vrr_lfd) sed -n '/^\[result\]/,$p' "$node" ;;
-        *) cat "$node" ;;
-    esac
+    cat "$node"
 done
-"#,
-    )?;
-    if !panel.out.trim().is_empty() {
-        println!("Controller sample and panel limits (physical OLED refresh unknown)\n{}", panel.out.trim());
+note=/sys/module/msm_drm/notes/.note.gnu.build-id
+if [ -r "$note" ]; then
+    printf '\n@@MSM_DRM_NOTE\n'
+    od -An -v -tx1 "$note"
+fi
+"#;
+
+fn module_build_id(dump: &str) -> Option<String> {
+    // Little-endian ELF NT_GNU_BUILD_ID. Only the descriptor is the ID.
+    let bytes = dump.split_whitespace().map(|b| u8::from_str_radix(b, 16)).collect::<Result<Vec<_>, _>>().ok()?;
+    let [4, 0, 0, 0, a, b, c, d, 3, 0, 0, 0, b'G', b'N', b'U', 0, desc @ ..] = bytes.as_slice() else {
+        return None;
+    };
+    let size = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    (size > 0 && desc.len() == size.checked_next_multiple_of(4)?).then(|| hex(&desc[..size]))
+}
+
+pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
+    let panel = adb.root(PANEL_SAMPLE)?;
+    let (sample, note) = panel.out.split_once("\n@@MSM_DRM_NOTE\n").unwrap_or((&panel.out, ""));
+    if !sample.trim().is_empty() {
+        println!("Controller sample and panel limits (physical OLED refresh unknown)\n{}", sample.trim());
+    }
+    if let Some(id) = module_build_id(note) {
+        println!("msm_drm GNU build ID: {id}");
     }
     let sig_script = if stacks {
         "GPID=$(pidof ikernel-gpuhost 2>/dev/null | awk '{print $1}'); \
@@ -1281,24 +1299,110 @@ fn pack_evdev_octal(kind: u16, code: u16, value: i32) -> String {
     out
 }
 
-fn bench_scanout(log: &str) -> Option<(usize, f64, f64)> {
-    // Omit reports that can include idle time before touch or adb latency after release.
-    let mut windows = log.lines().filter_map(|line| {
-        let (_, sample) = line.split_once("gpu-host: the scanout: ")?;
-        let (frames, rest) = sample.split_once(" frames to the panel in ")?;
-        let seconds = rest.split_once(" s (")?.0.parse::<f64>().ok()?;
-        (seconds.is_finite() && seconds > 0.0).then_some((frames.parse::<u32>().ok()?, seconds))
-    });
-    windows.next()?;
-    windows.next_back()?;
-    let (mut count, mut frames, mut elapsed, mut low) = (0, 0u64, 0.0, f64::INFINITY);
-    for (n, seconds) in windows {
-        count += 1;
-        frames += u64::from(n);
-        elapsed += seconds;
-        low = low.min(f64::from(n) / seconds);
+const BENCH_LOG: &str = "/data/local/tmp/oneios/session/xnuhost.log";
+
+fn log_position(header: &str) -> Result<(u64, usize)> {
+    let (inode, bytes) = header.trim().split_once(' ').context("missing benchmark log position")?;
+    Ok((inode.parse()?, bytes.parse()?))
+}
+
+// A last-line marker can occur many times. Split at the original byte count, before
+// decoding UTF-8 or normalizing line endings, and reject a replaced or truncated log.
+fn bench_snapshot(before: (u64, usize), snapshot: &[u8]) -> Result<(&[u8], &[u8])> {
+    let newline = snapshot.iter().position(|&b| b == b'\n').context("missing benchmark log header")?;
+    let (inode, size) = log_position(std::str::from_utf8(&snapshot[..newline])?)?;
+    if inode != before.0 || size < before.1 {
+        bail!("session log replaced or truncated during benchmark");
     }
-    (count > 0).then_some((count, frames as f64 / elapsed, low))
+    let log = snapshot[newline + 1..].get(..size).context("short benchmark log read")?;
+    Ok((log, &log[before.1..]))
+}
+
+struct ScanoutWindow {
+    end: Option<f64>,
+    frames: u32,
+    seconds: f64,
+    drops: Option<u32>,
+    waits: Option<u32>,
+}
+
+fn scanout_window(line: &str) -> Option<ScanoutWindow> {
+    let (prefix, sample) = line.split_once("gpu-host: the scanout: ")?;
+    let (frames, rest) = sample.split_once(" frames to the panel in ")?;
+    let (duration, counters) = rest.split_once(" s (")?;
+    let seconds = duration.parse::<f64>().ok()?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let end = prefix
+        .trim_start()
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .and_then(|(stamp, _)| stamp.parse::<f64>().ok())
+        .filter(|n| n.is_finite());
+    let counter = |suffix: &str| {
+        counters.trim_end_matches(')').split(',').find_map(|v| v.trim().strip_suffix(suffix)?.parse().ok())
+    };
+    Some(ScanoutWindow {
+        end,
+        frames: frames.parse().ok()?,
+        seconds,
+        drops: counter(" dropped"),
+        waits: counter(" waits for release"),
+    })
+}
+
+fn bench_scanout(log: &str) -> String {
+    // gpuhost resets its counters after every report. The receiver's ten-second
+    // "frames flipped" reports cover the same frames and must never be added.
+    let mut last_end = None;
+    let mut windows = Vec::new();
+    for window in log.lines().filter_map(scanout_window) {
+        if let Some(end) = window.end {
+            // Durations are rounded to 10 ms, log timestamps to 1 ms.
+            if last_end.is_some_and(|last| end - window.seconds < last - 0.006_001) {
+                continue;
+            }
+            last_end = Some(end);
+        }
+        windows.push(window);
+    }
+    // Omit reports that can include idle time before touch or adb latency after release.
+    if windows.len() < 3 {
+        return "scanout: insufficient complete windows".into();
+    }
+    let complete = &windows[1..windows.len() - 1];
+    let fps = |w: &ScanoutWindow| f64::from(w.frames) / w.seconds;
+    let worst = complete.iter().min_by(|a, b| fps(a).total_cmp(&fps(b))).expect("at least one complete window");
+    let frames: u64 = complete.iter().map(|w| u64::from(w.frames)).sum();
+    let elapsed: f64 = complete.iter().map(|w| w.seconds).sum();
+    let total = |field: fn(&ScanoutWindow) -> Option<u32>| {
+        complete
+            .iter()
+            .map(|w| field(w).map(u64::from))
+            .sum::<Option<u64>>()
+            .map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+    };
+    let stamp = worst.end.map(|t| format!(" ending [{t:.3}]")).unwrap_or_default();
+    format!(
+        "scanout: {} complete windows, {frames} frames / {elapsed:.2} s, weighted mean {:.2} FPS, \
+         lowest window {:.2} FPS ({} frames / {:.2} s{stamp}), {} dropped, {} waits for release",
+        complete.len(),
+        frames as f64 / elapsed,
+        fps(worst),
+        worst.frames,
+        worst.seconds,
+        total(|w| w.drops),
+        total(|w| w.waits)
+    )
+}
+
+fn present_warning(line: &str) -> bool {
+    line.contains("gpu-host: the display: surface ") && line.contains("present is still in flight after 50 ms")
+}
+
+fn present_warnings(log: &str) -> usize {
+    log.lines().filter(|line| present_warning(line)).collect::<std::collections::HashSet<_>>().len()
 }
 
 pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool) -> Result<()> {
@@ -1379,7 +1483,8 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
         std::thread::sleep(Duration::from_millis(900));
     }
 
-    let marker = adb.root_ok("tail -n 1 /data/local/tmp/oneios/session/xnuhost.log\n", "reading benchmark boundary")?;
+    let position = format!("stat -c \"%i %s\" {BENCH_LOG}");
+    let before = log_position(&adb.root_ok(&format!("{position}\n"), "reading benchmark boundary")?)?;
     let total_steps = (seconds as usize).saturating_mul(hz as usize);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
     let start = Instant::now();
@@ -1442,7 +1547,11 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
         (total_steps as f64) * 1000.0 / (elapsed_ms.max(1) as f64)
     );
 
-    let log_res = adb.root("cat /data/local/tmp/oneios/session/xnuhost.log 2>/dev/null || true\n")?;
+    let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {BENCH_LOG}")))?.wait_with_output()?;
+    if !snapshot.status.success() {
+        bail!("reading benchmark log failed with {}", snapshot.status);
+    }
+    let (log, gesture) = bench_snapshot(before, &snapshot.stdout)?;
     println!("after:  {}", read_hw());
     if let Some(path) = save {
         if let Some(parent) = path.parent() {
@@ -1450,29 +1559,19 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
                 fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
             }
         }
-        fs::write(path, &log_res.out).with_context(|| path.display().to_string())?;
-        println!("saved {} lines to {}", log_res.out.lines().count(), path.display());
+        fs::write(path, log).with_context(|| path.display().to_string())?;
+        println!("saved {} lines to {}", log.iter().filter(|&&b| b == b'\n').count(), path.display());
     }
-    let marker = marker.trim_end();
-    let run = log_res
-        .out
-        .lines()
-        .position(|l| l == marker)
-        .filter(|_| !marker.is_empty())
-        .ok_or_else(|| anyhow!("benchmark boundary missing from session log, cannot attribute scanout"))?;
-    let gesture = log_res.out.lines().skip(run + 1).collect::<Vec<_>>().join("\n");
-    match bench_scanout(&gesture) {
-        Some((n, mean, low)) => {
-            println!("scanout: {n} complete windows, weighted mean {mean:.2} FPS, lowest window {low:.2} FPS")
-        }
-        None => println!("scanout: insufficient complete windows"),
-    }
+    let gesture = String::from_utf8_lossy(gesture);
+    println!("{}", bench_scanout(&gesture));
+    println!("gesture: {} distinct >50 ms present warnings (rate-limited)", present_warnings(&gesture));
     println!("\n=== gesture scanout and delivery latency ===");
     let lines: Vec<&str> = gesture
         .lines()
         .filter(|l| {
             l.contains("the scanout: ")
                 || l.contains("ikernel: scanout: ")
+                || present_warning(l)
                 || (l.contains("gpu-host: delivery") && l.contains("backboardd"))
         })
         .collect();
@@ -2305,15 +2404,91 @@ echo "@@CACHE_OK patched-3x"
 #[cfg(test)]
 mod tests {
     #[test]
+    fn module_id_decodes_only_the_gnu_descriptor() {
+        use super::module_build_id;
+        let note = "04 00 00 00 14 00 00 00 03 00 00 00 47 4e 55 00\n\
+                    cb 7b 05 0b 2f fb 62 f3 ad be 08 3c a5 83 12 ef\n9f 0f ab 44";
+        assert_eq!(module_build_id(note).as_deref(), Some("cb7b050b2ffb62f3adbe083ca58312ef9f0fab44"));
+        assert_eq!(module_build_id(&note.replace("03 00", "01 00")), None);
+        assert_eq!(module_build_id(&note[..note.len() - 3]), None);
+        assert_eq!(module_build_id(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn panel_sample_keeps_lfd_clients_and_result_without_module_note() {
+        let sample = "- client: aod\nscope=normal: scalability=6\n[result]\nscope=normal: LFD freq: 1.0hz ~ 120.0hz\n";
+        let script = super::PANEL_SAMPLE.replace("/sys/", "sys/");
+        let root = std::env::temp_dir().join(format!("oneios-panel-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(root.join("sys/class/lcd/panel")).unwrap();
+        std::fs::write(root.join("sys/class/lcd/panel/vrr_lfd"), sample).unwrap();
+        let output = std::process::Command::new("sh").args(["-c", &script]).current_dir(&root).output().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("vrr_lfd:\n{sample}"));
+    }
+
+    #[test]
+    fn bench_boundary_uses_original_bytes_even_with_repeated_lines() {
+        let old = b"same\n\xff\r\nsame\n";
+        let new = b"current\nsame\n";
+        let end = old.len() + new.len();
+        let snapshot = [format!("123 {end}\n").as_bytes(), old, new, b"after\n"].concat();
+        let (log, gesture) = super::bench_snapshot((123, old.len()), &snapshot).unwrap();
+        assert_eq!(gesture, new);
+        assert_eq!(log.len(), end);
+        assert!(super::bench_snapshot((124, 0), &snapshot).is_err());
+        assert!(super::bench_snapshot((123, end + 1), &snapshot).is_err());
+        assert!(super::bench_snapshot((123, 0), b"123 10\nshort").is_err());
+    }
+
+    #[test]
+    fn bench_native_windows_ignore_overlap_and_count_only_reported_warnings() {
+        let sample = |stamp, frames, duration, drops, waits| {
+            format!(
+                "[{stamp}] xnuhost I gpu-host: the scanout: {frames} frames to the panel in {duration} s \
+                 (88 presents asked, 88 released, {drops} dropped, {waits} waits for release, 2 held)"
+            )
+        };
+        let warning = "[320029.334] xnuhost I gpu-host: the display: surface 3's present is still in flight after 50 ms (9 so far)";
+        let log = [
+            sample("319933.391", 1, "39.01", 99, 99),
+            sample("319934.397", 78, "1.01", 1, 2),
+            sample("319934.397", 78, "1.01", 1, 2),
+            sample("319934.897", 999, "1.00", 99, 99),
+            "ikernel: scanout: 1060 frames flipped (0 skipped, 0 dropped, 0 ebusy) in 10 s".into(),
+            sample("319935.397", 120, "1.00", 3, 4),
+            sample("319936.397", 1, "1.00", 99, 99),
+            warning.into(),
+            warning.into(),
+            warning.replace("9 so far", "10 so far"),
+            "gpu-host: delivery p99 50 ms".into(),
+        ]
+        .join("\n");
+        assert_eq!(
+            super::bench_scanout(&log),
+            "scanout: 2 complete windows, 198 frames / 2.01 s, weighted mean 98.51 FPS, \
+             lowest window 77.23 FPS (78 frames / 1.01 s ending [319934.397]), 4 dropped, 6 waits for release"
+        );
+        assert_eq!(super::present_warnings(&log), 2);
+    }
+
+    #[test]
     fn bench_excludes_partial_window_and_weights_by_duration() {
         let start = "gpu-host: the scanout: 1 frames to the panel in 45.0 s (idle)\n";
-        assert_eq!(super::bench_scanout(start), None);
+        assert_eq!(super::bench_scanout(start), "scanout: insufficient complete windows");
+        assert_eq!(super::bench_scanout(&start.repeat(2)), "scanout: insufficient complete windows");
         let log = format!(
             "{start}gpu-host: the scanout: 120 frames to the panel in 1 s (ok)\n\
             gpu-host: the scanout: 120 frames to the panel in 2 s (slow)\n\
             gpu-host: the scanout: 9 frames to the panel in 0 s (bad)\ngpu-host: the scanout: 1 frames to the panel in 1 s (after release)"
         );
-        assert_eq!(super::bench_scanout(&log), Some((2, 80.0, 60.0)));
+        assert_eq!(
+            super::bench_scanout(&log),
+            "scanout: 2 complete windows, 240 frames / 3.00 s, weighted mean 80.00 FPS, \
+             lowest window 60.00 FPS (120 frames / 2.00 s), unknown dropped, unknown waits for release"
+        );
     }
     #[cfg(unix)]
     #[test]

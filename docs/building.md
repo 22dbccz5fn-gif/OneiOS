@@ -963,14 +963,30 @@ endpoint during native takeover. A ready signer alone does not verify App Store 
 During native takeover, `oneios-tool phone ikernel diag --stacks --save boot.log`
 prints a one-second GPU worker CPU sample and saves the session log. Match the
 thread IDs to the stack records. Multiple Reims worker names truncate identically.
-The same diagnostic reads SDE frame retirement, measured controller FPS, Samsung VRR,
-ALPM and LFD limits where available. Use it before lock, during AOD and after wake.
-These values do not measure internal OLED refresh.
+The same diagnostic prints SDE frame retirement, measured controller FPS, Samsung VRR,
+ALPM, all `vrr_lfd` client requests and the resulting limits where available. It also
+prints the loaded `msm_drm` module's GNU build ID when its sysfs note is readable.
+Compare the terminal output before lock, during AOD and after wake. Neither the
+controller sample nor the panel policy measures internal OLED refresh.
 
 For a sustained drag use `oneios-tool phone ikernel bench --seconds 30 --save drag.log`.
-The summary excludes prior session activity and both boundary windows. Compare the
-duration-weighted mean and lowest complete window with the full saved log for stalls.
-Touch injection rate and panel scanout FPS are separate measurements.
+The command records the session log's inode and byte offset after any unlock swipe.
+It saves the full log but summarizes only the new part. The FPS calculation excludes
+the first and last GPU host reports, which can straddle touch boundaries, and ignores
+overlapping windows and the receiver's ten-second flip counts. Fewer than three usable
+reports leave no complete window. The mean divides total frames sent by total reported
+seconds, which the GPU host rounds to hundredths per window. The lowest window's end
+timestamp locates it in the log. Drops and release waits cover the same complete windows.
+
+The separate count of distinct `still in flight after 50 ms` warnings covers the whole
+gesture capture. These rate-limited warnings concern the present reply. Zero warnings
+cannot rule out stalls. Scanout FPS measures submission throughput and cannot establish
+per-frame timing, input latency or physical panel refresh. The injected touch rate is
+reported separately.
+
+Host replay of the S24 Ultra Boot 35 logs reproduced 2,861 frames in 27.20 s
+(105.18 FPS) and 2,747 in 28.14 s (97.62 FPS). The six warnings in the subsequent
+lock were outside both gestures. The updated CLI was host-tested on those saved logs.
 
 For the experimental native USB transport, stage the matching runtime and both session scripts.
 See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.

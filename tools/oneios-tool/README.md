@@ -4456,12 +4456,20 @@ oneios-tool kernel gen fairplay             # the kernel-side archive (liboneios
   fairplayd's `error = 3` and the lockdownd/accountsd hang. This branch defaults the kit and bridge on;
   `--no-fairplay` leaves the kit out and `oneios-fairplay=0` disables the bridge. The defaults still need the phone boot.
 
-`oneios-tool phone ikernel bench --seconds 30 --save drag.log` reports scanout for the current
-gesture. The summary omits the first and last reports and weights FPS by window duration.
-The saved log retains the whole session. A short run may lack complete windows.
-`oneios-tool phone ikernel diag` also reads controller FPS, last frame retirement and
-Samsung panel limits when available. A zero frame count means no new display frames
-in the sample. Panel self-refresh frequency cannot be inferred from that count.
+`oneios-tool phone ikernel bench --seconds 30 --save drag.log` saves the full session
+and summarizes the current drag from the log position after any unlock swipe. It skips
+the first and last GPU host windows, timestamped overlaps and the receiver's ten-second
+flip reports. A short drag can lack complete windows. The summary gives total frames
+sent divided by observed seconds, the lowest window and its log timestamp, drops and
+release waits. Missing legacy counters read `unknown`. The separate count of distinct
+present warnings over 50 ms covers the full gesture capture and is rate-limited.
+Window FPS cannot establish individual frame times, touch latency or physical refresh.
+
+`oneios-tool phone ikernel diag` prints controller FPS, last frame retirement, Samsung
+VRR and ALPM, the `vrr_lfd` client requests and result, and the loaded `msm_drm` GNU
+build ID from `/sys/module/msm_drm/notes/.note.gnu.build-id` when available.
+A zero frame count means no new display frames in the sample. Neither the count nor
+the LFD policy establishes the panel's self-refresh frequency.
 
 For native GPU stalls run `oneios-tool phone ikernel diag --stacks --save boot.log`.
 The terminal includes the last one-second thread sample from Android top.

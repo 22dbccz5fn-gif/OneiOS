@@ -31,6 +31,7 @@ public final class TelemetryStore {
     private let islandStore: IslandPreferencesStore
     private let localSampler: LocalDeviceSampler
     private var pollingTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingIslandPreview: DispatchWorkItem?
 
     public init(
         controlClient: OneiOSControlClient = OneiOSControlClient(),
@@ -126,8 +127,21 @@ public final class TelemetryStore {
     }
 
     public func persistIslandPreferences() {
+        pendingIslandPreview?.cancel()
+        pendingIslandPreview = nil
         let outcome = islandStore.save(islandPreferences)
         self.islandSaveOutcome = outcome
+    }
+
+    func scheduleIslandPreview() {
+        guard pendingIslandPreview == nil else { return }
+        let update = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingIslandPreview = nil
+            _ = self.islandStore.save(self.islandPreferences, preview: true)
+        }
+        pendingIslandPreview = update
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(125), execute: update)
     }
 
     public func resetIslandToUltraDefaults() {

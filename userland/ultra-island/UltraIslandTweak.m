@@ -125,7 +125,6 @@ static void apply(UIView *view, OneiOSIslandState *state)
     state.hiddenAlpha = hidden;
     if (changed) {
         [view setNeedsLayout];
-        [view layoutIfNeeded];
     }
     reportFrame(view, state);
     state.settingFrame--;
@@ -377,7 +376,8 @@ static void installHooks(void)
     uint32_t status = notify_register_dispatch(kOneiOSIslandNotifyName, &notifyToken,
         dispatch_get_main_queue(), ^(int unused) {
             (void)unused;
-            reloadPreferences(@"notify");
+            if (recordPlistStat())
+                reloadPreferences(@"notify");
         });
     installPrefsWatcher();
     reloadPreferences(@"init");

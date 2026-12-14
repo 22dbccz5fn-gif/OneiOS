@@ -15,7 +15,10 @@ and SystemApertureUI provide supporting classes. The tweak hooks SpringBoard's p
 ## Preferences
 
 OneiOS.app writes `/private/var/mobile/Library/Preferences/com.oneios.island.plist` and posts
-`org.oneios.island.changed`. SpringBoard reloads the plist on its main queue.
+`org.oneios.island.changed`. While dragging the geometry sliders, the in-app preview shows the
+compact state and the app shares the latest values with SpringBoard at most once every 125 ms.
+Releasing a slider saves the final value immediately. SpringBoard reads each new plist once and
+schedules layout on the main queue. Physical alignment and live updates still need a phone check.
 
 | Key | Default | Effect |
 |---|---|---|

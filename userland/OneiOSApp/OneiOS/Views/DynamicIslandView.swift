@@ -258,16 +258,15 @@ struct DynamicIslandView: View {
                         .foregroundStyle(Color.accentColor)
                 }
                 Slider(
-                    value: $store.islandPreferences.topOffsetPt,
+                    value: islandGeometry(\.topOffsetPt),
                     in: DynamicIslandPreferences.topOffsetRange,
                     step: 0.5
                 ) {
                     Text("Top Offset")
                 } onEditingChanged: { editing in
-                    if !editing {
-                        store.persistIslandPreferences()
-                    }
+                    finishGeometryEdit(editing)
                 }
+                .disabled(prefs.mode != .punchDot)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -280,18 +279,15 @@ struct DynamicIslandView: View {
                         .foregroundStyle(Color.accentColor)
                 }
                 Slider(
-                    value: $store.islandPreferences.compactScale,
+                    value: islandGeometry(\.compactScale),
                     in: DynamicIslandPreferences.compactScaleRange,
                     step: 0.05
                 ) {
                     Text("Compact Scale")
                 } onEditingChanged: { editing in
-                    if !editing {
-                        store.persistIslandPreferences()
-                    }
+                    finishGeometryEdit(editing)
                 }
-                .disabled(prefs.mode == .off)
-                .opacity(prefs.mode == .off ? 0.45 : 1.0)
+                .disabled(prefs.mode != .punchDot)
             }
 
             Toggle(isOn: Binding(
@@ -330,6 +326,24 @@ struct DynamicIslandView: View {
         }
         .padding(16)
         .oneiosGlassCard(cornerRadius: 24)
+    }
+
+    private func islandGeometry(_ key: WritableKeyPath<DynamicIslandPreferences, Double>) -> Binding<Double> {
+        Binding(
+            get: { store.islandPreferences[keyPath: key] },
+            set: { value in
+                store.islandPreferences[keyPath: key] = value
+                store.scheduleIslandPreview()
+            }
+        )
+    }
+
+    private func finishGeometryEdit(_ editing: Bool) {
+        if editing {
+            previewExpanded = false
+        } else {
+            store.persistIslandPreferences()
+        }
     }
 
     // MARK: - 120 Hz VRR (LTPO), AOD, and DT2W Status

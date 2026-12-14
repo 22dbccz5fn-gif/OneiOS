@@ -237,7 +237,7 @@ public struct IslandPreferencesStore: Sendable {
     }
 
     @discardableResult
-    public func save(_ prefs: DynamicIslandPreferences) -> IslandSaveOutcome {
+    public func save(_ prefs: DynamicIslandPreferences, preview: Bool = false) -> IslandSaveOutcome {
         var stamped = prefs
         stamped.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
 
@@ -262,7 +262,7 @@ public struct IslandPreferencesStore: Sendable {
         }
 
         var wroteFallback = false
-        if let defaults = UserDefaults(suiteName: OneiOSPaths.islandPreferenceDomain) {
+        if !preview, let defaults = UserDefaults(suiteName: OneiOSPaths.islandPreferenceDomain) {
             defaults.set(stamped.schemaVersion, forKey: "schemaVersion")
             defaults.set(stamped.mode.rawValue, forKey: "mode")
             defaults.set(stamped.topOffsetPt, forKey: "topOffsetPt")
@@ -274,7 +274,7 @@ public struct IslandPreferencesStore: Sendable {
             wroteFallback = true
         }
 
-        let notified = postDarwinNotification(notificationName)
+        let notified = wrotePlist && postDarwinNotification(notificationName)
 
         let summary: String
         if wrotePlist && notified {

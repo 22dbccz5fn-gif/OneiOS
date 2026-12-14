@@ -1397,6 +1397,31 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
 /// buffer it shows) and gives its layout and its pixels in this process, which stay mapped
 /// until unhold. False if there is no such surface.
 pub fn hold(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void) -> bool {
+    hold_inner(id, layout_out, base, None)
+}
+
+/// Snapshot only the final swap's explicit RGB signal. Never infer a transfer
+/// from video planes, a YCbCr matrix, XR bias or floating point storage.
+fn rgb_transfer(p: &Props, primaries: u8, transfer: u8) -> u32 {
+    if p.plane_count != 0
+        || p.offset != 0
+        || primaries != 9
+        || !matches!((&p.pixel_format.to_be_bytes(), p.bytes_per_element), (b"l10r", 4) | (b"RGhA", 8))
+    {
+        return 0;
+    }
+    match transfer {
+        16 => 2,
+        18 => 4,
+        _ => 0,
+    }
+}
+
+pub fn hold_swap(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void, transfer: &mut u32) -> bool {
+    hold_inner(id, layout_out, base, Some(transfer))
+}
+
+fn hold_inner(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void, transfer: Option<&mut u32>) -> bool {
     let p;
     let in_ram;
     let ram_at;
@@ -1413,6 +1438,13 @@ pub fn hold(id: u32, layout_out: &mut Props, base: &mut *mut libc::c_void) -> bo
     if !attach(id, p.alloc_size, false, &mut l, in_ram, ram_at) {
         drop_global(id);
         return false;
+    }
+    if let Some(out) = transfer.filter(|_| matches!(&p.pixel_format.to_be_bytes(), b"l10r" | b"RGhA")) {
+        let _guard = shm::Hold::new(&table().lock);
+        // SAFETY: attach pinned the state page. Selector 27 and trap 9 use this
+        // same lock for masked writes, so both bytes belong to the same snapshot.
+        let keys = (l.addr + kStBulkAttachments) as *const u8;
+        *out = unsafe { rgb_transfer(&p, keys.add(59).read(), keys.add(60).read()) };
     }
     *layout_out = p;
     *base = (l.addr + kStatePage) as *mut libc::c_void;
@@ -2066,6 +2098,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hdr_only_from_tagged_final_rgb() {
+        let rgb = Props { pixel_format: u32::from_be_bytes(*b"l10r"), bytes_per_element: 4, ..Default::default() };
+        assert_eq!(rgb_transfer(&rgb, 9, 16), 2);
+        assert_eq!(
+            rgb_transfer(&Props { pixel_format: u32::from_be_bytes(*b"RGhA"), bytes_per_element: 8, ..rgb }, 9, 18),
+            4
+        );
+        for fmt in [*b"BGRA", *b"x420", *b"w30r", *b"b3a8"] {
+            assert_eq!(rgb_transfer(&Props { pixel_format: u32::from_be_bytes(fmt), ..rgb }, 9, 16), 0);
+        }
+        assert_eq!(rgb_transfer(&Props { plane_count: 1, ..rgb }, 9, 16), 0);
+        assert_eq!(rgb_transfer(&rgb, 9, 1), 0);
+        assert_eq!(rgb_transfer(&rgb, 1, 16), 0);
+        assert_eq!(rgb_transfer(&rgb, 0, 0), 0);
+    }
     #[test]
     fn bulk_attachments_set_and_remove_update_state_page_fields() {
         let mut page = vec![0u8; kStatePage as usize];

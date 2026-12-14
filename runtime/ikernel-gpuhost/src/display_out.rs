@@ -320,6 +320,14 @@ impl DisplayOut {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn direct_hdr_caps(&self) -> u32 {
+        match &self.backend {
+            Backend::Scanout { _direct_window: Some(window), .. } => window.hdr_caps(),
+            _ => 0,
+        }
+    }
+
     /// Reads the nominal KMS mode from READY before Reims constructs its HostScreen.
     #[cfg(target_os = "android")]
     pub fn startup_refresh_mhz(&self) -> u32 {

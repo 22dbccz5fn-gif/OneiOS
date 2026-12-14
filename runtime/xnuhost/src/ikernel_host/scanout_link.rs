@@ -392,6 +392,8 @@ fn recv_packet(fd: RawFd) -> RecvPacket {
 pub trait ScanoutBackend: Send + 'static {
     fn showing(&self) -> bool;
     fn refresh_mhz(&self) -> u32;
+    fn hdr_caps(&self) -> u32;
+    fn test_hdr(&self, fb: u32) -> u32;
     #[allow(clippy::too_many_arguments)]
     fn import_buffer(
         &mut self,
@@ -404,7 +406,7 @@ pub trait ScanoutBackend: Send + 'static {
         modifier: u64,
     ) -> std::io::Result<ImportedFb>;
     fn destroy_buffer(&mut self, fb: ImportedFb);
-    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>>;
+    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>>;
     fn restore(&mut self) -> Option<OwnedFd>;
     /// Restores the panel to a clean blank framebuffer, optionally waiting briefly on `wait_fence` if KMS reports
     /// `EBUSY` while a previous flip is still latching. Defaults to [`Self::restore`].
@@ -560,6 +562,12 @@ impl DrmScanoutBackend {
 }
 
 impl ScanoutBackend for DrmScanoutBackend {
+    fn hdr_caps(&self) -> u32 {
+        display::hdr_caps()
+    }
+    fn test_hdr(&self, fb: u32) -> u32 {
+        display::test_hdr_buffer(fb)
+    }
     fn showing(&self) -> bool {
         display::drm_atomic_ready()
     }
@@ -585,8 +593,8 @@ impl ScanoutBackend for DrmScanoutBackend {
         display::destroy_dma_buf(fb);
     }
 
-    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>> {
-        let out = display::flip_dma_buf(fb_id, in_fence_fd)?;
+    fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
+        let out = display::flip_dma_buf(fb_id, in_fence_fd, transfer)?;
         if let Some(k) = &self.kgsl {
             k.on_frame();
         }
@@ -689,6 +697,7 @@ struct ShownFrame {
 }
 
 struct PendingFrame {
+    transfer: u32,
     buffer: u64,
     seq: u32,
     acquire_fence: Option<OwnedFd>,
@@ -767,6 +776,8 @@ impl ReadySignal {
 struct Connection {
     fd: OwnedFd,
     hello_done: bool,
+    hdr_caps: u32,
+    hdr_checked: bool,
     last_sent_showing: Option<bool>,
     buffers: HashMap<u64, CachedBuffer>,
     failed_buffers: HashSet<u64>,
@@ -789,6 +800,8 @@ impl Connection {
         Self {
             fd,
             hello_done: false,
+            hdr_caps: 0,
+            hdr_checked: false,
             last_sent_showing: None,
             buffers: HashMap::new(),
             failed_buffers: HashSet::new(),
@@ -806,7 +819,8 @@ impl Connection {
     }
 
     fn send_ready(&mut self, showing: bool, refresh_mhz: u32) -> std::io::Result<()> {
-        let pkt = Packet::ready(showing, refresh_mhz);
+        let mut pkt = Packet::ready(showing, refresh_mhz);
+        pkt.flags |= self.hdr_caps;
         send_packet(self.fd.as_raw_fd(), &pkt, None)?;
         self.last_sent_showing = Some(showing);
         Ok(())
@@ -881,8 +895,15 @@ impl Connection {
             }
         }
         let fb_id = match self.buffers.get(&p.buffer).or_else(|| self.forgotten_active.get(&p.buffer)) {
-            Some(c) => c.fb.fb_id,
-            None => {
+            Some(c)
+                if p.transfer == 0
+                    || (self.hdr_checked
+                        && c.fb.fourcc == u32::from_le_bytes(*b"AB30")
+                        && self.hdr_caps & p.transfer != 0) =>
+            {
+                c.fb.fb_id
+            }
+            _ => {
                 self.stats.dropped += 1;
                 self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())?;
                 return Ok(());
@@ -893,7 +914,7 @@ impl Connection {
         if self.on_screen.is_none() {
             self.kms_owner.store(true, Ordering::Release);
         }
-        match backend.flip(fb_id, p.acquire_fence.as_ref().map(|f| f.as_raw_fd())) {
+        match backend.flip(fb_id, p.acquire_fence.as_ref().map(|f| f.as_raw_fd()), p.transfer) {
             Ok(out_fence) => {
                 // Close acquire fence after commit (dropped with `p`).
                 drop(p.acquire_fence);
@@ -962,6 +983,10 @@ impl Connection {
                 if self.on_screen.is_none() {
                     self.kms_owner.store(false, Ordering::Release);
                 }
+                if p.transfer != 0 {
+                    self.hdr_caps &= !p.transfer;
+                    self.send_ready(showing, backend.refresh_mhz())?;
+                }
                 if !self.flip_err_logged {
                     loge!("ikernel: scanout: atomic flip failed ({}): releasing frames", e);
                     self.flip_err_logged = true;
@@ -989,6 +1014,7 @@ impl Connection {
                 return Err(ProtoError::BadFdCount { expected: 0, got: 1 }.to_string());
             }
             self.hello_done = true;
+            self.hdr_caps = backend.hdr_caps();
             logi!(
                 "ikernel: scanout: HELLO {}x{} fourcc {} refresh {} mHz (showing={})",
                 pkt.width,
@@ -1018,6 +1044,47 @@ impl Connection {
                         );
                     }
                     return Ok(());
+                }
+                if pkt.flags == 2 {
+                    // One disposable gralloc allocation, before Reims chooses a swapchain.
+                    if pkt.buffer == 0
+                        || pkt.fourcc != u32::from_le_bytes(*b"AB30")
+                        || !self.buffers.is_empty()
+                        || self.on_screen.is_some()
+                    {
+                        return Err("invalid HDR preflight".into());
+                    }
+                    let checked = if showing && self.hdr_caps != 0 {
+                        match backend.import_buffer(
+                            dmabuf.as_raw_fd(),
+                            pkt.width,
+                            pkt.height,
+                            pkt.stride,
+                            pkt.offset,
+                            pkt.fourcc,
+                            pkt.modifier,
+                        ) {
+                            Ok(fb) => {
+                                let mask = backend.test_hdr(fb.fb_id);
+                                backend.destroy_buffer(fb);
+                                mask
+                            }
+                            Err(e) => {
+                                loge!("ikernel: scanout: AB30 preflight import failed: {e}");
+                                0
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    self.hdr_caps &= checked;
+                    self.hdr_checked = true;
+                    logi!("ikernel: scanout: AB30 KMS TEST_ONLY transfer mask={:#x}", self.hdr_caps);
+                    let mut reply = Packet::ready(showing, backend.refresh_mhz());
+                    reply.flags |= self.hdr_caps;
+                    reply.buffer = pkt.buffer;
+                    return send_packet(self.fd.as_raw_fd(), &reply, None)
+                        .map_err(|e| format!("HDR preflight reply: {e}"));
                 }
                 // Replace any previous entry with the same buffer id safely.
                 if let Some(old) = self.buffers.remove(&pkt.buffer) {
@@ -1068,6 +1135,10 @@ impl Connection {
                 if pkt.seq == 0 {
                     return Err(ProtoError::BadSeq.to_string());
                 }
+                let transfer = pkt.flags & !FLAG_ACQUIRE_FENCE;
+                if !matches!(transfer, 0 | 2 | 4) {
+                    return Err("invalid FRAME transfer".into());
+                }
                 let wants_fence = (pkt.flags & FLAG_ACQUIRE_FENCE) != 0;
                 if wants_fence != fd.is_some() {
                     return Err(ProtoError::BadFdCount {
@@ -1086,7 +1157,7 @@ impl Connection {
                 // Mailbox: if an older frame is still waiting to commit, skip and release it immediately with its
                 // own acquire fence so the GPU host never overwrites an in-progress draw.
                 if let Some(old) =
-                    self.pending.replace(PendingFrame { buffer: pkt.buffer, seq: pkt.seq, acquire_fence: fd })
+                    self.pending.replace(PendingFrame { transfer, buffer: pkt.buffer, seq: pkt.seq, acquire_fence: fd })
                 {
                     self.stats.skipped += 1;
                     self.send_released(old.buffer, old.seq, 0, old.acquire_fence.as_ref())
@@ -1639,6 +1710,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeState {
+        hdr_caps: u32,
+        transfers: Vec<u32>,
         next_fb: u32,
         fail_import_for_modifier: Option<u64>,
         fail_flips_left: usize,
@@ -1676,6 +1749,12 @@ mod tests {
     }
 
     impl ScanoutBackend for FakeBackend {
+        fn hdr_caps(&self) -> u32 {
+            self.state.0.lock().unwrap().hdr_caps
+        }
+        fn test_hdr(&self, _fb: u32) -> u32 {
+            self.hdr_caps()
+        }
         fn showing(&self) -> bool {
             self.showing
         }
@@ -1712,7 +1791,7 @@ mod tests {
             self.state.1.notify_all();
         }
 
-        fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>> {
+        fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
             let mut s = self.state.0.lock().unwrap();
             if s.fail_flips_left > 0 {
                 s.fail_flips_left -= 1;
@@ -1726,6 +1805,7 @@ mod tests {
                 self.state.1.notify_all();
                 return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
             }
+            s.transfers.push(transfer);
             s.flipped.push((fb_id, in_fence_fd.is_some()));
             // Return an unsignaled eventfd if tests want to control signaling, else a signaled one.
             let out = if let Some(preset) = s.out_fences_to_signal.pop() { preset } else { dummy_fd() };
@@ -1751,6 +1831,58 @@ mod tests {
         fn out_fence_releases_self(&self) -> bool {
             self.out_fence_releases_self
         }
+    }
+
+    #[test]
+    fn hdr_transfer_follows_the_latched_frame_and_failure_withdraws_support() {
+        let (mut b, state) = FakeBackend::new(120_000);
+        state.0.lock().unwrap().hdr_caps = 6;
+        let mut sv = [-1; 2];
+        // SAFETY: two output slots and both returned descriptors are newly owned.
+        let (host, peer) = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
+        };
+        let mut c = Connection::new(host, Arc::new(AtomicBool::new(false)));
+        let mut ready = ReadySignal::new(Box::new(|| {}));
+        let pkt = |magic, buffer, seq, flags| Packet {
+            magic,
+            buffer,
+            seq,
+            flags,
+            version: 1,
+            width: 10,
+            height: 10,
+            stride: 40,
+            fourcc: if buffer == 1 { u32::from_le_bytes(*b"AB24") } else { u32::from_le_bytes(*b"AB30") },
+            ..Default::default()
+        };
+        c.handle_packet(pkt(MAGIC_HELLO, 0, 0, 0), None, &mut *b, true, &mut ready).unwrap();
+        assert_eq!(recv_blocking(peer.as_raw_fd()).0.flags, 7);
+        c.handle_packet(pkt(MAGIC_BUFFER, 10, 0, 2), Some(dummy_fd()), &mut *b, true, &mut ready).unwrap();
+        let response = recv_blocking(peer.as_raw_fd()).0;
+        assert_eq!((response.magic, response.flags, response.buffer), (MAGIC_READY, 7, 10));
+        assert!(c.buffers.is_empty());
+        assert_eq!(state.0.lock().unwrap().destroyed, [100]);
+        for id in 1..=3 {
+            c.handle_packet(pkt(MAGIC_BUFFER, id, 0, 0), Some(dummy_fd()), &mut *b, true, &mut ready).unwrap();
+        }
+        let frame = |id, seq, transfer| pkt(MAGIC_FRAME, id, seq, transfer);
+        c.handle_packet(frame(1, 1, 2), None, &mut *b, true, &mut ready).unwrap();
+        assert_eq!(recv_blocking(peer.as_raw_fd()).0.seq, 1);
+        state.0.lock().unwrap().ebusy_flips_left = 1;
+        c.handle_packet(frame(2, 2, 2), None, &mut *b, true, &mut ready).unwrap();
+        c.handle_packet(frame(3, 3, 4), None, &mut *b, true, &mut ready).unwrap();
+        assert_eq!(recv_blocking(peer.as_raw_fd()).0.seq, 2);
+        c.try_commit_pending(&mut *b, true, &mut ready).unwrap();
+        c.handle_packet(frame(2, 4, 0), None, &mut *b, true, &mut ready).unwrap();
+        assert_eq!(recv_blocking(peer.as_raw_fd()).0.seq, 3);
+        assert_eq!(state.0.lock().unwrap().transfers, [4, 0]);
+        state.0.lock().unwrap().fail_flips_left = 1;
+        c.handle_packet(frame(3, 5, 2), None, &mut *b, true, &mut ready).unwrap();
+        assert_eq!(recv_blocking(peer.as_raw_fd()).0.flags, 5);
+        assert_eq!(recv_blocking(peer.as_raw_fd()).0.seq, 5);
+        assert!(c.handle_packet(frame(1, 6, 6), None, &mut *b, true, &mut ready).is_err());
     }
 
     #[test]

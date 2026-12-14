@@ -70,6 +70,8 @@ pub struct Settings {
     pub gpu_deadline_submit: bool,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
+    /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
+    pub hdr: bool,
     /// ikernel-jailbreak=0|1 (0): opt-in Procursus rootless /var/jb support (`ONEIOS_IKERNEL_JAILBREAK`)
     pub jailbreak: bool,
     /// ikernel-tweaks=0|1 (0): opt-in ElleKit tweak injection (`ONEIOS_IKERNEL_TWEAKS`; requires ikernel-jailbreak=1)
@@ -96,6 +98,7 @@ const KEYS: &[&str] = &[
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
     "ikernel-scanout-ubwc",
+    "ikernel-hdr",
     "ikernel-jailbreak",
     "ikernel-tweaks",
     "ikernel-carplay",
@@ -121,6 +124,7 @@ impl Default for Settings {
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
             scanout_ubwc: true,
+            hdr: false,
             jailbreak: false,
             tweaks: false,
             carplay: false,
@@ -198,6 +202,7 @@ impl Settings {
                 }
             }
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
+            "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
             "ikernel-tweaks" => self.tweaks = parse_bool(value)?,
@@ -240,6 +245,7 @@ impl Settings {
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
+                "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
                 "ikernel-tweaks" => self.tweaks = lower.tweaks,
@@ -620,6 +626,8 @@ mod tests {
         assert_eq!(s.refresh_source, RefreshSource::Kms);
         assert!(s.gpu_deadline_submit);
         assert!(s.scanout_ubwc);
+        assert!(!s.hdr);
+        assert_eq!(s.set("ikernel-hdr", "auto"), Err(KeyError::Bad));
 
         // Invalid values are rejected without mutating defaults.
         assert_eq!(s.set("ikernel-vsync", "2"), Err(KeyError::Bad));
@@ -630,6 +638,7 @@ mod tests {
         assert_eq!(s, Settings::default());
 
         // Higher layer sets explicit overrides; lower layer fills the rest.
+        s.set("ikernel-hdr", "0").unwrap();
         s.set("ikernel-vsync", "0").unwrap();
         s.set("ikernel-refresh-source", "legacy").unwrap();
         s.set("ikernel-scanout-ubwc", "1").unwrap();
@@ -639,6 +648,7 @@ mod tests {
         lower.set("ikernel-swap-release", "0").unwrap();
         lower.set("ikernel-refresh-source", "kms").unwrap();
         lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
+        lower.set("ikernel-hdr", "1").unwrap();
         lower.set("ikernel-scanout-ubwc", "0").unwrap();
 
         s.merge_under(&lower);
@@ -646,6 +656,7 @@ mod tests {
         assert!(!s.swap_release, "lower layer swap-release=0 fills unset higher key");
         assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
+        assert!(!s.hdr);
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
     }
 }

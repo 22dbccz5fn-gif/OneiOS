@@ -2681,6 +2681,7 @@ fn front_unlock() {
 static g_front_on_host: AtomicBool = AtomicBool::new(false);
 
 struct SwapSurface {
+    transfer: u32,
     id: u32,
     layout: iosurface::Props,
     base: usize,
@@ -2690,7 +2691,13 @@ impl SwapSurface {
     fn hold(id: u32) -> Option<Self> {
         let mut layout = iosurface::Props::default();
         let mut base = core::ptr::null_mut();
-        (id != 0 && iosurface::hold(id, &mut layout, &mut base)).then(|| Self { id, layout, base: base as usize })
+        let mut transfer = 0;
+        (id != 0 && iosurface::hold_swap(id, &mut layout, &mut base, &mut transfer)).then(|| Self {
+            transfer,
+            id,
+            layout,
+            base: base as usize,
+        })
     }
 }
 
@@ -2747,7 +2754,8 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     if by_host {
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
         let period_ns = refresh_period_ns(hz);
-        result.on_host = gpu::present_surface(surface.id, Some(&mut result.copied), swap.queued_ns, period_ns);
+        result.on_host =
+            gpu::present_rgb(surface.id, Some(&mut result.copied), swap.queued_ns, period_ns, surface.transfer);
     }
     if result.on_host && !result.copied {
         // Reims showed this surface without a copy notice. Keep the swap's hold instead
@@ -7091,7 +7099,7 @@ mod tests {
         let mut record = [0u8; 0x6e0];
         let (mut swap, _) = Swap::read(&record, |_, _, _| 0);
         // id 0 keeps this synthetic fixture's Drop from touching real IOSurface state.
-        swap.surface = Some(SwapSurface { id: 0, layout: iosurface::Props::default(), base: 0 });
+        swap.surface = Some(SwapSurface { transfer: 0, id: 0, layout: iosurface::Props::default(), base: 0 });
         assert!(swap.ready_to_wait());
         assert!(swap.needs_worker(true));
         assert!(!swap.needs_worker(false));
@@ -7120,7 +7128,7 @@ mod tests {
             alloc_size: 5888 * 3120,
             ..Default::default()
         };
-        let mut surface = SwapSurface { id: 0, layout, base: 0 };
+        let mut surface = SwapSurface { transfer: 0, id: 0, layout, base: 0 };
         assert!(cpu_picture(&surface).is_none());
         surface.layout.pixel_format = u32::from_be_bytes(*b"BGRA");
         assert!(cpu_picture(&surface).is_none());

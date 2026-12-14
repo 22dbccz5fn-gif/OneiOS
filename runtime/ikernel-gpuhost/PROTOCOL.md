@@ -22,7 +22,7 @@ out of the buffer's native handle (its first fd) and sends it once.
 | Field | Value on the S24 Ultra (1440x3120 @ 120 Hz) |
 |---|---|
 | width, height | the panel's mode as the GPU host was given it (`--mode 1440x3120`) |
-| fourcc | `DRM_FORMAT_ABGR8888` (`"AB24"`) for gralloc RGBA8 or `DRM_FORMAT_XBGR8888` (`"XB24"`) for RGBX8. The receiver prefers the opaque XB24 alias of AB24 on the primary plane. |
+| fourcc | `DRM_FORMAT_ABGR8888` (`"AB24"`) for gralloc RGBA8 or `DRM_FORMAT_XBGR8888` (`"XB24"`) for RGBX8, or `DRM_FORMAT_ABGR2101010` (`"AB30"`) for negotiated direct-window RGB10A2. The receiver prefers the opaque XB24 alias of AB24 on the primary plane. |
 | stride | bytes per row (gralloc's stride in pixels x 4) |
 | offset | byte offset of the first pixel in the dma-buf (0 for Qualcomm's gralloc) |
 | modifier | `DRM_FORMAT_MOD_LINEAR` (`0`), or `DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`, UBWC) when the buffer's gralloc usage has Qualcomm's UBWC allocation bit (`1 << 28`, `GRALLOC_USAGE_PRIVATE_ALLOC_UBWC`); `--scanout-modifier HEX` overrides it |
@@ -31,9 +31,10 @@ The modifier choice for UBWC is unverified on the phone (no boot yet): it is wha
 drivers use, but it has not been seen on the S24 Ultra's panel. A wrong modifier shows a garbled picture, not an
 error; the receiver should log the modifier of each buffer it imports.
 
-Scanout uses the format and pitch reported by the allocated buffer. The direct window rejects HDR formats and
-PQ, HLG, or extended-range dataspaces because this protocol carries SDR layout only. Neither a 10-bit decoded
-IOSurface nor its YCbCr matrix conveys the output transfer function or HDR metadata to the panel.
+Scanout uses the format and pitch reported by the allocated buffer. The negotiated direct window
+can carry SDR and HDR in one AB30 ring. The renderer supplies the final RGB transfer per frame.
+The window still rejects Android PQ, HLG and extended-range dataspaces. AImageReader stays SDR.
+See [native HDR presentation](../../docs/hdr.md) for capability gates and validation.
 
 ## The socket
 
@@ -86,6 +87,13 @@ No descriptor.
 A buffer of the ring, sent once per connection before its first `FRAME`. `buffer`, `width`, `height`, `stride`,
 `offset`, `fourcc`, `modifier` are set. Exactly one descriptor: the buffer's dma-buf, a duplicate the receiver owns.
 
+With nonzero HDR bits in `READY`, the GPU host can send a disposable AB30 `BUFFER` with
+`flags=2` and a nonzero id before registering any buffers. The receiver imports it, tests SDR
+and candidate HDR states with atomic `TEST_ONLY`, destroys the framebuffer, and replies with a
+`READY` echoing the id in `buffer` and only the passing HDR bits. The sender waits at most 250 ms
+at startup. The test creates no ring entry and receives no `RELEASED`. A new socket requires a
+new test. Ordinary `BUFFER` packets keep flags zero.
+
 The receiver imports it once: `DRM_IOCTL_PRIME_FD_TO_HANDLE` on the dma-buf, then `DRM_IOCTL_MODE_ADDFB2` with
 `handles[0]`, `pitches[0] = stride`, `offsets[0] = offset`, the fourcc, and (with `DRM_MODE_FB_MODIFIERS` and
 `modifier[0] = modifier`) the modifier where it is not `DRM_FORMAT_MOD_LINEAR`. It keeps the framebuffer by `buffer`
@@ -96,7 +104,11 @@ flip, and the receiver logs why once.
 
 A presented frame in buffer `buffer`, sequence `seq`. `time_ns` is when iOS's compositor gave the swap (its
 SwapEnd), 0 unknown. `flags` bit 0 (`ACQUIRE_FENCE`): exactly one descriptor is attached, a sync_file that signals
-when the GPU has finished drawing the frame; without it the frame is ready now. Other bits are 0.
+when the GPU has finished drawing the frame; without it the frame is ready now. Bits 1 and 2 select mutually exclusive full-range BT.2020 RGB
+PQ and HLG respectively. Both clear means SDR, including in AB30. Other bits are zero. HDR needs
+a successful test for that transfer and an AB30 buffer. Unqualified frames are released without display.
+The receiver changes connector color in the same atomic request as the frame. A failed HDR commit
+other than `EBUSY` withdraws that transfer with another `READY`.
 
 The receiver flips it: an atomic commit of the primary plane's `FB_ID` with the plane's `IN_FENCE_FD` set to the
 acquire fence (or -1), and the CRTC's `OUT_FENCE_PTR`. It never waits for the acquire fence on the CPU: the display
@@ -121,6 +133,8 @@ owns the panel and flips the frames it is sent. With bit 0 clear (One UI is in f
 is in progress) the GPU host sends no `FRAME`: it hands each presented image back to its queue at once and counts it
 as dropped. `refresh_mhz` is the panel's current refresh (120000 at 120 Hz). No descriptor.
 
+Bits 1 (PQ) and 2 (HLG) advertise candidate transfers, refined by the disposable buffer test above.
+Peers without this extension leave these bits clear and continue to exchange SDR buffers.
 The GPU host sends no `FRAME` before the first `READY` with `SHOWING`.
 
 ### `RELEASED`: `magic = 0x4c52534f` ("OSRL")

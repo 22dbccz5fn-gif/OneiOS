@@ -2598,21 +2598,10 @@ See [iDroid #1310](https://github.com/tiann/iDroid/pull/1310).
 
 ### Native HDR presentation
 
-Main10 support preserves 10-bit video textures inside the renderer. Panel scanout remains SDR. Boot 23
-imported opaque XB24 buffers, and the native window reports no HDR or wide-color output. Both native
-scanout producers now use the format and byte pitch of the actual gralloc buffer. Unsupported formats
-such as RGB10A2 and RGBA FP16 are rejected. The direct window also rejects PQ, HLG and extended-range
-dataspaces. Host tests and the Android arm64 compilation check passed. Phone validation is pending.
-[Android Hardware Buffer formats](https://developer.android.com/ndk/reference/group/a-hardware-buffer)
-
-End-to-end HDR requires a verified HDR-capable panel path, a compatible scanout format, the compositor's
-output transfer function and primaries, and matching display-driver color programming. Pass static HDR
-metadata where the output format and driver need it.
-The SDR path needs a color conversion and luminance tone map if it receives HDR content. The scanout
-protocol currently carries geometry, fourcc, modifier and synchronization with no output color metadata.
-KMS flips do not set HDR properties. On panels with a vendor HDR interface, confirm its capabilities
-and restore the original settings on return to Android. Validate with a reference PQ or HLG clip,
-and compare the SDR state after playback and after lock and wake. [DRM KMS color and HDR properties](https://docs.kernel.org/gpu/drm-kms.html)
+Boots 22 and 23 used 8-bit XB24 on the Galaxy S24 Ultra. The native direct window can now negotiate
+10-bit AB30 and per-frame BT.2020 PQ or HLG signaling with `ikernel-hdr=1` on qualifying DRM connectors.
+The default is SDR. Main10 video textures alone cannot trigger HDR. See [native HDR presentation](hdr.md)
+for the final IOSurface tags, Vulkan and KMS requirements, rollback and phone checks. Host-tested only.
 
 ### Native ikernel KGSL idle boost
 

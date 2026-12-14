@@ -236,6 +236,7 @@ int main() {
   SIZE(RgfxPresentSurface);
   FIELD(RgfxPresentSurface, "iosurface_id", iosurface_id);
   FIELD(RgfxPresentSurface, "transaction_id", transaction_id);
+  FIELD(RgfxPresentSurface, "flags", flags);
   SIZE(RgfxPresentSurfaceGen);
   FIELD(RgfxPresentSurfaceGen, "cpu_gen", cpu_gen);
   SIZE(RgfxDeviceInfo);

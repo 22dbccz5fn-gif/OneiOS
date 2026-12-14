@@ -1593,8 +1593,14 @@ pub fn event_signal(name: u64, value: u64) {
 /// the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
 /// its part of the frame against (gpulink's kPresent). C++ defaults: None, 0, 0.
 pub fn present_surface(surface: u32, copied: Option<&mut bool>, since_ns: u64, period_ns: u64) -> bool {
+    present_rgb(surface, copied, since_ns, period_ns, 0)
+}
+
+/// Optional fourth scalar is the final surface's BT.2020 transfer (2 PQ, 4 HLG).
+pub fn present_rgb(surface: u32, copied: Option<&mut bool>, since_ns: u64, period_ns: u64, transfer: u32) -> bool {
     let mut out = 0u64;
-    let shown = display_call(gpulink::kPresent, &[surface as u64, since_ns, period_ns], Some(&mut out)) == 0;
+    let args = [surface as u64, since_ns, period_ns, u64::from(transfer)];
+    let shown = display_call(gpulink::kPresent, &args[..if transfer == 0 { 3 } else { 4 }], Some(&mut out)) == 0;
     if let Some(c) = copied {
         *c = shown && out == 1;
     }

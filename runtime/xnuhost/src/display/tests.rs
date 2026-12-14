@@ -1812,6 +1812,7 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         )
     };
     let drm = Drm {
+        hdr: None,
         fd: dsys::memfd("test-drm-view", 1).unwrap(),
         crtc: 0,
         connector: 0,

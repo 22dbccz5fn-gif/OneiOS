@@ -30,6 +30,14 @@ pub const RELEASED: u32 = 0x4c52_534f; // "OSRL"
 pub const ACQUIRE_FENCE: u32 = 1 << 0;
 /// READY flags bit 0: xnuhost owns the panel and flips the frames it is sent.
 pub const SHOWING: u32 = 1 << 0;
+pub const PQ: u32 = 2;
+pub const HLG: u32 = 4;
+pub const AB30: u32 = u32::from_le_bytes(*b"AB30");
+pub const RGB10A2: u32 = 0x2b; // AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM
+
+fn valid_transfer(transfer: u32, caps: u32, fourcc: u32) -> bool {
+    transfer == 0 || (matches!(transfer, PQ | HLG) && caps & transfer != 0 && fourcc == AB30)
+}
 /// RELEASED flags bit 0: a release fence is attached.
 pub const RELEASE_FENCE: u32 = 1 << 0;
 
@@ -132,9 +140,24 @@ pub(crate) fn sdr_buffer_fourcc(format: u32) -> Option<u32> {
 }
 
 impl Layout {
-    /// The scanout link currently carries only an SDR RGB layout. In particular, a 10-bit
-    /// RGB buffer's four bytes per pixel do not give it the same layout as RGBA8.
+    fn buffer_packet(&self) -> Packet {
+        Packet {
+            buffer: self.id,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            offset: self.offset,
+            fourcc: self.fourcc,
+            modifier: self.modifier,
+            ..Packet::new(BUFFER)
+        }
+    }
+    /// AImageReader remains SDR. Only the negotiated direct window can use RGB10A2.
     pub(crate) fn from_sdr_buffer(id: u64, desc: &AHardwareBufferDesc, modifier: u64) -> Option<Self> {
+        sdr_buffer_fourcc(desc.format)?;
+        Self::from_direct_buffer(id, desc, modifier)
+    }
+    pub(crate) fn from_direct_buffer(id: u64, desc: &AHardwareBufferDesc, modifier: u64) -> Option<Self> {
         if desc.width == 0 || desc.height == 0 || desc.layers != 1 || desc.stride < desc.width {
             return None;
         }
@@ -144,7 +167,7 @@ impl Layout {
             height: desc.height,
             stride: desc.stride.checked_mul(4)?,
             offset: 0,
-            fourcc: sdr_buffer_fourcc(desc.format)?,
+            fourcc: if desc.format == RGB10A2 { AB30 } else { sdr_buffer_fourcc(desc.format)? },
             modifier,
         })
     }
@@ -327,6 +350,8 @@ struct State {
     /// bumped at each new connection, so a reader of an older one changes nothing of the new one's
     generation: u64,
     showing: bool,
+    hdr_caps: u32,
+    checked: u64,
     over: bool,
     last_try: Option<Instant>,
     /// the buffers this connection's xnuhost knows
@@ -370,6 +395,8 @@ impl Scanout {
                 link: None,
                 generation: 0,
                 showing: false,
+                hdr_caps: 0,
+                checked: 0,
                 over: false,
                 last_try: None,
                 sent: HashSet::new(),
@@ -385,6 +412,34 @@ impl Scanout {
             }),
             image_released: Condvar::new(),
         })
+    }
+
+    pub fn hdr_caps(&self) -> u32 {
+        self.lock().hdr_caps
+    }
+
+    /// Check one disposable allocation against both KMS states before making the swapchain.
+    pub fn check_hdr(&self, layout: &Layout, fd: RawFd) -> u32 {
+        let mut s = self.lock();
+        let generation = s.generation;
+        s.checked = 0;
+        let Some(sock) = s.link.as_ref().filter(|_| s.showing && s.hdr_caps != 0 && layout.id != 0) else { return 0 };
+        let mut packet = layout.buffer_packet();
+        packet.flags = 2;
+        if !send_packet(sock.as_raw_fd(), &packet, fd) {
+            return 0;
+        }
+        let (s, _) = self
+            .image_released
+            .wait_timeout_while(s, Duration::from_millis(250), |s| {
+                s.generation == generation && s.showing && s.checked != layout.id
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if s.generation == generation && s.showing && s.checked == layout.id {
+            s.hdr_caps
+        } else {
+            0
+        }
     }
 
     pub fn images(&self) -> usize {
@@ -505,6 +560,17 @@ impl Scanout {
         image: Box<dyn Image>,
         swap_ns: u64,
     ) -> Presented {
+        self.present_rgb(layout, dmabuf, acquire, image, swap_ns, 0)
+    }
+    pub fn present_rgb(
+        self: &Arc<Self>,
+        layout: &Layout,
+        dmabuf: RawFd,
+        acquire: Option<OwnedFd>,
+        image: Box<dyn Image>,
+        swap_ns: u64,
+        transfer: u32,
+    ) -> Presented {
         let mut s = self.lock();
         self.ensure_link_locked(&mut s);
         if s.link.is_some() && s.held.len() >= self.config.images {
@@ -516,7 +582,15 @@ impl Scanout {
                 .wait_while(s, |s| s.link.is_some() && s.generation == generation && s.held.len() >= self.config.images)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        let Some(sock) = s.link.clone().filter(|_| s.showing) else {
+        // A reconnect can keep the swapchain but loses KMS validation. Recheck the
+        // first real buffer once on the new socket. No pixels are read by TEST_ONLY.
+        if layout.fourcc == AB30 && s.checked == 0 && s.showing && s.hdr_caps != 0 && s.sent.is_empty() {
+            drop(s);
+            self.check_hdr(layout, dmabuf);
+            s = self.lock();
+        }
+        let Some(sock) = s.link.clone().filter(|_| s.showing && valid_transfer(transfer, s.hdr_caps, layout.fourcc))
+        else {
             s.dropped += 1;
             drop(s);
             image.release(acquire.map_or(-1, into_raw));
@@ -524,14 +598,7 @@ impl Scanout {
         };
         let mut ok = true;
         if !s.sent.contains(&layout.id) {
-            let mut p = Packet::new(BUFFER);
-            p.buffer = layout.id;
-            p.width = layout.width;
-            p.height = layout.height;
-            p.stride = layout.stride;
-            p.offset = layout.offset;
-            p.fourcc = layout.fourcc;
-            p.modifier = layout.modifier;
+            let p = layout.buffer_packet();
             ok = send_packet(sock.as_raw_fd(), &p, dmabuf);
             if ok {
                 s.sent.insert(layout.id);
@@ -554,7 +621,7 @@ impl Scanout {
             p.buffer = layout.id;
             p.seq = seq;
             p.time_ns = swap_ns;
-            p.flags = if acquire.is_some() { ACQUIRE_FENCE } else { 0 };
+            p.flags = transfer | if acquire.is_some() { ACQUIRE_FENCE } else { 0 };
             ok = send_packet(sock.as_raw_fd(), &p, acquire.as_ref().map_or(-1, |f| f.as_raw_fd()));
         }
         if !ok {
@@ -636,6 +703,10 @@ impl Scanout {
                     ));
                 }
                 s.showing = showing;
+                s.hdr_caps = p.flags & (PQ | HLG);
+                if p.buffer != 0 {
+                    s.checked = p.buffer;
+                }
                 if p.refresh_mhz != 0 {
                     s.refresh_mhz = p.refresh_mhz;
                 }
@@ -666,6 +737,8 @@ impl Scanout {
             (self.say)(&format!("the scanout: the link to {} ended ({why})", self.config.address));
             s.link = None;
             s.showing = false;
+            s.hdr_caps = 0;
+            s.checked = 0;
             s.sent.clear();
             self.image_released.notify_all();
             std::mem::take(&mut s.held)
@@ -702,6 +775,17 @@ mod tests {
         };
         let layout = Layout::from_sdr_buffer(1, &desc, DRM_FORMAT_MOD_LINEAR).unwrap();
         assert_eq!((layout.fourcc, layout.stride), (DRM_FORMAT_ABGR8888, 5888));
+        let deep = AHardwareBufferDesc { format: RGB10A2, ..desc };
+        let deep = Layout::from_direct_buffer(1, &deep, 0).unwrap();
+        assert_eq!(deep.fourcc, AB30);
+        assert_eq!(deep.stride, layout.stride);
+        assert!(!valid_transfer(PQ, 0, AB30));
+        assert!(!valid_transfer(HLG, PQ, AB30));
+        assert!(!valid_transfer(PQ | HLG, PQ | HLG, AB30));
+        assert!(!valid_transfer(PQ, PQ, DRM_FORMAT_ABGR8888));
+        assert!(valid_transfer(PQ, PQ, AB30));
+        assert!(valid_transfer(HLG, PQ | HLG, AB30));
+        assert!(valid_transfer(0, PQ | HLG, AB30));
         let rgbx = AHardwareBufferDesc { format: AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, ..desc };
         let layout = Layout::from_sdr_buffer(2, &rgbx, DRM_FORMAT_MOD_LINEAR).unwrap();
         assert_eq!(layout.fourcc, DRM_FORMAT_XBGR8888);
@@ -843,11 +927,22 @@ mod tests {
         assert_eq!(rx.recv_timeout(WAIT), Ok(true));
 
         let mut ready = Packet::new(READY);
-        ready.flags = SHOWING;
+        ready.flags = SHOWING | PQ;
         ready.refresh_mhz = 60_000;
         assert!(send_packet(xnuhost.as_raw_fd(), &ready, -1));
         assert!(scanout.wait_showing(WAIT));
         assert_eq!(scanout.refresh_mhz(), 60_000);
+        assert_eq!(scanout.hdr_caps(), PQ);
+        let test_layout = Layout { id: 81, fourcc: AB30, ..layout };
+        std::thread::scope(|scope| {
+            let preflight = scope.spawn(|| scanout.check_hdr(&test_layout, dmabuf.as_raw_fd()));
+            let (test, fds) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+            assert_eq!((test.magic, test.flags, test.buffer, test.fourcc, fds.len()), (BUFFER, 2, 81, AB30, 1));
+            let mut checked = ready;
+            checked.buffer = test.buffer;
+            assert!(send_packet(xnuhost.as_raw_fd(), &checked, -1));
+            assert_eq!(preflight.join().unwrap(), PQ);
+        });
 
         let (fence, _fw) = pipe_fd();
         assert_eq!(scanout.present(&layout, dmabuf.as_raw_fd(), Some(fence), image(), 99), Presented::Sent);
@@ -873,10 +968,14 @@ mod tests {
         rl.flags = RELEASE_FENCE;
         let (rf, _rw) = pipe_fd();
         assert!(send_packet(xnuhost.as_raw_fd(), &rl, rf.as_raw_fd()));
-        assert_eq!(scanout.present(&layout, dmabuf.as_raw_fd(), None, image(), 0), Presented::Sent);
+        let deep = Layout { id: 43, fourcc: AB30, ..layout };
+        let (fence, _fw) = pipe_fd();
+        assert_eq!(scanout.present_rgb(&deep, dmabuf.as_raw_fd(), Some(fence), image(), 0, PQ), Presented::Sent);
         assert_eq!(rx.recv_timeout(WAIT), Ok(true));
-        let (frame3, _) = recv_packet(xnuhost.as_raw_fd()).unwrap();
-        assert_eq!(frame3.seq, 3);
+        let (buffer, _) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+        assert_eq!((buffer.magic, buffer.fourcc), (BUFFER, AB30));
+        let (frame3, fds) = recv_packet(xnuhost.as_raw_fd()).unwrap();
+        assert_eq!((frame3.seq, frame3.flags, fds.len()), (3, PQ | ACQUIRE_FENCE, 1));
 
         // A RELEASED with a fence flag but no fence is a protocol error: the link ends and gives back every frame
         // xnuhost held (2 and 3); an fd:N link is not made again.

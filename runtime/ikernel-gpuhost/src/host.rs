@@ -117,7 +117,7 @@ fn native_queue_priority(enabled: bool, compositor: bool, draws_poster: bool, na
 }
 
 #[cfg(target_os = "android")]
-fn configure_reims(rvg: &Rvg, refresh_mhz: u32) -> bool {
+fn configure_reims(rvg: &Rvg, refresh_mhz: u32, caps: u32, enabled: &AtomicU32) -> bool {
     // The loader uses RTLD_LOCAL. Resolve the optional entry point from the exact DSO it opened.
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
@@ -132,6 +132,15 @@ fn configure_reims(rvg: &Rvg, refresh_mhz: u32) -> bool {
         if !setter.is_null() {
             let set_refresh: unsafe extern "C" fn(u32) = std::mem::transmute(setter);
             set_refresh(refresh_mhz);
+        }
+        if caps != 0 {
+            let callback = libc::dlsym(handle, c"rvg_android_set_kms_draw".as_ptr());
+            if !callback.is_null() {
+                let install: unsafe extern "C" fn(extern "C" fn(u32)) -> bool = std::mem::transmute(callback);
+                if install(crate::scanout_window::kms_draw) {
+                    enabled.store(caps, Ordering::Release);
+                }
+            }
         }
         libc::dlclose(handle);
         !setter.is_null()
@@ -967,6 +976,7 @@ struct IrqState {
 /// The GPU host: holds the graphics device, serves guest clients over `gpulink`, and forwards presented surfaces to
 /// `DisplayOut`.
 pub struct Host {
+    kms_transfers: AtomicU32,
     config: HostConfig,
     say: fn(&str),
     batch_features: u64,
@@ -1020,6 +1030,7 @@ impl Host {
             config,
             say: say_fn,
             batch_features,
+            kms_transfers: AtomicU32::new(0),
             deadline_submit: std::env::var_os("IKERNEL_GPU_DEADLINE_SUBMIT").as_deref() != Some("0".as_ref()),
             started: OnceLock::new(),
             irq_lock: Mutex::default(),
@@ -1078,7 +1089,12 @@ impl Host {
             }
         };
         #[cfg(target_os = "android")]
-        if !configure_reims(rvg, display.as_ref().map_or(0, |d| d.startup_refresh_mhz())) {
+        if !configure_reims(
+            rvg,
+            display.as_ref().map_or(0, |d| d.startup_refresh_mhz()),
+            display.as_ref().map_or(0, |d| d.direct_hdr_caps()),
+            &self.kms_transfers,
+        ) {
             self.say(
                 "no graphics device: rebuild libreims_vgpu.so with the OneiOS Android screen and control-ring patches",
             );
@@ -1879,7 +1895,11 @@ impl Host {
                     rp.scalars_out = 1;
                     let since_ns = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
                     let period_ns = if rq.scalars_in > 2 { rq.input[2] } else { 0 };
-                    rp.result = self.present(fd, rq.input[0] as u32, &mut rp.out[0], since_ns, period_ns);
+                    let transfer = match (rq.scalars_in, rq.input[3]) {
+                        (4, v @ (2 | 4)) if rq.input[0] != 0 => v as u32 & self.kms_transfers.load(Ordering::Acquire),
+                        _ => 0,
+                    };
+                    rp.result = self.present(fd, rq.input[0] as u32, &mut rp.out[0], since_ns, period_ns, transfer);
                 }
                 gpulink::SURFACE_RAM => {
                     if !s.surfaces_in_place {
@@ -3768,7 +3788,7 @@ impl Host {
         K_IO_RETURN_SUCCESS
     }
 
-    fn present(&self, fd: RawFd, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64) -> i32 {
+    fn present(&self, fd: RawFd, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64, transfer: u32) -> i32 {
         *copied = 0;
         let Some(ref display_out) = self.started().display_out else { return K_IO_RETURN_UNSUPPORTED };
         if surface != 0 && !display_out.showing() && !display_out.wait_showing_if_scanout(Duration::from_millis(50)) {
@@ -3776,7 +3796,7 @@ impl Host {
             return K_IO_RETURN_UNSUPPORTED;
         }
         let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let seqno = match self.post_present_locked(&mut p, surface) {
+        let seqno = match self.post_present_locked(&mut p, surface, transfer) {
             Some(seqno) => seqno,
             None => return K_IO_RETURN_UNSUPPORTED,
         };
@@ -3845,10 +3865,10 @@ impl Host {
         if let Some(w) = why {
             self.verbose(&format!("the display lets go of surface {surface}: {w}"));
         }
-        self.post_present_locked(&mut p, 0).is_some()
+        self.post_present_locked(&mut p, 0, 0).is_some()
     }
 
-    fn post_present_locked(&self, p: &mut PresentState, surface: u32) -> Option<u64> {
+    fn post_present_locked(&self, p: &mut PresentState, surface: u32, transfer: u32) -> Option<u64> {
         let mut block = 0;
         let mut cpu_gen = 0;
         if surface != 0 {
@@ -3870,6 +3890,7 @@ impl Host {
         };
         let mut msg = message(RGFX_CMD_PRESENT_SURFACE, msg_size);
         set(&mut msg, RgfxPresentSurface_iosurface_id, surface as u64);
+        set(&mut msg, RgfxPresentSurface_flags, u64::from(transfer));
         set(&mut msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
         if cached {
             set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);

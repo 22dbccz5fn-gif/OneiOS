@@ -670,6 +670,7 @@ struct Drm {
     present: Present,
     /// Primary plane + property IDs for `Present::Atomic` (`None` when atomic is unavailable).
     atomic: Option<kms::AtomicTarget>,
+    hdr: Option<kms::hdr::Output>,
     w: u32,
     h: u32,
     stride: u32,
@@ -1305,6 +1306,7 @@ mod kms {
     //! The few KMS ioctls of the DRM back end (drm/drm_mode.h's structures, by hand).
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use xh_core::ioctl::{io, ioctl};
+    pub(super) mod hdr;
 
     const fn iow(nr: u8, size: usize) -> u32 {
         xh_core::ioctl::iow(b'd', nr, size)
@@ -2169,6 +2171,9 @@ mod kms {
 
     /// Reads a DRM property blob (such as Qualcomm's `"capabilities"` text blob) via `DRM_IOCTL_MODE_GETPROPBLOB`.
     fn read_prop_blob(raw: RawFd, blob_id: u32) -> Option<String> {
+        read_blob(raw, blob_id).map(|buf| String::from_utf8_lossy(&buf).into_owned())
+    }
+    fn read_blob(raw: RawFd, blob_id: u32) -> Option<Vec<u8>> {
         if blob_id == 0 {
             return None;
         }
@@ -2182,7 +2187,8 @@ mod kms {
             return None;
         }
         let len = (req.length as usize).min(buf.len());
-        Some(String::from_utf8_lossy(&buf[..len]).into_owned())
+        buf.truncate(len);
+        Some(buf)
     }
 
     fn find_prop(props: &[PropEntry], obj_label: &str, want: &str) -> Result<u32, String> {
@@ -2741,10 +2747,10 @@ mod kms {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct InFenceFlipArrays {
         pub count_objs: usize,
-        pub objs: [u32; 3],
-        pub count_props: [u32; 3],
-        pub props: [u32; 5],
-        pub values: [u64; 5],
+        pub objs: [u32; 4],
+        pub count_props: [u32; 4],
+        pub props: [u32; 8],
+        pub values: [u64; 8],
     }
 
     /// Builds atomic flip arrays with optional plane `IN_FENCE_FD` (only attached when `in_fence_fd >= 0` and the
@@ -2757,7 +2763,7 @@ mod kms {
         fence_ptr: u64,
     ) -> InFenceFlipArrays {
         let mut out =
-            InFenceFlipArrays { count_objs: 0, objs: [0; 3], count_props: [0; 3], props: [0; 5], values: [0; 5] };
+            InFenceFlipArrays { count_objs: 0, objs: [0; 4], count_props: [0; 4], props: [0; 8], values: [0; 8] };
         let mut p_idx = 0usize;
         let valid_in = in_fence_fd.filter(|&fd| fd >= 0);
 
@@ -2816,6 +2822,8 @@ mod kms {
         fb: u32,
         in_fence_fd: Option<RawFd>,
         in_fence_props: (Option<u32>, Option<u32>),
+        output: &mut Option<hdr::Output>,
+        transfer: u32,
     ) -> Result<Option<OwnedFd>, std::io::Error> {
         let mut fence_slot: i64 = -1;
         let wants_fence = target.uses_fence();
@@ -2837,7 +2845,21 @@ mod kms {
             reserved: 0,
             user_data: 0,
         };
-        if !call(raw, ATOMIC, &mut req) {
+        if let Some(state) = output.as_mut().filter(|s| s.active != transfer) {
+            hdr::transition(raw, *state, transfer, &mut arrays, false)?;
+            state.active = transfer;
+            xh_core::logi!(
+                "display: KMS color committed fb={} transfer={}",
+                fb,
+                match transfer {
+                    2 => "BT2020 PQ",
+                    4 => "BT2020 HLG",
+                    _ => "SDR restored",
+                }
+            );
+        } else if output.is_none() && transfer != 0 {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        } else if !call(raw, ATOMIC, &mut req) {
             return Err(std::io::Error::last_os_error());
         }
         if !wants_fence {
@@ -3842,7 +3864,15 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
         let mut chain = Chain::new(bufs.len(), w, h);
         chain.set_max_inflight(max_inflight);
+        let hdr = if c.engine == config::Engine::Ikernel && c.ikernel.hdr && present == Present::Atomic {
+            let output = atomic.and_then(|t| kms::hdr::Output::discover(raw, *connector, t));
+            logi!("display: KMS HDR connector={} AB30 transfer mask={:#x}", connector, output.map_or(0, |s| s.caps));
+            output
+        } else {
+            None
+        };
         return Ok(Drm {
+            hdr,
             fd,
             crtc,
             connector: *connector,
@@ -4828,6 +4858,22 @@ pub fn drm_atomic_ready() -> bool {
     !drm.closed && drm.present == Present::Atomic && drm.atomic.is_some()
 }
 
+pub(crate) fn test_hdr_buffer(fb: u32) -> u32 {
+    let Some(m) = DISPLAY.get().and_then(|d| d.drm.as_ref()) else { return 0 };
+    let drm = lock_drm(m);
+    let (Some(target), Some(output)) = (drm.atomic, drm.hdr) else { return 0 };
+    if drm.closed || drm.present != Present::Atomic {
+        return 0;
+    }
+    kms::hdr::check(drm.fd.as_raw_fd(), target, fb, output)
+}
+
+pub(crate) fn hdr_caps() -> u32 {
+    let Some(m) = DISPLAY.get().and_then(|d| d.drm.as_ref()) else { return 0 };
+    let drm = lock_drm(m);
+    drm.hdr.filter(|_| !drm.closed && drm.present == Present::Atomic).map_or(0, |state| state.caps)
+}
+
 /// Imports a DMA-BUF fd as a DRM framebuffer on the active DRM device (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
 /// For non-linear modifiers (e.g. Qualcomm UBWC `0x0500_0000_0000_0001`) under atomic KMS, validates the framebuffer
 /// with `DRM_MODE_ATOMIC_TEST_ONLY` across the active plane(s) (both `L` and `R` when dual-SSPP split is enabled),
@@ -4850,7 +4896,9 @@ pub fn import_dma_buf(
         return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DRM closed"));
     }
     let raw = drm.fd.as_raw_fd();
-    let atomic_target = (drm.present == Present::Atomic).then_some(drm.atomic).flatten();
+    // AB30 has its own gralloc/KMS preflight. Its modifier result cannot be
+    // reused for AB24 or poison a working SDR import on the same planes.
+    let atomic_target = (drm.present == Present::Atomic && fourcc != kms::hdr::AB30).then_some(drm.atomic).flatten();
     if modifier != kms::DRM_FORMAT_MOD_LINEAR {
         if let Some(target) = atomic_target {
             let cache = MODIFIER_TEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4921,11 +4969,11 @@ pub fn destroy_dma_buf(fb: ImportedFb) {
 
 /// Flips an imported DMA-BUF framebuffer onto the active DRM atomic plane(s) with an optional acquire `IN_FENCE_FD`,
 /// returning the commit's out-fence `sync_file` when provided by KMS. Never touches pixel memory on the CPU.
-pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<Option<OwnedFd>> {
+pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
     let d = DISPLAY.get().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "display not init"))?;
     let m =
         d.drm.as_ref().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Unsupported, "DRM backend inactive"))?;
-    let drm = lock_drm(m);
+    let mut drm = lock_drm(m);
     if drm.closed {
         return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "DRM closed"));
     }
@@ -4937,7 +4985,7 @@ pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>) -> std::io::Result<O
     };
     let raw = drm.fd.as_raw_fd();
     let in_fence_props = resolve_in_fence_props(raw, target);
-    let out = kms::atomic_flip_in_fence(raw, target, fb_id, in_fence_fd, in_fence_props)?;
+    let out = kms::atomic_flip_in_fence(raw, target, fb_id, in_fence_fd, in_fence_props, &mut drm.hdr, transfer)?;
     crate::input::frame_shown();
     Ok(out)
 }
@@ -4993,7 +5041,7 @@ pub fn blank_dumb_fb(wait_fence: Option<RawFd>) -> Option<OwnedFd> {
         drm.damage_epoch = drm.damage_epoch.wrapping_add(1);
         let fb = drm.bufs[idx].fb;
         let raw = drm.fd.as_raw_fd();
-        match kms::atomic_flip_in_fence(raw, target, fb, None, (None, None)) {
+        match kms::atomic_flip_in_fence(raw, target, fb, None, (None, None), &mut drm.hdr, 0) {
             Ok(out) => return out,
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => (raw, target, fb),
             Err(_) => return None,
@@ -5007,11 +5055,11 @@ pub fn blank_dumb_fb(wait_fence: Option<RawFd>) -> Option<OwnedFd> {
             unsafe { libc::poll(&mut pfd, 1, 25) };
         }
     }
-    let drm = lock_drm(m);
+    let mut drm = lock_drm(m);
     if drm.closed || drm.present != Present::Atomic {
         return None;
     }
-    kms::atomic_flip_in_fence(raw, target, fb, None, (None, None)).ok().flatten()
+    kms::atomic_flip_in_fence(raw, target, fb, None, (None, None), &mut drm.hdr, 0).ok().flatten()
 }
 
 /// Restores the DRM plane(s) back to a clean solid-black dumb framebuffer so imported DMA-BUF framebuffers can be
@@ -6000,6 +6048,17 @@ pub fn close() {
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
+            if drm.hdr.is_some_and(|s| s.active != 0) {
+                if let (Some(target), Some(buf)) = (drm.atomic, drm.bufs.first()) {
+                    let fb = buf.fb;
+                    clear_dumb_buf_parallel(buf);
+                    if let Err(e) =
+                        kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, fb, None, (None, None), &mut drm.hdr, 0)
+                    {
+                        loge!("display: KMS HDR restore failed before DROP_MASTER: {e}");
+                    }
+                }
+            }
             if let Some(vrr) = drm.panel_vrr.as_mut() {
                 vrr.restore();
             }
@@ -6050,10 +6109,10 @@ mod scanout_kms_tests {
         };
         let a2 = kms::build_in_fence_flip_arrays(split, 91, Some(15), (Some(55), Some(66)), 0x5678);
         assert_eq!(a2.count_objs, 3);
-        assert_eq!(a2.objs, [31, 32, 41]);
-        assert_eq!(a2.count_props, [2, 2, 1]);
-        assert_eq!(a2.props, [10, 55, 20, 66, 88]);
-        assert_eq!(a2.values, [91, 15, 91, 15, 0x5678]);
+        assert_eq!(&a2.objs[..3], &[31, 32, 41]);
+        assert_eq!(&a2.count_props[..3], &[2, 2, 1]);
+        assert_eq!(&a2.props[..5], &[10, 55, 20, 66, 88]);
+        assert_eq!(&a2.values[..5], &[91, 15, 91, 15, 0x5678]);
     }
 
     #[test]

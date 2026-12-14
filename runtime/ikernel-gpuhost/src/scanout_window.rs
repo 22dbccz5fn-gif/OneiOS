@@ -68,8 +68,15 @@ const MAX_BUFFER_COUNT: c_int = 8;
 const CONSUMER_USAGE: u64 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
 const DEFAULT_USAGE: u64 = CONSUMER_USAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
 
-/// AOSP `android_dataspace_t`: PQ, HLG and extended-range signals require an HDR output path
-/// or a conversion. This window only exports SDR frames to KMS.
+// Reims scopes the tag to the synchronous vkQueuePresentKHR on its render thread.
+// A later swap, a failed draw or another thread cannot label this frame.
+thread_local! {static DRAW_TRANSFER: std::cell::Cell<u32>=const{std::cell::Cell::new(0)};}
+#[cfg(any(target_os = "android", test))]
+pub(crate) extern "C" fn kms_draw(transfer: u32) {
+    DRAW_TRANSFER.set(transfer);
+}
+
+/// Android WSI dataspaces alone never authorize HDR. Direct KMS has its own per-draw signal.
 fn hdr_dataspace(dataspace: c_int) -> bool {
     let transfer = (dataspace >> 22) & 0x1f;
     let range = (dataspace >> 27) & 0x7;
@@ -262,7 +269,9 @@ impl SlotAllocator for GrallocAllocator {
             }
             return Err("gralloc did not return a verifiable linear layout".into());
         };
-        let Some(layout) = Layout::from_sdr_buffer(id, &desc, modifier) else {
+        let Some(layout) = Layout::from_direct_buffer(id, &desc, modifier)
+            .filter(|_| desc.format == format && desc.width == width && desc.height == height)
+        else {
             unsafe { release(ahb) };
             return Err(format!("incompatible scanout buffer format or geometry (format {:#x})", desc.format));
         };
@@ -551,6 +560,28 @@ impl ScanoutWindow {
         Self { inner }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn hdr_caps(&self) -> u32 {
+        // SAFETY: this handle owns a reference to the window throughout the allocation.
+        let inner = unsafe { &*self.inner };
+        let caps = inner.scanout.hdr_caps();
+        if caps == 0 {
+            return 0;
+        }
+        let spec = inner.state.lock().unwrap_or_else(|e| e.into_inner()).current_spec();
+        match inner.allocator.alloc_slot(spec.width, spec.height, scanout::RGB10A2, spec.usage, inner.modifier) {
+            Ok(slot) => {
+                let checked = inner.scanout.check_hdr(&slot.layout, slot.dmabuf);
+                inner.allocator.free_slot(slot);
+                checked
+            }
+            Err(e) => {
+                (inner.say)(&format!("the scanout: RGB10A2 unavailable ({e}), keeping SDR"));
+                0
+            }
+        }
+    }
+
     pub fn as_native_window(&self) -> *mut c_void {
         self.inner as *mut c_void
     }
@@ -674,7 +705,9 @@ unsafe extern "C" fn anw_perform(
         }
         NATIVE_WINDOW_SET_BUFFERS_FORMAT => {
             let format = if a0 == 0 { AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM } else { a0 as u32 };
-            if scanout::sdr_buffer_fourcc(format).is_none() {
+            if scanout::sdr_buffer_fourcc(format).is_none()
+                && !(format == scanout::RGB10A2 && inner.scanout.hdr_caps() != 0)
+            {
                 return -libc::EINVAL;
             }
             inner.state.lock().unwrap_or_else(|e| e.into_inner()).format = format;
@@ -841,7 +874,8 @@ unsafe extern "C" fn anw_queue_buffer(w: *mut RawANativeWindow, buffer: *mut c_v
         ));
     }
     inner.next_frame_id.fetch_add(1, Ordering::Relaxed);
-    let _ = inner.scanout.present(&layout, dmabuf, acquire, token, swap_ns);
+    let transfer = if layout.fourcc == scanout::AB30 { DRAW_TRANSFER.replace(0) } else { 0 };
+    let _ = inner.scanout.present_rgb(&layout, dmabuf, acquire, token, swap_ns, transfer);
     0
 }
 
@@ -928,6 +962,16 @@ mod tests {
     }
 
     fn silent(_: &str) {}
+
+    #[test]
+    fn hdr_scope_is_local_to_one_draw() {
+        kms_draw(scanout::PQ);
+        assert_eq!(std::thread::spawn(|| DRAW_TRANSFER.get()).join().unwrap(), 0);
+        assert_eq!(DRAW_TRANSFER.replace(0), scanout::PQ);
+        kms_draw(scanout::HLG);
+        kms_draw(0);
+        assert_eq!(DRAW_TRANSFER.get(), 0);
+    }
 
     #[test]
     fn ubwc_requires_handle_confirmation_and_linear_rollback_changes_allocation_usage() {

@@ -338,6 +338,7 @@ pub const RgfxSurfaceDownload_block_offset: F = F(16, 8);
 pub const SIZEOF_RgfxPresentSurface: usize = 32;
 pub const RgfxPresentSurface_iosurface_id: F = F(20, 4);
 pub const RgfxPresentSurface_transaction_id: F = F(24, 4);
+pub const RgfxPresentSurface_flags: F = F(28, 4);
 pub const SIZEOF_RgfxPresentSurfaceGen: usize = 8;
 pub const RgfxPresentSurfaceGen_cpu_gen: F = F(0, 8);
 pub const SIZEOF_RgfxDeviceInfo: usize = 11672;

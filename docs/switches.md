@@ -25,6 +25,8 @@ as xnuhost does, so a file xnuhost would refuse is not written without the user'
 ([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf"). The app keeps no list of its own:
 a new switch is on the screen with the runtime that has it. The checked config key `engine=xnu|ikernel` selects the
 iOS backend (default `xnu`); it is not a switch exposed on that screen. See "ikernel mode" in the [booter guide](booter.md).
+The native-only `ikernel-hdr=0|1` setting defaults to 0. Setting it to 1 requests
+[negotiated BT.2020 PQ/HLG scanout](hdr.md) on compatible hardware. Host-tested only.
 
 xnuhost logs every switch once, after the `versions:` line:
 

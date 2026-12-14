@@ -92,6 +92,27 @@ IPv6 zones and unknown interface indexes fail. Membership stays under the
 guest's control, including after DHCP or a reconnect. This change requires
 an updated iKernel binary and no image or settings change.
 
+The [guest browse check](port-handoff/airplay-browse.md) in Boot 38 returned
+no status word for either AirPlay or RAOP. Both wildcard UDP sockets were open
+but neither multicast group was joined. At least 24 local clients were waiting
+for the daemon. The blocked thread was in a 284-byte receive on its subscribed
+kernel-event socket. The matching 24B156 `SysEventCallBack` takes the mDNS lock
+before that receive and releases it afterwards.
+
+iKernel now discards stale kernel-event read readiness when another callback
+already drained the queue, rearming it for the next actual message. On the stock
+`/usr/sbin/mDNSResponder` event subscription only, an empty receive returns
+`EAGAIN` if a race occurs after delivery. Other subscribers keep their requested
+blocking mode. Host tests reproduced the extra callback before the fix and
+verified the next packet, peer close, and the empty nonblocking receive.
+The native VMM values already match the hosted discovery policy. Actual
+receiver discovery, selection and mirroring are separate device checks.
+The [main-branch history](port-handoff/airplay-main.md) also covers the
+connected TCP interface index. The socket-option tests use separate guest
+page addresses so a parallel mapping cannot force another test's buffer
+outside the guest range. All 274 tests passed using the default concurrency
+and again with 32 threads.
+
 ## AirPlay mirroring
 
 Boot 24 started `airplayd` and the MediaCodec helper. Its only logged encoder open

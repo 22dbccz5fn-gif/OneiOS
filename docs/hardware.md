@@ -6030,3 +6030,20 @@ Host tests passed for 66 display, 17 bridge and four native brightness cases.
 These changes were not booted on the phone. On the next runtime boot, check
 for one `brightness: iOS's display aod` per lock, a 120 Hz request on wake,
 restored brightness and touch, and unchanged Samsung client requests.
+
+### S24 Ultra native takeover, Boot 38
+
+On 24B156 the modem stayed up for over 30 minutes with a single private NAS
+startup, one guest open per QMUX channel and no platform resets before return.
+Twelve reset requests followed the bridge's shutdown. The last
+sampled guest channel 4 counters were 1,024 received and 568 transmitted.
+Neither phone slot had active service before takeover. See [cellular](cellular.md)
+for why this does not prove registration or profile provisioning.
+
+The Android camera HAL enumerated five roles. Only front mode 7 was requested.
+The [rear-group fix](port-handoff/boot38-camera.md) needs a new provider and
+V54 profile. For [AirPlay](airdrop.md), both wildcard mDNS sockets were bound,
+neither multicast group was joined and the local guest DNS-SD requests timed
+out. Recheck group membership and the daemon's response independently with
+[the guest browser](port-handoff/airplay-browse.md). The [hosted AirPlay history](port-handoff/airplay-main.md)
+lists the matching VMM settings and the distinct paths for discovery and playback.

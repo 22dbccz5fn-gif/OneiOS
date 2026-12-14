@@ -2511,6 +2511,10 @@ both kernel rollback files and verify them against the staged manifest.
 
 ## phone
 
+Use [the guest Bonjour check](../../docs/port-handoff/airplay-browse.md) for
+AirPlay and RAOP discovery and [the eSIM readiness check](../../docs/port-handoff/esim-settings.md)
+to distinguish guest QMUX activity from carrier service or provisioning.
+
 `oneios-tool phone ikernel repair-ambient-clock` moves the broken V54 ClockPoster tree to a private
 backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations
 without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See
@@ -2595,6 +2599,8 @@ oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted 
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)
+oneios-tool phone wifi bonjour               # read passive Wi-Fi mDNS group and UDP socket counts
+oneios-tool phone wifi bonjour --browse --seconds 6 [--receiver NAME]  # guest en0, repeat --receiver for local matches
 oneios-tool phone wifi p2p [--station IFACE] [--save FILE]   # the staged wifictl p2p as root (read only): every radio, Wonder,
                                               #   the AirDrop verdicts, Wonder's files; then a summary of those lines
 oneios-tool phone wifi wonder [--seconds 30] [--freq 2437|5220|5745] [--country CC] [--save FILE]

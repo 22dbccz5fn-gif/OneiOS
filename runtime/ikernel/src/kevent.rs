@@ -1417,6 +1417,22 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
                     };
                 }
             }
+            // A dispatch source can rearm while its previous callback is draining
+            // the last kernel event. Do not deliver stale readability as a second
+            // message. A new event between this check and rearm stays queued.
+            if k.kev.filter == EVFILT_READ
+                && k.kev.flags & EV_EOF == 0
+                && avail == 0
+                && crate::wifi::is_event_socket(fd)
+            {
+                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: one local pollfd and a zero timeout. Preserve EOF/errors.
+                if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
+                    k.active = false;
+                    epoll_arm(i);
+                    return false;
+                }
+            }
             out.data = avail as i64;
             k.active = false;
         }
@@ -2776,6 +2792,47 @@ mod tests {
                 create_host_thread(&mut s.epoll_thread, ptr::null(), epoll_main, ptr::null_mut());
             }
         });
+    }
+
+    #[test]
+    fn consumed_wifi_event_is_rearmed_without_a_second_callback() {
+        test_ensure_epoll();
+        let kq_sys = kqueue_create();
+        assert_eq!(kq_sys.err, 0);
+        let kq = kq_sys.v0 as c_int;
+        let mut pair = [-1; 2];
+        // SAFETY: a private event socket and its peer, both closed below.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()) }, 0);
+        let [fd, peer] = pair;
+        crate::wifi::mark_test_event_socket(fd);
+        let mut ev = [Kev::ZERO];
+        let read = Kev { ident: fd as u64, filter: EVFILT_READ, flags: EV_ADD | EV_DISPATCH, ..Kev::ZERO };
+        assert_eq!(kevent_call(kq, &[read], &mut ev, 0).v0, 0);
+        // The first dispatch drained the packet after epoll fired, before the next
+        // call to produce. A pending read notification now has no backing message.
+        let replayed = {
+            kev_hold!();
+            let i = find(kq_from_fd(kq), fd as u64, EVFILT_READ, 0, false);
+            assert!(i >= 0);
+            kn(i).active = true;
+            kn(i).in_epoll = false;
+            produce(i, &mut ev[0], None, 0, false)
+        };
+        // SAFETY: peer is owned by this test and the event is a complete header.
+        assert_eq!(unsafe { libc::write(peer, [0u8; 24].as_ptr().cast(), 24) }, 24);
+        let next = kevent_call(kq, &[], &mut ev, 250);
+        crate::wifi::fd_closed(fd);
+        fd_closed(kq);
+        fd_closed(fd);
+        fd_closed(peer);
+        // SAFETY: close the three test descriptors.
+        unsafe {
+            libc::close(kq);
+            libc::close(fd);
+            libc::close(peer);
+        }
+        assert!(!replayed);
+        assert_eq!((next.err, next.v0, ev[0].data), (0, 1, 24));
     }
 
     #[test]

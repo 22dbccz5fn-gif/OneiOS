@@ -2818,9 +2818,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   converted to B,G,R,X on a persistent strip pool
   (`strips.rs`: one worker per CPU less the caller, at most 3, plus the caller; never one thread per frame). A frame of
   another size is drawn at the top left, cut to the panel. Every 10 s: `ikernel: panel frames N in 10 s (seq S, D not
-  shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|off, refresh N Hz`, forwarded to
+  shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|aod|off, refresh N Hz`, forwarded to
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
-  to the link time out after 100 ms and end it.
+  to the link time out after 100 ms and end it. The [native boost policy](port-handoff/boot38-pacing.md)
+  uses the IDPW and brightness states to distinguish active input from contacts during AOD.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
   still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
   Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC

@@ -2678,6 +2678,18 @@ between 320029.334 and 320030.088 during the second lock. The two changes
 do not eliminate the stall. These runs had different thermal conditions and do
 not isolate the performance effect of either change.
 
+### Native AOD input and wake latency
+
+Boot 38 had 27 GPU hold releases during 127 seconds with just two clock
+updates. Raw touch and pen contacts still reach iOS during AOD, but do not
+start CPU or GPU holds there. The side key, double tap, accepted wake and
+real animation still trigger boosts. The KGSL worker checks temperature
+and applies or restores the floor before walking the thread list. An On
+transition following an active side-key hold extends the hold without a
+second wake poke. See [Boot 38 pacing](port-handoff/boot38-pacing.md)
+for the host tests and phone checks. A refresh request alone cannot
+establish panel cadence.
+
 ### Native display queue ordering after Boot 35
 
 During the second lock, Reims reported 16 and 32 panel frames in successive

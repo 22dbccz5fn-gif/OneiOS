@@ -1099,7 +1099,7 @@ $T phone status                    # root, the host phone (host: NAME ... defaul
 $T phone stage runtime DIR         # an unpacked runtime package        (scripts/phone/stage.sh runtime DIR)
 $T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths; with no image staged, a whole set (its manifest.json) is imported: oneios_root.sh begin/receive/finish image
 $T phone sim status --detail       # One UI SIM state and hosted wifi=cell uplink verdict
-$T phone sim esim                  # One UI inventory only. Native iOS has no isolated eUICC for provisioning
+$T phone sim esim                  # One UI inventory and separate guest transport / provisioning evidence
 $T phone sim profiles --slot 1     # or --slot 2; supported S24/S25 Ultra already in exclusive Takeover
                                    # shared host eUICC counts only, no identifiers or writes; host-tested only
 $T phone sums                      # the staged files' sha256
@@ -1149,6 +1149,8 @@ $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched,
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config
                                    # services.txt lists Binder and HIDL interfaces, telephony-features.txt lists radio and GPS features
                                    # satellite-service.txt resolves Android satellite providers without starting them
+$T phone wifi bonjour              # passive wlan0 multicast memberships and wildcard UDP 5353 sockets
+$T phone wifi bonjour --browse --seconds 6 --receiver 'TV'  # exact receiver match via native iOS DNS-SD
 $T phone wifi p2p                  # the staged wifictl p2p as root (read only): every radio, Google's Wonder radio, the
                                    #   AirDrop verdicts, Wonder's files; then a summary of those lines (--save FILE keeps the report)
 $T phone wifi wonder --seconds 30 --freq 5745   # wifictl wonder: a monitor interface on Wonder's radio beside wlan0,
@@ -1914,7 +1916,10 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 Rebuild the host CLI for the [SIM diagnostics](cellular.md#6-item-3-esim) with
 `cargo build --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool`.
 Run `tools/oneios-tool/target/debug/oneios-tool phone sim esim` beside One UI.
-The revised report separates host subscriptions, native iOS service and hosted uplink sharing.
+The [eSIM check](port-handoff/esim-settings.md) separates host subscriptions, native iOS
+transport, provisioning and hosted uplink sharing. During native takeover use the
+[Bonjour check](port-handoff/airplay-browse.md) after DHCP. Repeat `--receiver`
+for more names, or omit it to see counts. A timeout is inconclusive.
 No runtime staging, image changes or subscription changes are required. Test the formatter offline with
 `cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib sim`.
 

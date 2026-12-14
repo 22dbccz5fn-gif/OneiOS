@@ -4004,10 +4004,12 @@ mod tests {
 
     #[test]
     fn socket_linger_translates_ticks_and_preserves_seconds() {
+        // Give concurrent socket tests distinct hints. On collision mmap may return
+        // a high host address outside the guest range, even though it succeeded.
         // SAFETY: a private test mapping inside the guest address range and an owned TCP socket.
         unsafe {
             let mapping = mmap(
-                vm::kGuestLo as *mut c_void,
+                (vm::kGuestLo + 0x920000) as *mut c_void,
                 vm::kPage as usize,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
@@ -4066,7 +4068,7 @@ mod tests {
         // SAFETY: one guest page holds the TCP_INFO prefix and a separate option length.
         unsafe {
             let page = mmap(
-                vm::kGuestLo as *mut c_void,
+                (vm::kGuestLo + 0x930000) as *mut c_void,
                 vm::kPage as usize,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
@@ -4103,7 +4105,7 @@ mod tests {
         // SAFETY: the temporary guest mapping holds the option and length for two private UDP sockets.
         unsafe {
             let mapping = mmap(
-                vm::kGuestLo as *mut c_void,
+                (vm::kGuestLo + 0x940000) as *mut c_void,
                 vm::kPage as usize,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,

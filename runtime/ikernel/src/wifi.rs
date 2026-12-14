@@ -1481,8 +1481,31 @@ fn kev_mark(fd: c_int, on: bool) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn mark_test_event_socket(fd: c_int) {
+    kev_mark(fd, true);
+}
+
 pub fn is_event_socket(fd: c_int) -> bool {
     fd >= 0 && (fd as usize) < KEV_FD_BITS && KEV_FDS[fd as usize / 64].load(Ordering::Relaxed) & (1 << (fd % 64)) != 0
+}
+
+// Stock mDNSResponder holds mDNS_Lock across SysEventCallBack's recv(..., 284, 0).
+// A stale or coalesced dispatch after another callback drains the event must return
+// EAGAIN promptly or it stalls DNS-SD until the next link change. Do this only for
+// its event stream. Other subscribers retain the normal socket() blocking mode.
+fn configure_event_socket(fd: c_int, program: &[u8]) -> bool {
+    // SAFETY: fd is the new subscription, still exclusively owned by the caller.
+    unsafe {
+        if program == b"/usr/sbin/mDNSResponder" {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != 0 {
+                return false;
+            }
+        }
+        // SOCK_CLOEXEC was only for the connect. The guest controls it from here.
+        libc::fcntl(fd, libc::F_SETFD, 0) == 0
+    }
 }
 
 /// A kernel-event socket for the program: a subscribed connection to xnuhost's control (it takes no event until
@@ -1497,14 +1520,13 @@ pub fn open_event_socket() -> Option<c_int> {
             return None;
         }
     };
-    if !send_packet(fd, CTL_OP_SUBSCRIBE, 0, &[]) {
+    // SAFETY: the executable's name is fixed before the guest starts.
+    let program = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+    if !send_packet(fd, CTL_OP_SUBSCRIBE, 0, &[]) || !configure_event_socket(fd, program.to_bytes()) {
         // SAFETY: our own descriptor.
         unsafe { libc::close(fd) };
         return None;
     }
-    // The program decides close-on-exec, as for any socket() (SOCK_CLOEXEC was only for the connect).
-    // SAFETY: clears FD_CLOEXEC on our new descriptor.
-    unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
     kev_mark(fd, true);
     if !EV_CONNECTED_SAID.swap(true, Ordering::Relaxed) {
         if let Some(p) = sock_path() {
@@ -1929,6 +1951,32 @@ mod tests {
                 });
             }
         })
+    }
+
+    #[test]
+    fn mdns_event_callback_does_not_hold_the_resolver_lock_waiting_for_a_second_event() {
+        let mut fd = [-1; 2];
+        // SAFETY: private pair owned by the two OwnedFds below.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fd.as_mut_ptr()) }, 0);
+        // SAFETY: each descriptor was just created and is moved once.
+        let [reader, peer] = fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let fd = reader.as_raw_fd();
+        assert!(configure_event_socket(fd, b"/usr/libexec/configd"));
+        // SAFETY: fd is the test pair's reader.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+        assert!(configure_event_socket(fd, b"/usr/sbin/mDNSResponder"));
+        // SAFETY: reader and peer are live and the buffers have the specified lengths.
+        unsafe {
+            assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+            assert_eq!(libc::send(peer.as_raw_fd(), [7u8; 24].as_ptr().cast(), 24, 0), 24);
+            let mut buf = [0u8; 284];
+            assert_eq!(libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0), 24);
+            assert_eq!(buf[..24], [7; 24]);
+            assert_eq!(libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0), -1);
+            assert_eq!(crate::sys::errno(), libc::EAGAIN);
+            drop(peer);
+            assert_eq!(libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0), 0);
+        }
     }
 
     #[test]

@@ -54,6 +54,9 @@ Native iKernel uses [guest scan timestamps and elapsed scan ages](../../docs/por
 for known-network discovery. Initial address retries preserve the association. The
 [resolver](../../docs/port-handoff/native-dns.md) follows the primary network and clears its
 server list while offline. The [AirPlay checks](../../docs/airdrop.md) cover Bonjour after address changes.
+On iKernel, the event stream feeding mDNSResponder stays nonblocking so a drained
+Wi-Fi event cannot hold its resolver lock. The [guest browse command](../../docs/port-handoff/airplay-browse.md)
+checks both multicast groups and the live guest DNS-SD socket.
 
 ## Native cellular
 

@@ -588,3 +588,22 @@ arm64. Stage only the rebuilt `bin/ikernel` on the matching native runtime.
 After `opens qmux1`, require nonzero host `guest QMUX iface 4 tx` and `rx`
 plus guest `rx iface=4`. Check whether `platform ResetModem unsupported`
 recurs. A reduction in requests or carrier service remains unverified.
+
+### Boot 38 operating channels
+
+The SM-S928B trial on 2026-12-14 combined the [private NAS lifecycle](port-handoff/qmux-lifetime.md)
+and [PCI callback fixes](port-handoff/baseband-transport.md). Boot 37 logged
+1,697 reset requests, 1,693 private NAS starts and 399 link drops. In Boot 38
+over 30 minutes after power-on there was one private NAS start, one open per
+guest QMUX channel, zero link drops and zero resets before return. The latest
+sampled channel 4 guest counters reached 1,024 received and 568 transmitted.
+After the bridge stopped for the manual return to One UI, the guest made 12
+unsupported reset requests before exit. Count those separately from the live session.
+The user reported that the cellular diagnostics warning was gone and Settings
+showed no SIM. The One UI inventory recorded zero active subscriptions.
+
+The [Settings acceptance check](port-handoff/esim-settings.md) reports guest
+transport separately from host inventory and iOS profile management. The
+Boot 38 live check returned `guest_qmux=bidirectional` and `add_esim=blocked`.
+This run did not test carrier registration, calls, data or satellite messages.
+No profile was changed.

@@ -892,7 +892,7 @@ fn notices(
         notice.push_str(&fs::read_to_string(root.join("kernel/NOTICE.kernel"))?);
     }
     notice.push_str("\nxnuhost includes the AWDL core from https://github.com/brunostjohn/ios-on-switch-lmao\nand OneiOS's drivers/net/awdl (BSD-2-Clause-Patent).\n\n");
-    notice.push_str(&fs::read_to_string(root.join("drivers/net/awdl/LICENSE"))?);
+    notice.push_str(include_str!("../../../../../drivers/net/awdl/LICENSE"));
     if with_ikernel {
         notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;
@@ -1299,6 +1299,7 @@ mod tests {
         assert!(has("NOTICE", "0644"));
 
         let notice = fs::read_to_string(stage.join("NOTICE")).unwrap();
+        assert!(notice.contains("BSD-2-Clause-Patent"));
         assert!(notice.contains("bin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later"));
         assert!(notice.contains("lib/libreims_vgpu.so"));
         assert!(notice.contains("bin/libidroid_vulkan.so"));

@@ -429,9 +429,12 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
 - **apk** and **apk-macos** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
   Ubuntu uses the runner's Android SDK platform 37 and build-tools 37.0.0, installing missing components with
   `sdkmanager`. This avoids extracting a cache over directories owned by the runner image. Both jobs install
-  `.github/scripts/gradle-central.gradle` in Gradle's `init.d` before building the guest. If Maven Central reports
-  a missing artifact, Gradle also checks Google's Central mirror for plugins and project dependencies. The mirror
-  excludes the tribalfs and SESL groups and receives no GitHub credentials.
+  `.github/scripts/gradle-central.gradle` in Gradle's `init.d` before building the guest. For the guest and host,
+  the script maps versioned `org.jetbrains.kotlin.jvm` requests directly to `org.jetbrains.kotlin:kotlin-gradle-plugin`
+  at the version requested by OneOS. This skips the plugin marker POM that
+  [failed to resolve in the APK job](https://github.com/akshaynexus/OneiOS/actions/runs/49223084237/job/151429234884).
+  If Maven Central reports a missing artifact, Gradle also checks Google's Central mirror for plugins and
+  project dependencies. The mirror excludes the tribalfs and SESL groups and receives no GitHub credentials.
   Both jobs pass `--parallel --build-cache` plus `maxParallelForks` (via
   `.github/scripts/gradle-test-events.gradle`) so JUnit test classes run across all runner cores. `git submodule update --init
   --remote app` (the head of the branch `.gitmodules` names, `oneios`; the commit recorded in OneiOS is printed beside

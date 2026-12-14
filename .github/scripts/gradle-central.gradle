@@ -1,6 +1,15 @@
 // APK CI runs the guest build before the host tests. Cover both plugin classpaths
 // and project dependencies, keeping Maven Central first and JitPack after its mirror.
 beforeSettings { settings ->
+    // Skip the Kotlin JVM marker POM, which can be missing even when its
+    // implementation is available. Keep the version from the app catalog.
+    settings.pluginManagement.resolutionStrategy.eachPlugin { details ->
+        def plugin = details.requested
+        if (plugin.id.id == 'org.jetbrains.kotlin.jvm' && plugin.version) {
+            details.useModule("org.jetbrains.kotlin:kotlin-gradle-plugin:${plugin.version}")
+        }
+    }
+
     [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repos ->
         repos.whenObjectAdded { repo ->
             if (repo.name == 'MavenRepo') {

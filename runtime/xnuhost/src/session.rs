@@ -655,13 +655,25 @@ pub fn main() -> i32 {
     }
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     {
-        // Before any thread exists: bionic gives each new thread of a program with target SDK >= 31 its own APIA key.
-        // The kernel's vCPUs and the tasks need one key set (host.rs, shared_by_threads).
-        extern "C" {
-            fn android_set_application_target_sdk_version(target: u32);
+        // Before any thread exists, use Bionic's optional target-SDK setter if it is visible. This is not a public NDK
+        // symbol, so do not make the executable depend on it. host::host_facts below only advertises hardware PAC when
+        // fork and thread probes prove the keys are shared; otherwise the configured software PAC path is used.
+        const HWCAP_PACA: u64 = 1 << 30;
+        // SAFETY: getauxval has no preconditions.
+        let paca = unsafe { libc::getauxval(libc::AT_HWCAP) } & HWCAP_PACA != 0;
+        if paca {
+            // SAFETY: dlsym with RTLD_DEFAULT and a static NUL-terminated name is valid; the result is checked before
+            // calling it. The setter is an optional Bionic implementation detail, absent from public NDK stubs.
+            let setter =
+                unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"android_set_application_target_sdk_version".as_ptr()) };
+            if setter.is_null() {
+                logi!("host: Bionic target-SDK setter unavailable; PAC key sharing will be probed before use");
+            } else {
+                // SAFETY: the Bionic symbol has signature void(uint32_t); it is called before the process starts threads.
+                let setter: unsafe extern "C" fn(u32) = unsafe { std::mem::transmute(setter) };
+                unsafe { setter(30) };
+            }
         }
-        // SAFETY: bionic's call, made while the process has one thread.
-        unsafe { android_set_application_target_sdk_version(30) };
     }
     let mut config = Config::new();
     if let Err(e) = config.args(&argv) {

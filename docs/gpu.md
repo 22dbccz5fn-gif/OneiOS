@@ -2531,13 +2531,28 @@ Stage the rebuilt `bin/ikernel-gpuhost` with its matching runtime. Compare `gpu-
 `still in flight after 50 ms`, `ikernel: scanout:` and `thermal:` during app switching and
 check visually for stale frames on lock and wake.
 
-Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes four known
+Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes known
 lossless formats to linear storage before allocation. Unknown compressed formats still return
 `kIOReturnUnsupported`. GPU placement scans run at most twice per second during queue creation
 bursts and reuse successful placements. If a caller enables Android frame hints, capped sessions
 prioritize the reporting, window and frame threads. Native takeover still passes `--no-frame-hint`.
 Host tests cover both changes. Check wallpaper saving, Safari video, and app transitions on the phone.
 See [linear surfaces](https://github.com/tiann/iDroid/pull/1050) and [thread selection](https://github.com/tiann/iDroid/commit/2578e0cbf5ba4a7b3e6709dd72a511e160aec3bf).
+
+**Boot 38, S24 Ultra, 24B156.** SpringBoard repeatedly requested 1440 × 3120
+`&8f0` snapshots. The previous four-format list rejected these before allocation.
+Native iKernel now maps lossless `&8f0` and `&8v0` to linear `420f` and `420v`
+respectively. It discards tile strides and size estimates, validates the chroma
+geometry and allocates both NV12 planes with the negotiated alignment. This
+happens once at creation without CPU conversion on presentation. Host tests
+cover the observed size, odd sizes, 64 and 256 byte alignment, both ranges and
+invalid geometry. Android arm64 compilation passed. Pending phone verification
+with a rebuilt `ikernel` during lock, unlock and wallpaper preview.
+
+Boot 38 showed active GPU queues for BackBoard, SpringBoard, PosterBoard and
+MercuryPosterExtension. During preview, separate faults in vImage's ARGB8888
+channel writer terminated MercuryPosterExtension. Check extension survival
+and the displayed colors independently of the IOSurface creation result.
 
 Reims groups padded texture transfer ranges into consecutive 4 KiB synchronization runs, tracking
 reads and writes separately. Small row or image gaps no longer make a tall texture transfer

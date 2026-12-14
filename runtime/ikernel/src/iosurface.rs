@@ -662,6 +662,8 @@ fn linear_format(format: u32) -> Option<u32> {
         b"&RhA" => u32::from_be_bytes(*b"RGhA"),
         b"&w3r" => u32::from_be_bytes(*b"w30r"),
         b"&b38" => u32::from_be_bytes(*b"b3a8"),
+        b"&8f0" => u32::from_be_bytes(*b"420f"),
+        b"&8v0" => u32::from_be_bytes(*b"420v"),
         _ => return None,
     })
 }
@@ -669,12 +671,23 @@ fn linear_format(format: u32) -> Option<u32> {
 fn linearize_lossless(p: &mut Props) -> bool {
     let Some(pixel_format) = linear_format(p.pixel_format) else { return false };
     let alpha = pixel_format == u32::from_be_bytes(*b"b3a8");
-    if p.plane_count != 0 && p.plane_count != if alpha { 2 } else { 1 } {
+    let nv12 = matches!(&pixel_format.to_be_bytes(), b"420f" | b"420v");
+    if p.plane_count != 0 && p.plane_count != if alpha || nv12 { 2 } else { 1 } {
         return false;
     }
     let mut width = p.width;
     let mut height = p.height;
-    for plane in &p.planes[..p.plane_count as usize] {
+    for (i, plane) in p.planes[..p.plane_count as usize].iter().enumerate() {
+        // The interleaved CbCr plane contains half as many samples along each axis.
+        // Its dimensions cannot be used to infer the full size for odd extents.
+        if nv12 && i == 1 {
+            if (plane.width != 0 && plane.width != width.div_ceil(2))
+                || (plane.height != 0 && plane.height != height.div_ceil(2))
+            {
+                return false;
+            }
+            continue;
+        }
         if width == 0 {
             width = plane.width;
         }
@@ -690,6 +703,7 @@ fn linearize_lossless(p: &mut Props) -> bool {
     }
     // Drop the compressed estimate, tile strides and offsets. layout_rows checks the
     // new linear extent, including host alignment, before any backing is allocated.
+    // With no plane overrides layout_at builds both NV12 planes exactly as for 420f/v.
     *p = Props { width, height, pixel_format, cache_mode: p.cache_mode, ..Default::default() };
     if alpha {
         p.plane_count = 2;
@@ -1556,12 +1570,69 @@ mod tests {
     }
 
     #[test]
+    fn lossless_springboard_snapshots_reuse_linear_nv12_layout() {
+        let _guard = TEST_ROWS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (source, target) in [(*b"&8f0", *b"420f"), (*b"&8v0", *b"420v")] {
+            for alignment in [64, 256] {
+                gpu::set_surface_row_alignment_for_test(alignment);
+                for (w, h) in [(1440u64, 3120u64), (1171, 2097)] {
+                    let mut original = Props {
+                        width: w,
+                        height: h,
+                        pixel_format: u32::from_be_bytes(source),
+                        cache_mode: 3,
+                        alloc_size: 0x6c8bc0,
+                        ..Default::default()
+                    };
+                    let mut linear = Props { pixel_format: u32::from_be_bytes(target), alloc_size: 0, ..original };
+                    assert!(layout(&mut linear));
+                    let mut tiled = original;
+                    tiled.plane_count = 2;
+                    tiled.planes[0] = Plane {
+                        width: w,
+                        height: h,
+                        bytes_per_element: 256,
+                        element_width: 16,
+                        element_height: 16,
+                        size: w * h,
+                        ..Default::default()
+                    };
+                    tiled.planes[1] = Plane {
+                        width: w.div_ceil(2),
+                        height: h.div_ceil(2),
+                        bytes_per_element: 512,
+                        offset: w * h,
+                        ..tiled.planes[0]
+                    };
+                    let mut derived = Props { width: 0, height: 0, ..tiled };
+                    for p in [&mut original, &mut tiled, &mut derived] {
+                        assert!(layout(p));
+                        assert_eq!(*p, linear);
+                        assert_eq!(p.planes[1].bytes_per_element, 2);
+                        assert_eq!(p.planes[1].width, w.div_ceil(2));
+                        assert_eq!(p.planes[1].height, h.div_ceil(2));
+                        assert!(p.planes[1].offset >= p.planes[0].size);
+                        assert!(p.alloc_size >= p.planes[1].offset + p.planes[1].size);
+                    }
+                    let mut bad = Props { pixel_format: u32::from_be_bytes(source), ..linear };
+                    bad.planes[1].width = w;
+                    assert!(!layout(&mut bad));
+                    bad.planes[1].width = w.div_ceil(2);
+                    bad.plane_count = 1;
+                    assert!(!layout(&mut bad));
+                }
+            }
+        }
+        gpu::set_surface_row_alignment_for_test(64);
+    }
+
+    #[test]
     fn lossless_rejects_unknown_formats_and_invalid_geometry() {
         let _guard = TEST_ROWS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let create = |p: Props| method(0, &[], &[], Some(&p), &mut Vec::new(), &mut Vec::new());
         let p = Props { width: 64, height: 64, pixel_format: u32::from_be_bytes(*b"&BGA"), ..Default::default() };
         assert_eq!(
-            create(Props { pixel_format: u32::from_be_bytes(*b"&8v0"), alloc_size: 1, ..p }),
+            create(Props { pixel_format: u32::from_be_bytes(*b"&???"), alloc_size: 1, ..p }),
             kIOReturnUnsupported
         );
         for invalid in [

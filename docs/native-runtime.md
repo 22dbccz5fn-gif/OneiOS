@@ -204,6 +204,23 @@ the earlier standalone protocol/policy crates written before `xnuhost --mode ike
   - Remaining work before cutover: Wi-Fi / Cellular / DNS takeover uplink (`dev.idroid.dns` in `launchd.plist`), universal
     Android camera provider (`V54` `AVCaptureSession.plist` path in `ISP.mediacapture`), Bluetooth / AirDrop / S Pen /
     thermal bridge parity, and lifting the 53-59 FPS release-fence/3-buffer ceiling to 120 FPS.
+- **Boot #22 on Galaxy S24 Ultra (`SM-S928B`, 2026-12-14, iOS 27.2.1 `24B156`, app versionCode 302)** used the
+  [integrated native runtime](https://github.com/akshaynexus/OneiOS/commit/8f6154f2) with a temporary
+  `ikernel-realtime=0` override. The first content frame arrived 11 seconds after xnuhost started. The
+  `cycle` command held the session for 20 seconds and restored One UI in place with SELinux enforcing
+  70 seconds after return was requested. Phone status then reported `session: none`. The override was removed.
+  - KMS set 1440×3120 at 120 Hz. The first Vulkan frame arrived through DMA-BUF scanout with acquire and
+    release fences. The startup sample delivered 65 frames in 1.02 seconds with zero drops and zero waits
+    for release. This run did not measure sustained animation FPS, app launch latency, or input latency.
+  - The runtime reported eight CPUs, uncapped CPU and GPU policy, and on-demand RAM with no session
+    memory cap, no locking, and a 1792 MiB return reserve. The device lacked a cgroup swap control.
+    Takeover set system swappiness to zero and restored 130 on return. The 30-second host sample recorded
+    zero swap-out, 26.4 °C case and 44.4 °C SoC. CPU7 averaged 1318 of 3398 MHz at 20% utilization over
+    that startup sample.
+  - Camera controls and lenses, lock-screen clock, and Safari playback were outside this boot test.
+    The codec bridge advertised H.264 and HEVC encode and an empty decode list.
+  - The same candidate passed 205 ikernel, 194 xnuhost native bridge, and 15 brightness host tests.
+    Android runtime packaging passed 15 dynamic ELF and 12 static binary checks.
 - The app and release entry points still default to hosted XNU (`engine=xnu`).
 
 ## Maintainer handoff

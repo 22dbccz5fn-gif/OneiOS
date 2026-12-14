@@ -3,7 +3,8 @@
 **Native iKernel, Boot 38.** The S24 Ultra HAL listed five roles and streamed front camera 1.
 No rear request reached the HAL. On 24B156, the rear groups need a readable `Extrinsics`
 property when their streams lack `CameraViewMatrix`. The guest ISP now reports an empty
-dictionary of calibrated port pairs. This leaves the physical lens routes and controls intact.
+dictionary of calibrated port pairs. The V54 profile also supplies `PixelSize` in micrometres
+and `FocalLength` in millimetres. This leaves the physical lens routes and controls intact.
 Host-tested only. See [the Boot 38 evidence, staging and phone checks](../../../docs/port-handoff/boot38-camera.md).
 
 **iKernel on the Galaxy S24 Ultra (2026-12-14).** Boot 24 enumerated five camera roles and

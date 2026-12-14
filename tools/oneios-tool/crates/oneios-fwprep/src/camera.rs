@@ -17,7 +17,9 @@ use crate::util::{errorf, mkdir_all, quote, read_file, write_file_atomic, Result
 pub struct CameraLens {
     pub width: i64,
     pub height: i64,
+    /// Fig PixelSize in micrometres, as supplied by iDroid CameraLink.
     pub pixel_size: Option<f64>,
+    /// Fig FocalLength in millimetres.
     pub focal_length: Option<f64>,
     pub lens_f_number: Option<f64>,
     pub has_auto_focus: Option<bool>,
@@ -29,9 +31,8 @@ const DEFAULT_CAMERA_PROFILE: &str = "System/Library/PrivateFrameworks/CMCapture
 const CMCAPTURE_REL: &str = "System/Library/PrivateFrameworks/CMCapture.framework";
 
 /// ANE/Apple-ISP/Prewarm boolean capability flags disabled in both `AVCaptureDeviceCommonSettings` and per-device
-/// entries (including nested sub-dictionaries) so `cameracaptured` stays idle at boot (no boot-time Metal compute
-/// shader prewarming of `StyleEngine::Apply`, `H13FastPostDemosaicProc`, or `PTEffect`) and uses clean 8-bit SDR NV12
-/// passthrough without ANE/SmartStyle/SoftISP/RAW failures on Android.
+/// entries (including nested sub-dictionaries) for 8-bit SDR NV12 passthrough. Some prewarming
+/// still happens on 24B156 even with these flags cleared.
 const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "BackgroundBlurSupported",
     "BackgroundReplacementSupported",
@@ -184,9 +185,9 @@ fn lens_port_and_role(name: &str) -> (&'static str, i64) {
     }
 }
 
-/// Default Samsung Galaxy S24 Ultra physical camera lens map at full 12 MP (4000x3000) still geometry with real
-/// optical metadata for Back Wide (24 mm f/1.7), Ultra Wide (13 mm f/2.2), Telephoto (67 mm f/2.4; 5x tele5
-/// switches at >=5x zoom), and Front (26 mm f/2.2). Boot 27 HAL min_fd in diopters was
+/// Default Samsung Galaxy S24 Ultra physical camera lens map at 12 MP (4000x3000). Nominal effective
+/// pitches describe the readout seen by Fig. Boot 38 reported 22/14/61/25 mm equivalent for wide,
+/// ultrawide, 3x and front. The 5x lens shares the telephoto port. Boot 27 HAL min_fd in diopters was
 /// 10 / 20 / 2.5 / 5 respectively. V54 minimumFocusDistance is in millimetres (1000 / min_fd).
 pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
     let mut lenses = HashMap::with_capacity(4);
@@ -195,7 +196,8 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
         CameraLens {
             width: 4000,
             height: 3000,
-            pixel_size: Some(0.0014),
+            // About 9.8 mm across 4080 active columns in the binned wide mode.
+            pixel_size: Some(2.4),
             focal_length: Some(6.3),
             lens_f_number: Some(1.7),
             has_auto_focus: Some(true),
@@ -207,7 +209,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
         CameraLens {
             width: 4000,
             height: 3000,
-            pixel_size: Some(0.0014),
+            pixel_size: Some(1.4),
             focal_length: Some(2.2),
             lens_f_number: Some(2.2),
             has_auto_focus: Some(true),
@@ -219,7 +221,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
         CameraLens {
             width: 4000,
             height: 3000,
-            pixel_size: Some(0.00112),
+            pixel_size: Some(1.12),
             focal_length: Some(7.9),
             lens_f_number: Some(2.4),
             has_auto_focus: Some(true),
@@ -231,7 +233,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
         CameraLens {
             width: 4000,
             height: 3000,
-            pixel_size: Some(0.00112),
+            pixel_size: Some(1.12),
             focal_length: Some(3.25),
             lens_f_number: Some(2.2),
             has_auto_focus: Some(true),
@@ -1305,6 +1307,22 @@ mod tests {
         };
 
         let back = by_name("Back Camera");
+        // The HAL rounds to whole mm and wide uses 4080x3060 before the common 12 MP crop.
+        // Reconstruct equivalent focal length from the serialized Fig properties to catch
+        // both millimetres leaking into PixelSize and the wrong sensor's pitch.
+        for (name, equiv_mm) in [
+            ("Back Camera", 22.0),
+            ("Back Ultra Wide Camera", 14.0),
+            ("Back Telephoto Camera", 61.0),
+            ("Front Camera", 25.0),
+        ] {
+            let props = by_name(name)["iDroidLensProperties"].as_dictionary().unwrap();
+            let pitch_um = props["PixelSize"].as_real().unwrap();
+            let focal_mm = props["FocalLength"].as_real().unwrap();
+            let diagonal_mm = 4000.0_f64.hypot(3000.0) * pitch_um / 1000.0;
+            let projected = focal_mm * 43.27 / diagonal_mm;
+            assert!((projected - equiv_mm).abs() < 1.0, "{name} projects to {projected} mm");
+        }
         assert_eq!(back.get("hasAutoFocus").and_then(PlistValue::as_boolean), Some(true));
         assert_eq!(back.get("manualFocusSupported").and_then(PlistValue::as_boolean), Some(true));
         assert_eq!(back.get("manualExposureSupported").and_then(PlistValue::as_boolean), Some(true));

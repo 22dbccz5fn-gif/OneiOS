@@ -46,6 +46,24 @@ that transport, the V54 groups and the existing focus, exposure, zoom,
 flash and torch commands. [Upstream NV12 packing](https://github.com/tiann/iDroid/pull/1019)
 runs after Camera2 opens. The parallel Rust packer needs no change here.
 
+## V54 lens geometry
+
+Separately from the [group initialization fix](https://github.com/akshaynexus/OneiOS/commit/e28b0775f7fa1cd607fc65e2bdc69d5fc6ac44ab),
+the installed profile gave Fig millimetre fractions for `PixelSize`.
+[CameraLink](https://github.com/tiann/iDroid/blob/4f79795334eaa7c6323c096ebaf842e37a57a26e/app/src/dev/idroid/panel/CameraLink.java)
+converts sensor width to micrometres before dividing by pixel count.
+The S24 defaults now use nominal effective pitches of 2.4, 1.4, 1.12
+and 1.12 micrometres for wide, ultrawide, 3x and front. The wide estimate
+uses the binned 4080-column readout. At the shared 4000x3000 dimensions,
+each projected 35 mm equivalent is within 1 mm of the corresponding
+Boot 38 HAL value (22, 14, 61 and 25 mm). These estimates do not supply
+relative lens poses. An explicit inventory keeps its own values.
+
+The host regenerated identical V54 output from the stock profile and
+the live Boot 38 profile. A second pass was byte-identical. Only four
+`PixelSize` entries changed in the decoded plist. Expected SHA-256 for
+this input is `ddf32d371d6a852c7b27fcc97e487fbb43e47600232e74a78fb0d415449cf434`.
+
 ## Validation and staging for [PR 275](https://github.com/akshaynexus/OneiOS/pull/275)
 
 Host-tested only. The provider regression checks the property list, copy
@@ -54,6 +72,7 @@ lens selection and control replay. Host tests cannot run CMCapture.
 
 ```sh
 cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool --bin oneios-tool build_ikernel_guest::
+cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-fwprep -p oneios-phone --lib
 cargo test --manifest-path runtime/Cargo.toml -p onecamera
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib ikernel_host::camera_link::
 cargo build --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
@@ -63,7 +82,7 @@ P=out/boot39-camera/guest/System/Library/MediaCapture/ISP.mediacapture
 "$T" ios codesign --verify "$P"
 ```
 
-All 11 guest, 67 camera and 22 camera-link tests passed. Signed arm64e
+All 11 guest, 99 fwprep, 140 phone-tool, 67 camera and 22 camera-link tests passed. Signed arm64e
 provider CDHash `56612a545bb30ddedbe84eb69ae93dd1a31a8a06`.
 With iOS stopped, use `"$T" phone ikernel sync-v54 --camera-provider "$P"`.
 No camera HAL, kernel or image rebuild is needed. Keep the old provider

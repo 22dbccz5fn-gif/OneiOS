@@ -799,13 +799,15 @@ fn flags_to_linux(flags: u64, prev: tcflag_t, map: &[(u64, tcflag_t)]) -> tcflag
     map.iter().filter(|&&(darwin, _)| flags & darwin != 0).fold(prev & !mask, |result, &(_, linux)| result | linux)
 }
 
-fn termios_to_darwin(lt: &termios) -> DarwinTermios {
+fn termios_to_darwin(lt: &termios2) -> DarwinTermios {
     let size = match lt.c_cflag & CSIZE {
         CS5 => 0,
         CS6 => 0x100,
         CS7 => 0x200,
         _ => 0x300,
     };
+    let output = lt.c_cflag & CBAUD;
+    let input = (lt.c_cflag & CIBAUD) >> IBSHIFT;
     let mut dt = DarwinTermios {
         iflag: flags_to_darwin(lt.c_iflag, kTermIflags, false),
         oflag: flags_to_darwin(lt.c_oflag, kTermOflags, true),
@@ -813,8 +815,8 @@ fn termios_to_darwin(lt: &termios) -> DarwinTermios {
         lflag: flags_to_darwin(lt.c_lflag, kTermLflags, false),
         cc: [0xff; 20],
         pad: [0; 4],
-        ispeed: baud_to_darwin(unsafe { cfgetispeed(lt) }),
-        ospeed: baud_to_darwin(unsafe { cfgetospeed(lt) }),
+        ispeed: baud_to_darwin(if input == B0 { output } else { input }),
+        ospeed: baud_to_darwin(output),
     };
     for &(darwin, linux, raw) in kTermCc {
         let v = lt.c_cc[linux];
@@ -823,7 +825,7 @@ fn termios_to_darwin(lt: &termios) -> DarwinTermios {
     dt
 }
 
-fn termios_to_linux(dt: &DarwinTermios, lt: &mut termios) {
+fn termios_to_linux(dt: &DarwinTermios, lt: &mut termios2) {
     let size = match dt.cflag & 0x300 {
         0x000 => CS5,
         0x100 => CS6,
@@ -838,10 +840,11 @@ fn termios_to_linux(dt: &DarwinTermios, lt: &mut termios) {
         let v = dt.cc[darwin];
         lt.c_cc[linux] = if !raw && v == 0xff { 0 } else { v };
     }
-    unsafe {
-        cfsetispeed(lt, baud_to_linux(dt.ispeed));
-        cfsetospeed(lt, baud_to_linux(dt.ospeed));
-    }
+    let input = baud_to_linux(dt.ispeed);
+    let output = baud_to_linux(dt.ospeed);
+    lt.c_cflag = (lt.c_cflag & !(CIBAUD | CBAUD)) | (input << IBSHIFT) | output;
+    lt.c_ispeed = baud_to_darwin(if input == B0 { output } else { input }) as speed_t;
+    lt.c_ospeed = baud_to_darwin(output) as speed_t;
 }
 
 unsafe fn do_ioctl_termios(fd: c_int, req: u32, arg: u64) -> Sys {
@@ -849,8 +852,9 @@ unsafe fn do_ioctl_termios(fd: c_int, req: u32, arg: u64) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     unsafe {
-        let mut lt = zeroed::<termios>();
-        if tcgetattr(fd, &mut lt) != 0 {
+        // The kernel stores independent input/output rates. Older libc termios accessors collapse the two.
+        let mut lt = zeroed::<termios2>();
+        if ioctl(fd, TCGETS2, &mut lt) != 0 {
             return Sys::fail(d::err(errno()));
         }
         if req == 0x40487413 {
@@ -858,12 +862,12 @@ unsafe fn do_ioctl_termios(fd: c_int, req: u32, arg: u64) -> Sys {
             return Sys::ok(0);
         }
         termios_to_linux(&ptr::read_unaligned(gp(arg)), &mut lt);
-        let act = match req {
-            0x80487415 => TCSADRAIN,
-            0x80487416 => TCSAFLUSH,
-            _ => TCSANOW,
+        let linux_req = match req {
+            0x80487415 => TCSETSW2,
+            0x80487416 => TCSETSF2,
+            _ => TCSETS2,
         };
-        host(tcsetattr(fd, act, &lt))
+        host(ioctl(fd, linux_req, &lt))
     }
 }
 
@@ -2860,19 +2864,15 @@ mod tests {
 
     #[test]
     fn termios_round_trip() {
-        let mut lt: termios = unsafe { zeroed() };
+        let mut lt: termios2 = unsafe { zeroed() };
         lt.c_iflag = IGNBRK | ICRNL | IXON | IUTF8;
         lt.c_oflag = OPOST | ONLCR | XTABS;
-        lt.c_cflag = CS7 | CREAD | PARENB | CLOCAL;
+        lt.c_cflag = CS7 | CREAD | PARENB | CLOCAL | (B115200 << IBSHIFT) | B57600;
         lt.c_lflag = ECHO | ECHOE | ISIG | ICANON | NOFLSH;
         lt.c_cc[VINTR] = 3;
         lt.c_cc[VEOF] = 0; // Linux disabled -> Darwin 0xff
         lt.c_cc[VMIN] = 0; // raw -> stays 0
         lt.c_cc[VTIME] = 5;
-        unsafe {
-            cfsetispeed(&mut lt, B115200);
-            cfsetospeed(&mut lt, B57600);
-        }
 
         let dt = termios_to_darwin(&lt);
         assert_eq!(dt.iflag, 0x0001 | 0x0100 | 0x0200 | 0x4000);
@@ -2886,7 +2886,7 @@ mod tests {
         assert_eq!(dt.ispeed, 115200);
         assert_eq!(dt.ospeed, 57600);
 
-        let mut rt: termios = unsafe { zeroed() };
+        let mut rt: termios2 = unsafe { zeroed() };
         termios_to_linux(&dt, &mut rt);
         assert_eq!(rt.c_iflag, lt.c_iflag);
         assert_eq!(rt.c_oflag, lt.c_oflag);
@@ -2896,8 +2896,13 @@ mod tests {
         assert_eq!(rt.c_cc[VEOF], 0);
         assert_eq!(rt.c_cc[VMIN], 0);
         assert_eq!(rt.c_cc[VTIME], 5);
-        assert_eq!(unsafe { cfgetispeed(&rt) }, B115200);
-        assert_eq!(unsafe { cfgetospeed(&rt) }, B57600);
+        assert_eq!((rt.c_ispeed, rt.c_ospeed), (115200, 57600));
+
+        let follows_output = DarwinTermios { ispeed: 0, ..dt };
+        termios_to_linux(&follows_output, &mut rt);
+        assert_eq!(rt.c_cflag & CIBAUD, 0);
+        assert_eq!((rt.c_ispeed, rt.c_ospeed), (57600, 57600));
+        assert_eq!(termios_to_darwin(&rt).ispeed, 57600);
     }
 
     #[test]

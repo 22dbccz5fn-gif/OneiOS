@@ -299,6 +299,9 @@ were also recorded in Boot 21. The Boot 23 S Pen reader and digitizer registered
 in the capture. Bluetooth audio, pen pressure/hover on the updated build, and iPhone AirDrop
 transfers remain unverified. Native AirDrop still needs the AWDL control and packet path.
 
+iKernel translates terminal settings through Linux's `termios2` ioctls so Darwin applications
+can retain separate input and output baud rates across supported libc versions.
+
 ### iDroid backports
 
 The native runtime carries selected changes from

@@ -39,6 +39,8 @@ const DARWIN_IP_RECVTTL: c_int = 24;
 const DARWIN_IP_BOUND_IF: c_int = 25;
 const DARWIN_IP_PKTINFO: c_int = 26;
 const DARWIN_IP_MULTICAST_IFINDEX: c_int = 66;
+const DARWIN_MCAST_JOIN_GROUP: c_int = 80;
+const DARWIN_MCAST_LEAVE_GROUP: c_int = 81;
 const DARWIN_IPV6_UNICAST_HOPS: c_int = 4;
 const DARWIN_IPV6_MULTICAST_IF: c_int = 9;
 const DARWIN_IPV6_MULTICAST_HOPS: c_int = 10;
@@ -2649,6 +2651,71 @@ fn translate_ipv6_mreq_to_linux(mut mreq: ipv6_mreq) -> Result<ipv6_mreq, c_int>
     Ok(mreq)
 }
 
+// 24B156 mDNSResponder uses the RFC 3678 API for both families. Darwin packs group_req
+// to four bytes (netinet/in.h), while Linux aligns sockaddr_storage to eight on arm64.
+const DARWIN_GROUP_REQ_SIZE: usize = 4 + 128;
+
+fn translate_group_request(
+    level: c_int,
+    raw: &[u8; DARWIN_GROUP_REQ_SIZE],
+    linux_index: impl FnOnce(u32) -> Result<u32, c_int>,
+) -> Result<group_req, c_int> {
+    let mut index = u32::from_ne_bytes(raw[..4].try_into().unwrap());
+    let group = &raw[4..];
+    // SAFETY: zero is valid for group_req. Fill only the selected sockaddr, ignoring guest padding.
+    let mut request: group_req = unsafe { zeroed() };
+    match (level, group[0], group[1]) {
+        (IPPROTO_IP, 16, 2) => {
+            let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&group[4..8]).unwrap());
+            if !ip.is_multicast() {
+                return Err(d::EINVAL_);
+            }
+            request.gr_interface = linux_index(index)?;
+            // SAFETY: gr_group has the size and alignment of sockaddr_storage.
+            let addr = unsafe { &mut *ptr::from_mut(&mut request.gr_group).cast::<sockaddr_in>() };
+            addr.sin_family = AF_INET as _;
+            addr.sin_addr.s_addr = u32::from_ne_bytes(ip.octets());
+        }
+        (IPPROTO_IPV6, 28, 30) => {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&group[8..24]).unwrap());
+            let zone = u32::from_ne_bytes(group[24..28].try_into().unwrap());
+            if !ip.is_multicast() || (zone != 0 && index != 0 && zone != index) {
+                return Err(d::EINVAL_);
+            }
+            if zone != 0 {
+                index = zone;
+            }
+            request.gr_interface = linux_index(index)?;
+            // SAFETY: gr_group has the size and alignment of sockaddr_storage.
+            let addr = unsafe { &mut *ptr::from_mut(&mut request.gr_group).cast::<sockaddr_in6>() };
+            addr.sin6_family = AF_INET6 as _;
+            addr.sin6_addr.s6_addr = ip.octets();
+            if zone != 0 {
+                addr.sin6_scope_id = request.gr_interface;
+            }
+        }
+        _ => return Err(d::EINVAL_),
+    }
+    Ok(request)
+}
+
+fn set_group_membership(fd: c_int, level: c_int, opt: c_int, addr: u64, len: u64) -> Sys {
+    let mut raw = [0; DARWIN_GROUP_REQ_SIZE];
+    if len != raw.len() as u64 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !crate::bsd_sysctl::copy_in(raw.as_mut_ptr().cast(), addr, raw.len()) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let request = match translate_group_request(level, &raw, translate_darwin_ifindex_to_linux) {
+        Ok(request) => request,
+        Err(e) => return Sys::fail(e),
+    };
+    let linux_opt = if opt == DARWIN_MCAST_JOIN_GROUP { MCAST_JOIN_GROUP } else { MCAST_LEAVE_GROUP };
+    // SAFETY: pass a native group_req and its native size, never the packed guest structure.
+    host(unsafe { setsockopt(fd, level, linux_opt, ptr::from_ref(&request).cast(), size_of::<group_req>() as _) })
+}
+
 unsafe fn set_ipv6_group_membership(fd: c_int, linux_opt: c_int, mreq: ipv6_mreq) -> Sys {
     let translated = match translate_ipv6_mreq_to_linux(mreq) {
         Ok(m) => m,
@@ -2873,6 +2940,14 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
         {
             // Local socket pairs and inert control sockets have advisory options.
             return advisory_option(a, get);
+        }
+        if matches!(level, IPPROTO_IP | IPPROTO_IPV6)
+            && matches!(opt, DARWIN_MCAST_JOIN_GROUP | DARWIN_MCAST_LEAVE_GROUP)
+        {
+            if get {
+                return Sys::fail(d::ENOPROTOOPT_);
+            }
+            return set_group_membership(fd, level, opt, a[3], a[4]);
         }
         let out_if = get && level == IPPROTO_IP && opt == IP_OUT_IF;
         let mut nosigpipe = false;
@@ -4297,6 +4372,106 @@ mod tests {
             assert!(net_loopback(&ss));
             sin.sin_addr.s_addr = 0x08080808u32.to_be();
             assert!(!net_loopback(&ss));
+        }
+    }
+
+    #[test]
+    fn bonjour_group_requests_translate_en0_and_preserve_the_mdns_addresses() {
+        // lo0 often has the same index on both systems. Use a distinct synthetic wlan0 here.
+        let wlan = |index| {
+            assert_eq!(index, INTERFACE_INDEX);
+            Ok(37)
+        };
+        let mut group = [0u8; 132];
+        group[..4].copy_from_slice(&INTERFACE_INDEX.to_ne_bytes());
+        group[4..6].copy_from_slice(&[16, 2]);
+        group[8..12].copy_from_slice(&[224, 0, 0, 251]);
+        let v4 = translate_group_request(IPPROTO_IP, &group, wlan).unwrap();
+        assert_eq!(v4.gr_interface, 37);
+        assert_eq!(v4.gr_group.ss_family as c_int, AF_INET);
+        // SAFETY: the selected family determines the sockaddr layout inside storage.
+        let addr = unsafe { &*ptr::from_ref(&v4.gr_group).cast::<sockaddr_in>() };
+        assert_eq!(addr.sin_addr.s_addr.to_ne_bytes(), [224, 0, 0, 251]);
+        group[8..12].copy_from_slice(&[192, 0, 2, 1]);
+        assert!(matches!(translate_group_request(IPPROTO_IP, &group, wlan), Err(d::EINVAL_)));
+
+        let mdns = "ff02::fb".parse::<Ipv6Addr>().unwrap().octets();
+        group[4..].fill(0);
+        group[4..6].copy_from_slice(&[28, 30]);
+        group[12..28].copy_from_slice(&mdns);
+        group[28..32].copy_from_slice(&INTERFACE_INDEX.to_ne_bytes());
+        for index in [INTERFACE_INDEX, 0] {
+            group[..4].copy_from_slice(&index.to_ne_bytes());
+            let v6 = translate_group_request(IPPROTO_IPV6, &group, wlan).unwrap();
+            assert_eq!(v6.gr_interface, 37);
+            assert_eq!(v6.gr_group.ss_family as c_int, AF_INET6);
+            // SAFETY: the selected family determines the sockaddr layout inside storage.
+            let addr = unsafe { &*ptr::from_ref(&v6.gr_group).cast::<sockaddr_in6>() };
+            assert_eq!(addr.sin6_addr.s6_addr, mdns);
+            assert_eq!(addr.sin6_scope_id, 37);
+        }
+    }
+
+    #[test]
+    fn bonjour_packed_group_requests_join_and_leave_both_families_on_loopback() {
+        // 24B156 mDNSResponder uses RFC 3678, with the sockaddr immediately after gr_interface.
+        // Use the guest ABI numbers directly. Never join a physical interface or transmit a packet.
+        unsafe {
+            let page = mmap(
+                (vm::kGuestLo + 0x910000) as *mut c_void,
+                vm::kPage as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert!(vm::range_in_guest(page as u64, vm::kPage));
+            let request = page.cast::<[u8; 132]>();
+            for (family, level) in [(2, IPPROTO_IP), (30, IPPROTO_IPV6)] {
+                let socket = open_socket(family, SOCK_DGRAM, 0);
+                assert_eq!(socket.err, 0);
+                let call = |opt, len| {
+                    let mut result = Sys::default();
+                    let args = [socket.v0, level as u64, opt, request as u64, len];
+                    assert!(net_call(B_setsockopt, &args, &mut result));
+                    result
+                };
+                let mut group = [0u8; 132];
+                group[..4].copy_from_slice(&bsd_if::IFINDEX_LO.to_ne_bytes());
+                if family == 2 {
+                    group[4..6].copy_from_slice(&[16, 2]);
+                    group[8..12].copy_from_slice(&[224, 0, 0, 251]);
+                } else {
+                    group[4..6].copy_from_slice(&[28, 30]);
+                    group[12..28].copy_from_slice(&"ff02::fb".parse::<Ipv6Addr>().unwrap().octets());
+                }
+                request.write(group);
+                assert_eq!(call(80, 132), Sys::ok(0));
+                assert_ne!(call(80, 132).err, 0, "the kernel must see a duplicate join");
+                assert_eq!(call(81, 132), Sys::ok(0));
+                assert_ne!(call(81, 132).err, 0, "the membership must actually be gone");
+                assert_eq!(call(80, 131), Sys::fail(d::EINVAL_));
+                let mut invalid = group;
+                invalid[..4].copy_from_slice(&999u32.to_ne_bytes());
+                request.write(invalid);
+                assert_eq!(call(80, 132), Sys::fail(d::EADDRNOTAVAIL_));
+                invalid = group;
+                invalid[5] = if family == 2 { 30 } else { 2 };
+                request.write(invalid);
+                assert_eq!(call(80, 132), Sys::fail(d::EINVAL_));
+                if family == 30 {
+                    group[28..32].copy_from_slice(&INTERFACE_INDEX.to_ne_bytes());
+                    request.write(group);
+                    assert_eq!(call(80, 132), Sys::fail(d::EINVAL_));
+                    group[28..32].copy_from_slice(&bsd_if::IFINDEX_LO.to_ne_bytes());
+                    request.write(group);
+                    assert_eq!(call(80, 132), Sys::ok(0));
+                    assert_eq!(call(81, 132), Sys::ok(0));
+                }
+                net_fd_closed(socket.v0 as c_int);
+                close(socket.v0 as c_int);
+            }
+            munmap(page, vm::kPage as usize);
         }
     }
 

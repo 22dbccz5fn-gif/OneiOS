@@ -71,6 +71,27 @@ interface index before passing it to Linux and preserves that index for
 `IP_MULTICAST_IFINDEX` reads. These changes leave listener restrictions,
 pairing and authentication in place.
 
+### Boot 38 and multicast membership
+
+On 2026-12-14 the S24 Ultra ran the [earlier Bonjour changes](https://github.com/akshaynexus/OneiOS/commit/8c862337f9d17551b73a5ed56bf64c3a9783ff0d).
+The log records DHCP leases at 325863.358 and 325926.370, multicast routes
+and `allmulti=on` at 325863.564 and 325926.751, and `airplayd` reading
+`kern.hv_vmm_present -> 0` at 325976.753. On the live phone, mDNSResponder
+held wildcard UDP port 5353 sockets for IPv4 and IPv6. Neither
+`/proc/net/igmp` nor `/proc/net/igmp6` showed an mDNS membership on any
+interface. Both receivers were missing in native mode on a LAN where they
+worked with hosted XNU. The two `wifi control: leave` records at 325923.703
+and 325985.818 do not establish why the guest disconnected.
+
+The stock 24B156 mDNSResponder uses `MCAST_JOIN_GROUP` and
+`MCAST_LEAVE_GROUP` (Darwin options 80 and 81) for both address families.
+iKernel returned `ENOPROTOOPT` for both. It now reads Darwin's 132-byte
+`group_req`, converts the interface index and group address to the Linux
+layout, and submits the join or leave on the requesting socket. Conflicting
+IPv6 zones and unknown interface indexes fail. Membership stays under the
+guest's control, including after DHCP or a reconnect. This change requires
+an updated iKernel binary and no image or settings change.
+
 ## AirPlay mirroring
 
 Boot 24 started `airplayd` and the MediaCodec helper. Its only logged encoder open
@@ -100,7 +121,7 @@ cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib -- ikernel_host::
 (cd runtime/ikernel && cargo check --locked --release --target aarch64-linux-android)
 ```
 
-The changes above are host-tested only. Stage the updated native runtime with matching
+The Boot 38 multicast fix is host-tested only. Stage the updated native runtime with matching
 `xnuhost` and `ikernel` binaries. On the phone, keep the same network connected through
 background scans, the previous 111-second failure point and a DHCP renewal. Check
 `wifi control: DHCP lease` for the timers, verify uninterrupted traffic and confirm
@@ -113,14 +134,23 @@ For AirDrop, look for `awdl: Wonder wonder0 up` and an `AWDL: peer` line marked
 compare checksums. Repeat after toggling Wi-Fi. Check that returning to One UI removes
 the session TAP and restores station connectivity.
 
-The Bonjour host test joins the IPv4 mDNS group on loopback at an ephemeral
-port, sends a service name with TTL zero and checks the received interface.
-It does not exercise a receiver or the phone radio.
+The new Bonjour regression reproduced Darwin error 42 on the first join
+before the fix. It checks real IPv4 and IPv6 joins and leaves on loopback,
+including duplicate joins and repeated leaves. A separate test maps a
+synthetic `en0` index to a different Linux index. The earlier IPv4 test uses
+`IP_ADD_MEMBERSHIP` and checks the incoming interface with a TTL-zero
+datagram. None of these tests exercises the phone radio or a receiver.
+All 268 iKernel host tests and both Android target checks passed for this
+change, as did `oneios-tool build ikernel rust`.
 
-For AirPlay, first confirm an Apple receiver advertises `_airplay._tcp` or
-`_raop._tcp` on the same LAN. Verify that the receiver appears after the
-phone gets a lease and reappears after Wi-Fi reconnects, including with
-cellular enabled. Complete normal pairing and mirror a moving screen. Look for a full-size
+For AirPlay, first confirm a receiver advertises `_airplay._tcp` or
+`_raop._tcp` on the same LAN. With the browser open after DHCP, check the
+phone's network namespace for `FB0000E0` (224.0.0.251) under `wlan0` in
+`/proc/net/igmp` and, when IPv6 link-local is ready,
+`ff0200000000000000000000000000fb` (ff02::fb) in `/proc/net/igmp6` on that interface.
+Verify that the receiver appears after the phone gets a lease and reappears
+after Wi-Fi reconnects, including with cellular enabled. Complete normal
+pairing and mirror a moving screen. Look for a full-size
 `ikernel: codec: encode session` with `avc1` or `hvc1` and verify sustained playback
 on the receiver through rotation, stop and restart. The host codec tests exercise
 the socket protocol, packed BGRA input, tile encoding and delayed duplicate replies.

@@ -164,6 +164,32 @@ pub struct BtConfig {
     pub open_timeout_ms: u64,
     /// Send an internal `HCI_Reset` (`0x0c03`) on client connect before handing off to the guest.
     pub reset_on_open: bool,
+    coex: Option<Arc<RadioCoex>>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RadioCoex {
+    pub(super) infra: std::sync::atomic::AtomicU16,
+    pub(super) awdl_active: AtomicBool,
+}
+
+unsafe extern "C" {
+    fn oneios_native_bt_coex(active: i32, infra: u32, opcode: u16, params: *mut u8, length: u32);
+}
+
+impl RadioCoex {
+    fn shape(&self, packet: &mut [u8]) {
+        let [lo, hi, length, params @ ..] = packet else { return };
+        let opcode = u16::from_le_bytes([*lo, *hi]);
+        if !matches!(opcode, 0x200b | 0x2041) || usize::from(*length) != params.len() {
+            return;
+        }
+        let active = self.awdl_active.load(Ordering::Acquire);
+        let infra = self.infra.load(Ordering::Acquire);
+        unsafe {
+            oneios_native_bt_coex(i32::from(active), u32::from(infra), opcode, params.as_mut_ptr(), u32::from(*length))
+        };
+    }
 }
 
 impl BtConfig {
@@ -172,7 +198,7 @@ impl BtConfig {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.join("bt.mac").display().to_string());
-        Self { socket_path, mac_file_path, open_timeout_ms: DEFAULT_OPEN_TIMEOUT_MS, reset_on_open: true }
+        Self { socket_path, mac_file_path, open_timeout_ms: DEFAULT_OPEN_TIMEOUT_MS, reset_on_open: true, coex: None }
     }
 }
 
@@ -320,13 +346,14 @@ pub struct BtServer {
 impl BtServer {
     /// Probes the phone's Bluetooth HAL (HIDL 1.1/1.0 or AIDL) — or uses the in-process simulator when
     /// `use_sim` is true — and starts listening on `socket_path`. Returns `None` when no HAL is available.
-    pub fn start(socket_path: String, use_sim: bool) -> Option<Self> {
-        let cfg = BtConfig::new(socket_path);
+    pub(super) fn start(socket_path: String, use_sim: bool, coex: Option<Arc<RadioCoex>>) -> Option<Self> {
+        let mut cfg = BtConfig::new(socket_path);
         if use_sim {
             let address = FALLBACK_BT_MAC;
             hci_sim::set_address(address);
             return Self::start_with(cfg, hci_sim::open_sim, address, "sim");
         }
+        cfg.coex = coex;
         let hal = hci_hidl::probe();
         if hal <= 0 {
             logi!("ikernel: bt: off (no Bluetooth HAL registered; probe={})", hal);
@@ -682,9 +709,12 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
                     loge!("ikernel: bt: dropped {} invalid H4 byte(s) from guest stream", errs);
                 }
             }
-            for (kind, payload) in frames {
+            for (kind, mut payload) in frames {
                 if kind == H4_COMMAND && payload.len() >= 2 {
                     guest_cmds += 1;
+                    if let Some(coex) = &cfg.coex {
+                        coex.shape(&mut payload);
+                    }
                 }
                 if cmd_trace.len() < INIT_TRACE_MAX {
                     cmd_trace.push(format_cmd_tag(kind, &payload));
@@ -1156,5 +1186,22 @@ mod tests {
 
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_awdl_uses_hosted_scan_coexistence_limits() {
+        let coex = RadioCoex::default();
+        let command = [0x0b, 0x20, 7, 0, 64, 0, 48, 0, 0, 0];
+        let mut scan = command;
+        coex.shape(&mut scan);
+        assert_eq!(scan, command);
+        coex.awdl_active.store(true, Ordering::Release);
+        coex.shape(&mut scan);
+        assert_eq!(&scan[4..8], &[64, 0, 16, 0]);
+        coex.infra.store(2437, Ordering::Release);
+        let mut extended = [0x41, 0x20, 13, 1, 0, 5, 0, 64, 0, 48, 0, 1, 48, 0, 48, 0];
+        coex.shape(&mut extended);
+        assert_eq!(&extended[7..11], &[160, 0, 16, 0]);
+        assert_eq!(&extended[12..16], &[80, 0, 16, 0]);
     }
 }

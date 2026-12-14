@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 
 use super::awdl_link::{self, AwdlLink};
+use super::bt_link::RadioCoex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -338,7 +339,7 @@ impl NetUplink {
                 let live = ctl.live.lock().unwrap_or_else(PoisonError::into_inner);
                 (live.powered, awdl_infra(&live))
             };
-            match AwdlLink::start(ifname, scratch_trimmed, mac, host_country(), state) {
+            match AwdlLink::start(ifname, scratch_trimmed, mac, host_country(), state, control.ctl.coex.clone()) {
                 Ok(link) => {
                     if let Some(link) = &link {
                         let _ = control.ctl.awdl_wake.set(link.wake.clone());
@@ -359,6 +360,11 @@ impl NetUplink {
     /// The live Wi-Fi state iOS sees (power, link, network, address).
     pub fn live(&self) -> Option<LiveWifi> {
         self.control.as_ref().map(|c| c.ctl.live_snapshot())
+    }
+
+    pub(super) fn radio_coex(&self) -> Option<Arc<RadioCoex>> {
+        self.awdl.as_ref()?;
+        self.control.as_ref().map(|control| control.ctl.coex.clone())
     }
 
     pub fn resolv_conf_path(&self) -> &str {
@@ -2573,6 +2579,7 @@ struct Ctl {
     events_dropped: AtomicU32,
     stop: AtomicBool,
     awdl_wake: OnceLock<Arc<OwnedFd>>,
+    coex: Arc<RadioCoex>,
 }
 
 fn awdl_infra(live: &LiveWifi) -> u16 {
@@ -2595,6 +2602,7 @@ impl Ctl {
             events_dropped: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             awdl_wake: OnceLock::new(),
+            coex: Arc::new(RadioCoex::default()),
         }
     }
 
@@ -2606,7 +2614,9 @@ impl Ctl {
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
         let old = (live.powered, awdl_infra(&live));
         let result = f(&mut live);
-        if old != (live.powered, awdl_infra(&live)) {
+        let new = (live.powered, awdl_infra(&live));
+        if old != new {
+            self.coex.infra.store(new.1, Ordering::Release);
             if let Some(wake) = self.awdl_wake.get() {
                 awdl_link::wake(wake.as_raw_fd());
             }

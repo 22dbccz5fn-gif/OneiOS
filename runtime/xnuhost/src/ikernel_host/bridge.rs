@@ -388,8 +388,10 @@ impl Bridge {
                 PenReader::start(self.panel.clone(), pcfg, on_pen_touch);
         }
         if !self.paths.bt_disabled && !self.paths.bt_socket.is_empty() {
+            let coex =
+                self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::radio_coex);
             *self.bt.lock().unwrap_or_else(|e| e.into_inner()) =
-                BtServer::start(self.paths.bt_socket.clone(), self.paths.bt_sim);
+                BtServer::start(self.paths.bt_socket.clone(), self.paths.bt_sim, coex);
         }
         if !self.paths.gnss_socket.is_empty() {
             *self.gnss.lock().unwrap_or_else(|e| e.into_inner()) = GnssServer::start(self.paths.gnss_socket.clone());

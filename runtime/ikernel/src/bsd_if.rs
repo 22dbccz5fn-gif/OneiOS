@@ -1171,6 +1171,11 @@ pub fn net_necp_interfaces() -> (u32, bool) {
     (ifaces.primary_index, ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()))
 }
 
+pub fn awdl_mac() -> Option<[u8; 6]> {
+    let _ = linux_awdl_index()?;
+    read_sysfs_mac(IFNAME_AWDL.to_bytes())
+}
+
 /// Effective MTU for a Darwin interface index.
 pub fn net_if_mtu(index: u32) -> u32 {
     match index {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Native AWDL uses a Linux Ethernet TAP and the same Wonder and protocol engines as hosted XNU.
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -16,10 +17,15 @@ use onebridges::wifi::wlan::PhoneWonder;
 use onebridges::wifi::wonder::freq_ok;
 
 use super::awdl_tap::{AwdlTap, FRAME_MAX};
+use super::bt_link::RadioCoex;
 use super::net_uplink::{listen_seqpacket, CTL_REPLY};
 use xh_core::{loge, logi};
 
 const OP: u16 = 17;
+const SUBSCRIBE: u16 = 18;
+const SYNC_STATE_CHANGED: u32 = 46;
+const PEER_PRESENCE: u32 = 47;
+const EVENTS_LIMIT: usize = 64;
 const LIMIT: usize = 4096;
 const MAX_CLIENTS: usize = 16;
 const CREATE: i32 = 94;
@@ -91,6 +97,9 @@ struct Radio {
     infra: u16,
     channels: u16,
     completions: Vec<(u16, u8)>,
+    peers: Vec<([u8; 6], bool, i8)>,
+    events: Vec<Vec<u8>>,
+    coex: Arc<RadioCoex>,
 }
 
 // C calls these synchronously, exclusively on the worker, with the stable Box<Radio> pointer.
@@ -107,6 +116,7 @@ unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i
         return libc::EADDRNOTAVAIL;
     }
     unsafe { std::ptr::copy_nonoverlapping(state.mac.as_ptr(), air, 6) };
+    radio.coex.awdl_active.store(true, Ordering::Release);
     0
 }
 
@@ -114,6 +124,7 @@ unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i
 unsafe extern "C" fn native_awdl_radio_stop(ctx: *mut Radio) {
     let radio = unsafe { &mut *ctx };
     radio.wonder.disable();
+    radio.coex.awdl_active.store(false, Ordering::Release);
     radio.completions.clear();
 }
 
@@ -156,7 +167,29 @@ unsafe extern "C" fn native_awdl_transmit(
 unsafe extern "C" fn native_awdl_deliver(ctx: *mut Radio, frame: *const u8, len: usize) {
     let radio = unsafe { &mut *ctx };
     let frame = unsafe { std::slice::from_raw_parts(frame, len) };
-    let _ = radio.tap.write_frame(frame);
+    if link_local_frame(frame) {
+        let _ = radio.tap.write_frame(frame);
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn native_awdl_peer(ctx: *mut Radio, mac: *const [u8; 6], present: i32, rssi: i8) {
+    let radio = unsafe { &mut *ctx };
+    radio.peers.push((unsafe { *mac }, present != 0, rssi));
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn native_awdl_event(ctx: *mut Radio, id: u32, data: *const u8, len: u32) {
+    let radio = unsafe { &mut *ctx };
+    if len > 0xff0 || radio.events.len() >= EVENTS_LIMIT {
+        return;
+    }
+    let mut packet = Vec::with_capacity(4 + len as usize);
+    packet.extend_from_slice(&id.to_le_bytes());
+    if len != 0 {
+        packet.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len as usize) });
+    }
+    radio.events.push(packet);
 }
 
 #[unsafe(no_mangle)]
@@ -172,6 +205,8 @@ struct Worker {
     powered: bool,
     country: [u8; 2],
     created: bool,
+    peers: BTreeMap<[u8; 6], (u16, i8)>,
+    peer_handle: u16,
 }
 
 impl Worker {
@@ -185,6 +220,29 @@ impl Worker {
             // Frees the core before its callback context can be dropped.
             unsafe { oneios_native_awdl_free(core.as_ptr()) };
         }
+    }
+
+    fn update_peers(&mut self) -> Vec<[u8; 72]> {
+        let mut events = Vec::new();
+        for (mac, present, rssi) in self.radio.peers.drain(..) {
+            if present == self.peers.contains_key(&mac) {
+                continue;
+            }
+            if let Err(error) = self.radio.tap.set_peer(mac, present) {
+                loge!("ikernel: native awdl: peer neighbor update failed: {error}");
+                if present {
+                    continue;
+                }
+            }
+            self.peer_handle = self.peer_handle.wrapping_add(1).max(1);
+            if present {
+                self.peers.insert(mac, (self.peer_handle, rssi));
+            } else {
+                self.peers.remove(&mac);
+            }
+            events.push(peer_event(mac, self.peer_handle, present, rssi));
+        }
+        events
     }
 
     fn station(&mut self, powered: bool, freq: u16) {
@@ -298,6 +356,9 @@ impl Worker {
             if n == 0 {
                 break;
             }
+            if !link_local_frame(&frame[..n]) {
+                continue;
+            }
             if let Some(core) = self.core.filter(|_| self.radio.wonder.is_running()) {
                 unsafe { oneios_native_awdl_output(core.as_ptr(), frame.as_mut_ptr(), n, self.now()) };
             }
@@ -339,6 +400,17 @@ impl Worker {
     }
 }
 
+fn link_local_frame(frame: &[u8]) -> bool {
+    let Some(ipv6) = frame.get(14..54).filter(|ip| frame[12..14] == [0x86, 0xdd] && ip[0] >> 4 == 6) else {
+        return false;
+    };
+    let local = |addr: &[u8]| addr[0] == 0xfe && addr[1] & 0xc0 == 0x80;
+    let source = &ipv6[8..24];
+    let dest = &ipv6[24..40];
+    let group = dest[0] == 0xff && dest[1] & 0xf == 2;
+    (local(source) && (local(dest) || group)) || (source == [0; 16] && group && ipv6[6] == 58)
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         self.clear();
@@ -359,6 +431,7 @@ impl AwdlLink {
         mac: [u8; 6],
         country: [u8; 2],
         state: impl Fn() -> (bool, u16) + Send + 'static,
+        coex: Arc<RadioCoex>,
     ) -> io::Result<Option<Self>> {
         let Some(ops) = PhoneWonder::open() else { return Ok(None) };
         let mut wonder = AwdlSession::new(ops, station, mac);
@@ -382,11 +455,22 @@ impl AwdlLink {
             infra: 0,
             channels: (caps.channels_mask & 7) as u16,
             completions: Vec::new(),
+            peers: Vec::new(),
+            events: Vec::new(),
+            coex,
         });
         let (wake_fd, stopping) = (wake.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("ikernel-awdl".into()).spawn(move || {
-            let mut worker =
-                Worker { radio, core: None, started: Instant::now(), powered: false, country, created: false };
+            let mut worker = Worker {
+                radio,
+                core: None,
+                started: Instant::now(),
+                powered: false,
+                country,
+                created: false,
+                peers: BTreeMap::new(),
+                peer_handle: 0,
+            };
             serve(&mut worker, listener, wake_fd, stopping, state);
         });
         match thread {
@@ -422,6 +506,31 @@ fn pollfd(fd: RawFd) -> libc::pollfd {
     libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
 }
 
+fn peer_event(mac: [u8; 6], handle: u16, present: bool, rssi: i8) -> [u8; 72] {
+    let mut event = [0; 72];
+    event[..4].copy_from_slice(&PEER_PRESENCE.to_le_bytes());
+    event[4..10].copy_from_slice(&mac);
+    event[10..12].copy_from_slice(&handle.to_le_bytes());
+    event[12..16].copy_from_slice(&u32::from(!present).to_le_bytes());
+    event[16..20].copy_from_slice(&i32::from(rssi).to_le_bytes());
+    event[20..24].copy_from_slice(&(if present { 100i32 } else { 0 }).to_le_bytes());
+    event
+}
+
+fn send_packet(fd: RawFd, packet: &[u8]) -> bool {
+    let sent = unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+    sent == packet.len() as isize
+}
+
+fn send_events(subscribers: &mut Vec<OwnedFd>, worker: &mut Worker) {
+    for event in worker.update_peers() {
+        subscribers.retain(|fd| send_packet(fd.as_raw_fd(), &event));
+    }
+    for event in worker.radio.events.drain(..) {
+        subscribers.retain(|fd| send_packet(fd.as_raw_fd(), &event));
+    }
+}
+
 fn serve(
     worker: &mut Worker,
     listener: OwnedFd,
@@ -430,12 +539,14 @@ fn serve(
     state: impl Fn() -> (bool, u16),
 ) {
     let mut clients = Vec::<(OwnedFd, Instant)>::with_capacity(MAX_CLIENTS);
+    let mut subscribers = Vec::<OwnedFd>::new();
     let mut fds = Vec::with_capacity(4 + MAX_CLIENTS);
     while !stop.load(Ordering::Acquire) {
         let (powered, freq) = state();
         worker.station(powered, freq);
         let timeout = worker.timer();
-        let timeout = clients.first().map_or(timeout, |(_, expires)| {
+        send_events(&mut subscribers, worker);
+        let timeout = clients.iter().map(|(_, expires)| expires).min().map_or(timeout, |expires| {
             let due = expires.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128)
                 as i32;
             if timeout < 0 {
@@ -452,6 +563,7 @@ fn serve(
             pollfd(worker.radio.wonder.rx_handle().unwrap_or(-1)),
         ]);
         fds.extend(clients.iter().map(|(fd, _)| pollfd(fd.as_raw_fd())));
+        fds.extend(subscribers.iter().map(|fd| pollfd(fd.as_raw_fd())));
         if let Err(error) = xh_core::fd::poll_slice(&mut fds, timeout, false) {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -479,16 +591,21 @@ fn serve(
             worker.read_radio();
         }
         let now = Instant::now();
-        let mut ready = fds[4..].iter();
-        clients.retain(|(fd, expires)| {
-            let Some(poll) = ready.next() else { return false };
+        let (ready, subscriptions) = fds[4..].split_at(clients.len());
+        let mut subscriptions = subscriptions.iter();
+        subscribers.retain(|_| subscriptions.next().is_some_and(|p| p.revents == 0));
+        send_events(&mut subscribers, worker);
+        for (index, poll) in ready.iter().enumerate().rev() {
             if poll.revents & libc::POLLIN != 0 {
-                respond(fd.as_raw_fd(), worker);
-                false
-            } else {
-                poll.revents == 0 && *expires > now
+                let (fd, _) = clients.swap_remove(index);
+                if respond(fd.as_raw_fd(), worker) {
+                    subscribers.push(fd);
+                }
+                send_events(&mut subscribers, worker);
+            } else if poll.revents != 0 || clients[index].1 <= now {
+                clients.swap_remove(index);
             }
-        });
+        }
         if fds[1].revents & libc::POLLIN != 0 {
             for _ in 0..MAX_CLIENTS {
                 let fd = unsafe {
@@ -503,7 +620,7 @@ fn serve(
                     break;
                 }
                 let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-                if clients.len() < MAX_CLIENTS {
+                if clients.len() + subscribers.len() < MAX_CLIENTS {
                     clients.push((fd, now + std::time::Duration::from_secs(2)));
                 }
             }
@@ -511,11 +628,18 @@ fn serve(
     }
 }
 
-fn respond(fd: RawFd, worker: &mut Worker) {
+fn respond(fd: RawFd, worker: &mut Worker) -> bool {
     let mut data = [0u8; 8 + 12 + LIMIT];
     let n = unsafe { libc::recv(fd, data.as_mut_ptr().cast(), data.len(), libc::MSG_TRUNC | libc::MSG_DONTWAIT) };
-    if n < 8 || n as usize > data.len() || data[..2] != OP.to_le_bytes() {
-        return;
+    if n < 8 || n as usize > data.len() {
+        return false;
+    }
+    let op = u16::from_le_bytes(data[..2].try_into().unwrap());
+    if op == SUBSCRIBE && n == 8 {
+        return subscribe(fd, &data[4..8], &worker.peers);
+    }
+    if op != OP {
+        return false;
     }
     let request = Request::parse(&data[8..n as usize]);
     let result = request.ok_or(libc::EINVAL).and_then(|req| worker.request(req));
@@ -531,7 +655,17 @@ fn respond(fd: RawFd, worker: &mut Worker) {
         }
         Err(error) => reply.extend_from_slice(&(-error).to_le_bytes()),
     }
-    unsafe { libc::send(fd, reply.as_ptr().cast(), reply.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+    send_packet(fd, &reply);
+    false
+}
+
+fn subscribe(fd: RawFd, seq: &[u8], peers: &BTreeMap<[u8; 6], (u16, i8)>) -> bool {
+    let mut ack = [0; 12];
+    ack[..2].copy_from_slice(&(SUBSCRIBE | CTL_REPLY).to_le_bytes());
+    ack[4..8].copy_from_slice(seq);
+    send_packet(fd, &ack)
+        && send_packet(fd, &SYNC_STATE_CHANGED.to_le_bytes())
+        && peers.iter().all(|(&mac, &(handle, rssi))| send_packet(fd, &peer_event(mac, handle, true, rssi)))
 }
 
 #[cfg(test)]
@@ -555,5 +689,43 @@ mod tests {
         assert_eq!(Request::parse(&request[..12]).unwrap().len, 20);
         request[0] = 2;
         assert!(Request::parse(&request[..12]).is_none());
+    }
+
+    #[test]
+    fn event_subscription_acks_then_replays_route_ready_peers() {
+        let (send, recv) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let addr = [2, 4, 6, 8, 10, 12];
+        let peers = BTreeMap::from([(addr, (5, -42))]);
+        assert!(subscribe(send.as_raw_fd(), &3u32.to_le_bytes(), &peers));
+        let mut data = [0; 72];
+        let mut receive = || unsafe {
+            let n = libc::recv(recv.as_raw_fd(), data.as_mut_ptr().cast(), data.len(), libc::MSG_DONTWAIT);
+            assert!(n >= 0);
+            data[..n as usize].to_vec()
+        };
+        assert_eq!(receive(), [18, 128, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(receive(), SYNC_STATE_CHANGED.to_le_bytes());
+        let event = receive();
+        assert_eq!(event.len(), 72);
+        assert_eq!(&event[4..12], &[2, 4, 6, 8, 10, 12, 5, 0]);
+        assert_eq!(&event[12..16], &0u32.to_le_bytes());
+        assert_eq!(&event[16..20], &(-42i32).to_le_bytes());
+    }
+
+    #[test]
+    fn awdl_data_admits_scoped_ipv6_and_neighbor_discovery() {
+        let mut frame = [0u8; 54];
+        frame[12..14].copy_from_slice(&[0x86, 0xdd]);
+        frame[14] = 0x60;
+        frame[22..24].copy_from_slice(&[0xfe, 0x80]);
+        frame[38..40].copy_from_slice(&[0xff, 2]);
+        assert!(link_local_frame(&frame));
+        frame[22..24].fill(0);
+        assert!(!link_local_frame(&frame));
+        frame[20] = 58;
+        assert!(link_local_frame(&frame));
+        frame[39] = 5;
+        assert!(!link_local_frame(&frame));
+        assert!(!link_local_frame(&frame[..53]));
     }
 }

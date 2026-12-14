@@ -11,6 +11,8 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use crate::global::Global;
 use crate::shm;
 
+mod awdl;
+
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
 // Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
 // (defaults to iPhone14,7: 1170 x 2532 at 460 ppi; overridable with --panel WxH[@PPI]).
@@ -230,6 +232,7 @@ const kIOReturnNotFound: i32 = 0xe00002f0_u32 as i32;
 const kIOReturnNoResources: i32 = 0xe00002be_u32 as i32;
 const kIOReturnIPCError: i32 = 0xe00002bf_u32 as i32;
 const kIOReturnNoDevice: i32 = 0xe00002c0_u32 as i32;
+const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
@@ -1076,6 +1079,40 @@ fn add_network_stack() {
         g_nodes()[ctl_idx as usize].children.push(if_idx);
         g_nodes().push(iface);
     }
+    if platform >= 0 && crate::wifi::awdl_transport_available() {
+        if let Some(mac) = crate::bsd_if::awdl_mac() {
+            let index = g_nodes().len() as c_int;
+            let id = g_nodes().iter().map(|n| n.id).max().unwrap_or(top) + 1;
+            let iface = awdl_service(platform, id, mac);
+            g_nodes()[platform as usize].children.push(index);
+            g_nodes().push(iface);
+        }
+    }
+}
+
+fn awdl_service(platform: c_int, id: u64, mac: [u8; 6]) -> Node {
+    let name = crate::bsd_if::IFNAME_AWDL.to_bytes();
+    let mut iface = Node::default();
+    iface.name = name.to_vec();
+    iface.cls = awdl::CLASS.to_vec();
+    iface.planes = 1;
+    iface.chain = chain(&[awdl::CLASS, b"IOService", b"IORegistryEntry", b"OSObject"]);
+    iface.id = id;
+    iface.parent = platform;
+    iface.props.t = T::kDict;
+    iface.props.dict = kvs(vec![
+        (b"IOClass", vstr(awdl::CLASS)),
+        (b"IOInterfaceName", vstr(name)),
+        (b"BSD Name", vstr(name)),
+        (b"IOInterfaceNamePrefix", vstr(b"awdl")),
+        (b"IOInterfaceUnit", make_num(0, 32)),
+        (b"IOInterfaceType", make_num(6, 32)),
+        (b"IO80211InterfaceRole", vstr(b"AirLink")),
+        (b"IO80211VirtualInterfaceRole", vstr(b"AirLink")),
+        (b"NativeSandboxGrantProcess", vstr(b"wifip2pd,wifid")),
+        (b"IOMACAddress", vbytes(&mac)),
+    ]);
+    iface
 }
 
 // The SMC's keys endpoint, which every device has and the firmware's daemons open without
@@ -2360,6 +2397,7 @@ struct Connection {
     notify: [u32; kIOMFBNotifyTypes], // io_connect_set_notification_port's ports by type (IOMobileFramebuffer)
     baseband_handle: u64,             // AppleBaseband* user-client handle (0 for non-baseband)
     codec_handle: u64,                // AppleVideoToolboxParavirtualizationUserClient handle
+    awdl: Option<Arc<awdl::Client>>,
 }
 impl Connection {
     fn new(node: c_int, type_: u32) -> Self {
@@ -2373,6 +2411,7 @@ impl Connection {
             notify: [0; kIOMFBNotifyTypes],
             baseband_handle: 0,
             codec_handle: 0,
+            awdl: None,
         }
     }
 }
@@ -3713,6 +3752,13 @@ pub fn reset_after_fork() {
         // The vsync clients are the parent's connections, and its thread is not here.
         core::ptr::write(g_vsync_lock.get(), Mutex::new(Vsync { clients: Vec::new(), pid: 0 }));
         core::ptr::write(g_vsync_changed.get(), Condvar::new());
+    }
+    for connection in conns() {
+        if let Some(client) = connection.awdl.take() {
+            client.detach_after_fork();
+            // A worker may have held this process-private mutex and Arc at fork. The child cannot drop that copy.
+            core::mem::forget(client);
+        }
     }
     crate::baseband::reset_after_fork();
     crate::codec::reset_after_fork();
@@ -5809,6 +5855,17 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let c_node = conns()[cidx].node;
             let c_type = conns()[cidx].type_;
             let mtype = rd.u32();
+            if g_nodes()[c_node as usize].cls == awdl::CLASS {
+                let result = conns()[cidx].awdl.as_ref().ok_or(kIOReturnNoDevice).and_then(|client| client.map(mtype));
+                match result {
+                    Ok((addr, size)) => {
+                        out.u64(addr);
+                        out.u64(size);
+                    }
+                    Err(err) => out.ret = err,
+                }
+                return true;
+            }
             if conns()[cidx].baseband_handle != 0 {
                 let handle = conns()[cidx].baseband_handle;
                 match crate::baseband::map_memory(handle, mtype) {
@@ -5942,6 +5999,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // io_connect_unmap_memory_from_task: the queue stays (one client, one mapping)
             if kind == Kobj::kIoConnect && (rq.kobj_data as usize) < conns().len() {
                 let cidx = rq.kobj_data as usize;
+                if let Some(client) = &conns()[cidx].awdl {
+                    if let Err(err) = client.unmap(rd.u32()) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
                 let handle = conns()[cidx].baseband_handle;
                 if handle != 0 {
                     let mtype = rd.u32();
@@ -6045,6 +6108,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     conns()[cidx].codec_handle = 0;
                     let _ = crate::codec::close_user_client(handle);
                 }
+                if let Some(client) = conns()[cidx].awdl.take() {
+                    client.close();
+                }
                 release_fast_path(&mut conns()[cidx]);
             }
             if rq.id == 2828 || rq.id == 2821 {
@@ -6104,6 +6170,33 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if log_on(Log::kMissing) {
                 let cls_c = nul_terminated(&g_nodes()[node as usize].cls);
                 logf!("IOServiceOpen %s type %u", cls_c.as_ptr() as *const c_char, type_ as c_uint);
+            }
+            if g_nodes()[node as usize].cls == awdl::CLASS {
+                if type_ != 0 {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
+                // Match the firmware Wi-Fi daemons granted access to AirLink. Guest processes all share the host UID.
+                let exe = unsafe { crate::global::cbuf(&*crate::g_exe_path.get()) }.to_bytes();
+                if !matches!(exe, b"/usr/libexec/wifip2pd" | b"/usr/sbin/wifid") {
+                    out.ret = kIOReturnNotPrivileged;
+                    return true;
+                }
+                if !crate::wifi::awdl_transport_available() {
+                    out.ret = kIOReturnNoDevice;
+                    return true;
+                }
+                match awdl::Client::new() {
+                    Ok(client) => {
+                        let mut c = Connection::new(node, type_);
+                        c.awdl = Some(Arc::new(client));
+                        conns().push(c);
+                        out.ports.push(ipc::kobject_port(Kobj::kIoConnect, (conns().len() - 1) as u64));
+                        out.u32(0);
+                    }
+                    Err(err) => out.ret = err,
+                }
+                return true;
             }
             let is_gpu = conforms(&g_nodes()[node as usize], gpu::kServiceClass.to_bytes());
             if is_gpu && type_ == gpu::kEventClient {
@@ -6261,8 +6354,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             // other async call completes at once and they are dropped.
             let mut async_ref = [0u64; 8];
             let mut async_port = 0u32;
+            let mut async_count = 0;
             if async_ {
                 let nref = rd.u32();
+                async_count = nref;
                 for slot in async_ref.iter_mut().take(nref.min(8) as usize) {
                     *slot = rd.u64();
                 }
@@ -6819,10 +6914,17 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if selector == 1 && scalar_out >= 1 {
                     oscal[0] = 8;
                 }
-            } else if cls == b"IO80211Interface" {
+            } else if cls == b"IO80211Interface" || cls == awdl::CLASS {
                 let out_cap =
                     if ool_addr != 0 && ool_out != 0 { ool_out.min(64 * 1024) as usize } else { inband_out as usize };
-                match io80211_method(selector, &inband, out_cap) {
+                let result = if cls == awdl::CLASS {
+                    cn.awdl.as_ref().ok_or(kIOReturnNoDevice).and_then(|client| {
+                        client.method(selector, &inband, out_cap, async_port, async_count, async_ref)
+                    })
+                } else {
+                    io80211_method(selector, &inband, out_cap)
+                };
+                match result {
                     Ok(resp) => {
                         if ool_addr != 0 && ool_out != 0 {
                             let n = resp.len().min(ool_out as usize);

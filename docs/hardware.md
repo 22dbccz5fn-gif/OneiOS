@@ -2200,13 +2200,21 @@ before launching the guest and serves its Apple80211 control requests through `a
 The shared AWDL core handles availability windows, frame conversion, and link-local address
 translation between the TAP and the Wonder radio. iKernel exposes the TAP's MAC and scoped
 IPv6 address to Darwin sockets. Its incoming TCP gate accepts link-local peers on that interface.
+The AirLink IOKit service publishes sync, peer presence and service action events through a
+shared ring with Mach notifications. The host installs the peer's IPv6 neighbor before publishing
+presence and removes it when the peer disappears. On Wonder-capable sessions, the Bluetooth bridge
+uses the hosted scan-window limits to share radio time with active AWDL and 2.4 GHz Wi-Fi.
 The station remains on `en0` and `awdl0` carries no IPv4 or default route. Wi-Fi power-off
 stops Wonder. Returning to One UI stops the worker and closes the TAP. An unavailable Wonder
 radio or TAP leaves AWDL capability unadvertised.
 
-The shared protocol tests and a Linux TAP lifecycle test passed. On the phone, `ikernel: native awdl: awdl0 TAP`
-and `awdl: Wonder wonder0 up` report interface setup and radio activation. The guest's AirLink
-notification channel and an iPhone discovery and transfer test are still required for AirDrop.
+The shared protocol tests, AirLink ring tests and Linux TAP neighbor lifecycle test passed.
+On the phone, `ikernel: native awdl: awdl0 TAP` and `awdl: Wonder wonder0 up` report interface
+setup and radio activation. Discovery and transfers still need testing on a second device in both directions.
+Use a stock Apple peer first, then a Pixel 10 or Galaxy with Quick Share's AirDrop feature enabled.
+Use the temporary Everyone visibility for reception, accept the transfer on the receiving device,
+and verify matching checksums. Stock Android Quick Share can also offer a QR flow on devices
+without direct AirDrop support. [Google Quick Share support](https://support.google.com/googleplay/answer/9286773)
 
 ### How iOS's `awdl0` maps onto Wonder (historical design, 2026-11-23)
 

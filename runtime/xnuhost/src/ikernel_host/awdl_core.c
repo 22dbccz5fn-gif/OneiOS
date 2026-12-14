@@ -2,6 +2,7 @@
 // Native adapter for the shared AWDL and Apple80211 cores.
 #include "awdl_internal.h"
 #include "awdl_apple80211.h"
+#include "oneios_bt_coex.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -19,9 +20,16 @@ struct native_awdl {
 extern int native_awdl_radio_start(void *, uint8_t [6]);
 extern void native_awdl_radio_stop(void *);
 extern void native_awdl_tune(void *, uint16_t);
+extern void native_awdl_peer(void *, const uint8_t [6], int, int8_t);
+extern void native_awdl_event(void *, uint32_t, const void *, uint32_t);
 extern int native_awdl_transmit(void *, const uint8_t *, size_t, uint16_t, uint64_t, int);
 extern void native_awdl_deliver(void *, const uint8_t *, size_t);
 extern void native_awdl_log(void *, const char *);
+
+void oneios_native_bt_coex(int active, uint32_t infra, uint16_t opcode, uint8_t *params, uint32_t length)
+{
+    oneios_bt_coex_le_scan_shape_mode(oneios_bt_coex_le_scan_clamp_mode(active != 0, infra), opcode, params, length);
+}
 
 static int start(void *opaque)
 {
@@ -65,6 +73,18 @@ static void log_line(void *opaque, const char *line)
     native_awdl_log(a->ctx, line);
 }
 
+static void peer(void *opaque, const uint8_t addr[6], int present, int8_t rssi)
+{
+    struct native_awdl *a = opaque;
+    native_awdl_peer(a->ctx, addr, present, rssi);
+}
+
+static void event(void *opaque, uint32_t id, const void *data, uint32_t len)
+{
+    struct native_awdl *a = opaque;
+    native_awdl_event(a->ctx, id, data, len);
+}
+
 struct native_awdl *oneios_native_awdl_new(void *ctx, const uint8_t mac[6], uint16_t channels, uint16_t infra,
                                          const char country[2], uint64_t now)
 {
@@ -77,14 +97,14 @@ struct native_awdl *oneios_native_awdl_new(void *ctx, const uint8_t mac[6], uint
     struct awdl_config config;
     awdl_config_default(&config, mac);
     const struct awdl_host host = {
-        .ctx = a, .tx = tx, .deliver = deliver, .log = log_line,
+        .ctx = a, .tx = tx, .peer = peer, .deliver = deliver, .log = log_line,
     };
     if (awdl_core_init(&a->core, &host, &config)) {
         free(a);
         return NULL;
     }
     const struct a80211_awdl_ops ops = {
-        .ctx = a, .start = start, .stop = stop, .log = log_line,
+        .ctx = a, .start = start, .stop = stop, .post = event, .log = log_line,
     };
     const uint8_t caps[12] = {[4] = 1};
     a80211_awdl_init(&a->control, &a->core, &ops, "awdl0", "en0", caps);
@@ -99,6 +119,7 @@ void oneios_native_awdl_free(struct native_awdl *a)
 {
     awdl_core_stop(&a->core);
     stop(a);
+    switch_a80211_awdl_refresh(&a->control);
     free(a);
 }
 
@@ -122,7 +143,9 @@ uint64_t oneios_native_awdl_timer(struct native_awdl *a, uint64_t now)
     a->now = now;
     if (switch_awdl_core_ready(&a->core))
         native_awdl_tune(a->ctx, awdl_chan_freq(awdl_core_channel_at(&a->core, now)));
-    return awdl_core_timer(&a->core, now);
+    uint64_t deadline = awdl_core_timer(&a->core, now);
+    switch_a80211_awdl_refresh(&a->control);
+    return deadline;
 }
 
 void oneios_native_awdl_output(struct native_awdl *a, uint8_t *eth, size_t len, uint64_t now)
@@ -138,7 +161,12 @@ void oneios_native_awdl_rx(struct native_awdl *a, const uint8_t *frame, size_t l
     a->now = now;
     uint64_t local = tsf ? oneios_awdl_tsf_map_sample(&a->tsf, &a->clock, tsf, now * 1000) : now;
     const struct awdl_rx_meta meta = {.tsf = local, .freq_mhz = freq, .rssi = rssi};
-    awdl_core_rx(&a->core, frame, len, &meta);
+    if (awdl_core_rx(&a->core, frame, len, &meta)) {
+        uint8_t data[A80211_RING_MAX_PAYLOAD];
+        size_t size = switch_a80211_awdl_action_rx(data, sizeof data, frame, len, &meta);
+        if (size)
+            event(a, A80211_M_AWDL_ACTION_FRAME_RX, data, (uint32_t)size);
+    }
 }
 
 void oneios_native_awdl_done(struct native_awdl *a, uint16_t token, int outcome, uint64_t now)

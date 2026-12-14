@@ -156,8 +156,9 @@ fn main() {
     let awdl = Path::new("../../drivers/net/awdl");
     println!("cargo::rerun-if-changed={}", awdl.display());
     println!("cargo::rerun-if-changed=src/ikernel_host/awdl_core.c");
+    println!("cargo::rerun-if-changed=../../drivers/bluetooth/oneios_bt_coex.h");
     let mut native = cc::Build::new();
-    native.include(awdl).std("c11").file("src/ikernel_host/awdl_core.c");
+    native.include(awdl).include("../../drivers/bluetooth").std("c11").file("src/ikernel_host/awdl_core.c");
     for source in ["core", "wire", "tx", "schedule", "data", "radio", "apple80211", "services"] {
         native.file(awdl.join(format!("awdl_{source}.c")));
     }

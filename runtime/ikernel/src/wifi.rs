@@ -37,6 +37,7 @@ pub const CTL_OP_JOIN: u16 = 14;
 pub const CTL_OP_DISCONNECT: u16 = 15;
 pub const CTL_OP_SCAN_CLEAR: u16 = 16;
 const CTL_OP_AWDL_REQUEST: u16 = 17;
+const CTL_OP_AWDL_SUBSCRIBE: u16 = 18;
 const CTL_AWDL_SOCK_NAME: &str = "awdl.sock";
 const AWDL_MAX_REQUEST: usize = 4096;
 pub const CTL_REPLY: u16 = 0x8000;
@@ -759,6 +760,13 @@ fn socket_beside_shm(shm: &std::ffi::CStr, name: &str) -> Option<String> {
     Some(parent.join(name).to_string_lossy().into_owned())
 }
 
+pub fn awdl_transport_available() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    socket_beside_shm(crate::path::shm_dir(), CTL_AWDL_SOCK_NAME)
+        .and_then(|path| std::fs::metadata(path).ok())
+        .is_some_and(|meta| meta.file_type().is_socket())
+}
+
 #[cfg(test)]
 pub fn set_sock_path_for_test(p: Option<String>) {
     *RETRY_AT.lock().unwrap() = None;
@@ -955,6 +963,40 @@ fn awdl_request(interface: AwdlInterface, set: bool, rq: &Apple80211Req, data: &
     let reply = call_on(&mut conn, CTL_OP_AWDL_REQUEST, &request);
     unsafe { libc::close(fd) };
     awdl_reply(reply.map_err(d::err)?, rq.req_len)
+}
+
+pub fn open_awdl_event_stream() -> Result<std::os::fd::OwnedFd, c_int> {
+    use std::os::fd::FromRawFd;
+
+    let path = socket_beside_shm(crate::path::shm_dir(), CTL_AWDL_SOCK_NAME).ok_or(libc::ENOENT)?;
+    let fd = connect_control(&path, true, 3)?;
+    // SAFETY: fd is newly opened above; OwnedFd closes it on every subsequent error.
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let (status, payload) =
+        call_on(&mut Conn { fd, pid: unsafe { libc::getpid() }, seq: 0 }, CTL_OP_AWDL_SUBSCRIBE, &[])?;
+    if status < 0 {
+        return Err(status.checked_neg().unwrap_or(libc::EIO));
+    }
+    if status != 0 || !payload.is_empty() {
+        return Err(libc::EPROTO);
+    }
+    // Bound only the handshake. The event reader blocks until a packet, close, or shutdown.
+    let timeout = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    // SAFETY: resets the receive timeout on this connection using a stack timeval.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            core::mem::size_of_val(&timeout) as _,
+        )
+    };
+    if result != 0 {
+        Err(crate::sys::errno())
+    } else {
+        Ok(owned)
+    }
 }
 
 fn awdl_request_payload(

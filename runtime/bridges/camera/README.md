@@ -1,5 +1,11 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+**Native iKernel, Boot 38.** The S24 Ultra HAL listed five roles and streamed front camera 1.
+No rear request reached the HAL. On 24B156, the rear groups need a readable `Extrinsics`
+property when their streams lack `CameraViewMatrix`. The guest ISP now reports an empty
+dictionary of calibrated port pairs. This leaves the physical lens routes and controls intact.
+Host-tested only. See [the Boot 38 evidence, staging and phone checks](../../../docs/port-handoff/boot38-camera.md).
+
 **iKernel on the Galaxy S24 Ultra (2026-12-14).** Boot 24 enumerated five camera roles and
 streamed only the front camera. The [guest provider fix](https://github.com/akshaynexus/OneiOS/commit/553ec9f996a4781549b52d14af4257d17d3e4737)
 uses the V54 rear groups' primary stream properties, converts Fig exposure gain to milli-EV

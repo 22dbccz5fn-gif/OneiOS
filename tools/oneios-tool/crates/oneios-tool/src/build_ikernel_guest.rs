@@ -127,8 +127,7 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
 /// 1. Resolves `CMCapture.framework/<TARGET>/AVCaptureSession.plist` dynamically (`V54` on iPhone18,2, `D27`, etc.);
 /// 2. Suppresses ANE-only SmartStyle/TextureStyle hooks AND boot-time Metal compute-pipeline prewarming
 ///    (`CMImagingShadersPrecompilation`, `PTEffect`, `CNUShaderPrewarm`, `CMIDemosaicStage`, `BWCoreImageFilterRenderer`,
-///    `FigMetalContext`, etc.) so `cameracaptured` stays idle at boot (0% GPU burn, no `StyleEngine::Apply` or
-///    `H13FastPostDemosaicProc::postDemosaicProcStage_dotFix` refusals);
+///    `FigMetalContext`, etc.). Other prewarm paths still run on 24B156, including H13 dotFix.
 /// 3. Supplies iOS 27 `ModuleInfo`, `WhiteBalanceGain`, `DeviceMethods` v3 (`request_streams`/`relinquish_streams`),
 ///    multi-lens stream creation (Wide, Front, Ultrawide, Telephoto), and full camera control (`SetProperty` ->
 ///    extended `[opcode >= 0x10, len, payload]` packets over `camera.sock` for AF/AE/Bias/ISO/Duration/Zoom/Flash/Torch).
@@ -1072,12 +1071,17 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      NSDictionary *ro = @{@\"PropertyType\": @\"Collection\", @\"ReadWriteStatus\": @\"ReadOnly\"};\n",
             "      NSDictionary *rw = @{@\"PropertyType\": @\"Collection\", @\"ReadWriteStatus\": @\"ReadWrite\"};\n",
             "      value = @{\n",
-            "        @\"SupportedStreams\": ro, @\"ActiveStreams\": rw,\n",
+            "        @\"SupportedStreams\": ro, @\"ActiveStreams\": rw, @\"Extrinsics\": ro,\n",
             "        @\"SynchronizationPrimaryStream\": rw, @\"BaseZoomFactorsByPortType\": ro,\n",
             "        @\"PrimaryStreamConfigurationSupportedKeys\": ro, @\"PrimaryStreamConfiguration\": rw\n",
             "      };\n",
             "    } else if (CFEqual(k, CFSTR(\"SupportedStreams\"))) {\n",
             "      value = (id)sg->streams;\n",
+            "    } else if (CFEqual(k, CFSTR(\"Extrinsics\"))) {\n",
+            "      // Without per-stream CameraViewMatrix, 24B156 reads this port-pair map before\n",
+            "      // starting the rear group. An unlisted key fails in BW with -12787. The HAL\n",
+            "      // bridge supplies no calibrated pairs, so leave the relative poses unknown.\n",
+            "      value = @{};\n",
             "    } else if (CFEqual(k, CFSTR(\"ActiveStreams\"))) {\n",
             "      value = sg->props[@\"ActiveStreams\"] ?: @[];\n",
             "    } else if (CFEqual(k, CFSTR(\"SynchronizationPrimaryStream\"))) {\n",
@@ -1102,6 +1106,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "static int sync_group_set(CFTypeRef o, CFStringRef k, CFTypeRef v) {\n",
             "  struct SyncGroupState *sg = CMBaseObjectGetDerivedStorage(o);\n",
             "  if (!sg || !k) return -12780;\n",
+            "  if (CFEqual(k, CFSTR(\"Extrinsics\"))) return -12782;\n",
             "  NSArray *members = (NSArray *)sg->streams;\n",
             "  BOOL config = CFEqual(k, CFSTR(\"PrimaryStreamConfiguration\"));\n",
             "  BOOL sync = CFEqual(k, CFSTR(\"SynchronizationPrimaryStream\"));\n",
@@ -3383,6 +3388,15 @@ int main(void) {
         };
 
         let patched = patch_camera_provider(&raw).expect("patch_camera_provider must succeed");
+        // BW checks the property list *before* calling copyProperty. Both steps must
+        // work for the V54 group, even when no pair of cameras has a measured pose.
+        let group = patched.split_once("static int sync_group_copy(").unwrap().1;
+        let (copy, set) = group.split_once("static int sync_group_set(").unwrap();
+        let (supported, reads) = copy.split_once("} else if").unwrap();
+        assert!(supported.contains("@\"Extrinsics\": ro"));
+        let extrinsics = reads.split_once("CFSTR(\"Extrinsics\")").unwrap().1.split_once("} else").unwrap().0;
+        assert!(extrinsics.contains("value = @{};"));
+        assert!(set.contains("if (CFEqual(k, CFSTR(\"Extrinsics\"))) return -12782;"));
         for needle in [
             "__attribute__((constructor))",
             "oneios_camera_provider_init",

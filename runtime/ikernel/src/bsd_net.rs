@@ -2157,6 +2157,23 @@ fn bind_socket_to_darwin_if(fd: c_int, darwin_ifindex: u32) -> Sys {
     host(result)
 }
 
+fn bound_ifindex(fd: c_int) -> Result<u32, c_int> {
+    let mut device = [0u8; IFNAMSIZ];
+    let mut device_len = device.len() as socklen_t;
+    // SAFETY: the output is bounded by device_len and terminated before if_nametoindex.
+    unsafe {
+        if getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device.as_mut_ptr().cast(), &mut device_len) < 0 {
+            return Err(d::err(errno()));
+        }
+        if device_len == 0 {
+            return Ok(0);
+        }
+        device[IFNAMSIZ - 1] = 0;
+        let linux_index = if_nametoindex(device.as_ptr().cast());
+        Ok(bsd_if::net_if_darwin_index_for_linux(linux_index).unwrap_or(0))
+    }
+}
+
 fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
     let size = size_of::<u32>() as u64;
     // SAFETY: buffer lengths and all guest addresses are checked before access.
@@ -2180,18 +2197,9 @@ fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
         if !vm::range_in_guest(a[3], size) {
             return Sys::fail(d::EFAULT_);
         }
-        let mut device = [0u8; IFNAMSIZ];
-        let mut device_len = device.len() as socklen_t;
-        let result = getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device.as_mut_ptr().cast(), &mut device_len);
-        if result < 0 {
-            return host(result);
-        }
-        let index = if device_len == 0 {
-            0
-        } else {
-            device[IFNAMSIZ - 1] = 0;
-            let linux_index = if_nametoindex(device.as_ptr().cast());
-            bsd_if::net_if_darwin_index_for_linux(linux_index).unwrap_or(0)
+        let index = match bound_ifindex(fd) {
+            Ok(index) => index,
+            Err(err) => return Sys::fail(err),
         };
         gp::<u32>(a[3]).write_unaligned(index);
         len.write_unaligned(size as socklen_t);
@@ -2820,6 +2828,51 @@ struct LinuxTcpInfoRaw {
     tcpi_rcv_wnd: u32,
 }
 
+// Preserve network byte order when a dual-stack socket has a mapped IPv4 source.
+fn source_ipv4(local: &sockaddr_storage) -> Option<u32> {
+    // SAFETY: the reported family identifies the layout in sockaddr_storage.
+    unsafe {
+        match c_int::from(local.ss_family) {
+            AF_INET => Some((*ptr::from_ref(local).cast::<sockaddr_in>()).sin_addr.s_addr),
+            AF_INET6 => {
+                let ip = Ipv6Addr::from((*ptr::from_ref(local).cast::<sockaddr_in6>()).sin6_addr.s6_addr);
+                ip.to_ipv4_mapped().map(|ip| u32::from_ne_bytes(ip.octets()))
+            }
+            _ => None,
+        }
+    }
+}
+
+// IP_OUT_IF and TCP_INFO must agree even when a Wi-Fi receiver is reached while
+// cellular owns the default route.
+fn connected_out_if(fd: c_int) -> Result<u32, c_int> {
+    let mut peer = Address::default();
+    let mut local = Address::default();
+    // SAFETY: both socket addresses have full sockaddr_storage capacity.
+    unsafe {
+        if getpeername(fd, peer.ptr(), &mut peer.len) < 0 {
+            return match errno() {
+                ENOTCONN => Ok(0),
+                e => Err(d::err(e)),
+            };
+        }
+        if loopback(&peer.storage) {
+            return Ok(bsd_if::IFINDEX_LO);
+        }
+        if getsockname(fd, local.ptr(), &mut local.len) < 0 {
+            return Err(d::err(errno()));
+        }
+    }
+    if let Some(ip) = source_ipv4(&local.storage) {
+        return Ok(bsd_if::net_ifindex_for_ipv4(ip));
+    }
+    if let Some(index) = darwin_interface_scope(&peer.storage).or_else(|| darwin_interface_scope(&local.storage)) {
+        return Ok(index);
+    }
+    let bound = bound_ifindex(fd)?;
+    Ok(if bound != 0 { bound } else { bsd_if::net_primary_ifindex() })
+}
+
 unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
     if a[3] == 0 || a[4] == 0 || !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
         return Sys::fail(d::EFAULT_);
@@ -2864,10 +2917,12 @@ unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
         notsent_bytes: raw.tcpi_notsent_bytes,
         delivery_rate_bytes_per_sec: raw.tcpi_delivery_rate,
     };
-    let mut bound: sockaddr_storage = zeroed();
-    let mut blen = size_of::<sockaddr_storage>() as socklen_t;
-    let is_lo = getsockname(fd, ptr::from_mut(&mut bound).cast(), &mut blen) == 0 && loopback(&bound);
-    let darwin_iface = if is_lo { 1 } else { 2 };
+    // A closed connection can still supply TCP statistics without an active path.
+    let darwin_iface = if copy_len > offset_of!(crate::carplay::DarwinTcpInfo, last_outif) {
+        connected_out_if(fd).unwrap_or(0)
+    } else {
+        0
+    };
     let info = crate::carplay::translate_tcp_info(&snap, queued_bytes, darwin_iface);
     if copy_len > 0 {
         ptr::copy_nonoverlapping(ptr::from_ref(&info).cast::<u8>(), gp::<u8>(a[3]), copy_len);
@@ -3293,29 +3348,10 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             } else if policy {
                 value = 0;
             } else if out_if {
-                // Network.framework associates a connected socket with its NECP path.
-                let mut peer: sockaddr_storage = zeroed();
-                let mut size = size_of::<sockaddr_storage>() as socklen_t;
-                if getpeername(fd, ptr::from_mut(&mut peer).cast(), &mut size) == 0 {
-                    if loopback(&peer) {
-                        value = bsd_if::IFINDEX_LO as c_int;
-                    } else {
-                        let mut local: sockaddr_storage = zeroed();
-                        let mut llen = size_of::<sockaddr_storage>() as socklen_t;
-                        let local_known = getsockname(fd, ptr::from_mut(&mut local).cast(), &mut llen) == 0;
-                        if local_known && c_int::from(local.ss_family) == AF_INET {
-                            let src_ip = (*ptr::from_ref(&local).cast::<sockaddr_in>()).sin_addr.s_addr;
-                            value = bsd_if::net_ifindex_for_ipv4(src_ip) as c_int;
-                        } else if let Some(index) = darwin_interface_scope(&peer) {
-                            value = index as c_int;
-                        } else {
-                            let primary = bsd_if::net_primary_ifindex();
-                            value = if primary != 0 { primary } else { INTERFACE_INDEX } as c_int;
-                        }
-                    }
-                } else if errno() != ENOTCONN {
-                    return Sys::fail(d::err(errno()));
-                }
+                value = match connected_out_if(fd) {
+                    Ok(index) => index as c_int,
+                    Err(err) => return Sys::fail(err),
+                };
             } else {
                 let r = getsockopt(fd, level, opt, ptr::from_mut(&mut value).cast(), &mut out_len);
                 len_ptr.write_unaligned(out_len);
@@ -4015,6 +4051,50 @@ mod tests {
             assert_eq!(get_socket_int(fd, SO_OOBINLINE), Some(1));
             close(fd);
             munmap(mapping, vm::kPage as usize);
+        }
+    }
+
+    #[test]
+    fn tcp_info_and_ip_out_if_agree_on_connected_and_listening_sockets() {
+        use crate::carplay::DarwinTcpInfo;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // SAFETY: one guest page holds the TCP_INFO prefix and a separate option length.
+        unsafe {
+            let page = mmap(
+                vm::kGuestLo as *mut c_void,
+                vm::kPage as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(page, MAP_FAILED);
+            let info = page.cast::<DarwinTcpInfo>();
+            let len = info.add(1).cast::<socklen_t>();
+            for (fd, index) in [
+                (listener.as_raw_fd(), 0),
+                (client.as_raw_fd(), bsd_if::IFINDEX_LO),
+                (server.as_raw_fd(), bsd_if::IFINDEX_LO),
+            ] {
+                let get = |level: c_int, opt: c_int, size: usize| {
+                    len.write(size as socklen_t);
+                    let args = [fd as u64, level as u64, opt as u64, page as u64, len as u64];
+                    assert_eq!(socket_option(fd, &args, true), Sys::ok(0));
+                    assert_eq!(len.read() as usize, size);
+                };
+                get(IPPROTO_IP, IP_OUT_IF, size_of::<u32>());
+                assert_eq!(page.cast::<u32>().read(), index);
+                get(IPPROTO_TCP, DARWIN_TCP_INFO, size_of::<DarwinTcpInfo>());
+                let snapshot = info.read();
+                assert_eq!(snapshot.last_outif, index);
+                assert_eq!((snapshot.wifi_txpackets, snapshot.wifi_rxpackets), (0, 0));
+            }
+            munmap(page, vm::kPage as usize);
         }
     }
 
@@ -5077,6 +5157,9 @@ mod tests {
         let v4mapped_lo = mk_v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1], 0);
         let v4mapped_lan = mk_v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 50], 0);
         let v4mapped_en0 = mk_v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 103], 0);
+        assert_eq!(source_ipv4(&en0_local), Some(en0_ip));
+        assert_eq!(source_ipv4(&v4mapped_en0), Some(en0_ip));
+        assert_eq!(source_ipv4(&lo6), None);
         let v4mapped_wan = mk_v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8], 0);
         let fe80_peer = mk_v6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12], 42);
         let fe80_en0_local = mk_v6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01], 42);

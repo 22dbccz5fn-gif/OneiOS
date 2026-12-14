@@ -1375,7 +1375,7 @@ pub fn translate_tcp_info(t: &LinuxTcpSnapshot, queued_bytes: u32, darwin_iface:
         wifi_txbytes: 0,
         tail: [0; 5],
     };
-    if darwin_iface > 1 {
+    if matches!(darwin_iface, crate::bsd_if::IFINDEX_WIFI | crate::bsd_if::IFINDEX_AWDL) {
         d.wifi_rxpackets = d.rxpackets;
         d.wifi_rxbytes = d.rxbytes;
         d.wifi_txpackets = d.txpackets;
@@ -2219,6 +2219,30 @@ mod tests {
         assert_eq!((d.state, d.srtt, d.rto, d.cwnd, d.ssthresh), (4, 2, 201, 14480, u32::MAX));
         assert_eq!((d.snd_bw, d.snd_nxt, d.rcv_nxt, d.txunacked, d.snd_sbbytes), (9_876_536, 6000, 912, 4000, 4500));
         assert_eq!((d.wifi_txbytes, d.last_outif), (snap.bytes_sent, 4));
+    }
+
+    #[test]
+    fn tcp_info_counts_only_infrastructure_and_peer_wifi_as_wifi() {
+        use crate::bsd_if::{IFINDEX_AWDL, IFINDEX_CELL, IFINDEX_LO, IFINDEX_WIFI};
+        let snap =
+            LinuxTcpSnapshot { segs_in: 3, bytes_received: 400, segs_out: 5, bytes_sent: 600, ..Default::default() };
+        for (index, wifi) in [
+            (0, false),
+            (IFINDEX_LO, false),
+            (2, false),
+            (IFINDEX_CELL, false),
+            (IFINDEX_WIFI, true),
+            (IFINDEX_AWDL, true),
+        ] {
+            let info = translate_tcp_info(&snap, 0, index);
+            assert_eq!(info.last_outif, index);
+            let totals = (info.rxpackets, info.rxbytes, info.txpackets, info.txbytes);
+            assert_eq!(totals, (3, 400, 5, 600));
+            assert_eq!(
+                (info.wifi_rxpackets, info.wifi_rxbytes, info.wifi_txpackets, info.wifi_txbytes),
+                if wifi { totals } else { (0, 0, 0, 0) }
+            );
+        }
     }
 
     #[test]

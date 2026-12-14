@@ -27,7 +27,7 @@ separate investigation.
 
 Both directions of the OBB1 power request go to the native worker through
 `try_set_native_power`. Queue rejection returns `-EAGAIN` without changing
-the reported power preference. The [worker](https://github.com/akshaynexus/OneiOS/commit/9bb45a16)
+the reported power preference. The [worker](https://github.com/akshaynexus/OneiOS/commit/88397026)
 owns [private NAS discovery](../../runtime/bridges/baseband/README.md) for
 the powered session and releases the temporary QMI client after startup.
 A guest close still releases that channel's clients. A later open starts
@@ -55,7 +55,8 @@ both failures. They now check for a live link while both channels are
 closed, reuse of DMS client 1 after reopen and rejection by a stopped worker.
 
 Host-tested only. Stage the rebuilt `bin/xnuhost` containing both the
-bridge and host changes. During one uninterrupted online period, expect
+bridge and host changes, alongside `bin/ikernel` for the independent
+[PCI error callback fix](baseband-transport.md). During one uninterrupted online period, expect
 one `native QMUX1 startup NAS serving` and bidirectional `guest QMUX`
 traffic. A PCI close alone should no longer produce `host state: link 0`
 or another `platform startup callbacks=12 late=0`. Count reset requests

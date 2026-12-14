@@ -559,6 +559,8 @@ ANDROID_SERIAL=SERIAL oneios-tool phone ikernel diff /usr/local/bin/hello
 ANDROID_SERIAL=SERIAL oneios-tool phone ikernel boot [--gpu] | stop | status | log [--file boot|run|run-ref|prepare]
 ```
 
+`phone ikernel update` refuses an active iOS session for both runtime and guest-root files.
+
 Status: host-tested only (build planning, CLI wiring, source pins, GPU/guest build pipelines, package layout, and
 `phone ikernel` scripts/diff unit tests pass offline; not yet phone-booted).
 

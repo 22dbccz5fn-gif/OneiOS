@@ -2513,6 +2513,7 @@ on the phone**. `scripts/phone/stage.sh` stays until they have.
 oneios-tool phone install-ipa FILE.ipa --ios-udid UDID  # host ideviceinstaller from PATH; installs a signed, provisioned app on an already paired USB iOS device, not via ADB (docs/building.md)
 oneios-tool phone status                      # root, the host phone, the installed app, Treble standalone mode/slot/live xnuhost pid, the session, the boot screen's step, `oneios_root.sh status` (when staged; Treble log summary otherwise); a retained PID file alone is not live (read only)
 oneios-tool phone stage runtime DIR           # an unpacked runtime package, through oneios_root.sh begin/receive/finish
+oneios-tool phone ikernel update [FILE OPTIONS] # update runtime or guest-root files while iOS is stopped
                                               #   (finish's ten fields: runtime.json's kernel build_id, sha256, xnu last,
                                               #   or `none` each; the fork's script since 53abb04, fixed here 2026-11-21)
 oneios-tool phone stage runtime-asis DIR      # the same with each file's own size and SHA-256

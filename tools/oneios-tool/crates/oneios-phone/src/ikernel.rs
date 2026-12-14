@@ -137,7 +137,7 @@ pub enum Command {
         save: Option<String>,
     },
     /// Atomically update staged runtime binaries/libs (updating runtime.sha256 + runtime.ids so status stays ready 1)
-    /// and/or ikernel-root files (registry.bin, reims-graphics.bundle) without raw adb commands
+    /// and/or ikernel-root files (registry.bin, reims-graphics.bundle) while iOS is stopped
     Update {
         /// Replace staged runtime/bin/ikernel-gpuhost with PATH
         #[arg(long)]
@@ -971,8 +971,8 @@ pub fn collect_update_items(
 
 pub fn update_script(items: &[UpdateItem]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
+    s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
     if items.iter().any(|i| !i.in_root) {
-        s += "if pidof xnuhost >/dev/null 2>&1; then echo '@@REFUSED xnuhost session is open: return to One UI first'; exit 1; fi\n";
         s += "[ -d runtime ] && [ -f runtime.sha256 ] && [ -f runtime.ids ] || { echo '@@REFUSED no staged runtime in /data/local/tmp/oneios'; exit 1; }\n";
     }
     for (idx, item) in items.iter().enumerate() {
@@ -2351,6 +2351,9 @@ mod tests {
         let script = update_script(&items);
         assert!(script.contains("runtime.sha256") && script.contains("runtime.ids"));
         assert!(script.contains("ikernel-root/System/Library/Caches/idroid/registry.bin"));
+        let root_only = update_script(&items[1..]);
+        assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
+        assert!(!root_only.contains("runtime.sha256"));
         assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

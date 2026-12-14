@@ -999,6 +999,52 @@ pub(crate) fn parse_bundle_id(plist: &str, default: &str) -> String {
     }
 }
 
+/// Check what the selected iPhoneOS SDK actually declares. The deployment target and
+/// the macOS SDK's availability macros do not describe these iOS Metal headers.
+fn probe_reims_sdk(clang: impl Fn() -> Command, obj_dir: &Path) -> Result<Vec<&'static str>> {
+    let probe = |name: &str, declaration: &str| -> Result<bool> {
+        let source = obj_dir.join(format!("sdk-{name}.mm"));
+        let log = obj_dir.join(format!("sdk-{name}.log"));
+        fs::write(&source, format!("#import <Metal/Metal.h>\n{declaration}\n"))
+            .map_err(|e| format!("{}: {e}", source.display()))?;
+        let output = clang()
+            .args(["-std=c++17", "-fobjc-arc", "-Wno-unguarded-availability-new", "-fsyntax-only"])
+            .arg(&source)
+            .output()
+            .map_err(|e| format!("iOS Metal SDK check ({name}): {e}"))?;
+        fs::write(&log, &output.stderr).map_err(|e| format!("{}: {e}", log.display()))?;
+        Ok(output.status.success())
+    };
+
+    if !probe("metal", "")? {
+        return Err(format!(
+            "could not import Metal from the iOS SDK (see {})",
+            obj_dir.join("sdk-metal.log").display()
+        ));
+    }
+
+    let mut flags = vec!["-DRGFX_IOS_SDK_PROBED"];
+    for (name, declaration, fallback) in [
+        ("tensor-plane", "using Probe = MTLTensorPlaneType;", "-DRGFX_NEEDS_TENSOR_PLANE_TYPE"),
+        ("forward-progress", "using Probe = MTLForwardProgressUsage;", "-DRGFX_NEEDS_FORWARD_PROGRESS_TYPE"),
+        (
+            "forward-progress-property",
+            "using Probe = decltype(((MTLComputePipelineDescriptor *)nil).forwardProgressUsage);",
+            "-DRGFX_NEEDS_FORWARD_PROGRESS_PROPERTY",
+        ),
+        (
+            "texture-view-min-lod",
+            "using Probe = decltype(((MTLTextureViewDescriptor *)nil).minLOD);",
+            "-DRGFX_NEEDS_TEXTURE_VIEW_MIN_LOD",
+        ),
+    ] {
+        if !probe(name, declaration)? {
+            flags.push(fallback);
+        }
+    }
+    Ok(flags)
+}
+
 fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>> {
     let bundle_src = rvg.join("guest/bundle");
     let compat = idroid_src.join("gpu/bundle/compat");
@@ -1009,6 +1055,11 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     let clangxx = ctx.root.join("scripts/ios/ios-clang++");
     let ios_min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".to_owned());
     let target = format!("arm64e-apple-ios{ios_min}");
+    let clang = || {
+        let mut cmd = Command::new(&clangxx);
+        cmd.current_dir(&ctx.root).env("IOS_MIN", &ios_min).env("IOS_TARGET", &target).args(["-target", &target]);
+        cmd
+    };
 
     let mut units: Vec<(PathBuf, bool)> =
         BUNDLE_CORE_CPP.iter().map(|name| (bundle_src.join("src").join(format!("{name}.cpp")), false)).collect();
@@ -1038,6 +1089,7 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     let prefix_hdr = compat.join("RgfxIOSPrefix.h");
     let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
     let has_sdk_compat = sdk_compat_hdr.is_file();
+    let sdk_flags = if has_sdk_compat { probe_reims_sdk(&clang, &obj_dir)? } else { Vec::new() };
 
     let compile_result = run_parallel(&units, ctx.jobs, |(src_path, is_objc)| {
         let stem = src_path
@@ -1046,21 +1098,8 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
             .ok_or_else(|| format!("non-UTF-8 source name {}", src_path.display()))?;
         let obj = obj_dir.join(format!("{stem}.o"));
         let log = obj_dir.join(format!("{stem}.log"));
-        let mut cmd = Command::new(&clangxx);
-        cmd.current_dir(&ctx.root)
-            .env("IOS_MIN", &ios_min)
-            .env("IOS_TARGET", &target)
-            .args([
-                "-target",
-                &target,
-                "-std=c++17",
-                "-Os",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Wno-unused-parameter",
-                "-ferror-limit=0",
-            ])
+        let mut cmd = clang();
+        cmd.args(["-std=c++17", "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-ferror-limit=0"])
             .arg("-I")
             .arg(&compat)
             .arg("-I")
@@ -1080,7 +1119,7 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
             ])
             .arg(&prefix_hdr);
             if has_sdk_compat {
-                cmd.arg("-include").arg(&sdk_compat_hdr);
+                cmd.args(&sdk_flags).arg("-include").arg(&sdk_compat_hdr);
             }
         }
         cmd.arg("-c").arg(src_path).arg("-o").arg(&obj);
@@ -1105,32 +1144,27 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     fs::create_dir_all(&out_bundle).map_err(|e| format!("{}: {e}", out_bundle.display()))?;
     let binary = out_bundle.join("reims-graphics");
 
-    let mut link = Command::new(&clangxx);
-    link.current_dir(&ctx.root)
-        .env("IOS_MIN", &ios_min)
-        .env("IOS_TARGET", &target)
-        .args([
-            "-target",
-            &target,
-            "-fobjc-arc",
-            "-bundle",
-            "-undefined",
-            "dynamic_lookup",
-            "-framework",
-            "Metal",
-            "-framework",
-            "Foundation",
-            "-framework",
-            "IOKit",
-            "-framework",
-            "IOSurface",
-            "-F",
-        ])
-        .arg(&compat)
-        .args(["-framework", "IOGPU"])
-        .args(&objects)
-        .arg("-o")
-        .arg(&binary);
+    let mut link = clang();
+    link.args([
+        "-fobjc-arc",
+        "-bundle",
+        "-undefined",
+        "dynamic_lookup",
+        "-framework",
+        "Metal",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "IOKit",
+        "-framework",
+        "IOSurface",
+        "-F",
+    ])
+    .arg(&compat)
+    .args(["-framework", "IOGPU"])
+    .args(&objects)
+    .arg("-o")
+    .arg(&binary);
     logged(&mut link, &ctx.cache.join("logs/gpu-bundle-link.log"), "ios-clang++ link (reims-graphics)", |_| {})?;
 
     let wire_hdr = fs::read_to_string(wire_inc.join("reims_graphics_wire.h"))

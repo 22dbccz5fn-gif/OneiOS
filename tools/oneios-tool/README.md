@@ -31,6 +31,8 @@ the runtime's pinned NDK. Both `.github/workflows/release.yml` and `scripts/rele
 the Vulkan shim and hooks, the signed guest graphics bundle, and licenses. `IKERNEL_DIR` can supply the
 complete prebuilt stack. The package build fails if a required file or matching graphics wire version is missing.
 `oneios-tool build all --with-ikernel` also builds the native lane with shared caches and honors `JOBS` / `--jobs`.
+`oneios-tool build ikernel gpu --gpu-parts bundle` selects the Reims guest's Metal compatibility declarations
+from compile checks against the chosen iPhoneOS SDK.
 
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that
 script before it may replace it; the commands and the results are below. What is left: [todo_rust.md](todo_rust.md).

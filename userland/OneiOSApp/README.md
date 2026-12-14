@@ -2,6 +2,11 @@
 
 Native Swift 6 / SwiftUI system companion application for iOS 26/27 hosted under OneiOS on Galaxy S24/S25/S26 Ultra (`arm64e`, installed at `/Applications/OneiOS.app`).
 
+The Linux iKernel guest build uses the companion in `LinuxUIKit/main.m`. Its Island preview follows
+the sliders immediately and writes geometry to SpringBoard at most every 125 ms during a drag,
+then saves the final value on release. Use the OneOS Android app to send a diagnostic bundle or
+share opted-in session history.
+
 ## Features
 
 - **Liquid Glass UI**: Uses native Apple iOS 26/27 Liquid Glass APIs (`GlassEffectContainer`, `.glassEffect(...)`, `.glassEffectID(...)`) guarded by `#if compiler(>=6.2)` and `#available(iOS 26.0, *)`, with an adaptive `.ultraThinMaterial` fallback so the project compiles on both Xcode 26/27 SDKs and older SDKs.
@@ -29,6 +34,9 @@ Native Swift 6 / SwiftUI system companion application for iOS 26/27 hosted under
 - **Logs & Debug**:
   - Live tail merging `/private/var/run/oneios/telemetry.json` (`recentLogs`) and `/private/var/run/oneios/recent.log`.
   - Search bar, category filter chips (`All`, `Thermal`, `Display`, `Wi-Fi`, `BT`, `Camera`, `Cellular`, `GPS`), auto-scroll toggle, copy-to-clipboard, and quick **Report** sheet button.
+- **Tracker Reports**:
+  - Review the destination and shared fields before sending a report. AirDrop, Dynamic Island and Touch/S Pen start as Untested for manual verification.
+  - Sends notes, selected settings and a live snapshot. In OneOS, diagnostic bundles and opt-in performance history have separate sharing controls.
 - **Standalone Fallback**:
   - When `/private/var/run/oneios/telemetry.json` is absent, automatically falls back to live Mach `host_statistics64` (CPU and RAM), `ProcessInfo.processInfo.thermalState`, `UIDevice.current.batteryLevel`, and `CADisplayLink` measured FPS.
 

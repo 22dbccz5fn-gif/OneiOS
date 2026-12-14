@@ -1,5 +1,10 @@
 # sapd: the App Store's action signature, made on the phone (Rust)
 
+The phone results in this guide apply to hosted XNU. The native iKernel Boot 23 capture did not show
+the SAPD listener starting, a storefront signature, or a successful App Store request. The OneOS SAPD
+patch action and Wi-Fi connectivity alone do not establish that the native guest loaded the service.
+Native storefront browsing and Apple Account sign-in remain unverified.
+
 `tools/sapd` is a small storefront-signing service, written in Rust by OneiOS as a clean port of
 [ipatool](https://github.com/majd/ipatool) v2.7.0's SAP (Mescal) engine. On the iOS boot it listens on
 `127.0.0.1:8099` and answers `POST /sign` from the App Store / Weather chain, producing the

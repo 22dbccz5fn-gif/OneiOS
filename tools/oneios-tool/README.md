@@ -2425,6 +2425,9 @@ check with its file:line). Not run on a real pulled bundle yet.
 
 **`log bundle` (2026-12-09; `crates/oneios-log/src/bundle.rs`): one step from a stage to a bug-report zip.**
 
+Both diagnostic reports and opt-in session metrics derive iKernel FPS from panel flips when present.
+Thermal charts include native pressure-transition temperatures alongside periodic readings.
+
 ```sh
 oneios-tool log bundle --stage /data/local/tmp/oneios --out oneios-logs.zip   # on the phone (or a pulled copy)
 oneios-tool log bundle --include switch,xnuhost --report draft.md             # fewer logs, a report draft inside

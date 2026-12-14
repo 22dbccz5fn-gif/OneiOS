@@ -2057,7 +2057,8 @@ anything: OneOS asks the user before sending. A diagnostic-only text report can 
 
 Each metrics series includes up to 300 points, sampled across the recorded readings with both endpoints
 retained. Aggregates use all eligible readings. The tracker receives elapsed seconds in `duration_s` and
-in each sample's `t`. The series use the following fields.
+in each sample's `t`. Native iKernel reports use completed panel flips for FPS when available and include
+temperature readings from pressure transitions as well as periodic samples. The series use the following fields.
 
 | Object | Aggregates | Sample fields |
 |---|---|---|

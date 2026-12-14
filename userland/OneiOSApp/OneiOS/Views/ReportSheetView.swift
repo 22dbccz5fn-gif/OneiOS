@@ -20,6 +20,7 @@ struct ReportSheetView: View {
     @State private var changedNotes: String = ""
 
     @State private var isSending: Bool = false
+    @State private var confirmingSubmission = false
     @State private var sendOutcome: AttestedReportOutcome?
     @State private var copiedJSON: Bool = false
     @State private var copiedRefID: Int?
@@ -35,13 +36,7 @@ struct ReportSheetView: View {
         self.store = store
         let resolvedService = service ?? TrackerReportService(controlClient: store.hostControlClient)
         self.service = resolvedService
-        self._subsystemStates = State(
-            initialValue: ReportSubsystem.initialStates(
-                from: store.snapshot,
-                islandPreferences: store.islandPreferences,
-                source: store.source
-            )
-        )
+        self._subsystemStates = State(initialValue: ReportSubsystem.initialStates(from: store.snapshot))
         self._savedReportIDs = State(initialValue: resolvedService.historyStore.loadReportIDs())
     }
 
@@ -106,6 +101,12 @@ struct ReportSheetView: View {
                 .scrollIndicators(.hidden)
             }
             .navigationTitle("Tracker Report")
+            .alert("Share report with iOSOnAnd?", isPresented: $confirmingSubmission) {
+                Button("Cancel", role: .cancel) {}
+                Button("Send Report", action: submitAttestedReport)
+            } message: {
+                Text("Your notes and selections can appear publicly. This also sends app and runtime versions, the phone model, selected settings, and a live snapshot of performance, temperatures and bridge status. Full log files are shared separately from OneOS.")
+            }
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -234,11 +235,7 @@ struct ReportSheetView: View {
                     .foregroundStyle(.red)
                 Button {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                        subsystemStates = ReportSubsystem.initialStates(
-                            from: store.snapshot,
-                            islandPreferences: store.islandPreferences,
-                            source: store.source
-                        )
+                        subsystemStates = ReportSubsystem.initialStates(from: store.snapshot)
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -349,7 +346,7 @@ struct ReportSheetView: View {
     private var actionsCard: some View {
         VStack(spacing: 10) {
             Button {
-                submitAttestedReport()
+                confirmingSubmission = true
             } label: {
                 HStack(spacing: 8) {
                     if isSending {
@@ -386,7 +383,7 @@ struct ReportSheetView: View {
             .buttonStyle(.plain)
             .oneiosGlassCapsule(tint: copiedJSON ? .green : nil, interactive: true)
 
-            Text("Endpoint: \(service.trackerURL)/api/reports  |  Attested via \(OneiOSPaths.controlSocket)")
+            Text("Review what will be shared before sending. Copying the draft keeps it on your device.")
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

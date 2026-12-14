@@ -109,11 +109,7 @@ public enum ReportSubsystem: String, CaseIterable, Identifiable, Sendable, Equat
     }
 
     /// Auto-populate initial Works / Broken / Untested states from live `TelemetrySnapshot.bridges` and display state.
-    public static func initialStates(
-        from snapshot: TelemetrySnapshot,
-        islandPreferences: DynamicIslandPreferences,
-        source: TelemetrySource
-    ) -> [ReportSubsystem: SubsystemReportState] {
+    public static func initialStates(from snapshot: TelemetrySnapshot) -> [ReportSubsystem: SubsystemReportState] {
         func mapHealth(_ health: BridgeHealth) -> SubsystemReportState {
             switch health {
             case .online:
@@ -126,10 +122,10 @@ public enum ReportSubsystem: String, CaseIterable, Identifiable, Sendable, Equat
         }
 
         let b = snapshot.bridges
-        var states: [ReportSubsystem: SubsystemReportState] = [
+        return [
             .wifi: mapHealth(b.wifi.status),
             .bluetooth: mapHealth(b.bluetooth.status),
-            .airdrop: (b.wifi.status == .online && b.bluetooth.status == .online) ? .works : .untested,
+            .airdrop: .untested,
             .camera: mapHealth(b.camera.status),
             .audio: mapHealth(b.audio.status),
             .haptics: mapHealth(b.haptics.status),
@@ -142,13 +138,9 @@ public enum ReportSubsystem: String, CaseIterable, Identifiable, Sendable, Equat
                 if mapped != .untested { return mapped }
                 return (snapshot.display.dt2wEnabled || snapshot.display.aodEnabled) ? .works : .untested
             }(),
-            .dynamicIsland: (source == .hostBridge && islandPreferences.mode != .off) ? .works : .untested,
-            .touchSPen: .works
+            .dynamicIsland: .untested,
+            .touchSPen: .untested
         ]
-        for sub in ReportSubsystem.allCases where states[sub] == nil {
-            states[sub] = .untested
-        }
-        return states
     }
 
     /// Combine selected subsystem chips matching `target` with optional free-text notes.

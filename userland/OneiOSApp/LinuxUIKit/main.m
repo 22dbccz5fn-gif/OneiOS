@@ -43,9 +43,8 @@ static NSString *const kOneiOSImportWifiReqFile = @"import_wifi.request";
 static NSString *const kOneiOSImportWifiRespFile = @"import_wifi.response.json";
 static NSString *const kOneiOSRecentLogFile = @"recent.log";
 
-/* Exact path, domain, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
+/* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
 static NSString *const kOneiOSIslandPlistPath = @"/private/var/mobile/Library/Preferences/com.oneios.island.plist";
-static CFStringRef const kOneiOSIslandPrefDomain = CFSTR("com.oneios.island");
 static const char *const kOneiOSIslandNotifyName = "org.oneios.island.changed";
 static NSString *const kOneiOSTelemetryUpdatedNotification = @"org.oneios.TelemetryUpdated";
 
@@ -1817,7 +1816,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     UISwitch *_previewActiveSwitch;
     OneiOSSliderCell *_offsetCell;
     OneiOSSliderCell *_scaleCell;
-    NSTimer *_debounceSaveTimer;
+    NSTimer *_previewSaveTimer;
     NSString *_statusText;
 }
 
@@ -1941,7 +1940,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 }
 
 - (void)dealloc {
-    [_debounceSaveTimer invalidate];
+    [_previewSaveTimer invalidate];
 }
 
 - (NSString *)selectedModeString {
@@ -2025,25 +2024,30 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 }
 
 - (void)onSliderValueChanged {
+    _previewActiveSwitch.on = NO;
     [self syncPreviewAndLabels];
-    [_debounceSaveTimer invalidate];
-    _debounceSaveTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
-                                                          target:self
-                                                        selector:@selector(savePreferences)
-                                                        userInfo:nil
-                                                         repeats:NO];
+    if (_previewSaveTimer)
+        return;
+    __weak OneiOSIslandViewController *weakSelf = self;
+    _previewSaveTimer = [NSTimer timerWithTimeInterval:0.125
+                                              repeats:NO
+                                                block:^(NSTimer *timer) {
+        OneiOSIslandViewController *controller = weakSelf;
+        if (!controller || controller->_previewSaveTimer != timer)
+            return;
+        controller->_previewSaveTimer = nil;
+        [controller savePreferences];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_previewSaveTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)onSliderTouchEnded {
-    [_debounceSaveTimer invalidate];
-    _debounceSaveTimer = nil;
-    [self syncPreviewAndLabels];
-    [self savePreferences];
+    [self onPrefsChangedImmediate];
 }
 
 - (void)onPrefsChangedImmediate {
-    [_debounceSaveTimer invalidate];
-    _debounceSaveTimer = nil;
+    [_previewSaveTimer invalidate];
+    _previewSaveTimer = nil;
     [self syncPreviewAndLabels];
     [self savePreferences];
 }
@@ -2084,14 +2088,6 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         @"updatedAtMs" : @(nowMs),
     };
 
-    /* Keep cfprefsd synchronized with the canonical plist keys */
-    for (NSString *key in dict) {
-        CFPreferencesSetAppValue((__bridge CFStringRef)key,
-                                 (__bridge CFPropertyListRef)dict[key],
-                                 kOneiOSIslandPrefDomain);
-    }
-    Boolean cfSynced = CFPreferencesAppSynchronize(kOneiOSIslandPrefDomain);
-
     NSError *err = nil;
     NSData *xmlData = [NSPropertyListSerialization dataWithPropertyList:dict
                                                                  format:NSPropertyListXMLFormat_v1_0
@@ -2111,13 +2107,13 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
     NSString *writeErr = nil;
     BOOL wrote = oneios_atomic_write_data(kOneiOSIslandPlistPath, xmlData, &writeErr);
-    uint32_t notifyStatus = notify_post(kOneiOSIslandNotifyName);
     if (wrote) {
-        _statusText = [NSString stringWithFormat:@"Saved com.oneios.island.plist (cf=%d) and notified SpringBoard (status=%u).",
-                                                 cfSynced ? 1 : 0, notifyStatus];
+        uint32_t notifyStatus = notify_post(kOneiOSIslandNotifyName);
+        _statusText = notifyStatus == NOTIFY_STATUS_OK
+            ? @"Saved Dynamic Island settings."
+            : [NSString stringWithFormat:@"Saved settings. SpringBoard notification failed (%u).", notifyStatus];
     } else {
-        _statusText = [NSString stringWithFormat:@"Save failed: %@ (cf=%d, notify=%u).",
-                                                 writeErr ?: @"unknown error", cfSynced ? 1 : 0, notifyStatus];
+        _statusText = [NSString stringWithFormat:@"Save failed: %@.", writeErr ?: @"unknown error"];
     }
     [self refreshStatusFooter];
 }
@@ -2127,9 +2123,6 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     if (footer) {
         footer.textLabel.text = _statusText;
         [footer setNeedsLayout];
-    } else {
-        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
-                      withRowAnimation:UITableViewRowAnimationNone];
     }
 }
 

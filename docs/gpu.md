@@ -2503,6 +2503,11 @@ with its loader shim and hooks. The GPU host can load components from the suppor
 keeps the vendor Vulkan path on hardware Turnip cannot drive. A configured GPU host that exits before
 readiness now fails setup so One UI can recover without launching an iKernel guest against a dead socket.
 
+The initial S25 Ultra report ended after the scanout handshake and before the GPU host announced
+its service. Its capture did not include the GPU host's startup error. The packaged Turnip source
+includes the A830 KGSL chip ID `0x44050001`. A boot with the complete package still needs to show
+which Vulkan driver was selected, the GPU host listening, guest connection, and continuing flips.
+
 The GPU interrupt consumer reuses completion scratch space and wakes each reply waiter individually.
 Boot 23 produced 26,512 sampled completions during hands-on testing. These changes passed host tests and
 Android cross-checks. Scanout counters alone cannot establish whether visible flashing is resolved.
@@ -2514,6 +2519,16 @@ bursts and reuse successful placements. If a caller enables Android frame hints,
 prioritize the reporting, window and frame threads. Native takeover still passes `--no-frame-hint`.
 Host tests cover both changes. Check wallpaper saving, Safari video, and app transitions on the phone.
 See [linear surfaces](https://github.com/tiann/iDroid/pull/1050) and [thread selection](https://github.com/tiann/iDroid/commit/2578e0cbf5ba4a7b3e6709dd72a511e160aec3bf).
+
+Reims groups padded texture transfer ranges into consecutive 4 KiB synchronization runs, tracking
+reads and writes separately. Small row or image gaps no longer make a tall texture transfer
+exhaust the range table and synchronize the whole buffer. Unbounded uses and transfers with more
+than 64 disjoint runs on either side retain the existing fallback. Metal also checks the
+device's threadgroup limit against dispatches that run at the guest's requested size. Direct
+dispatches that the runtime implements with its own workgroups can now run on GPUs with a lower
+limit, such as Mali. Metal's own limit still applies. These backports need phone verification.
+See [padded texture transfers](https://github.com/tiann/iDroid/pull/1194) and
+[threadgroup sizing](https://github.com/tiann/iDroid/pull/1132).
 
 ### Native ikernel KGSL idle boost
 

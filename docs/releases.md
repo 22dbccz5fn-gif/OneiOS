@@ -82,7 +82,7 @@ oneios-runtime-<version>-arm64.tar.zst             the runtime package (this rep
 oneios-runtime-<version>-arm64.tar.zst.sha256      one sha256sum line: "<64 hex>  <file name>"
 oneios-tool-<version>-android-arm64                the package's bin/oneios-tool by itself, with the runtime (from
 oneios-tool-<version>-android-arm64.sha256         the release after v0.1.9; for a developer's adb push)
-OneOS-oneios-<versionName>-debug.apk               the OneOS app: the fork (submodule app/) at the head of its branch
+OneOS-oneios-<versionName>-debug.apk               the OneOS app from the app/ submodule
 OneOS-oneios-<versionName>-debug.apk.sha256        one sha256sum line
 ```
 
@@ -96,6 +96,10 @@ The asset descriptions, CDHashes and the APK's SHA-256 and signing key are no lo
 the assets beside their `.sha256` files, and `runtime.json` holds the rest. After publishing, the commit list is
 rewritten by hand into a categorised changelog that says for each item whether it was phone-booted (and on which
 phone) or host-tested only (CLAUDE.md). A release made by CI still writes the older, longer notes.
+
+OneOS checks the OneiOS releases for app and runtime updates and shows release notes in What's New.
+In OneOS, open the iOS screen and choose Hardware options for supported switches and device defaults.
+The iKernel selection verifies both the kernel and GPU host against the staged artifact hashes.
 
 The runtime package:
 

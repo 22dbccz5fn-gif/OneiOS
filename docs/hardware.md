@@ -239,6 +239,11 @@ Design of 2026-11-12 (owner): **no NAT**. Wi-Fi works the way a Treble GSI gets 
 that uses the radio, and it drives the vendor's own Wi-Fi stack. The tap, the private subnet and `oneios-net.sh` are
 the old route; xnuhost runs them only with `wifi=tap`.
 
+Native iKernel forwards regular lookups to Android's DNS service. A connected service's negative result
+ends the lookup. During takeover the resolver settings published for iOS take priority. A valid negative
+reply from that path also ends the lookup, avoiding a retry through the Android resolver. Host tests and
+the Android arm64 compile check cover this behavior. The change still needs a phone check.
+
 ### The phone [F, read on the owner's phone 2026-11-12 unless marked]
 
 - Chip: Qualcomm WCN785x / FastConnect 7800 ("kiwi"): DT node `compatible = "qcom,cnss-kiwi"`, `supported-ids =

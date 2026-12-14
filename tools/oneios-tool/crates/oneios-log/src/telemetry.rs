@@ -1,5 +1,5 @@
 //! Structured session telemetry extracted from a redacted `xnuhost-session.log` for app reports:
-//! FPS history (`display: N s: flushes M`), temperature and battery discharge history
+//! FPS history (native scanout flips or hosted display flushes), temperature and battery discharge history
 //! (`thermal: N s: host CPU ...; battery T C, Discharging -X mA, case C C, SoC S C`), thermal
 //! level transitions (`thermal: <level> (was ...)`), and kernel/host fault counts via
 //! [`crate::app_summary::summarize_text`]. Output is compact, capped (at most 300 samples per
@@ -82,7 +82,7 @@ fn parse_number_after(text: &str, needle: &str) -> Option<f64> {
 fn thermal_rank(level: &str) -> u8 {
     match level {
         "nominal" => 0,
-        "fair" => 1,
+        "fair" | "moderate" => 1,
         "serious" | "heavy" => 2,
         "critical" | "trapping" | "sleeping" => 3,
         _ => 0,
@@ -189,6 +189,7 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
     let duration_s = (end_t - start_t).max(0.0).round() as u64;
 
     let mut fps_samples = Vec::new();
+    let mut scanout_fps = Vec::new();
     let mut temp_samples = Vec::new();
     let mut battery_samples = Vec::new();
     let mut peak_level: Option<String> = None;
@@ -222,7 +223,16 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
         }
         match r.src {
             Src::Host(_) => {
-                if let Some(rest) = line.strip_prefix("display: ") {
+                if let Some(rest) = line.strip_prefix("ikernel: scanout: ") {
+                    if let Some((frames, rest)) = rest.split_once(" frames flipped (") {
+                        let secs = rest.rsplit_once(") in ").and_then(|(_, window)| window.strip_suffix(" s"));
+                        if let (Ok(frames), Some(Ok(secs))) = (frames.parse::<u64>(), secs.map(str::parse::<f64>)) {
+                            if secs.is_finite() && secs > 0.0 {
+                                scanout_fps.push(FpsPoint { t: rel_t, fps: round1(frames as f64 / secs) });
+                            }
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("display: ") {
                     if let (Some(secs), Some(flushes)) = (
                         rest.split(" s:").next().and_then(|s| s.trim().parse::<f64>().ok()),
                         parse_number_after(rest, ": flushes "),
@@ -231,13 +241,18 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
                             fps_samples.push(FpsPoint { t: rel_t, fps: round1(flushes / secs) });
                         }
                     }
-                } else if let Some(rest) = line.strip_prefix("thermal: ") {
-                    if let Some(end) = rest.find(" (was ") {
-                        let lvl = rest[..end].trim();
-                        if !lvl.contains(' ') {
-                            if peak_level.as_deref().map_or(true, |cur| thermal_rank(lvl) > thermal_rank(cur)) {
-                                peak_level = Some(lvl.to_string());
-                            }
+                } else if let Some(rest) =
+                    line.strip_prefix("ikernel: thermal: ").or_else(|| line.strip_prefix("thermal: "))
+                {
+                    let level = rest.split_once(" (was ").map(|(level, _)| level).or_else(|| {
+                        let (_, transition) = rest.strip_prefix("pressure ")?.split_once(" -> ")?;
+                        transition.split_once(" (").map(|(level, _)| level)
+                    });
+                    if let Some(level) = level {
+                        if !level.contains(' ')
+                            && peak_level.as_deref().map_or(true, |cur| thermal_rank(level) > thermal_rank(cur))
+                        {
+                            peak_level = Some(level.to_string());
                         }
                         let soc_c = parse_number_after(rest, "SoC ");
                         let case_c = parse_number_after(rest, "case ");
@@ -311,7 +326,7 @@ fn extract_log(text: &str, log: &parse::Log) -> Telemetry {
 
     Telemetry {
         duration_s,
-        fps_samples,
+        fps_samples: if scanout_fps.is_empty() { fps_samples } else { scanout_fps },
         temp_samples,
         battery_samples,
         peak_level,
@@ -510,6 +525,26 @@ impl Telemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_report_uses_panel_flips_and_keeps_thermal_pressure_peaks() {
+        let log = "\
+[0.000] xnuhost I versions: runtime 0.1.83
+[10.000] xnuhost I ikernel: scanout: 1102 frames flipped (0 skipped, 0 dropped, 0 ebusy) in 10 s
+[10.000] xnuhost I display: 10 s: flushes 1200
+[11.000] xnuhost I ikernel: thermal: pressure nominal -> heavy (case 39.5 C, SoC 95.3 C)
+[30.000] xnuhost I thermal: 30 s: host CPU 516% of 800 (sys 233%, user 239%, irq 45%), swap in 2 out 0 KiB/s, xnuhost 6%; battery 36.2 C, Full -592 mA; case 45.4 C, SoC 86.5 C (cpu-2-1-1)
+[31.000] xnuhost I ikernel: thermal: pressure heavy -> moderate (case 45.1 C, SoC 84.0 C)
+";
+        let report = performance_only(log).unwrap();
+        assert_eq!(report["fps"]["avg"], 110.2);
+        assert_eq!(report["fps"]["samples"].as_array().unwrap().len(), 1);
+        assert!(report["temp"].get("peak_level").is_none());
+        assert_eq!(extract(log).to_json()["temp"]["peak_level"], "heavy");
+        assert_eq!(report["temp"]["soc_max_c"], 95.3);
+        assert_eq!(report["temp"]["samples"].as_array().unwrap().len(), 3);
+        assert_eq!(report["battery"]["samples"][0]["ma"], -592);
+    }
 
     #[test]
     fn extracts_fps_temp_battery_and_faults() {

@@ -839,6 +839,10 @@ fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) 
     if resp[2] & 0x02 != 0 {
         return DnsOutcome::RetryNext; // TC truncated
     }
+    let qd = u16::from_be_bytes([resp[4], resp[5]]);
+    if qd != 1 || !dns_question_matches(pkt, resp) {
+        return DnsOutcome::RetryNext;
+    }
     let rcode = resp[3] & 0x0f;
     if rcode == 3 {
         return DnsOutcome::AuthoritativeEmpty; // NXDOMAIN
@@ -846,11 +850,7 @@ fn dns_parse_response(pkt: &[u8], resp: &[u8], out: &mut [u8], len: &mut usize) 
     if rcode != 0 {
         return DnsOutcome::RetryNext; // SERVFAIL / REFUSED / FORMERR -> try next server
     }
-    let qd = u16::from_be_bytes([resp[4], resp[5]]);
     let an = u16::from_be_bytes([resp[6], resp[7]]);
-    if qd != 1 || !dns_question_matches(pkt, resp) {
-        return DnsOutcome::RetryNext;
-    }
     let before = *len;
     let mut off = pkt.len();
     for _ in 0..an {
@@ -997,24 +997,22 @@ fn resolv_conf_candidates() -> (Vec<String>, bool) {
 
 // Fast RFC 1035 IPv4 A-record resolver reading IDROID_RESOLV_CONF / <scratch>/resolv.conf / /etc/resolv.conf
 // with 1.1.1.1 and 8.8.8.8 fallback and bounded non-blocking poll(2) timeouts so lookups never hang.
-fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], len: &mut usize) {
+fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], candidates: &[String]) -> Option<usize> {
     // A fully qualified name can have a final dot after its 253 characters.
     if let Some(stripped) = name.strip_suffix(b".") {
         name = stripped;
     }
     if out.len() < 4 || name.is_empty() || name.len() > 253 {
-        return;
+        return None;
     }
     if name.eq_ignore_ascii_case(b"localhost") {
         out[..4].copy_from_slice(&[127, 0, 0, 1]);
-        *len = 4;
-        return;
+        return Some(4);
     }
     let host_str = core::str::from_utf8(name).ok();
     if let Some(v4) = host_str.and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
         out[..4].copy_from_slice(&v4.octets());
-        *len = 4;
-        return;
+        return Some(4);
     }
 
     unsafe {
@@ -1025,8 +1023,7 @@ fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], len: &mut usize) {
             DnsServer { addr: zeroed(), len: 0, family: AF_UNSPEC },
         ];
         let mut nservers = 0usize;
-        let (candidates, _) = resolv_conf_candidates();
-        for path in &candidates {
+        for path in candidates {
             if nservers >= servers.len() {
                 break;
             }
@@ -1041,23 +1038,18 @@ fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], len: &mut usize) {
         push_dns_v4(&mut servers, &mut nservers, std::net::Ipv4Addr::new(1, 1, 1, 1));
         push_dns_v4(&mut servers, &mut nservers, std::net::Ipv4Addr::new(8, 8, 8, 8));
         if nservers == 0 {
-            return;
+            return None;
         }
 
         let mut txid_bytes = [0u8; 2];
         if !fill_random(&mut txid_bytes) {
-            return;
+            return None;
         }
         let txid = u16::from_ne_bytes(txid_bytes);
         let mut pkt = [0u8; 512];
-        let Some(qlen) = dns_build_query(name, txid, &mut pkt) else {
-            return;
-        };
+        let qlen = dns_build_query(name, txid, &mut pkt)?;
 
         for server in &servers[..nservers] {
-            if *len != 0 {
-                break;
-            }
             let fd = socket(server.family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
             if fd < 0 {
                 continue;
@@ -1091,19 +1083,21 @@ fn resolve4_linux_dns(mut name: &[u8], out: &mut [u8], len: &mut usize) {
             }
             close(fd);
             if r >= 12 {
-                match dns_parse_response(&pkt[..qlen], &resp[..r as usize], out, len) {
-                    DnsOutcome::Answers | DnsOutcome::AuthoritativeEmpty => break,
+                let mut written = 0;
+                match dns_parse_response(&pkt[..qlen], &resp[..r as usize], out, &mut written) {
+                    DnsOutcome::Answers | DnsOutcome::AuthoritativeEmpty => return Some(written),
                     DnsOutcome::RetryNext => {}
                 }
             }
         }
     }
+    None
 }
 
-unsafe fn resolve4_android_dnsproxyd(name: &[u8], dst: *mut u8, cap: usize, timeout_sec: i64) -> usize {
+unsafe fn resolve4_android_dnsproxyd(name: &[u8], out: &mut [u8], timeout_sec: i64) -> Option<usize> {
     let fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if fd < 0 {
-        return 0;
+        return None;
     }
     let tv = timeval { tv_sec: timeout_sec as _, tv_usec: 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr::from_ref(&tv).cast(), size_of::<timeval>() as socklen_t);
@@ -1111,14 +1105,17 @@ unsafe fn resolve4_android_dnsproxyd(name: &[u8], dst: *mut u8, cap: usize, time
     let mut server: sockaddr_un = zeroed();
     server.sun_family = AF_UNIX as sa_family_t;
     set_unix_path(&mut server, b"/dev/socket/dnsproxyd");
+    if connect(fd, ptr::from_ref(&server).cast(), size_of::<sockaddr_un>() as socklen_t) != 0 {
+        close(fd);
+        return None;
+    }
     let mut query = Vec::with_capacity(name.len() + 32);
     query.extend_from_slice(b"getaddrinfo ");
     query.extend_from_slice(name);
     query.extend_from_slice(b" ^ 0 2 1 6 0\0");
     let mut status = [0u8; 4];
     let mut written = 0usize;
-    if connect(fd, ptr::from_ref(&server).cast(), size_of::<sockaddr_un>() as socklen_t) == 0
-        && send(fd, query.as_ptr().cast(), query.len(), MSG_NOSIGNAL) == query.len() as ssize_t
+    if send(fd, query.as_ptr().cast(), query.len(), MSG_NOSIGNAL) == query.len() as ssize_t
         && recv(fd, status.as_mut_ptr().cast(), status.len(), MSG_WAITALL) == status.len() as ssize_t
         && &status == b"222\0"
     {
@@ -1126,7 +1123,7 @@ unsafe fn resolve4_android_dnsproxyd(name: &[u8], dst: *mut u8, cap: usize, time
         // The sockaddr itself is native. No canonical name was requested.
         let mut present = 0u32;
         let mut result: DnsProxyResult = zeroed();
-        while written + 4 <= cap
+        while written + 4 <= out.len()
             && recv(fd, ptr::from_mut(&mut present).cast(), size_of::<u32>(), MSG_WAITALL)
                 == size_of::<u32>() as ssize_t
             && present != 0
@@ -1136,19 +1133,29 @@ unsafe fn resolve4_android_dnsproxyd(name: &[u8], dst: *mut u8, cap: usize, time
             && c_int::from(result.addr.sin_family) == AF_INET
             && result.canon_len == 0
         {
-            ptr::copy_nonoverlapping(result.addr.sin_addr.s_addr.to_ne_bytes().as_ptr(), dst.add(written), 4);
+            out[written..written + 4].copy_from_slice(&result.addr.sin_addr.s_addr.to_ne_bytes());
             written += 4;
         }
     }
     close(fd);
-    written
+    Some(written)
+}
+
+/// `Some(0)` preserves an empty answer from the selected resolver. Only an unavailable resolver falls back.
+fn resolve4_with(
+    out: &mut [u8],
+    primary: impl FnOnce(&mut [u8]) -> Option<usize>,
+    secondary: impl FnOnce(&mut [u8]) -> Option<usize>,
+) -> usize {
+    primary(out).or_else(|| secondary(out)).unwrap_or(0)
 }
 
 // Resolve IPv4 addresses for `net.idroid.resolve4`.
 // In takeover mode (`IDROID_RESOLV_CONF` or `<scratch>/resolv.conf` present), query the live
 // resolv.conf UDP servers directly (because Android `netd` has no active default netId while
-// `system_server` is stopped). Otherwise try Android's `dnsproxyd` first and fall back to
-// resolv.conf + 1.1.1.1/8.8.8.8 whenever `dnsproxyd` fails or returns 0 records.
+// `system_server` is stopped). Otherwise let a connected Android `dnsproxyd` handle DNS
+// policy, including empty answers. Use the configured UDP resolvers only if that socket
+// could not be opened.
 pub fn resolve4(a: &[u64]) -> Sys {
     if a[5] == 0 || a[5] > 254 {
         return Sys::fail(d::EINVAL_);
@@ -1172,22 +1179,14 @@ pub fn resolve4(a: &[u64]) -> Sys {
         if !vm::range_in_guest(a[2], cap as u64) {
             return Sys::fail(d::EFAULT_);
         }
-        let dst = gp::<u8>(a[2]);
-        let (_, takeover_dns) = resolv_conf_candidates();
-        let mut written = 0usize;
-        if takeover_dns {
-            let out = core::slice::from_raw_parts_mut(dst, cap);
-            resolve4_linux_dns(name, out, &mut written);
-            if written == 0 {
-                written = resolve4_android_dnsproxyd(name, dst, cap, 1);
-            }
+        let out = core::slice::from_raw_parts_mut(gp::<u8>(a[2]), cap);
+        let (candidates, takeover_dns) = resolv_conf_candidates();
+        let direct = |out: &mut [u8]| resolve4_linux_dns(name, out, &candidates);
+        let written = if takeover_dns {
+            resolve4_with(out, direct, |out| resolve4_android_dnsproxyd(name, out, 1))
         } else {
-            written = resolve4_android_dnsproxyd(name, dst, cap, 2);
-            if written == 0 {
-                let out = core::slice::from_raw_parts_mut(dst, cap);
-                resolve4_linux_dns(name, out, &mut written);
-            }
-        }
+            resolve4_with(out, |out| resolve4_android_dnsproxyd(name, out, 2), direct)
+        };
         len_ptr.write_unaligned(written);
         Sys::ok(0)
     }
@@ -3735,6 +3734,24 @@ mod tests {
         nxdomain[3] |= 0x03;
         assert_eq!(dns_parse_response(&pkt[..qlen], &nxdomain, &mut out, &mut bad_len), DnsOutcome::AuthoritativeEmpty);
         assert_eq!(bad_len, 0);
+        nxdomain[13] = b'z';
+        assert_eq!(dns_parse_response(&pkt[..qlen], &nxdomain, &mut out, &mut bad_len), DnsOutcome::RetryNext);
+    }
+
+    #[test]
+    fn dns_fallback_respects_empty_answers() {
+        let mut out = [0; 4];
+        assert_eq!(resolve4_with(&mut out, |_| Some(0), |_| panic!("empty answer is final")), 0);
+        let written = resolve4_with(
+            &mut out,
+            |_| None,
+            |out| {
+                out.copy_from_slice(&[192, 0, 2, 1]);
+                Some(out.len())
+            },
+        );
+        assert_eq!(written, 4);
+        assert_eq!(out, [192, 0, 2, 1]);
     }
 
     #[test]

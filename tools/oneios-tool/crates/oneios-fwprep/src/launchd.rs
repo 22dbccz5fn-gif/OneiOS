@@ -11,11 +11,13 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v16\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v15\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v17\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v16\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
 const WIFIP2PD: &str = "com.apple.wifip2pd";
+const PASSD: &str = "com.apple.passd";
+const FINANCED: &str = "com.apple.financed";
 const STOREFRONT: &[&str] = &[
     "com.apple.appleaccountd",
     "com.apple.appleidsetupd",
@@ -26,7 +28,7 @@ const STOREFRONT: &[&str] = &[
 ];
 
 fn native_on_demand_services() -> Vec<&'static str> {
-    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD].into_iter().chain(STOREFRONT.iter().copied()).collect()
+    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD, PASSD, FINANCED].into_iter().chain(STOREFRONT.iter().copied()).collect()
 }
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
@@ -170,8 +172,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.videosubscriptionsd",
     "com.apple.gamed",
     "com.apple.gamepolicyd",
-    "com.apple.passd",
-    "com.apple.financed",
     "com.apple.seserviced",
     "com.apple.frauddefensed",
     // Routine / Find My / Maps Push / Health.
@@ -239,6 +239,10 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     MOBILEASSETD,
     // Native AirDrop needs the stock AWDL client. The radio capability is decided by the runtime.
     WIFIP2PD,
+    // PassbookWidgetsExtension-iPhone uses PKPassLibrary, PKAccountService and FinanceKitUI's
+    // WalletCardsBalanceWidget. Keep their stock Mach services available on demand.
+    PASSD,
+    FINANCED,
     "com.apple.bluetoothuserd",
     "com.apple.videocodecd",
     "com.apple.nanoregistryd",
@@ -315,7 +319,7 @@ const WATCH_OWN_LABELS: &[&str] = &[
 ];
 
 const WATCH_DISABLED_LABELS: &[&str] =
-    &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD, MOBILEASSETD, WIFIP2PD];
+    &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD, MOBILEASSETD, WIFIP2PD, PASSD, FINANCED];
 
 pub(crate) const LAUNCHD_DISABLED_APP_EXTENSIONS: &[&str] = &[];
 
@@ -333,7 +337,7 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                 if stamp == LAUNCHD_PRUNE_VERSION {
                     return Ok(());
                 }
-                if stamp == LAUNCHD_PREVIOUS_VERSION || stamp == b"p1-2-v14\n" {
+                if stamp == LAUNCHD_PREVIOUS_VERSION || stamp == b"p1-2-v15\n" || stamp == b"p1-2-v14\n" {
                     // Restore missing stock services without rebuilding locally customized caches.
                     if !is_watch(root) {
                         restore_pruned_jobs(&cache_path, &orig_path, &native_on_demand_services(), false)?;
@@ -660,6 +664,66 @@ mod tests {
     use crate::util::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn passbook_widget_keeps_stock_mach_services_on_fresh_and_existing_iphones() {
+        let services = [
+            ("com.apple.passd", "com.apple.passd.library"),
+            ("com.apple.financed", "com.apple.financed.service.store"),
+        ];
+        let mut stock = Dictionary::new();
+        let mut expected = Dictionary::new();
+        let mut disabled = Dictionary::new();
+        for (label, service) in services {
+            let key = format!("/System/Library/LaunchDaemons/{label}.plist");
+            let mut job =
+                dict([("Label", s(label)), ("MachServices", dict([(service, b(true))])), ("UserName", s("mobile"))]);
+            expected.insert(key.clone(), job.clone());
+            job.as_dictionary_mut().unwrap().insert("LaunchEvents".into(), dict([]));
+            stock.insert(key, job);
+            disabled.insert(label.into(), b(true));
+        }
+        let original = dict([("LaunchDaemons", Value::Dictionary(stock))]);
+        let mut fresh = original.as_dictionary().unwrap().clone();
+        prune_launchd_doc(&mut fresh);
+        assert_eq!(fresh["LaunchDaemons"].as_dictionary().unwrap(), &expected);
+        let mut watch = original.as_dictionary().unwrap().clone();
+        prune_launchd_doc_for(&mut watch, true);
+        assert!(watch["LaunchDaemons"].as_dictionary().unwrap().is_empty());
+
+        for sync in [true, false] {
+            let tmp = TempDir::new();
+            let root = tmp.path();
+            let xpc = root.join("System/Library/xpc");
+            let db = root.join("private/var/db/com.apple.xpc.launchd");
+            fs::create_dir_all(&xpc).unwrap();
+            fs::create_dir_all(&db).unwrap();
+            write_plist(xpc.join("launchd.plist.orig"), &original).unwrap();
+            let cache = xpc.join("launchd.plist");
+            write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+            fs::write(xpc.join(".launchd.pruned"), b"p1-2-v16\n").unwrap();
+            let flags = db.join("disabled.plist");
+            write_plist(&flags, &Value::Dictionary(disabled.clone())).unwrap();
+            if sync {
+                sync_ikernel_daemons(root, false).unwrap();
+            } else {
+                job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+            }
+            // The offline job command also installs the native installer job.
+            let migrated = parse_launchd_doc(&fs::read(cache).unwrap()).unwrap();
+            let jobs = migrated["LaunchDaemons"].as_dictionary().unwrap();
+            for (key, job) in &expected {
+                assert_eq!(jobs.get(key), Some(job));
+            }
+            let flags = unmarshal(&fs::read(flags).unwrap()).unwrap().into_dictionary().unwrap();
+            for (label, _) in services {
+                assert!(!flags.contains_key(label));
+            }
+            for label in ["com.apple.nfcd", "com.apple.seserviced", "com.apple.frauddefensed"] {
+                assert_eq!(flags.get(label), Some(&b(true)));
+            }
+        }
+    }
 
     #[test]
     fn wallpaper_face_suggestions_survives_pruning_and_migrates_without_cellular() {

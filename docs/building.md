@@ -971,10 +971,11 @@ For repeated ClockPoster ambient descriptor crashes on V54, stop iOS and run
 `oneios-tool phone ikernel repair-ambient-clock` before the next switch. Save the printed
 backup path. See [ambient clock recovery](userland.md#ambient-clock-recovery) for checks and rollback.
 
-For an existing native V54 root, run `oneios-tool phone ikernel sync-v54` with iOS stopped to restore
-PosterBoard’s FaceSuggestions service and its MobileAsset dependency. This clears the old disables and
-restores missing `duetexpertd` and `mobileassetd` jobs from `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup are
-missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
+For an existing native V54 root, run the rebuilt `oneios-tool phone ikernel sync-v54` with iOS stopped.
+It clears the old disables and restores missing `duetexpertd` and `mobileassetd` jobs for PosterBoard
+and `passd` and `financed` for [Passbook widgets](userland.md#native-passbook-widget-services).
+It uses `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup
+are missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
 
 To install the OneiOS companion on an existing native V54 root, build the guest app and sync it
 while iOS is stopped:
@@ -1866,6 +1867,9 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds the host and Android tools
+with the v17 on-demand Passbook jobs. Existing V54 roots use [the phone sync step](#6-on-the-phone).
 
 Native iPhone takeover calls `oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR`
 automatically for an installed [SAPD kit](sapd.md#native-ikernel). For an offline staging check, use a

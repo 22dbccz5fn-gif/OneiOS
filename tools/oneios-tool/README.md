@@ -2516,8 +2516,9 @@ backup with iOS stopped. It requires two matching crashes in the session log, am
 without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See
 [recovery and rollback](../../docs/userland.md#ambient-clock-recovery).
 
-`oneios-tool phone ikernel sync-v54` restores the on-demand `duetexpertd` and `mobileassetd` jobs for Add New
-Wallpaper from the original launchd cache when available and clears the old disables even with native cellular off.
+`oneios-tool phone ikernel sync-v54` restores missing on-demand jobs from the original launchd cache
+when available and clears the old disables even with native cellular off. These include `duetexpertd`
+and `mobileassetd` for Add New Wallpaper and `passd` and `financed` for Passbook widgets.
 Run it while iOS is stopped. See [phone staging](../../docs/building.md#6-on-the-phone).
 
 Pass `--oneios-app out/ikernel/guest/Applications/OneiOS.app` to install the guest companion on

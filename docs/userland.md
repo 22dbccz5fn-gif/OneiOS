@@ -1161,11 +1161,28 @@ flags through `PROC_PIDEXITREASONBASICINFO` and `PROC_PIDEXITREASONINFO`. Variab
 kcdata is unavailable. Direct requests use one bounded pidfd wait where supported.
 Widget policy and memory thresholds are unchanged.
 
-Host-tested with `cd runtime/ikernel && cargo test -- --test-threads=1`, not booted.
-On the next native boot check the extension path for `SIGKILL requested by guest pid`,
-the sender's name, namespace and code. A guest request can still indicate a watchdog
-failure. Pressure kills retain the `ikernel: jetsam:` line and unaccounted exits retain
-`ended without notice: host signal 9`.
+S24 Ultra Boot 32 recorded `SIGKILL requested by guest pid 26 (runningboardd)
+namespace 20 code 0x3e9` at 318038.334 and 318051.501 for the two Passbook
+widget instances (PIDs 127 and 158). This identifies the watchdog but does
+not identify the call that timed out. Pressure kills retain the `ikernel: jetsam:`
+line and unaccounted exits retain `ended without notice: host signal 9`.
+
+### Native Passbook widget services
+
+The 24B156 widget uses `PKPassLibrary`, `PKAccountService` and FinanceKitUI's
+`WalletCardsBalanceWidget`. Native preparation through v16 removed both jobs
+that publish its seven declared PassKit and FinanceKit Mach services. Policy
+v17 keeps `passd` and `financed` on demand on iPhone. It leaves Watch, NFC,
+Secure Element, entitlements and watchdog policy unchanged. This does not
+establish payment support.
+
+For existing V54 roots, [sync with iOS stopped](building.md#6-on-the-phone).
+Host checks passed with `cd tools/oneios-tool && cargo test -p oneios-fwprep -p oneios-phone`.
+Offline migration of the saved Boot 26 cache with the stock 24B156 backup restored
+only these two jobs, matching fresh preparation. A second run left the cache
+byte-identical. **Not booted.** Verify that the extension runs, the stock services
+can answer and neither watchdog kill recurs during the first minute. Check for
+repeated daemon restarts or NFC retries as well.
 
 ## Ambient clock recovery
 

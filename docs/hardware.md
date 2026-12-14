@@ -244,6 +244,20 @@ ends the lookup. During takeover the resolver settings published for iOS take pr
 reply from that path also ends the lookup, avoiding a retry through the Android resolver. Host tests and
 the Android arm64 compile check cover this behavior. The change still needs a phone check.
 
+### AirPlay on native iKernel
+
+Bonjour sockets can bind to a guest interface and read back that binding with
+`IP_BOUND_IF` or `IPV6_BOUND_IF`. Setting interface zero clears the binding after a Wi-Fi
+change. iKernel now does all three through the Linux socket and returns an error if the
+kernel refuses the operation. The host regression uses UDP sockets for both address
+families, including loopback and an unknown interface.
+[XNU interface binding](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/in_pcb.c#L3027)
+
+Boot 23 shows `airplayd` started, while the saved Wi-Fi logs show a scan and no completed
+join in that session. AirPlay discovery and streaming remain unverified. On the next
+phone test, join the same Wi-Fi network as the receiver, verify it appears in the
+AirPlay picker, play audio or video, and repeat after disconnecting and rejoining Wi-Fi.
+
 ### The phone [F, read on the owner's phone 2026-11-12 unless marked]
 
 - Chip: Qualcomm WCN785x / FastConnect 7800 ("kiwi"): DT node `compatible = "qcom,cnss-kiwi"`, `supported-ids =
@@ -1205,6 +1219,14 @@ join enabled requested by "..." enabled 1`). The Settings switch off and on, or 
 - Mobile data (rmnet) as the uplink: not with this design (no NAT); not planned.
 
 ## 4. Bluetooth
+
+### Native iKernel accessory pairing
+
+Boot 23 initialized the S24 Ultra's Bluetooth controller and received BLE advertisements.
+The capture contains no completed accessory pairing or Bluetooth audio stream. Pair
+AirPods through Settings > Bluetooth, then verify reconnect and media output separately.
+Cloud pairing and the hearing service are pruned in the native firmware policy. These
+services are separate from manual pairing.
 
 ### The phone [F]
 

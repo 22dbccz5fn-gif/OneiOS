@@ -68,6 +68,14 @@ const MAX_BUFFER_COUNT: c_int = 8;
 const CONSUMER_USAGE: u64 = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
 const DEFAULT_USAGE: u64 = CONSUMER_USAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
 
+/// AOSP `android_dataspace_t`: PQ, HLG and extended-range signals require an HDR output path
+/// or a conversion. This window only exports SDR frames to KMS.
+fn hdr_dataspace(dataspace: c_int) -> bool {
+    let transfer = (dataspace >> 22) & 0x1f;
+    let range = (dataspace >> 27) & 0x7;
+    matches!(transfer, 7 | 8) || range == 3
+}
+
 // AOSP `system/window.h` query constants.
 const NATIVE_WINDOW_WIDTH: c_int = 0;
 const NATIVE_WINDOW_HEIGHT: c_int = 1;
@@ -254,14 +262,9 @@ impl SlotAllocator for GrallocAllocator {
             }
             return Err("gralloc did not return a verifiable linear layout".into());
         };
-        let layout = Layout {
-            id,
-            width: desc.width,
-            height: desc.height,
-            stride: desc.stride.saturating_mul(4),
-            offset: 0,
-            fourcc: scanout::DRM_FORMAT_ABGR8888,
-            modifier,
+        let Some(layout) = Layout::from_sdr_buffer(id, &desc, modifier) else {
+            unsafe { release(ahb) };
+            return Err(format!("incompatible scanout buffer format or geometry (format {:#x})", desc.format));
         };
         Ok(BufferSlot { ahb, anwb, dmabuf, layout, in_use: false })
     }
@@ -670,13 +673,19 @@ unsafe extern "C" fn anw_perform(
             0
         }
         NATIVE_WINDOW_SET_BUFFERS_FORMAT => {
-            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let fmt = a0 as u32;
-            st.format = if fmt != 0 { fmt } else { AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM };
+            let format = if a0 == 0 { AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM } else { a0 as u32 };
+            if scanout::sdr_buffer_fourcc(format).is_none() {
+                return -libc::EINVAL;
+            }
+            inner.state.lock().unwrap_or_else(|e| e.into_inner()).format = format;
             0
         }
         NATIVE_WINDOW_SET_BUFFERS_DATASPACE => {
-            inner.state.lock().unwrap_or_else(|e| e.into_inner()).dataspace = a0 as c_int;
+            let dataspace = a0 as c_int;
+            if hdr_dataspace(dataspace) {
+                return -libc::EINVAL;
+            }
+            inner.state.lock().unwrap_or_else(|e| e.into_inner()).dataspace = dataspace;
             0
         }
         NATIVE_WINDOW_SET_DEQUEUE_TIMEOUT => {
@@ -985,6 +994,20 @@ mod tests {
             assert_eq!(val, 3120);
             assert_eq!(anw_query(raw, NATIVE_WINDOW_MIN_UNDEQUEUED_BUFFERS, &mut val), 0);
             assert_eq!(val, MIN_UNDEQUEUED_BUFFERS);
+
+            let mut hdr = true;
+            assert_eq!(anw_perform(raw, NATIVE_WINDOW_GET_HDR_SUPPORT, &mut hdr as *mut bool as usize, 0, 0, 0), 0);
+            assert!(!hdr);
+            assert_eq!(anw_perform(raw, NATIVE_WINDOW_SET_BUFFERS_FORMAT, 0x2b, 0, 0, 0), -libc::EINVAL);
+            assert_eq!(anw_query(raw, NATIVE_WINDOW_FORMAT, &mut val), 0);
+            assert_eq!(val as u32, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM);
+            assert_eq!(anw_perform(raw, NATIVE_WINDOW_SET_BUFFERS_DATASPACE, 142671872, 0, 0, 0), 0); // sRGB
+            for hdr_space in [163971072, 302383104, 406913024] {
+                // BT.2020 PQ, limited HLG, scRGB linear
+                assert_eq!(anw_perform(raw, NATIVE_WINDOW_SET_BUFFERS_DATASPACE, hdr_space, 0, 0, 0), -libc::EINVAL);
+            }
+            assert_eq!(anw_query(raw, NATIVE_WINDOW_DATASPACE, &mut val), 0);
+            assert_eq!(val, 142671872);
 
             let mut usage64: u64 = 0;
             assert_eq!(

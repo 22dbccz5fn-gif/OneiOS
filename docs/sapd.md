@@ -5,6 +5,12 @@ the SAPD listener starting, a storefront signature, or a successful App Store re
 patch action and Wi-Fi connectivity alone do not establish that the native guest loaded the service.
 Native storefront browsing and Apple Account sign-in remain unverified.
 
+The current iKernel launch policy omits the Apple Account, App Store, and FairPlay jobs.
+The native runtime archive contains iKernel and its Reims graphics stack. The separate hosted
+SAPD kit uses the hosted boot add-on service layout and kernel hooks. Native iKernel needs its
+own service startup and support for Apple's standard authorized account and media flows before
+those features can be listed as working.
+
 `tools/sapd` is a small storefront-signing service, written in Rust by OneiOS as a clean port of
 [ipatool](https://github.com/majd/ipatool) v2.7.0's SAP (Mescal) engine. On the iOS boot it listens on
 `127.0.0.1:8099` and answers `POST /sign` from the App Store / Weather chain, producing the

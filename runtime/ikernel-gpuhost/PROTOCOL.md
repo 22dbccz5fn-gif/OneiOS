@@ -14,15 +14,15 @@ framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a p
 
 ## The buffers
 
-The GPU library (reims-vgpu) presents into an Android buffer queue the GPU host owns (an `AImageReader`). Its
-buffers are allocated once by gralloc and reused for the whole session: a ring of `IMAGES` buffers (4 by default,
+The GPU library (reims-vgpu) presents into a direct Android native window or its `AImageReader` fallback. The GPU
+host owns the gralloc buffers and reuses them as a ring of `IMAGES` buffers (4 by default,
 `--scanout-images N`, 2 to 8), never one per frame. For each buffer the GPU host takes the dma-buf file descriptor
 out of the buffer's native handle (its first fd) and sends it once.
 
 | Field | Value on the S24 Ultra (1440x3120 @ 120 Hz) |
 |---|---|
 | width, height | the panel's mode as the GPU host was given it (`--mode 1440x3120`) |
-| fourcc | `DRM_FORMAT_ABGR8888` (`0x34324241`, `"AB24"`): bytes R, G, B, A in memory. The alpha is always opaque; a receiver whose plane lacks AB24 may use `DRM_FORMAT_XBGR8888` (`0x34324258`, `"XB24"`), the same memory layout |
+| fourcc | `DRM_FORMAT_ABGR8888` (`"AB24"`) for gralloc RGBA8 or `DRM_FORMAT_XBGR8888` (`"XB24"`) for RGBX8. The receiver prefers the opaque XB24 alias of AB24 on the primary plane. |
 | stride | bytes per row (gralloc's stride in pixels x 4) |
 | offset | byte offset of the first pixel in the dma-buf (0 for Qualcomm's gralloc) |
 | modifier | `DRM_FORMAT_MOD_LINEAR` (`0`), or `DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`, UBWC) when the buffer's gralloc usage has Qualcomm's UBWC allocation bit (`1 << 28`, `GRALLOC_USAGE_PRIVATE_ALLOC_UBWC`); `--scanout-modifier HEX` overrides it |
@@ -30,6 +30,10 @@ out of the buffer's native handle (its first fd) and sends it once.
 The modifier choice for UBWC is unverified on the phone (no boot yet): it is what Qualcomm's gralloc and DRM
 drivers use, but it has not been seen on the S24 Ultra's panel. A wrong modifier shows a garbled picture, not an
 error; the receiver should log the modifier of each buffer it imports.
+
+Scanout uses the format and pitch reported by the allocated buffer. The direct window rejects HDR formats and
+PQ, HLG, or extended-range dataspaces because this protocol carries SDR layout only. Neither a 10-bit decoded
+IOSurface nor its YCbCr matrix conveys the output transfer function or HDR metadata to the panel.
 
 ## The socket
 

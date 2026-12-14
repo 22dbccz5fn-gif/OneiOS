@@ -32,6 +32,7 @@ const DARWIN_IP_ADD_MEMBERSHIP: c_int = 12;
 const DARWIN_IP_DROP_MEMBERSHIP: c_int = 13;
 const DARWIN_IP_RECVIF: c_int = 20;
 const DARWIN_IP_RECVTTL: c_int = 24;
+const DARWIN_IP_BOUND_IF: c_int = 25;
 const DARWIN_IP_PKTINFO: c_int = 26;
 const DARWIN_IP_MULTICAST_IFINDEX: c_int = 66;
 const DARWIN_IPV6_UNICAST_HOPS: c_int = 4;
@@ -44,6 +45,7 @@ const DARWIN_IPV6_RECVHOPLIMIT: c_int = 37;
 const DARWIN_IPV6_PKTINFO: c_int = 46;
 const DARWIN_IPV6_HOPLIMIT: c_int = 47;
 const DARWIN_IPV6_RECVPKTINFO: c_int = 61;
+const DARWIN_IPV6_BOUND_IF: c_int = 125;
 // Linux <linux/in6.h> option / cmsg numbers (identical on x86_64 and aarch64).
 const LINUX_IPV6_RECVPKTINFO: c_int = 49;
 const LINUX_IPV6_PKTINFO: c_int = 50;
@@ -1260,7 +1262,8 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                     return true;
                 }
                 if ep.srcif != 0 {
-                    bind_socket_to_darwin_if(fd, ep.srcif);
+                    // connectx continues to treat its source-interface hint as best-effort.
+                    let _ = bind_socket_to_darwin_if(fd, ep.srcif);
                 }
                 let mut dst = Address::default();
                 let mut src = Address::default();
@@ -2154,15 +2157,61 @@ fn socket_buffer_size(stream: bool, asked: c_int) -> Option<c_int> {
     }
 }
 
-fn bind_socket_to_darwin_if(fd: c_int, darwin_ifindex: u32) {
-    if let Some(linux_name) = bsd_if::net_if_linux_name(darwin_ifindex) {
-        let len = linux_name.iter().position(|&b| b == 0).unwrap_or(linux_name.len());
-        if len > 0 {
-            // Best-effort SO_BINDTODEVICE (succeeds when CAP_NET_RAW/root is present).
-            unsafe {
-                let _ = setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, linux_name.as_ptr().cast(), (len + 1) as socklen_t);
+fn bind_socket_to_darwin_if(fd: c_int, darwin_ifindex: u32) -> Sys {
+    let linux_name = if darwin_ifindex == 0 {
+        // An empty device name removes an existing Linux binding.
+        [0; IFNAMSIZ]
+    } else {
+        let Some(name) = bsd_if::net_if_linux_name(darwin_ifindex) else { return Sys::fail(d::ENXIO_) };
+        name
+    };
+    // SAFETY: the fixed-length interface name is NUL-terminated.
+    let result = unsafe { setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, linux_name.as_ptr().cast(), IFNAMSIZ as _) };
+    if result < 0 && errno() == ENODEV {
+        return Sys::fail(d::ENXIO_);
+    }
+    host(result)
+}
+
+fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
+    let size = size_of::<u32>() as u64;
+    // SAFETY: buffer lengths and all guest addresses are checked before access.
+    unsafe {
+        if !get {
+            if a[4] < size {
+                return Sys::fail(d::EINVAL_);
             }
+            if !vm::range_in_guest(a[3], size) {
+                return Sys::fail(d::EFAULT_);
+            }
+            return bind_socket_to_darwin_if(fd, gp::<u32>(a[3]).read_unaligned());
         }
+        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let len = gp::<socklen_t>(a[4]);
+        if u64::from(len.read_unaligned()) < size {
+            return Sys::fail(d::EINVAL_);
+        }
+        if !vm::range_in_guest(a[3], size) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let mut device = [0u8; IFNAMSIZ];
+        let mut device_len = device.len() as socklen_t;
+        let result = getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device.as_mut_ptr().cast(), &mut device_len);
+        if result < 0 {
+            return host(result);
+        }
+        let index = if device_len == 0 {
+            0
+        } else {
+            device[IFNAMSIZ - 1] = 0;
+            let linux_index = if_nametoindex(device.as_ptr().cast());
+            bsd_if::net_if_darwin_index_for_linux(linux_index).unwrap_or(0)
+        };
+        gp::<u32>(a[3]).write_unaligned(index);
+        len.write_unaligned(size as socklen_t);
+        Sys::ok(0)
     }
 }
 
@@ -2928,20 +2977,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                             Err(e) => Sys::fail(e),
                         };
                     }
-                    25 => {
-                        // IP_BOUND_IF
-                        if !get {
-                            if a[4] < size_of::<u32>() as u64 || !vm::range_in_guest(a[3], size_of::<u32>() as u64) {
-                                return Sys::fail(d::EINVAL_);
-                            }
-                            let idx = gp::<u32>(a[3]).read_unaligned();
-                            if idx != 0 {
-                                bind_socket_to_darwin_if(fd, idx);
-                            }
-                            return Sys::ok(0);
-                        }
-                        policy = true;
-                    }
+                    DARWIN_IP_BOUND_IF => return socket_bound_if(fd, a, get),
                     6969 => {
                         // IP_NO_IFT_CELLULAR
                         if !get {
@@ -3021,20 +3057,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                             if opt == DARWIN_IPV6_JOIN_GROUP { IPV6_ADD_MEMBERSHIP } else { IPV6_DROP_MEMBERSHIP };
                         return set_ipv6_group_membership(fd, linux_opt, mreq);
                     }
-                    125 => {
-                        // IPV6_BOUND_IF
-                        if !get {
-                            if a[4] < size_of::<u32>() as u64 || !vm::range_in_guest(a[3], size_of::<u32>() as u64) {
-                                return Sys::fail(d::EINVAL_);
-                            }
-                            let idx = gp::<u32>(a[3]).read_unaligned();
-                            if idx != 0 {
-                                bind_socket_to_darwin_if(fd, idx);
-                            }
-                            return Sys::ok(0);
-                        }
-                        policy = true;
-                    }
+                    DARWIN_IPV6_BOUND_IF => return socket_bound_if(fd, a, get),
                     6969 => {
                         // IPV6_NO_IFT_CELLULAR
                         if !get {
@@ -3712,6 +3735,65 @@ mod tests {
             assert_eq!(socket_option(fd, &args, false), Sys::ok(0));
             assert_eq!(get_socket_int(fd, SO_OOBINLINE), Some(1));
             close(fd);
+            munmap(mapping, vm::kPage as usize);
+        }
+    }
+
+    #[test]
+    fn bound_interface_options_report_and_clear_ipv4_and_ipv6_scope() {
+        // SAFETY: the temporary guest mapping holds the option and length for two private UDP sockets.
+        unsafe {
+            let mapping = mmap(
+                vm::kGuestLo as *mut c_void,
+                vm::kPage as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(mapping, MAP_FAILED);
+            let value = mapping.cast::<u32>();
+            let len = value.add(1).cast::<socklen_t>();
+            let size = size_of::<u32>() as socklen_t;
+            for (domain, level, opt) in
+                [(AF_INET, IPPROTO_IP, DARWIN_IP_BOUND_IF), (AF_INET6, IPPROTO_IPV6, DARWIN_IPV6_BOUND_IF)]
+            {
+                let fd = socket(domain, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                if fd < 0 && domain == AF_INET6 && errno() == EAFNOSUPPORT {
+                    continue;
+                }
+                assert!(fd >= 0);
+                let set = [fd as u64, level as u64, opt as u64, value as u64, size.into()];
+                let get = [fd as u64, level as u64, opt as u64, value as u64, len as u64];
+                len.write(size);
+                value.write(u32::MAX);
+                assert_eq!(socket_option(fd, &get, true), Sys::ok(0));
+                assert_eq!(value.read(), 0);
+                assert_eq!(len.read(), size);
+                value.write(u32::MAX);
+                assert_eq!(socket_option(fd, &set, false), Sys::fail(d::ENXIO_));
+                value.write(bsd_if::IFINDEX_LO);
+                let bound = socket_option(fd, &set, false);
+                if geteuid() != 0 && bound == Sys::fail(d::EPERM_) {
+                    // Older Linux requires CAP_NET_RAW even for an initially unbound socket.
+                    close(fd);
+                    continue;
+                }
+                assert_eq!(bound, Sys::ok(0));
+                assert_eq!(socket_option(fd, &get, true), Sys::ok(0));
+                assert_eq!(value.read(), bsd_if::IFINDEX_LO);
+                value.write(0);
+                let cleared = socket_option(fd, &set, false);
+                assert_eq!(socket_option(fd, &get, true), Sys::ok(0));
+                if geteuid() != 0 && cleared == Sys::fail(d::EPERM_) {
+                    // An unprivileged Linux socket may not be allowed to change an established binding.
+                    assert_eq!(value.read(), bsd_if::IFINDEX_LO);
+                } else {
+                    assert_eq!(cleared, Sys::ok(0));
+                    assert_eq!(value.read(), 0);
+                }
+                close(fd);
+            }
             munmap(mapping, vm::kPage as usize);
         }
     }

@@ -14,6 +14,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::ndk::{AHardwareBufferDesc, AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM, AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM};
+
 pub const PACKET_SIZE: usize = 64;
 pub const VERSION: u32 = 1;
 
@@ -119,6 +121,33 @@ pub struct Layout {
     pub offset: u32,
     pub fourcc: u32,
     pub modifier: u64,
+}
+
+pub(crate) fn sdr_buffer_fourcc(format: u32) -> Option<u32> {
+    match format {
+        AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM => Some(DRM_FORMAT_ABGR8888),
+        AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM => Some(DRM_FORMAT_XBGR8888),
+        _ => None,
+    }
+}
+
+impl Layout {
+    /// The scanout link currently carries only an SDR RGB layout. In particular, a 10-bit
+    /// RGB buffer's four bytes per pixel do not give it the same layout as RGBA8.
+    pub(crate) fn from_sdr_buffer(id: u64, desc: &AHardwareBufferDesc, modifier: u64) -> Option<Self> {
+        if desc.width == 0 || desc.height == 0 || desc.layers != 1 || desc.stride < desc.width {
+            return None;
+        }
+        Some(Self {
+            id,
+            width: desc.width,
+            height: desc.height,
+            stride: desc.stride.checked_mul(4)?,
+            offset: 0,
+            fourcc: sdr_buffer_fourcc(desc.format)?,
+            modifier,
+        })
+    }
 }
 
 /// The modifier of a gralloc buffer: prefers `--scanout-modifier` override (`override_mod`), then Qualcomm
@@ -660,6 +689,33 @@ fn into_raw(fd: OwnedFd) -> RawFd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanout_uses_the_described_format_and_pitch() {
+        let desc = AHardwareBufferDesc {
+            width: 1440,
+            height: 3120,
+            layers: 1,
+            format: AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+            stride: 1472,
+            ..Default::default()
+        };
+        let layout = Layout::from_sdr_buffer(1, &desc, DRM_FORMAT_MOD_LINEAR).unwrap();
+        assert_eq!((layout.fourcc, layout.stride), (DRM_FORMAT_ABGR8888, 5888));
+        let rgbx = AHardwareBufferDesc { format: AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM, ..desc };
+        let layout = Layout::from_sdr_buffer(2, &rgbx, DRM_FORMAT_MOD_LINEAR).unwrap();
+        assert_eq!(layout.fourcc, DRM_FORMAT_XBGR8888);
+
+        for invalid in [
+            AHardwareBufferDesc { format: 0x2b, ..desc }, // R10G10B10A2
+            AHardwareBufferDesc { format: 0x16, ..desc }, // RGBA FP16
+            AHardwareBufferDesc { stride: 1439, ..desc },
+            AHardwareBufferDesc { stride: u32::MAX, ..desc },
+            AHardwareBufferDesc { layers: 2, ..desc },
+        ] {
+            assert!(Layout::from_sdr_buffer(1, &invalid, DRM_FORMAT_MOD_LINEAR).is_none());
+        }
+    }
 
     #[test]
     fn magics_spell_their_names() {

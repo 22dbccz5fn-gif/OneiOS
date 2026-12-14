@@ -186,16 +186,17 @@ When QuartzCore requests normal panel power during active AOD, the iKernel bridg
 the effective mode before notifying the panel and brightness drivers. Both receive dimmed AOD
 directly, avoiding an intervening 120 Hz request from the IOMFB handler.
 
-Boot 23 requested 1 Hz at 305908.671 and returned to 120 Hz at 305908.673, before
+Boot 23 reported a guest request for 1 Hz at 305908.671 and returned to 120 Hz at 305908.673, before
 the lock crash. All seven `AOTEnable` entries in the pre-return log were followed by
 `IOMFB.set_parameter(AOT) -> display power ON` within 3 ms. These transitions also
-occurred at startup. They do not establish that the Settings toggle worked or that
-the phone had missing registry properties.
+occurred at startup. The panel link's refresh field describes the guest's requested
+cadence. The physical refresh, toggle persistence, and original registry properties remain unverified.
 
 Host-tested with the iKernel command above. Not booted. Stage the updated iKernel,
 verify that Always On Display in Settings > Display & Brightness retains both choices
 after reopening, then lock with each choice. With AOD enabled and eligible, check for
 sustained `panel power aod (dimmed), refresh 1 Hz` and the OLED dim cap until wake.
+Compare the panel driver's refresh and accepted flips when validating its physical rate.
 With AOD disabled, check for panel off. Confirm lock and wake preserve both processes.
 
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)

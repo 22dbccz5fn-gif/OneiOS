@@ -478,14 +478,17 @@ impl DisplayOut {
             unsafe { (self.ndk.image_delete_async)(image, fence) };
             return;
         };
-        let layout = Layout {
-            id,
-            width: desc.width,
-            height: desc.height,
-            stride: desc.stride.saturating_mul(4),
-            offset: 0,
-            fourcc: scanout::DRM_FORMAT_ABGR8888,
-            modifier,
+        let Some(layout) = Layout::from_sdr_buffer(id, &desc, modifier) else {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            s.dmabuf_failures += 1;
+            if s.dmabuf_failures == 1 {
+                (self.say)(&format!(
+                    "the scanout: image reader returned an incompatible buffer format or geometry (format {:#x})",
+                    desc.format
+                ));
+            }
+            unsafe { (self.ndk.image_delete_async)(image, fence) };
+            return;
         };
         let acquire = if fence >= 0 { Some(unsafe { OwnedFd::from_raw_fd(fence) }) } else { None };
         let swap_ns = last_swap_ns.swap(0, Ordering::AcqRel);

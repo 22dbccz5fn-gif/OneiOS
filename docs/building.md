@@ -553,7 +553,9 @@ ARM64 ELF headers and guest bundle wire version before treating the result as a 
 The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
-compatibility declarations only for types or properties that its headers lack.
+compatibility declarations only for types or properties that its headers lack. The ad hoc signature covers the
+Mach-O. On macOS, run `codesign --verify` on a copy of `reims-graphics` outside the bundle so the verifier
+checks the embedded signature without expecting a bundle resource seal.
 
 For a split build, run `oneios-tool build ikernel gpu --gpu-parts bundle` on the Xcode host. Transfer only
 `out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/` to the same relative path on Linux,
@@ -1434,9 +1436,10 @@ and looks further; with nothing found it ends with status 1 and lists the places
 which checkout and how it was found; `$T app dir` prints the path alone. `cycle` (section 6) uses the same lookup.
 By hand, and what the tool runs:
 
-Repo `akshaynexus/OneOS`, branch `oneios`. Every OneiOS pull request and release builds the APK
-from the head of that branch (`./gradlew test assembleFullDebug`, and `./gradlew test` on macOS; the job `apk` of
-`.github/workflows/release.yml`, [releases.md](releases.md)). A push to `oneios` itself runs the fork's own
+Repo `akshaynexus/OneOS`, branch `oneios`. OneiOS APK jobs build the head of that branch
+(`./gradlew test assembleFullDebug`, and `./gradlew test` on macOS, see [releases.md](releases.md)).
+For CI's Maven Central fallback locally, pass `--init-script /absolute/path/to/OneiOS/.github/scripts/gradle-central.gradle`
+to Gradle for both `:guest:assembleDebug` and the host build. A push to `oneios` itself runs the fork's own
 `.github/workflows/oneios-apk.yml`: it builds the full debug APK (the workflow's own `GITHUB_TOKEN` reads the SESL
 packages), runs the unit tests and publishes the prerelease `oneios-<version>` on the fork (0.4.75 is the first
 with the Hardware checks screen). Locally: a `read:packages` token in `~/.config/twidget/github.properties`

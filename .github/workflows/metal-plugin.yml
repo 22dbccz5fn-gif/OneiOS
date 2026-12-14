@@ -46,10 +46,15 @@ jobs:
           tools/oneios-tool/target/release/oneios-tool build ikernel gpu --gpu-parts bundle
           cd out/ikernel/guest/System/Library/Extensions
           bundle=reims-graphics.bundle
-          test -s "$bundle/Info.plist"
+          test "$(plutil -extract CFBundleExecutable raw -o - "$bundle/Info.plist")" = reims-graphics
           test -f "$bundle/wire-version-3"
           xcrun lipo "$bundle/reims-graphics" -verify_arch arm64e
-          codesign --verify "$bundle/reims-graphics"
+          # The guest signer seals the Mach-O only. Inside the bundle codesign also
+          # looks for a macOS resource envelope. Verify identical bytes in isolation.
+          standalone=$(mktemp "$RUNNER_TEMP/reims-graphics.XXXXXX")
+          trap 'rm -f "$standalone"' EXIT
+          cp -p "$bundle/reims-graphics" "$standalone"
+          codesign --verify "$standalone"
           shasum -a 256 "$bundle/reims-graphics" "$bundle/Info.plist" "$bundle/wire-version-3" > reims.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

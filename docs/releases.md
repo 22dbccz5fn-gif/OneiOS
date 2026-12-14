@@ -389,8 +389,10 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
   `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
   `tools/oneios-gui`, and `tools/sapd`.
-- **reims** calls `metal-plugin` with `reims_only: true`. Xcode builds and signs the native guest from this checkout's
-  pins and patches. The job checks arm64e and the signature, then uploads only the executable, plist, wire marker and
+- **reims** calls `metal-plugin` with `reims_only: true`. The Rust builder uses Xcode to compile the native guest
+  and signs the Mach-O ad hoc. The job checks `CFBundleExecutable`, arm64e and the wire marker. It runs
+  `codesign --verify` on a standalone copy because the guest uses an embedded executable signature without a
+  macOS bundle resource seal. It then uploads only the original executable, plist, wire marker and
   SHA-256 list as `ikernel-reims` for one day. The SDK stays on macOS. Ubuntu verifies those hashes after download
   and again in the unpacked runtime. The pinned hosted seed excludes Reims so it cannot overwrite this build.
 - **metal-plugin** on manual dispatch uses `xcode-27`. It fetches the pinned public sources, builds
@@ -419,19 +421,30 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   A new release is uploaded as a draft, then published after remote asset digests have been checked.
   Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
   If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
-- **apk** and **apk-macos**: run only when `app/` (or APK CI scripts) change or on a release. Both cache Android SDK
-  platform 37 / build-tools 37.0.0 and pass `--parallel --build-cache` plus `maxParallelForks` (via
+- **apk** and **apk-macos** run when `app/`, APK CI scripts or the release workflow change, or for an APK release.
+  Ubuntu uses the runner's Android SDK platform 37 and build-tools 37.0.0, installing missing components with
+  `sdkmanager`. This avoids extracting a cache over directories owned by the runner image. Both jobs install
+  `.github/scripts/gradle-central.gradle` in Gradle's `init.d` before building the guest. If Maven Central reports
+  a missing artifact, Gradle also checks Google's Central mirror for plugins and project dependencies. The mirror
+  excludes the tribalfs and SESL groups and receives no GitHub credentials.
+  Both jobs pass `--parallel --build-cache` plus `maxParallelForks` (via
   `.github/scripts/gradle-test-events.gradle`) so JUnit test classes run across all runner cores. `git submodule update --init
   --remote app` (the head of the branch `.gitmodules` names, `oneios`; the commit recorded in OneiOS is printed beside
   it); the token for tribalfs' packages (below); JDK 21 (Temurin); Gradle (`setup-gradle`, its open-source `basic`
   cache); Android SDK platform 37 and build-tools 37.0.0; the debug key of the secret `ONEIOS_DEBUG_KEYSTORE_B64`
   (set since 2026-11-22: the key of `secrets/oneios-debug.keystore`, "The debug key" below; without the secret a key
   of the run's own); `app/scripts/build-guest-manager.sh --debug`; mksh;
-  `./gradlew --max-workers=3 test assembleFullDebug` in `app/app-android` (what `oneios-tool app build` runs), with
-  plain per-test start/end logs and a 50-minute process-group timeout (the step is capped at 55 minutes); the
+  `./gradlew test assembleFullDebug` in `app/app-android` with one worker per CPU, plain per-test start/end logs
+  and a 35-minute process-group timeout (the step is capped at 40 minutes); the
   APK's versionName and versionCode from `aapt2 dump badging` (the versionCode must be `app/build.gradle.kts`'s);
   `check-apk.sh` (above). Artifact `oneos-apk`: `OneOS-oneios-<versionName>-debug.apk` and its `.sha256`.
-  The commit recorded for `app/` is `ff2e4a6` (2026-11-23: fork branch `sm8850-support` on `5568231`, for `oneios`: the tribalfs packages from their three GitHub Packages registries with the environment's token first, JitPack never asked for them (YMGPwcca/OneOS `ab28274`, `590b4a6`); an early return writes the shmem THP mode back too, which the switch now writes only under its stop lock (part of their `403d8b4`); the Galaxy S26 Ultra warned with what is known, not refused (their refusal not taken: `docs/s26.md`); Gradle tests on the build laptop (:core:model:test :core:safety:test :core:root:testDebugUnitTest): 706, 0 failures) on `5568231` (2026-11-23: fork branch `s928w-support` on `726b66a`, for `oneios`: every S24 Ultra model number, the Canadian SM-S928W with its US bootloader and vendor model too, gets the SM-S928B's iOS 27 card, gate and switch, host-tested in `OneiosTest`, `ProfilesTest` and `OneiosScriptTest`; Gradle tests on the build laptop (:core:model:test :core:safety:test :core:root:testDebugUnitTest): 703, 0 failures) on `726b66a` (2026-11-23: fork `oneios` with `0cd45ad`, the boot screen's bar, and `2ef79b6`, CI signs with the shared key, merged into the upstream merge; the merged tree's Gradle tests on the build laptop: 701, 0 failures) on `6abbf5b` (2026-11-22: upstream OneOS 0.5.32 to 0.5.35 merged into `oneios` (`925a978`: Debloat, PixelOS 17, the Z Fold8's One UI 9.5 files, Bring apps search, Wireless debugging paired in a guest; no iOS script, root verb, stage path or session ABI changed), then the core:root tests' `head` stand-in for `head -c 0` on a Mac (`6abbf5b`); version 0.5.65 (194); on the Mac `./gradlew test assembleFullDebug` built 0.5.64 (193) at `925a978`, 700 tests, 1 failure (that `head`), then `:core:root` 320 tests, 0 failures, 6 skipped; not run on the phone; before it `43fc1b3`: a check that another job blocks waits visibly and starts by itself, the button spins only while a job runs; before it `bc837b4`: status quick by the files' ids, its steps and seconds shown, 20 s without an answer from su is "Root didn't answer", the setup steps on iOS 27's page, clearer runtime and image choices, live hardware-check output, debug builds signed with the shared key; 689 tests, 0 failures, 76 skipped; before it `5ffc71c`, the CI doc on the key, and `84b0ba5`: the pairing files without XnuPrelink's Python sources, kb
+  [OneOS `34c5c271`](https://github.com/akshaynexus/OneOS/commit/34c5c271dec8ccef18cbb06a3cdc0de9f7f53fa6)
+  tests missing and mismatched native executables with both paths from the root script. Linux host validation
+  for [PR #275](https://github.com/akshaynexus/OneiOS/pull/275) passed `:guest:assembleDebug`,
+  `test assembleFullDebug` (765 tests, 83 skipped) and `check-apk.sh`. No phone boot.
+
+  **Historical APK checks (November 2026)**
+  The commit recorded for `app/` was `ff2e4a6` (2026-11-23: fork branch `sm8850-support` on `5568231`, for `oneios`: the tribalfs packages from their three GitHub Packages registries with the environment's token first, JitPack never asked for them (YMGPwcca/OneOS `ab28274`, `590b4a6`); an early return writes the shmem THP mode back too, which the switch now writes only under its stop lock (part of their `403d8b4`); the Galaxy S26 Ultra warned with what is known, not refused (their refusal not taken: `docs/s26.md`); Gradle tests on the build laptop (:core:model:test :core:safety:test :core:root:testDebugUnitTest): 706, 0 failures) on `5568231` (2026-11-23: fork branch `s928w-support` on `726b66a`, for `oneios`: every S24 Ultra model number, the Canadian SM-S928W with its US bootloader and vendor model too, gets the SM-S928B's iOS 27 card, gate and switch, host-tested in `OneiosTest`, `ProfilesTest` and `OneiosScriptTest`; Gradle tests on the build laptop (:core:model:test :core:safety:test :core:root:testDebugUnitTest): 703, 0 failures) on `726b66a` (2026-11-23: fork `oneios` with `0cd45ad`, the boot screen's bar, and `2ef79b6`, CI signs with the shared key, merged into the upstream merge; the merged tree's Gradle tests on the build laptop: 701, 0 failures) on `6abbf5b` (2026-11-22: upstream OneOS 0.5.32 to 0.5.35 merged into `oneios` (`925a978`: Debloat, PixelOS 17, the Z Fold8's One UI 9.5 files, Bring apps search, Wireless debugging paired in a guest; no iOS script, root verb, stage path or session ABI changed), then the core:root tests' `head` stand-in for `head -c 0` on a Mac (`6abbf5b`); version 0.5.65 (194); on the Mac `./gradlew test assembleFullDebug` built 0.5.64 (193) at `925a978`, 700 tests, 1 failure (that `head`), then `:core:root` 320 tests, 0 failures, 6 skipped; not run on the phone; before it `43fc1b3`: a check that another job blocks waits visibly and starts by itself, the button spins only while a job runs; before it `bc837b4`: status quick by the files' ids, its steps and seconds shown, 20 s without an answer from su is "Root didn't answer", the setup steps on iOS 27's page, clearer runtime and image choices, live hardware-check output, debug builds signed with the shared key; 689 tests, 0 failures, 76 skipped; before it `5ffc71c`, the CI doc on the key, and `84b0ba5`: the pairing files without XnuPrelink's Python sources, kb
   format 2, 688 tests, 0 failures, 76 skipped; before it `7e34fa4`, 2026-11-21: Make iOS image with `make-image` on a
   fresh phone, 688 tests, 0 failures, 74 skipped, an end-to-end test against the real tool; before that `53abb04`): upstream OneOS 0.5.14 to 0.5.31 merged into `oneios`
   (`2d2f26b`, `728db89`), the on-phone kernel update (`133b64a`) and Update the kernel fetching Apple's kernelcache

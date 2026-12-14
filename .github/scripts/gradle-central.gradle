@@ -1,0 +1,18 @@
+// APK CI runs the guest build before the host tests. Cover both plugin classpaths
+// and project dependencies, keeping Maven Central first and JitPack after its mirror.
+beforeSettings { settings ->
+    [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repos ->
+        repos.whenObjectAdded { repo ->
+            if (repo.name == 'MavenRepo') {
+                repos.maven {
+                    name = 'CentralGoogleMirror'
+                    url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+                    content {
+                        excludeGroup('io.github.tribalfs')
+                        excludeGroupByRegex('sesl[.].*')
+                    }
+                }
+            }
+        }
+    }
+}

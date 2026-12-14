@@ -113,7 +113,7 @@ jobs:
               runtime_changed=false apk_changed=false
               while IFS= read -r path; do
                 case "$path" in
-                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-test-events.gradle|.github/scripts/packages-token.sh)
+                  app|.github/scripts/check-apk.sh|.github/scripts/gradle-*.gradle|.github/scripts/packages-token.sh)
                     apk_changed=true ;;
                   .github/workflows/release.yml)
                     runtime_changed=true; apk_changed=true ;;
@@ -411,13 +411,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-provider: basic
-      - name: Cache Android SDK platform 37 and build-tools 37.0.0
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
-        with:
-          path: |
-            /usr/local/lib/android/sdk/platforms/android-37.0
-            /usr/local/lib/android/sdk/build-tools/37.0.0
-          key: ci-android-sdk-37.0-v1
+      # The SDK can already be installed and owned by the runner image. Restoring
+      # a tar cache over it fails to set directory modes and timestamps.
       - name: Android SDK platform 37
         run: |
           if [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/37.0.0" ]; then
@@ -440,7 +435,10 @@ jobs:
             echo "SIGNED_WITH=a debug key made for this run: uninstall an earlier build before installing this one" >> "$GITHUB_ENV"
           fi
       - name: Guest app (the in-guest app the full edition pins; a debug build for a debug host)
-        run: app/scripts/build-guest-manager.sh --debug
+        run: |
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp .github/scripts/gradle-central.gradle "$GRADLE_USER_HOME/init.d/"
+          app/scripts/build-guest-manager.sh --debug
       # Android's /system/bin/sh is mksh, and it counts in 32 bits. The script tests (TestShell, OneiosScriptTest)
       # run under it too when it is installed.
       - name: mksh for the script tests
@@ -545,7 +543,10 @@ jobs:
           yes | "$sdkmanager" --licenses > /dev/null || true
           "$sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
       - name: Guest app
-        run: app/scripts/build-guest-manager.sh --debug
+        run: |
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp .github/scripts/gradle-central.gradle "$GRADLE_USER_HOME/init.d/"
+          app/scripts/build-guest-manager.sh --debug
       - name: GNU coreutils for a bounded test run
         run: brew install coreutils
       - name: Unit tests on macOS (./gradlew test, core:root's script tests among them)

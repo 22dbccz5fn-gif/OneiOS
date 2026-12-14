@@ -238,6 +238,15 @@ conversion and scan cache aging. The [Bonjour and AirPlay checks](airdrop.md) co
 and multicast after DHCP. [VideoToolbox streaming](port-handoff/airplay-codec.md) covers the separate
 encoder path. Boot 36 reached the 96×96 encoder warm-up. A receiver session is still needed.
 
+On Boot 36 the first Wi-Fi configuration had no address. The next attempt obtained a lease
+15.12 seconds later. App Store started during the gap. Native takeover now retries early
+address failures after 500 ms, doubling the interval up to 15 seconds without repeating the
+Wi-Fi join. The [resolver file](port-handoff/native-dns.md) changes with the primary network.
+The host no longer treats the gateway as a DNS server without an advertised DNS address.
+Host tests cover delayed DHCP, retry bounds, cellular failover and offline DNS.
+On the phone, check the time from `join done` to `DHCP lease` when the first attempt fails,
+then confirm `phone ikernel status` shows an address, gateway and DNS servers.
+
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),
 `wifi-send-wait=0` (EAGAIN fails the frame), `wifi-buffers=0` (the kernel's socket buffers), `wifi-joined-scan=low|plain`
 (no cached answer; plain: no scan flags) and the kernel's `oneios-wifi-rssi=0` (no RSSI_CHANGED) each turn one change of

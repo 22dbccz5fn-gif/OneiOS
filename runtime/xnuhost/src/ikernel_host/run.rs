@@ -184,7 +184,9 @@ pub fn gpu_host_env_for_settings(
 /// Child environment for `ikernel` including `IDROID_RESOLV_CONF` and 120 FPS rollback switches from `Settings`.
 pub fn ikernel_env(base_env: &[String], settings: &Settings, resolv_conf: Option<&str>) -> Vec<String> {
     let mut out = base_env.to_vec();
-    if let Some(resolv) = resolv_conf {
+    if let Some(resolv) = resolv_conf
+        .filter(|_| !base_env.iter().any(|v| v.strip_prefix("IDROID_RESOLV_CONF=").is_some_and(|p| !p.is_empty())))
+    {
         set_env_var(&mut out, "IDROID_RESOLV_CONF", resolv);
     }
     if !settings.vsync {
@@ -689,6 +691,10 @@ mod tests {
         let defaults = Settings::default();
         let ik_default = ikernel_env(&base, &defaults, Some("/tmp/resolv.conf"));
         assert!(ik_default.contains(&"IDROID_RESOLV_CONF=/tmp/resolv.conf".to_owned()));
+        let explicit = vec!["IDROID_RESOLV_CONF=/local/servers".to_owned()];
+        let env = ikernel_env(&explicit, &defaults, Some("/tmp/resolv.conf"));
+        assert!(env.contains(&explicit[0]));
+        assert_eq!(env.iter().filter(|v| v.starts_with("IDROID_RESOLV_CONF=")).count(), 1);
         assert!(!ik_default.iter().any(|e| e.starts_with("IKERNEL_VSYNC=")));
         assert!(!ik_default.iter().any(|e| e.starts_with("IKERNEL_SWAP_RELEASE=")));
 

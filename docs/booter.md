@@ -2831,6 +2831,13 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   the lock animation. A power press or accepted double tap from AOD requests the ordinary wake
   hold. Full display-off cancels the hold and defers boosting to panel wake. See the
   [native KGSL policy](gpu.md#native-ikernel-kgsl-idle-boost).
+- Native network (`net_uplink.rs`): Wi-Fi association and DHCP use separate deadlines. If the
+  initial address request fails, the radio worker retries after 500 ms with exponential backoff
+  up to 15 seconds. Link loss or power-off cancels the deadline. No second supplicant join is
+  sent. Normal lease renewal and rebinding use the acknowledged T1 and T2 deadlines.
+  The [native resolver](port-handoff/native-dns.md) uses an explicit `IDROID_RESOLV_CONF` or
+  the atomically published takeover file. The file contains up to four distinct resolvers from
+  the primary network. Offline it contains only a comment.
 - Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
   what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
   g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from

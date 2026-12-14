@@ -509,7 +509,7 @@ fn handle_frame(
             if let Some(req) = SetReq::decode(frame) {
                 let level = u32::from(req.level_u16).min(BRIGHT_FULL);
                 let fade = u32::from(req.fade_ms).min(MAX_FADE_MS);
-                bright.set(level, req.linear, fade);
+                bright.set_native(level, req.linear, fade);
                 if log_gate.should_log(req.level_u16, req.linear, Instant::now()) {
                     let pct = level_to_percent(req.level_u16);
                     if req.linear {
@@ -752,6 +752,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<(String, String)>();
         let bo = brightness::Options {
             backlight_dir: Some(dir.join("backlight")),
+            device_model: Some("SM-S928B".into()),
             touch_dir: Some(dir.join("no-sec")),
             als_external: Some("test-ssc-als".into()),
             trace: Some(Arc::new(move |what, val| {
@@ -773,6 +774,14 @@ mod tests {
         assert_eq!(st.als_millilux, 0);
 
         c1.write_all(&encode_subscribe_als(true)).unwrap();
+
+        // Replay the two Boot 34 lock levels. The next trace must be the final
+        // level alone, then the full-brightness request below.
+        bright.set_native(19148, true, 0);
+        bright.set_native(1575, true, 0);
+        let (what, value) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(what, "panel");
+        assert_eq!(value.parse::<u32>().unwrap(), brightness::map(1575, true, 1, 25500));
 
         // Client 2 connects concurrently while c1 stays open, sets linear full (ceiling = 25500).
         let mut c2 = UnixStream::connect(&sock_path).unwrap();

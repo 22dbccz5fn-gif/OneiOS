@@ -2639,10 +2639,12 @@ and full display-off cancels either request. Key-up, repeats and failed sends ad
 The 50 ms warning, Reims reply wait, surface lifetime and accelerated scanout are unchanged.
 
 The host regression replays the Boot 33 timing with mock KGSL, including expiry, AOD wake and
-display-off. **Not booted** with this change. Stage the rebuilt `bin/xnuhost` and compare
-`input: power key`, `gpu boost: hold released`, `still in flight after 50 ms`, `gpu-host: delivery`,
-`ikernel: scanout:` and `thermal:` over repeated locks and wakes. Check that idle clocks return
-and that the dimming frame appears without a stall. Restoring the previous binary rolls this back.
+display-off. Boot 34 still recorded a late present at 319578.119 with the boost active.
+The 30-second unlocked gesture averaged 114.54 FPS over 28 complete windows. The lowest
+window was 100.99 FPS. Two earlier drags without unlocking did not sustain animation.
+Boots 33 and 34 both received two linear brightness targets 1 ms apart at the delayed
+present. The native panel worker now coalesces that pair within 8 ms. Whether this
+changes the delay requires repeated lock measurements.
 
 ### Radeon AIR shader reuse and persistent cache
 

@@ -218,3 +218,9 @@ Turn One UI's adaptive brightness off for the `levels` test, or system_server ma
 - That the node is writable in the session's namespace and for xnuhost's SELinux context.
 - Whether the squared curve feels right against iOS's slider, and the fades look smooth at 16 ms steps.
 - That nothing else writes the node while system_server is gone (the composer, a vendor service).
+
+The native brightness socket uses `Bright::set_native` on the panel worker.
+While an AOD-capable panel is on, nonzero instantaneous linear targets share
+an 8 ms deadline from the first request. Later requests replace the target
+without extending that deadline. Zero, fades, power transitions and output
+cap changes bypass batching. Hosted callers still use `Bright::set`.

@@ -5929,3 +5929,24 @@ The windows differ and exclude recovery watchers.
 Boot 33 sampled SoC temperatures of 59.4, 52.1 and 49.8 °C before lock. After
 75 seconds in AOD the reported SoC was 39.3 °C (cpuss-0) and case 35.6 °C.
 Sensors and workload varied. These readings do not predict sustained gaming or UI load.
+
+### S24 Ultra controller and subscription checks, Boot 33
+
+With the revised `oneios-tool phone ikernel diag`, the SDE controller showed
+119.7 FPS while active. Two AOD readings both showed zero new frames in the
+one-second sample, with the same last frame retirement timestamp. Wake returned
+to 119.9 FPS. The Samsung panel still reported VRR mode `120 1`, ALPM zero and
+an allowed 1–120 Hz normal LFD range. The lowest exposed 1440p KMS mode was
+10 Hz. None of these fields measures the panel's internal self-refresh rate.
+The dim state lasted 30.234 seconds on this repeat lock.
+
+After the 69-second in-place return to One UI, `oneios-tool phone sim status`
+reported the radio on, both slots absent, no active subscriptions and mobile
+data off. Stored profiles do not imply an active line. No subscription or
+mobile data settings were changed.
+
+Boot 34's dimming step requested linear levels 19148 and 1575 a millisecond
+apart. The native brightness worker now coalesces instantaneous nonzero linear
+levels on an active AOD-capable panel for up to 8 ms. The regression replays
+that pair and checks for a single panel write. Power and thermal caps remain
+immediate. Sixteen bridge and four native brightness tests passed.

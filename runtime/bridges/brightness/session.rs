@@ -233,6 +233,7 @@ enum TouchRequest {
 struct State {
     stop: bool,
     pending: bool,
+    batch_until: Option<Instant>,
     linear: bool,
     /// The fade, on the level scale.
     from: u32,
@@ -353,6 +354,15 @@ impl Panel {
             if !s.pending && s.touch_request == TouchRequest::None {
                 s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
                 continue;
+            }
+            if let Some(deadline) = s.batch_until {
+                if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                    if s.touch_request == TouchRequest::None && s.power == DisplayPower::On {
+                        s = self.wake.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+                        continue;
+                    }
+                }
+                s.batch_until = None;
             }
             let touch = std::mem::take(&mut s.touch_request);
             let step = s.pending;
@@ -547,6 +557,7 @@ impl Bright {
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
+                batch_until: None,
                 linear: false,
                 from: 0,
                 target: 0,
@@ -812,6 +823,15 @@ impl Bright {
     /// and iOS's display off, nothing is written: a non-zero level becomes the one the display comes back on at, a 0 is
     /// dropped (the panel is already at its floor and the wake keeps the held level).
     pub fn set(&self, level: u32, linear: bool, fade_ms: u32) {
+        self.queue_level(level, linear, fade_ms, false);
+    }
+
+    /// Coalesce paired native lock brightness targets within one 120 Hz frame.
+    pub fn set_native(&self, level: u32, linear: bool, fade_ms: u32) {
+        self.queue_level(level, linear, fade_ms, linear && fade_ms == 0 && level != 0 && self.info.aod_supported);
+    }
+
+    fn queue_level(&self, level: u32, linear: bool, fade_ms: u32, batch: bool) {
         if !self.info.panel {
             return;
         }
@@ -828,6 +848,11 @@ impl Bright {
         s.linear = linear;
         s.fade_ms = fade_ms.min(10000);
         s.started = Instant::now();
+        if batch && s.power == DisplayPower::On && !s.pending {
+            s.batch_until = Some(s.started + Duration::from_millis(8));
+        } else if !batch {
+            s.batch_until = None;
+        }
         s.pending = true;
         self.panel.wake.notify_one();
     }
@@ -837,6 +862,7 @@ impl Bright {
         let mut s = lock(&self.panel.state);
         let cap = cap.map(|level| level.min(FULL));
         if self.info.panel && s.output_cap != cap {
+            s.batch_until = None;
             s.output_cap = cap;
             s.pending = true;
             self.panel.wake.notify_one();
@@ -860,6 +886,7 @@ impl Bright {
         {
             let mut s = lock(&self.panel.state);
             let prev = s.power;
+            s.batch_until = None;
             s.power = effective;
             s.display_on = effective != DisplayPower::Off;
             match effective {
@@ -1375,6 +1402,7 @@ mod panel_write_tests {
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
+                batch_until: None,
                 linear: false,
                 from: 0,
                 target: 0,

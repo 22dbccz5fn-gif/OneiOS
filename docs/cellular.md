@@ -454,3 +454,29 @@ the new digest. The manifest can remain on disk.
 Check for `native Preboot manifest ready`, then separately for `PowerOnModem on=1`,
 `host state link=1 stage=3`, an interface open with `kind=2 iface=4` or `5`, and
 nonzero QMUX TX and RX. Directory preparation alone proves none of the later steps.
+
+### Boot 34 power-on and retries
+
+On the S24 Ultra, [the Preboot change](https://github.com/akshaynexus/OneiOS/commit/00339f0dcac2ac8fd3c43505bb1e3fca88d741f3)
+reached `PowerOnModem on=1` 299 ms after the manager wrote state 0.
+`out/session-logs/2026-12-14/boot34/unlocked.log` lines 106, 252 and 269–275 show
+Preboot ready, the power request, a live NAS link 11 ms later and 12 platform callbacks.
+Lines 269–568 contain 15 power-on calls and 15 host online requests in 1.215 seconds.
+The manager still wrote state 1 after 90.023 seconds (line 1490). There was no guest
+QMUX interface open. In the 24B156 legacy path, power-on precedes
+`BBUpdaterExecCommand(performBootup)`. This log does not identify the failing updater
+step or establish modem boot completion. Android retains firmware ownership.
+
+The follow-up skips redundant worker opens for a repeated platform power-on only while
+the same guest task holds the acknowledgement, the same proxy has a confirmed online
+reply and NAS is up. Power-off, explicit radio controls, a different task, a disconnected
+proxy or a down link still require the host. Each platform attempt remains visible.
+On the next boot, compare `PowerOnModem on=1` with `radio power requested -> online`.
+The latter should occur once per uninterrupted startup by that task. Guest interface opens
+and QMUX traffic remain separate checks.
+
+The retry change is host-tested only. `cd runtime/ikernel && cargo test --locked` passed
+248 tests, including the socket test counting requests across new platform handles,
+a second task, NAS loss and recovery, and power-off. From the root,
+`oneios-tool build ikernel rust --out out/bb33/retry` built the Android binary.
+Only `bin/ikernel` needs to change on the synced Boot 34 root.

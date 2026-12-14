@@ -1164,6 +1164,13 @@ struct SyncWait {
     payload: Vec<u8>,
 }
 
+#[derive(PartialEq)]
+enum ProxyPower {
+    Unknown,
+    Pending(u32),
+    Online,
+}
+
 struct ProcessState {
     next_handle: u64,
     next_req_id: u32,
@@ -1172,6 +1179,7 @@ struct ProcessState {
     pdp_rx: [VecDeque<Vec<u8>>; OB_BB_DATA_UNITS as usize],
     proxy_started: bool,
     proxy_stop: bool,
+    proxy_power: ProxyPower,
     proxy_wake_fd: c_int,
     tx_queue: VecDeque<Vec<u8>>,
     sync_replies: BTreeMap<u32, SyncWait>,
@@ -1187,6 +1195,7 @@ impl ProcessState {
             pdp_rx: [const { VecDeque::new() }; OB_BB_DATA_UNITS as usize],
             proxy_started: false,
             proxy_stop: false,
+            proxy_power: ProxyPower::Unknown,
             proxy_wake_fd: -1,
             tx_queue: VecDeque::new(),
             sync_replies: BTreeMap::new(),
@@ -1395,6 +1404,20 @@ fn transport_ready(s: &SharedState) -> bool {
     s.link.load(Ordering::Acquire) == OB_BB_LINK_UP && s.host_stage.load(Ordering::Acquire) == kStageAMSS
 }
 
+// Boot 34 retried through fresh platform handles on the same live NAS link.
+// Reuse only this task's confirmed power request on this proxy connection.
+fn power_already_on(s: &SharedState) -> bool {
+    let _hold = shm::Hold::new(&s.lock);
+    if !transport_ready(s)
+        || !power_acknowledged(s)
+        || s.power_owner.load(Ordering::Acquire) as i32 != ipc::current_task()
+    {
+        return false;
+    }
+    let st = state_lock();
+    st.proxy_started && !st.proxy_stop && st.proxy_power == ProxyPower::Online
+}
+
 fn acknowledge_power(s: &SharedState) {
     let _hold = shm::Hold::new(&s.lock);
     let task = ipc::current_task();
@@ -1567,6 +1590,7 @@ fn host_proxy_loop(host_fd: c_int, wake_fd: c_int) {
     let mut st = state_lock();
     st.proxy_started = false;
     st.proxy_stop = false;
+    st.proxy_power = ProxyPower::Unknown;
     st.proxy_wake_fd = -1;
     // Wake any blocked sync callers so they never hang if the host disconnects.
     for w in st.sync_replies.values_mut() {
@@ -1690,6 +1714,10 @@ fn host_rpc(kind: u16, build_payload: impl FnOnce(u32) -> Vec<u8>, timeout: Dura
         st.next_req_id = st.next_req_id.wrapping_add(1).max(1);
         let payload = build_payload(id);
         let frame = encode_wire_frame(kind, &payload).ok_or(kIOReturnMessageTooLarge)?;
+        if kind == WIRE_BB_SET_POWER_REQ {
+            // An error, timeout or newer request invalidates any previous confirmation.
+            st.proxy_power = ProxyPower::Pending(id);
+        }
         st.sync_replies.insert(id, SyncWait { done: false, payload: Vec::new() });
         st.tx_queue.push_back(frame);
         (id, st.proxy_wake_fd)
@@ -1937,7 +1965,14 @@ fn request_radio_power(on: bool, timeout: Duration) -> Result<bool, i32> {
             s.power_owner.store(0, Ordering::Release);
             Ok(false)
         }
-        1 => Ok(true),
+        1 => {
+            let id = u32::from_le_bytes(raw[..4].try_into().unwrap());
+            let mut st = state_lock();
+            if on && st.proxy_power == ProxyPower::Pending(id) {
+                st.proxy_power = ProxyPower::Online;
+            }
+            Ok(true)
+        }
         _ => Err(kIOReturnError),
     }
 }
@@ -1971,6 +2006,9 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
             };
             #[cfg(not(test))]
             logf!("ikernel: baseband: platform PowerOnModem on=%u (bootstage=%u)", u32::from(on), bootstage());
+            if on && power_already_on(s) {
+                return kIOReturnSuccess;
+            }
             match request_radio_power(on, Duration::from_millis(500)) {
                 Err(rc) => return rc,
                 Ok(actual) if actual != on => return kIOReturnNotReady,
@@ -2911,6 +2949,7 @@ mod tests {
             let mut framer = WireFramer::new();
             let mut buf = [0u8; 4096];
             let mut opened = Vec::new();
+            let mut power_requests = Vec::new();
             while let Ok(n) = stream.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -2945,6 +2984,7 @@ mod tests {
                         WIRE_BB_SET_POWER_REQ => {
                             let req_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                             let on = u32::from(payload[4] != 0);
+                            power_requests.push(on);
                             let mut resp = [0u8; 12];
                             resp[0..4].copy_from_slice(&req_id.to_le_bytes());
                             resp[8..12].copy_from_slice(&on.to_le_bytes());
@@ -2954,7 +2994,7 @@ mod tests {
                     }
                 }
             }
-            opened
+            (opened, power_requests)
         });
 
         let c_sock = CString::new(sock_str.as_str()).unwrap();
@@ -3020,8 +3060,30 @@ mod tests {
             assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessagePlatformEventBase + event);
         }
         assert_eq!(ipc::port_deallocate(late_registration), 0);
+        assert!(power_already_on(shared()));
+        let retry = open_user_client(ServiceKind::Platform, 0, 10).unwrap();
+        assert_eq!(external_method(retry, &power(&[1]), &mut resp), kIOReturnSuccess);
+        assert_eq!(close_user_client(retry), kIOReturnSuccess);
         assert_eq!(external_method(plat, &power(&[1]), &mut resp), kIOReturnSuccess);
         assert_eq!(ipc::receive_into(wake, 0, empty.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
+
+        // A different task cannot reuse the result. If NAS drops, even the
+        // original task must reach the worker before the next link report.
+        let owner = ipc::current_task();
+        let peer = ipc::task_create_for_spawn(45, owner);
+        assert!(peer >= 0);
+        ipc::become_task(peer);
+        assert!(!power_already_on(shared()));
+        ipc::become_task(owner);
+        ipc::task_destroy(peer, 45);
+        handle_host_message(WIRE_BB_STATE, &[0; 8]);
+        assert_eq!(external_method(plat, &power(&[1]), &mut resp), kIOReturnSuccess);
+        assert!(!power_already_on(shared()));
+        handle_host_message(WIRE_BB_STATE, &[1, 0, 0, 0, 3, 0, 0, 0]);
+        for event in [3, 5, 1] {
+            let msg = receive_interest(wake, registration);
+            assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessagePlatformEventBase + event);
+        }
 
         // Older callers receive an explicit refusal without any request reaching the modem bridge.
         assert_eq!(
@@ -3183,6 +3245,7 @@ mod tests {
         // keeps NAS up. NAS recovery alone cannot restart the platform.
         assert_eq!(external_method(plat, &power(&[0]), &mut resp), kIOReturnSuccess);
         assert!(!power_acknowledged(shared()));
+        assert!(!power_already_on(shared()));
         handle_host_message(WIRE_BB_STATE, &[0; 8]);
         handle_host_message(WIRE_BB_STATE, &[1, 0, 0, 0, 3, 0, 0, 0]);
         assert_eq!(
@@ -3212,7 +3275,9 @@ mod tests {
         assert_eq!(close_user_client(plat), kIOReturnSuccess);
 
         stop_test_proxy();
-        let opened = srv_handle.join().unwrap();
+        let (opened, power_requests) = srv_handle.join().unwrap();
+        // Original off/on, NAS recovery, explicit extension barrier, then both off calls.
+        assert_eq!(power_requests, [0, 1, 1, 1, 0, 0]);
         assert!(opened.contains(&OB_BB_IF_QMUX1));
         assert!(opened.contains(&OB_BB_IF_QMUX2));
         *TEST_MACH_SINK.lock().unwrap() = None;

@@ -17,7 +17,7 @@
 //!
 //! This is an ordinary session. Try every thread first, even on devices that advertise a smaller limit for graphics
 //! pipeline sessions. After a refusal, try that count if smaller, then halve down to one. Prefer the thread
-//! reporting the frame and the host's own threads to the library's workers.
+//! reporting the frame, then the window, other frame threads, host threads and finally library workers.
 //!
 //! Never hand over more than 32 ids, however many threads there are: a refusal is recoverable, but one vendor's
 //! powerhal copies the ids into a 128-byte field (32 ids) without checking the count first, and a session of 45
@@ -40,14 +40,24 @@ pub type CloseSession = unsafe extern "C" fn(session: *mut c_void);
 pub type SetThreads = unsafe extern "C" fn(session: *mut c_void, tids: *const i32, size: usize) -> i32;
 pub type MaxThreads = unsafe extern "C" fn(manager: *mut c_void) -> i32;
 
-/// The hint service's functions, this process's threads and clock, and which of those threads are the library's:
+/// Fallback order after the reporting thread (iDroid #1176).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThreadKind {
+    Reporter,
+    Window,
+    Frame,
+    Host,
+    Library,
+}
+
+/// The hint service's functions, this process's threads and clock, and thread roles:
 /// the platform's below, a test's where it gives them.
 #[derive(Clone, Copy, Default)]
 pub struct Seams {
     pub threads: Option<fn() -> Vec<i32>>,
     pub now: Option<fn() -> i64>,
     pub self_: Option<fn() -> i32>,
-    pub library_thread: Option<fn(i32) -> bool>,
+    pub thread_kind: Option<fn(i32) -> ThreadKind>,
     pub create: Option<CreateSession>,
     pub update_target: Option<UpdateTarget>,
     pub report: Option<ReportActual>,
@@ -164,13 +174,20 @@ fn self_tid() -> i32 {
     unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
-/// Whether `tid` is one of the library's threads, which wait on the host's calls: its compile pool's and queues'
-/// (`reims-vgpu.*`, cut to the 15 bytes a thread's name keeps).
-fn library_thread(tid: i32) -> bool {
-    match std::fs::read(format!("/proc/self/task/{tid}/comm")) {
-        Ok(comm) => !comm.is_empty() && comm.starts_with(b"reims-vgpu"),
-        Err(_) => false,
+fn classify(comm: &[u8]) -> ThreadKind {
+    if comm.starts_with(b"reims-vgpu.wind") {
+        ThreadKind::Window
+    } else if crate::host::is_hot_gpu_thread_comm(comm) {
+        ThreadKind::Frame
+    } else if comm.starts_with(b"reims-vgpu") {
+        ThreadKind::Library
+    } else {
+        ThreadKind::Host
     }
+}
+
+fn thread_kind(tid: i32) -> ThreadKind {
+    std::fs::read(format!("/proc/self/task/{tid}/comm")).map_or(ThreadKind::Host, |comm| classify(&comm))
 }
 
 /// This process's threads, in order.
@@ -194,7 +211,7 @@ impl State {
         self.seams.threads.get_or_insert(process_threads);
         self.seams.now.get_or_insert(now_ns);
         self.seams.self_.get_or_insert(self_tid);
-        self.seams.library_thread.get_or_insert(library_thread);
+        self.seams.thread_kind.get_or_insert(thread_kind);
     }
 
     /// Whether the hint service's functions and manager are here: looked up once.
@@ -283,26 +300,14 @@ impl State {
     /// Rank threads only on fallback. Within each group keep current members ahead of new arrivals, so a new host
     /// thread can replace a library worker without displacing a peer.
     fn preferred(&self) -> Vec<i32> {
-        let (mut held_host, mut fresh_host, mut held_library, mut fresh_library) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut chosen = Vec::new();
-        let self_ = (self.seams.self_.unwrap())();
-        let library_thread = self.seams.library_thread.unwrap();
-        for &tid in &self.all {
-            if tid == self_ {
-                chosen.push(tid);
-                continue;
-            }
-            let held = self.tids.binary_search(&tid).is_ok();
-            if library_thread(tid) {
-                if held { &mut held_library } else { &mut fresh_library }.push(tid);
-            } else {
-                if held { &mut held_host } else { &mut fresh_host }.push(tid);
-            }
-        }
-        for list in [held_host, fresh_host, held_library, fresh_library] {
-            chosen.extend(list);
-        }
+        let mut chosen = self.all.clone();
+        let reporter = (self.seams.self_.unwrap())();
+        let kind = self.seams.thread_kind.unwrap();
+        // Cache the key so each other thread needs only one comm read. Preserve TID order for ties.
+        chosen.sort_by_cached_key(|&tid| {
+            let role = if tid == reporter { ThreadKind::Reporter } else { kind(tid) };
+            (role, self.tids.binary_search(&tid).is_err())
+        });
         chosen
     }
 
@@ -485,8 +490,12 @@ mod tests {
     fn seam_self() -> i32 {
         FAKE.lock().unwrap().self_
     }
-    fn seam_lib(tid: i32) -> bool {
-        FAKE.lock().unwrap().workers.contains(&tid)
+    fn seam_kind(tid: i32) -> ThreadKind {
+        if FAKE.lock().unwrap().workers.contains(&tid) {
+            ThreadKind::Library
+        } else {
+            ThreadKind::Host
+        }
     }
     unsafe extern "C" fn seam_create(_m: *mut c_void, tids: *const i32, n: usize, _target: i64) -> *mut c_void {
         let mut f = FAKE.lock().unwrap();
@@ -529,7 +538,7 @@ mod tests {
             threads: Some(seam_threads),
             now: Some(seam_now),
             self_: Some(seam_self),
-            library_thread: Some(seam_lib),
+            thread_kind: Some(seam_kind),
             create: Some(seam_create),
             update_target: Some(seam_update),
             report: Some(seam_report),
@@ -619,6 +628,34 @@ mod tests {
         let f = FAKE.lock().unwrap();
         assert_eq!(f.sets, 1);
         assert_eq!(f.set_to[0].len(), 32, "a grown set is still capped at 32 through setThreads");
+    }
+
+    #[test]
+    fn capped_session_keeps_window_and_frame_threads_before_workers() {
+        let _g = SERIAL.lock().unwrap();
+        {
+            let mut f = FAKE.lock().unwrap();
+            f.reset();
+            f.threads = (1..=9).collect();
+            f.self_ = 7;
+            f.cap = 5;
+            f.refuse_above = 5;
+        }
+        let mut seams = test_seams();
+        seams.thread_kind = Some(|tid| {
+            classify(match tid {
+                1 | 7 => b"reims-vgpu.grap",
+                3 => b"m2v-submit",
+                5 => b"gpu-service",
+                6 => b"scanout-link",
+                8 => b"m2v-complete",
+                9 => b"reims-vgpu.wind\n",
+                _ => b"host",
+            })
+        });
+        let hint = FrameHint::with_seams(say, seams, std::ptr::dangling_mut::<c_void>());
+        second(&hint);
+        assert_eq!(FAKE.lock().unwrap().made[1], [7, 9, 3, 5, 6]);
     }
 
     #[test]

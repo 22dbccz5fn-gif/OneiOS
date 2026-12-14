@@ -2507,6 +2507,14 @@ The GPU interrupt consumer reuses completion scratch space and wakes each reply 
 Boot 23 produced 26,512 sampled completions during hands-on testing. These changes passed host tests and
 Android cross-checks. Scanout counters alone cannot establish whether visible flashing is resolved.
 
+Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes four known
+lossless formats to linear storage before allocation. Unknown compressed formats still return
+`kIOReturnUnsupported`. GPU placement scans run at most twice per second during queue creation
+bursts and reuse successful placements. If a caller enables Android frame hints, capped sessions
+prioritize the reporting, window and frame threads. Native takeover still passes `--no-frame-hint`.
+Host tests cover both changes. Check wallpaper saving, Safari video, and app transitions on the phone.
+See [linear surfaces](https://github.com/tiann/iDroid/pull/1050) and [thread selection](https://github.com/tiann/iDroid/commit/2578e0cbf5ba4a7b3e6709dd72a511e160aec3bf).
+
 ### Native ikernel KGSL idle boost
 
 Boot 21 on the Galaxy S24 Ultra showed 200 panel flips per ten seconds during a quiet screen, while backboardd used

@@ -306,7 +306,7 @@ pub fn pipeline_refusal_key(type_: u32, msg: &[u8]) -> Option<u64> {
 
 /// Applies normal-CFS `uclamp.min` to `tid` via `SYS_sched_setattr` (`SCHED_FLAG_KEEP_POLICY |
 /// SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN`). Strictly `SCHED_OTHER`, NEVER realtime.
-fn sched_setattr_uclamp(tid: i32, util_min: u32) {
+fn sched_setattr_uclamp(tid: i32, util_min: u32) -> bool {
     #[repr(C)]
     struct SchedAttr {
         size: u32,
@@ -333,9 +333,7 @@ fn sched_setattr_uclamp(tid: i32, util_min: u32) {
         util_min,
         util_max: 0,
     };
-    unsafe {
-        let _ = libc::syscall(libc::SYS_sched_setattr, tid, &raw const attr, 0u32);
-    }
+    unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &raw const attr, 0u32) == 0 }
 }
 
 /// Whether a `/proc/self/task/<tid>/comm` name belongs to a hot per-frame GPU/display thread that should run with
@@ -343,7 +341,7 @@ fn sched_setattr_uclamp(tid: i32, util_min: u32) {
 /// Reims's control, vblank refresh, ring-0, and compositor queue/lane threads (`rgfx-ctrl`, `rgfx-vbl`, `rgfx-ring0`,
 /// `rgfx-q-ui`, `rgfx-lane-ui`), while never matching `"reims-vgpu.grap"` (the shader compile pool) or background
 /// queue/lane workers (`rgfx-q-bg`, `rgfx-lane-bg`).
-fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
+pub(crate) fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
     comm.starts_with(b"reims-vgpu.wind")
         || comm.starts_with(b"m2v-submit")
         || comm.starts_with(b"m2v-complete")
@@ -373,12 +371,38 @@ fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i
     }
 }
 
+/// Queue creation can arrive in bursts. Serialize discovery and remember only successful
+/// placements from the last scan, so exits and changes of thread name invalidate the cache.
+#[derive(Default)]
+struct PlacementScan {
+    last: Option<Instant>,
+    placed: HashMap<i32, Vec<u8>>,
+}
+
+impl PlacementScan {
+    fn refresh<I: Iterator<Item = (i32, Vec<u8>)>>(
+        &mut self,
+        now: Instant,
+        discover: impl FnOnce() -> std::io::Result<I>,
+        mut place: impl FnMut(i32) -> bool,
+    ) {
+        if self.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(500)) {
+            return;
+        }
+        self.last = Some(now);
+        let Ok(threads) = discover() else { return };
+        self.placed = threads
+            .filter(|(tid, comm)| is_hot_gpu_thread_comm(comm) && (self.placed.get(tid) == Some(comm) || place(*tid)))
+            .collect();
+    }
+}
+
 /// The big.LITTLE placement of this process's render/display threads: a thread that wakes per frame gets the render
 /// priority (`SCHED_OTHER` nice + `uclamp.min`, never realtime), and on a heterogeneous CPU the performance cores.
 struct GpuPerf {
     has_p_cores: AtomicBool,
     p_mask: Mutex<libc::cpu_set_t>,
-    scan_lock: Mutex<()>,
+    scan_lock: Mutex<PlacementScan>,
 }
 
 impl GpuPerf {
@@ -386,7 +410,7 @@ impl GpuPerf {
         Self {
             has_p_cores: AtomicBool::new(false),
             p_mask: Mutex::new(unsafe { std::mem::zeroed() }),
-            scan_lock: Mutex::new(()),
+            scan_lock: Mutex::default(),
         }
     }
 
@@ -475,14 +499,15 @@ impl GpuPerf {
         }
     }
 
-    fn boost_tid(&self, tid: i32, nice_val: i32, uclamp_min: u32, pin_p: bool) {
+    fn boost_tid(&self, tid: i32, nice_val: i32, uclamp_min: u32, pin_p: bool) -> bool {
         unsafe {
-            libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice_val);
-            sched_setattr_uclamp(tid, uclamp_min);
+            let mut placed = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice_val) == 0;
+            placed &= sched_setattr_uclamp(tid, uclamp_min);
             if pin_p && self.has_p_cores.load(Ordering::Acquire) {
                 let mask = *self.p_mask.lock().unwrap_or_else(|e| e.into_inner());
-                libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mask);
+                placed &= libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mask) == 0;
             }
+            placed
         }
     }
 
@@ -490,20 +515,19 @@ impl GpuPerf {
     /// Never `"reims-vgpu.grap"`: Linux truncates a thread's comm to 15 bytes, so the background shader compile pool
     /// (`"reims-vgpu.graphics-compile-0..3"`) shares that prefix and is no part of a frame.
     fn apply_placement(&self) {
-        let _hold = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(entries) = std::fs::read_dir("/proc/self/task") else { return };
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if !name.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(tid) = name.parse::<i32>() else { continue };
-            let Ok(comm) = std::fs::read(format!("/proc/self/task/{tid}/comm")) else { continue };
-            if is_hot_gpu_thread_comm(&comm) {
-                self.boost_tid(tid, -8, 768, true);
-            }
-        }
+        let mut scan = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
+        scan.refresh(
+            Instant::now(),
+            || {
+                Ok(std::fs::read_dir("/proc/self/task")?.filter_map(|entry| {
+                    let entry = entry.ok()?;
+                    let tid = entry.file_name().to_str()?.parse().ok()?;
+                    let comm = std::fs::read(entry.path().join("comm")).ok()?;
+                    Some((tid, comm))
+                }))
+            },
+            |tid| self.boost_tid(tid, -8, 768, true),
+        );
     }
 }
 
@@ -5933,6 +5957,33 @@ mod tests {
         assert_eq!(unsafe { load32(ring.add(K_PRODUCER_WAITING)) }, 0);
         batch.join().unwrap();
         observer.join().unwrap();
+    }
+
+    #[test]
+    fn placement_limits_discovery_and_retries_incomplete_or_changed_threads() {
+        let mut scan = PlacementScan::default();
+        let start = Instant::now();
+        let mut attempts = Vec::new();
+        let mut refresh = |ms, name: &[u8]| {
+            scan.refresh(
+                start + Duration::from_millis(ms),
+                || {
+                    assert_ne!(ms, 499, "a burst must not open /proc");
+                    Ok([(1, name.to_vec()), (2, b"m2v-submit".to_vec()), (3, b"rgfx-q-bg".to_vec())].into_iter())
+                },
+                |tid| {
+                    attempts.push((ms, tid));
+                    tid != 2 || ms != 0
+                },
+            );
+        };
+        refresh(0, b"gpu-service");
+        refresh(499, b"gpu-service");
+        refresh(500, b"gpu-service");
+        refresh(1000, b"rgfx-q-ui");
+        refresh(1500, b"rgfx-q-bg");
+        refresh(2000, b"rgfx-q-ui");
+        assert_eq!(attempts, [(0, 1), (0, 2), (500, 2), (1000, 1), (2000, 1)]);
     }
 
     #[test]

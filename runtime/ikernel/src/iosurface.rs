@@ -574,7 +574,7 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
                 0x4c303068 | 0x4c303136 | 0x32433038 => 2, // L00h L016 2C08
                 0x32433066 | 0x52476841 => 8,              // 2C0f RGhA
                 0x52476641 => 16,                          // RGfA
-                0x42475241 | 0x52474241 => 4,              // BGRA RGBA
+                0x42475241 | 0x52474241 | 0x77333072 => 4, // BGRA RGBA w30r
                 _ => {
                     bytes_known = false;
                     4
@@ -625,6 +625,51 @@ fn planes_overlap(p: &Props) -> bool {
     false
 }
 
+// PhotosPosterProvider and WebKit can give up if creation fails. Advertise the actual
+// linear backing to both producer and consumer (iDroid #1050). No pixel conversion.
+fn linear_format(format: u32) -> Option<u32> {
+    Some(match &format.to_be_bytes() {
+        b"&BGA" => u32::from_be_bytes(*b"BGRA"),
+        b"&RhA" => u32::from_be_bytes(*b"RGhA"),
+        b"&w3r" => u32::from_be_bytes(*b"w30r"),
+        b"&b38" => u32::from_be_bytes(*b"b3a8"),
+        _ => return None,
+    })
+}
+
+fn linearize_lossless(p: &mut Props) -> bool {
+    let Some(pixel_format) = linear_format(p.pixel_format) else { return false };
+    let alpha = pixel_format == u32::from_be_bytes(*b"b3a8");
+    if p.plane_count != 0 && p.plane_count != if alpha { 2 } else { 1 } {
+        return false;
+    }
+    let mut width = p.width;
+    let mut height = p.height;
+    for plane in &p.planes[..p.plane_count as usize] {
+        if width == 0 {
+            width = plane.width;
+        }
+        if height == 0 {
+            height = plane.height;
+        }
+        if (plane.width != 0 && plane.width != width) || (plane.height != 0 && plane.height != height) {
+            return false;
+        }
+    }
+    if width == 0 || height == 0 || p.alloc_size > 1 << 31 {
+        return false;
+    }
+    // Drop the compressed estimate, tile strides and offsets. layout_rows checks the
+    // new linear extent, including host alignment, before any backing is allocated.
+    *p = Props { width, height, pixel_format, cache_mode: p.cache_mode, ..Default::default() };
+    if alpha {
+        p.plane_count = 2;
+        p.planes[0] = Plane { width, height, bytes_per_element: 4, ..Default::default() };
+        p.planes[1] = Plane { width, height, bytes_per_element: 1, ..Default::default() };
+    }
+    true
+}
+
 /// Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
 /// linear images in place only at rows wider than IOSurface's 64 bytes (gpu::surface_row_alignment),
 /// the strides and plane offsets left out are aligned to that, so that the GPU can work on the
@@ -632,6 +677,9 @@ fn planes_overlap(p: &Props) -> bool {
 /// at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
 /// copy of the surface, and no surface that a 64-byte layout takes is refused.
 pub fn layout(p: &mut Props) -> bool {
+    if p.pixel_format >> 24 == b'&' as u32 && !linearize_lossless(p) {
+        return false;
+    }
     let host = gpu::surface_row_alignment() as u64;
     if host > kRowAlign {
         let mut wide = *p;
@@ -1066,18 +1114,13 @@ pub fn method(
         0 => {
             // create(parent id; serialized properties) -> lock result
             let Some(props) = props else { return kIOReturnBadArgument };
-            // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
-            // cannot get one retries with a linear surface, and an allocation that succeeded would leave
-            // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
-            // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
-            // float RGBA surface that SBRendererService asks for, is the same family.
-            if (props.pixel_format >> 24) == b'&' as u32 {
+            if props.pixel_format >> 24 == b'&' as u32 && linear_format(props.pixel_format).is_none() {
                 create_failed(c"compressed format, retried linear", props, kIOReturnUnsupported, true);
                 return kIOReturnUnsupported;
             }
             let mut p = *props;
             if !layout(&mut p) {
-                create_failed(c"no layout", &p, kIOReturnBadArgument, false);
+                create_failed(c"no layout", props, kIOReturnBadArgument, false);
                 return kIOReturnBadArgument;
             }
             let mut id: u32 = 0;
@@ -1386,6 +1429,93 @@ pub fn cpu_reads(id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lossless_tile_layouts() {
+        let _guard = TEST_ROWS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (source, target, width, height, bytes, estimate, alignment, stride) in [
+            (*b"&BGA", *b"BGRA", 1088, 1984, 4, 0x85cf40, 64, 4352),
+            (*b"&RhA", *b"RGhA", 576, 2048, 8, 0x910040, 64, 4608),
+            (*b"&w3r", *b"w30r", 1536, 1536, 4, 9584640, 64, 6144),
+            (*b"&w3r", *b"w30r", 1488, 2266, 4, 0xd25d28, 64, 5952),
+            (*b"&w3r", *b"w30r", 1488, 2266, 4, 0xd25d28, 256, 6144),
+        ] {
+            gpu::set_surface_row_alignment_for_test(alignment);
+            let mut p = Props {
+                pixel_format: u32::from_be_bytes(source),
+                plane_count: 1,
+                alloc_size: estimate,
+                bytes_per_row: width * 64,
+                cache_mode: 3,
+                ..Default::default()
+            };
+            p.planes[0] = Plane {
+                width,
+                height,
+                bytes_per_row: width * 64,
+                size: estimate,
+                bytes_per_element: bytes * 256,
+                element_width: 16,
+                element_height: 16,
+                offset: 0,
+            };
+            assert!(layout(&mut p));
+            assert_eq!(p.pixel_format.to_be_bytes(), target);
+            assert_eq!((p.width, p.height, p.plane_count, p.cache_mode), (width, height, 0, 3));
+            assert_eq!((p.element_width, p.element_height, p.bytes_per_element), (1, 1, bytes));
+            assert_eq!((p.bytes_per_row, p.alloc_size), (stride, vm::round_up(stride * height)));
+        }
+        gpu::set_surface_row_alignment_for_test(64);
+        let mut p = Props {
+            width: 1170,
+            height: 2097,
+            pixel_format: u32::from_be_bytes(*b"&b38"),
+            alloc_size: 0xc6e608,
+            ..Default::default()
+        };
+        let mut tiled = p;
+        tiled.plane_count = 2;
+        tiled.planes[0] = Plane {
+            width: 1170,
+            height: 2097,
+            size: 10264576,
+            bytes_per_element: 1024,
+            element_width: 16,
+            element_height: 16,
+            ..Default::default()
+        };
+        tiled.planes[1] = Plane { offset: 10264576, size: 2762752, bytes_per_element: 256, ..tiled.planes[0] };
+        assert!(layout(&mut p) && layout(&mut tiled));
+        assert_eq!(p, tiled);
+        assert_eq!(p.pixel_format.to_be_bytes(), *b"b3a8");
+        assert_eq!(p.plane_count, 2);
+        assert_eq!((p.planes[0].bytes_per_row, p.planes[1].bytes_per_row), (4736, 1216));
+        assert_eq!(p.planes[1].offset, 4736 * 2097);
+        assert_eq!(p.alloc_size, vm::round_up((4736 + 1216) * 2097));
+    }
+
+    #[test]
+    fn lossless_rejects_unknown_formats_and_invalid_geometry() {
+        let _guard = TEST_ROWS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let create = |p: Props| method(0, &[], &[], Some(&p), &mut Vec::new(), &mut Vec::new());
+        let p = Props { width: 64, height: 64, pixel_format: u32::from_be_bytes(*b"&BGA"), ..Default::default() };
+        assert_eq!(
+            create(Props { pixel_format: u32::from_be_bytes(*b"&8v0"), alloc_size: 1, ..p }),
+            kIOReturnUnsupported
+        );
+        for invalid in [
+            Props { width: 0, ..p },
+            Props { height: u64::MAX, ..p },
+            Props { width: u64::MAX, ..p },
+            Props { width: 1 << 24, ..p },
+            Props { alloc_size: u64::MAX, ..p },
+            Props { plane_count: 5, ..p },
+            Props { plane_count: 1, pixel_format: u32::from_be_bytes(*b"&b38"), ..p },
+            Props { plane_count: 1, planes: [Plane { width: 65, ..Default::default() }; 4], ..p },
+        ] {
+            assert_eq!(create(invalid), kIOReturnBadArgument);
+        }
+    }
 
     #[test]
     fn layout_bgra_and_biplanar() {

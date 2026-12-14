@@ -22,8 +22,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::darwin as d;
 use crate::trap::{copy_in, copy_out, Sys};
+use crate::{commpage, darwin as d};
 
 // ---- the control socket's protocol (net_uplink.rs) ----
 pub const CTL_SOCK_NAME: &str = "wifi.sock";
@@ -444,8 +444,9 @@ pub fn phy_mode_of(freq_mhz: u32, ies: &[u8]) -> u32 {
     mode
 }
 
-/// The 2280-byte scan record of `e` (`OneiOSWifi.cpp` fill_result + TIMESTAMP + PHY), as of `now_ns`.
-pub fn scan_record(e: &ScanEntry, now_ns: u64) -> Vec<u8> {
+/// The host includes time in its cache up to GET_SCAN. Anchor each page on receipt so slow readers
+/// advance AGE without moving TIMESTAMP or charging the host's cache time twice.
+fn scan_record(e: &ScanEntry, received_ns: u64, now_ns: u64) -> Vec<u8> {
     let mut r = vec![0u8; SCAN_RECORD27];
     let ch = channel_of(u32::from(e.freq_mhz));
     put_ne(&mut r, 0, &1u32.to_ne_bytes());
@@ -466,11 +467,14 @@ pub fn scan_record(e: &ScanEntry, now_ns: u64) -> Vec<u8> {
     let n = e.ssid.len().min(32);
     r[0x60] = n as u8;
     r[0x61..0x61 + n].copy_from_slice(&e.ssid[..n]);
-    put_ne(&mut r, 0x84, &e.age_ms.to_ne_bytes());
+    // Older hosts send MAX for a missing nl80211 age. The page is our first known observation.
+    let age_ms = if e.age_ms == u32::MAX { 0 } else { u64::from(e.age_ms) };
+    let seen = received_ns.saturating_sub(age_ms * 1_000_000);
+    let age = (age_ms + now_ns.saturating_sub(received_ns) / 1_000_000).min(u64::from(u32::MAX)) as u32;
+    put_ne(&mut r, 0x84, &age.to_ne_bytes());
     let ies = &e.ies[..e.ies.len().min(1024)];
     put_ne(&mut r, 138, &(ies.len() as u16).to_ne_bytes());
     r[140..140 + ies.len()].copy_from_slice(ies);
-    let seen = now_ns.saturating_sub(u64::from(e.age_ms) * 1_000_000);
     put_ne(&mut r, SCAN_RECORD_TIMESTAMP, &seen.to_ne_bytes());
     put_ne(&mut r, SCAN_RECORD_PHY_MODE, &phy_mode_of(u32::from(e.freq_mhz), &e.ies).to_ne_bytes());
     r
@@ -494,7 +498,7 @@ pub fn current_network_record(st: &WifiState, seen: Option<&ScanEntry>, now_ns: 
     e.rssi_dbm = st.rssi() as i16;
     e.noise_dbm = st.noise() as i16;
     e.age_ms = 0;
-    scan_record(&e, now_ns)
+    scan_record(&e, now_ns, now_ns)
 }
 
 /// APPLE80211_IOC_CHANNELS_INFO (10016 bytes): count at 0x0c, per channel the number at 0x32e+i, DFS 0x64e+i, 40 MHz
@@ -1089,7 +1093,7 @@ pub fn control_available() -> bool {
 /// the list between two loops). A loop's first read fetches the list as it is now.
 struct ScanView {
     generation: u32,
-    list: Vec<ScanEntry>,
+    list: Vec<ScanSample>,
     readers: Vec<(libc::pid_t, usize, u64)>, // (thread, next index, last use)
     clock: u64,
 }
@@ -1097,7 +1101,12 @@ struct ScanView {
 static SCAN: Mutex<ScanView> = Mutex::new(ScanView { generation: 0, list: Vec::new(), readers: Vec::new(), clock: 0 });
 const READERS: usize = 8;
 
-fn fetch_scan() -> Option<(u32, Vec<ScanEntry>)> {
+struct ScanSample {
+    entry: ScanEntry,
+    received_ns: u64,
+}
+
+fn fetch_scan() -> Option<(u32, Vec<ScanSample>)> {
     let mut list = Vec::new();
     let mut generation = 0;
     loop {
@@ -1105,6 +1114,7 @@ fn fetch_scan() -> Option<(u32, Vec<ScanEntry>)> {
         if rc != 0 {
             return None;
         }
+        let received_ns = guest_continuous_ns();
         let (g, total, entries) = decode_scan_page(&page)?;
         if !list.is_empty() && g != generation {
             list.clear(); // a new scan finished between two pages: start again
@@ -1113,7 +1123,7 @@ fn fetch_scan() -> Option<(u32, Vec<ScanEntry>)> {
         }
         generation = g;
         let got = entries.len();
-        list.extend(entries);
+        list.extend(entries.into_iter().map(|entry| ScanSample { entry, received_ns }));
         if got == 0 || list.len() >= total as usize {
             return Some((generation, list));
         }
@@ -1121,7 +1131,7 @@ fn fetch_scan() -> Option<(u32, Vec<ScanEntry>)> {
 }
 
 /// The next record of this thread's loop, or None at its end (the loop's EIO; its cursor is freed).
-fn next_scan_record(tid: libc::pid_t) -> Option<ScanEntry> {
+fn next_scan_record(tid: libc::pid_t) -> Option<Vec<u8>> {
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     v.clock += 1;
     let clock = v.clock;
@@ -1141,11 +1151,12 @@ fn next_scan_record(tid: libc::pid_t) -> Option<ScanEntry> {
         }
     };
     let index = v.readers[slot].1;
-    match v.list.get(index).cloned() {
-        Some(e) => {
+    match v.list.get(index) {
+        Some(sample) => {
+            let record = scan_record(&sample.entry, sample.received_ns, guest_continuous_ns());
             v.readers[slot].1 = index + 1;
             v.readers[slot].2 = clock;
-            Some(e)
+            Some(record)
         }
         None => {
             v.readers.remove(slot);
@@ -1166,13 +1177,13 @@ fn scan_entry_of(st: &WifiState) -> Option<ScanEntry> {
         }
     }
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
-    if !v.list.iter().any(|e| e.bssid == bssid) {
+    if !v.list.iter().any(|s| s.entry.bssid == bssid) {
         if let Some((g, list)) = fetch_scan() {
             v.generation = g;
             v.list = list;
         }
     }
-    v.list.iter().find(|e| e.bssid == bssid && e.ssid == st.ssid).cloned()
+    v.list.iter().map(|s| &s.entry).find(|e| e.bssid == bssid && e.ssid == st.ssid).cloned()
 }
 
 fn clear_scan_view() {
@@ -1181,14 +1192,12 @@ fn clear_scan_view() {
     v.readers.clear();
 }
 
-pub fn monotonic_raw_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: local timespec written by clock_gettime.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) } == 0 && ts.tv_sec >= 0 {
-        (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec.max(0) as u64)
-    } else {
-        0
-    }
+/// CoreWiFi subtracts TIMESTAMP from Darwin CLOCK_MONOTONIC_RAW. The commpage's continuous
+/// offset is zero, so this is guest absolute time in ns. Linux uptime has a different epoch.
+fn guest_continuous_ns() -> u64 {
+    let ns = u128::from(commpage::absolute_time()) * u128::from(commpage::kTimebaseNumer)
+        / u128::from(commpage::kTimebaseDenom);
+    u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
 /// A get of `ty` with `st` (SCAN_RESULT and CURRENT_NETWORK read the scan list).
@@ -1199,7 +1208,7 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
             // SAFETY: gettid has no precondition.
             let tid = unsafe { libc::gettid() };
             match next_scan_record(tid) {
-                Some(e) => Answer::Out(scan_record(&e, monotonic_raw_ns())),
+                Some(record) => Answer::Out(record),
                 None => Answer::Err(d::EIO_), // after the last record
             }
         }
@@ -1208,7 +1217,7 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
                 return Answer::Err(d::ENOENT_);
             }
             let seen = scan_entry_of(st);
-            Answer::Out(current_network_record(st, seen.as_ref(), monotonic_raw_ns()))
+            Answer::Out(current_network_record(st, seen.as_ref(), guest_continuous_ns()))
         }
         _ => {
             if !known_get(ty) {
@@ -1680,6 +1689,24 @@ mod tests {
     }
 
     #[test]
+    fn scan_age_advances_only_since_page_receipt_and_timestamp_stays_fixed() {
+        let fields = |age_ms, received_ns, now_ns| {
+            let r = scan_record(&ScanEntry { age_ms, ..ScanEntry::default() }, received_ns, now_ns);
+            (
+                u32::from_ne_bytes(r[0x84..0x88].try_into().unwrap()),
+                u64::from_ne_bytes(r[0x8d0..0x8d8].try_into().unwrap()),
+            )
+        };
+        // Both pages describe the same observation. The second includes six seconds of host reuse.
+        assert_eq!(fields(125, 2_000_000_000, 2_000_000_000), (125, 1_875_000_000));
+        assert_eq!(fields(6125, 8_000_000_000, 8_025_000_000), (6150, 1_875_000_000));
+        assert_eq!(fields(u32::MAX, 8_000_000_000, 8_025_000_000), (25, 8_000_000_000));
+        // A real observation before this process's epoch must not wrap into the future.
+        assert_eq!(fields(6000, 1_000_000_000, 1_001_000_000), (6001, 0));
+        assert_eq!(fields(u32::MAX - 1, 1_000_000_000, u64::MAX), (u32::MAX, 0));
+    }
+
+    #[test]
     fn scan_records_and_pages_have_the_24a446_layout() {
         // An HT + VHT + HE 5 GHz network with OFDM rates.
         let ies = vec![0, 4, b'C', b'a', b'f', b'e', 1, 4, 0x8c, 0x12, 0x98, 0x24, 45, 1, 0, 191, 1, 0, 255, 2, 35, 0];
@@ -1694,7 +1721,7 @@ mod tests {
             age_ms: 1500,
             ies: ies.clone(),
         };
-        let r = scan_record(&e, 10_000_000_000);
+        let r = scan_record(&e, 10_000_000_000, 10_000_000_000);
         assert_eq!(r.len(), SCAN_RECORD27);
         assert_eq!(words(&r[..16]), vec![1, 1, 149, 0x12]);
         assert_eq!(i16::from_ne_bytes([r[22], r[23]]), -60);
@@ -1842,6 +1869,7 @@ mod tests {
                 let asked = asked.clone();
                 std::thread::spawn(move || {
                     let mut buf = vec![0u8; CTL_MAX_MSG];
+                    let mut cleared = false;
                     loop {
                         // SAFETY: test-only receive.
                         let n = unsafe { libc::recv(c, buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -1865,10 +1893,21 @@ mod tests {
                                 None
                             }
                             CTL_OP_GET_STATE => Some((0, state_bytes())),
+                            CTL_OP_SCAN_CLEAR => {
+                                cleared = true;
+                                Some((0, Vec::new()))
+                            }
                             CTL_OP_GET_SCAN => {
                                 let mut p = Vec::new();
-                                for v in [4u32, 0, 0, 0] {
+                                let count = u32::from(!cleared);
+                                for v in [4u32, count, 0, count] {
                                     p.extend_from_slice(&v.to_le_bytes());
+                                }
+                                if !cleared {
+                                    p.resize(16 + CTL_SCAN_ENTRY_FIXED, 0);
+                                    p[16..22].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+                                    p[22..27].copy_from_slice(b"\x04Home");
+                                    p[16 + 49..16 + 53].copy_from_slice(&125u32.to_le_bytes());
                                 }
                                 Some((0, p))
                             }
@@ -1912,6 +1951,17 @@ mod tests {
         assert!(!fallback_used.get());
         assert_eq!((st.link, st.ssid.as_slice()), (LINK_UP, &b"Home"[..]));
         let _ = state(WifiState::default);
+        // CoreWiFi subtracts TIMESTAMP from Darwin continuous time. Bracket the actual ioctl path
+        // with guest ticks so a Linux uptime timestamp cannot pass even on a fast host.
+        for (ty, age) in [(IOC_SCAN_RESULT, 125u64), (IOC_CURRENT_NETWORK, 0)] {
+            let before = crate::commpage::absolute_time() * 125 / 3;
+            let Answer::Out(record) = get(ty, &st) else { panic!("missing scan record") };
+            let after = crate::commpage::absolute_time() * 125 / 3;
+            let seen = u64::from_ne_bytes(record[0x8d0..0x8d8].try_into().unwrap());
+            let observed = seen + age * 1_000_000;
+            assert!((before..=after).contains(&observed), "req {ty}: {observed} outside {before}..={after}");
+        }
+        assert_eq!(get(IOC_SCAN_RESULT, &st), Answer::Err(d::EIO_));
         assert_eq!(set(IOC_POWER, &u32s(&[1, 1, 0, 0, 0, 0]), 24), Ok(()));
         assert_eq!(set(IOC_SCAN_REQ, &[], 0), Err(50));
         let mut req = vec![0u8; ASSOC_REQUEST27_LEN as usize];
@@ -1931,6 +1981,8 @@ mod tests {
             ops,
             vec![
                 CTL_OP_GET_STATE,
+                CTL_OP_GET_SCAN,
+                CTL_OP_CURRENT_BSS,
                 CTL_OP_SET_POWER,
                 CTL_OP_SCAN,
                 CTL_OP_JOIN,
@@ -1940,9 +1992,9 @@ mod tests {
             ]
         );
         let calls = asked.lock().unwrap().clone();
-        assert_eq!(calls[1].1, vec![0], "power 0");
+        assert_eq!(calls[3].1, vec![0], "power 0");
         assert_eq!(
-            (calls[3].1[0], &calls[3].1[1..5], calls[3].1[105]),
+            (calls[5].1[0], &calls[5].1[1..5], calls[5].1[105]),
             (4, &b"Cafe"[..], 1),
             "the join's wire request"
         );

@@ -209,7 +209,7 @@ pub struct RestorePlan {
 }
 /// Active `ikernel` takeover network uplink handle. Stops and restores host state on [`NetUplink::stop`] or `Drop`.
 ///
-/// After the start-up auto-connect it serves iOS's live Wi-Fi control (power, scan, join, leave and the IEEE 802.11
+/// It starts unassociated and serves iOS's live Wi-Fi control (power, scan, join, leave and the IEEE 802.11
 /// kernel events) on `<scratch>/wifi.sock` ([`WifiControl`]); the radio itself ([`RealRadio`]) lives on the control's
 /// worker thread and comes back to [`NetUplink::stop`] for the restore.
 pub struct NetUplink {
@@ -2487,7 +2487,7 @@ impl JoinRequest {
 }
 
 /// One GET_SCAN entry's bytes.
-pub fn encode_scan_entry(b: &ScannedBss, out: &mut Vec<u8>) {
+fn encode_scan_entry(b: &ScannedBss, elapsed_ms: u32, out: &mut Vec<u8>) {
     out.extend_from_slice(&b.bssid);
     let ssid = b.ssid.as_bytes();
     let n = ssid.len().min(32);
@@ -2500,14 +2500,17 @@ pub fn encode_scan_entry(b: &ScannedBss, out: &mut Vec<u8>) {
     put_u16(out, b.freq_mhz.min(u32::from(u16::MAX)) as u16);
     put_u16(out, b.beacon_interval);
     put_u16(out, b.capability);
-    put_u32(out, b.age_ms);
+    // Missing SEEN_MS_AGO: the dump is our first observation. Reserve MAX for unknown on the wire.
+    let age_ms = if b.age_ms == u32::MAX { 0 } else { b.age_ms };
+    put_u32(out, age_ms.saturating_add(elapsed_ms).min(u32::MAX - 1));
     let ies = &b.ies[..b.ies.len().min(CTL_MAX_IES)];
     put_u16(out, ies.len() as u16);
     out.extend_from_slice(ies);
 }
 
 /// One GET_SCAN page: as many entries from `start` as fit in a packet.
-pub fn encode_scan_page(generation: u32, list: &[ScannedBss], start: usize) -> Vec<u8> {
+fn encode_scan_page(generation: u32, list: &[ScannedBss], start: usize, elapsed: Duration) -> Vec<u8> {
+    let elapsed_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(4096);
     put_u32(&mut out, generation);
     put_u32(&mut out, list.len() as u32);
@@ -2519,7 +2522,7 @@ pub fn encode_scan_page(generation: u32, list: &[ScannedBss], start: usize) -> V
         if CTL_REPLY_HDR_LEN + out.len() + need > CTL_MAX_MSG {
             break;
         }
-        encode_scan_entry(b, &mut out);
+        encode_scan_entry(b, elapsed_ms, &mut out);
         count += 1;
     }
     out[12..16].copy_from_slice(&count.to_le_bytes());
@@ -2683,6 +2686,8 @@ struct ScanCache {
     current: Option<ScannedBss>,
     generation: u32,
     list: Vec<ScannedBss>,
+    /// Only a fresh dump resets this anchor. Reuse advances generation, never the observation.
+    stored_at: Option<Instant>,
     good_until: Option<Instant>,
     /// A scan is queued or running: another request gets its SCAN_DONE.
     busy: bool,
@@ -2842,12 +2847,13 @@ impl Ctl {
             }
             CTL_OP_CURRENT_BSS => {
                 let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
-                Some((0, encode_scan_page(cache.generation, cache.current.as_slice(), 0)))
+                Some((0, encode_scan_page(cache.generation, cache.current.as_slice(), 0, Duration::ZERO)))
             }
             CTL_OP_GET_SCAN => {
                 let start = le_u32(payload, 0) as usize;
                 let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
-                Some((0, encode_scan_page(cache.generation, &cache.list, start)))
+                let elapsed = cache.stored_at.map_or(Duration::ZERO, |t| t.elapsed());
+                Some((0, encode_scan_page(cache.generation, &cache.list, start, elapsed)))
             }
             CTL_OP_JOIN => {
                 let Some(req) = JoinRequest::decode(payload) else { return Some((-libc::EINVAL, Vec::new())) };
@@ -2881,6 +2887,7 @@ impl Ctl {
             CTL_OP_SCAN_CLEAR => {
                 let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
                 cache.list.clear();
+                cache.stored_at = None;
                 cache.good_until = None;
                 Some((0, Vec::new()))
             }
@@ -3054,6 +3061,7 @@ impl Worker {
             self.reuse_done_at = None;
             let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
             cache.list.clear();
+            cache.stored_at = None;
             cache.generation = cache.generation.wrapping_add(1);
             cache.good_until = None;
             cache.busy = false;
@@ -3084,7 +3092,9 @@ impl Worker {
         }
         cache.list = list;
         cache.generation = cache.generation.wrapping_add(1);
-        cache.good_until = good.then(|| Instant::now() + SCAN_REUSE);
+        let now = Instant::now();
+        cache.stored_at = Some(now);
+        cache.good_until = good.then_some(now + SCAN_REUSE);
         cache.busy = false;
         n
     }
@@ -3393,6 +3403,7 @@ impl WifiControl {
         if !initial_scan.is_empty() {
             let mut cache = ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
             cache.list = initial_scan;
+            cache.stored_at = Some(Instant::now());
             cache.generation = 1;
         }
         let worker = Worker {
@@ -4283,6 +4294,19 @@ mod tests {
     }
 
     #[test]
+    fn scan_pages_age_from_the_dump_once_and_reserve_the_unknown_sentinel() {
+        let list = [125, u32::MAX, u32::MAX - 10].map(|age_ms| ScannedBss { age_ms, ..ScannedBss::default() });
+        let ages = |elapsed| {
+            let page = encode_scan_page(3, &list, 0, elapsed);
+            [0, 1, 2].map(|index| le_u32(&page, 16 + index * CTL_SCAN_ENTRY_FIXED + 49))
+        };
+        assert_eq!(ages(Duration::ZERO), [125, 0, u32::MAX - 10]);
+        assert_eq!(ages(Duration::from_secs(6)), [6125, 6000, u32::MAX - 1]);
+        assert_eq!(ages(Duration::from_millis(7999)), [8124, 7999, u32::MAX - 1]);
+        assert_eq!(ages(Duration::MAX), [u32::MAX - 1; 3]);
+    }
+
+    #[test]
     fn scan_pages_fit_one_packet_and_continue_where_they_stopped() {
         let list: Vec<ScannedBss> = (0..64u8)
             .map(|i| ScannedBss {
@@ -4296,7 +4320,7 @@ mod tests {
                 capability: 0x431,
             })
             .collect();
-        let p0 = encode_scan_page(3, &list, 0);
+        let p0 = encode_scan_page(3, &list, 0, Duration::ZERO);
         assert!(CTL_REPLY_HDR_LEN + p0.len() <= CTL_MAX_MSG);
         let (generation, total, start, count) = (le_u32(&p0, 0), le_u32(&p0, 4), le_u32(&p0, 8), le_u32(&p0, 12));
         assert_eq!((generation, total, start), (3, 64, 0));
@@ -4308,10 +4332,11 @@ mod tests {
         assert_eq!(le_u16(e, 43), 2412);
         assert_eq!((le_u16(e, 45), le_u16(e, 47)), (100, 0x431));
         assert_eq!(le_u16(e, 53) as usize, CTL_MAX_IES);
-        let p1 = encode_scan_page(3, &list, count as usize);
+        let p1 = encode_scan_page(3, &list, count as usize, Duration::from_millis(7000));
+        assert_eq!(le_u32(&p1, 16 + 49), count + 7000);
         assert_eq!(le_u32(&p1, 8), count);
         assert_eq!(p1[16], count as u8, "the next page starts at the first entry not sent");
-        assert_eq!(le_u32(&encode_scan_page(3, &list, 64), 12), 0);
+        assert_eq!(le_u32(&encode_scan_page(3, &list, 64, Duration::ZERO), 12), 0);
     }
 
     #[test]
@@ -4609,6 +4634,13 @@ mod tests {
         assert_eq!(next_event(&wifi).2, APPLE80211_M_SCAN_DONE);
         assert_eq!(next_event(&all).2, APPLE80211_M_SCAN_DONE);
         assert_eq!(log.lock().unwrap().iter().filter(|l| l.starts_with("scan")).count(), 1);
+        let (rc, reused) = call(&cmd, CTL_OP_GET_SCAN, &0u32.to_le_bytes());
+        assert_eq!(rc, 0);
+        assert_ne!(le_u32(&reused, 0), le_u32(&page, 0));
+        assert!(
+            le_u32(&reused, 16 + 49) >= le_u32(&page, 16 + 49) + SCAN_REUSE_DELAY.as_millis() as u32,
+            "GET_SCAN must include at least the reuse delay in the BSS age"
+        );
 
         // JOIN (open, 656-byte layout): link on, address, ASSOC_DONE(1), names, link up, the first signal record.
         let mut join = jreq(b"Cafe", KEY_NONE, &[], true);

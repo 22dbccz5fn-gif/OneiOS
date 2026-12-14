@@ -182,12 +182,16 @@ QuartzCore's `query_displays` at 316761.945. The first Vulkan frame followed at
 [stock launchd job](userland.md#chrono-startup-on-v54) already had `RunAtLoad` off.
 
 With a GPU present, ikernel lets the first stock ChronoCore `chronod` child wait
-up to three seconds after resume and before dyld entry. BackBoard's first
+up to 18 seconds after resume and before dyld entry. BackBoard's first
 `SwapEnd` that starts its swap worker wakes the child through a process-shared
 futex. Worker startup indicates that BackBoard has begun submitting swaps. The
 wait does not require physical scanout. Earlier worker startup skips the wait,
 and a timeout or interruption lets the child continue. Later launches skip it
 even if the display never started. The worker signals once outside the frame loop.
+Boot 34 exhausted the old three-second limit at 319500.086. Chrono aborted at
+319509.350 and BackBoard first swapped at 319513.102, about 16 seconds after
+Chrono launch. The longer ceiling covers this cold start while the existing
+ready event releases the child immediately on a faster boot.
 
 Host validation passed 243 tests with `cd runtime/ikernel && cargo test -- --test-threads=1`.
 S24 Ultra Boot 31 ran the Android ARM64 build with the Mach handoff changes.

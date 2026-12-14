@@ -1145,6 +1145,8 @@ job already had RunAtLoad set to false. Boot 28 used the same launchd
 cache hash and did not reproduce that abort in the first minute.
 Removing RunAtLoad does not address this race. Keep the stock widget
 services, event triggers and restart policy intact.
+The first native launch now waits for the first BackBoard swap for up to 18 seconds
+on a GPU-backed 24B156 iPhone. See [Chrono startup](native-runtime.md#chrono-startup-on-native-24b156-iphones).
 
 ### Native extension exits
 

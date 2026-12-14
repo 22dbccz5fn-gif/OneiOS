@@ -1113,7 +1113,9 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
     {
         // SAFETY: init_first allocated the process table before this child forked.
         let start = unsafe { &(*table_ptr()).chrono_start };
-        if let Some(ready) = start.wait_once(3_000_000_000) {
+        // Boot 34 needed 16 s from Chrono launch to the first BackBoard swap.
+        // Keep the first child asleep until actual readiness even during a cold start.
+        if let Some(ready) = start.wait_once(18_000_000_000) {
             logf!(
                 "ikernel: chronod startup: %s",
                 if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()

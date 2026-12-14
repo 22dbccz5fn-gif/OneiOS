@@ -8,11 +8,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include "ultra_island_geometry.h"
 
 static NSString *const kOneiOSIslandPrefsPath = @"/private/var/mobile/Library/Preferences/com.oneios.island.plist";
-static const char *const kOneiOSIslandPrefsDir = "/private/var/mobile/Library/Preferences";
+static const struct sockaddr_un kIslandWake = {
+    .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX,
+    .sun_path = "/private/var/mobile/Library/Preferences/.oneios-island.sock",
+};
 static const char *const kOneiOSIslandNotifyName = "org.oneios.island.changed";
 
 typedef void (*RectSetter)(UIView *, SEL, CGRect);
@@ -27,12 +32,16 @@ typedef void (*LayoutMethod)(id, SEL);
 @property(nonatomic) NSUInteger settingFrame;
 @property(nonatomic) BOOL compactFrame;
 @property(nonatomic) BOOL hiddenAlpha;
+@property(nonatomic) BOOL curtain;
+@property(nonatomic, weak) UIViewController *controller;
 @end
 
 @implementation OneiOSIslandState
 @end
 
 static RectSetter originalFrame;
+static RectSetter originalCurtainFrame;
+static AlphaSetter originalCurtainAlpha;
 static RectSetter originalBounds;
 static AlphaSetter originalAlpha;
 static ObjectSetter originalElement;
@@ -40,13 +49,14 @@ static LayoutMethod originalLayout;
 static ObjectGetter primaryView;
 static ObjectGetter currentElement;
 static ObjectGetter outgoingElement;
-static NSHashTable<UIView *> *primaryViews;
+static NSHashTable<UIView *> *trackedViews;
+static UIViewController *layoutController;
 static Class containerClass;
 static BOOL reportedCompact;
 static ultra_island_preferences preferences;
 static char stateKey;
 static int notifyToken = NOTIFY_TOKEN_INVALID;
-static dispatch_source_t prefsDirSource;
+static dispatch_source_t wakeSource;
 static struct timespec lastPlistMtime;
 static ino_t lastPlistIno;
 static off_t lastPlistSize;
@@ -54,7 +64,29 @@ static BOOL hasLastPlistStat;
 
 static OneiOSIslandState *stateFor(UIView *view)
 {
-    return objc_getAssociatedObject(view, &stateKey);
+    return view ? objc_getAssociatedObject(view, &stateKey) : nil;
+}
+
+static OneiOSIslandState *track(UIView *view, UIViewController *controller, BOOL curtain)
+{
+    OneiOSIslandState *state = stateFor(view);
+    if (!state) {
+        state = [OneiOSIslandState new];
+        state.stockFrame = view.frame;
+        state.stockAlpha = view.alpha;
+        state.curtain = curtain;
+        objc_setAssociatedObject(view, &stateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [trackedViews addObject:view];
+    }
+    if (state.controller != controller)
+        state.controller = controller;
+    return state;
+}
+
+static UIView *primaryFor(UIViewController *controller)
+{
+    UIView *view = controller ? primaryView(controller, sel_registerName("_primaryContainerView")) : nil;
+    return [view isKindOfClass:containerClass] ? view : nil;
 }
 
 static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
@@ -65,13 +97,15 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
     if (preferences.mode == ULTRA_ISLAND_STANDARD)
         return stockLayout;
 
-    BOOL active = currentElement(view, @selector(elementViewController)) != nil ||
-        outgoingElement(view, @selector(outgoingElementViewController)) != nil;
+    // Both curtains belong to the controller, even when its ordered container list is empty.
+    UIView *primary = state.curtain ? primaryFor(state.controller) : view;
+    BOOL active = primary && (currentElement(primary, @selector(elementViewController)) != nil ||
+        outgoingElement(primary, @selector(outgoingElementViewController)) != nil);
     if (active && !preferences.hide_active)
         return stockLayout;
 
     UIView *parent = view.superview;
-    id<UICoordinateSpace> space = view.window.windowScene.effectiveGeometry.coordinateSpace;
+    id<UICoordinateSpace> space = view.window.windowScene.screen.coordinateSpace;
     if (!space || !parent || !CGAffineTransformIsIdentity(view.transform))
         return stockLayout;
 
@@ -103,12 +137,12 @@ static void reportFrame(UIView *view, OneiOSIslandState *state)
 {
     if (reportedCompact || !state.compactFrame || CGRectEqualToRect(view.frame, state.stockFrame))
         return;
-    id<UICoordinateSpace> space = view.window.windowScene.effectiveGeometry.coordinateSpace;
+    id<UICoordinateSpace> space = view.window.windowScene.screen.coordinateSpace;
     if (!space)
         return;
     CGRect actual = [view.superview convertRect:view.frame toCoordinateSpace:space];
     reportedCompact = YES;
-    NSLog(@"oneios-island: idle compact %.1fx%.1f pt at y=%.1f on %.0fx%.0f pt",
+    NSLog(@"oneios-island: compact %@ %.1fx%.1f pt at y=%.1f on %.0fx%.0f pt", NSStringFromClass(view.class),
         actual.size.width, actual.size.height, CGRectGetMinY(actual) - CGRectGetMinY(space.bounds),
         space.bounds.size.width, space.bounds.size.height);
 }
@@ -124,11 +158,11 @@ static void apply(UIView *view, OneiOSIslandState *state)
     BOOL changed = NO;
     state.settingFrame++;
     if ((compact || state.compactFrame) && !CGRectEqualToRect(view.frame, frame)) {
-        originalFrame(view, @selector(setFrame:), frame);
+        (state.curtain ? originalCurtainFrame : originalFrame)(view, @selector(setFrame:), frame);
         changed = YES;
     }
     if ((hidden || state.hiddenAlpha) && view.alpha != layout.alpha) {
-        originalAlpha(view, @selector(setAlpha:), layout.alpha);
+        (state.curtain ? originalCurtainAlpha : originalAlpha)(view, @selector(setAlpha:), layout.alpha);
         changed = YES;
     }
     state.compactFrame = compact;
@@ -140,20 +174,34 @@ static void apply(UIView *view, OneiOSIslandState *state)
     state.settingFrame--;
 }
 
-static void setFrame(UIView *view, SEL cmd, CGRect frame)
+static void adjustFrame(UIView *view, SEL cmd, CGRect frame, RectSetter setter, OneiOSIslandState *state)
 {
-    OneiOSIslandState *state = stateFor(view);
     if (!state || state.settingFrame) {
-        originalFrame(view, cmd, frame);
+        setter(view, cmd, frame);
         return;
     }
     state.stockFrame = frame;
     CGRect adjusted = layoutFrame(layoutFor(view, state));
     state.settingFrame++;
-    originalFrame(view, cmd, adjusted);
+    setter(view, cmd, adjusted);
     state.compactFrame = !CGRectEqualToRect(frame, adjusted);
     reportFrame(view, state);
     state.settingFrame--;
+}
+
+static void setFrame(UIView *view, SEL cmd, CGRect frame)
+{
+    adjustFrame(view, cmd, frame, originalFrame, stateFor(view));
+}
+
+static void setCurtainFrame(UIView *view, SEL cmd, CGRect frame)
+{
+    // 24B156 sets the regular and high-level curtain frames during host layout.
+    // Neither is a container, and the high-level curtain can live in a second window.
+    OneiOSIslandState *state = layoutController ? track(view, layoutController, YES) : stateFor(view);
+    adjustFrame(view, cmd, frame, originalCurtainFrame, state);
+    if (state && (preferences.mode == ULTRA_ISLAND_OFF || state.hiddenAlpha))
+        apply(view, state);
 }
 
 static void setBounds(UIView *view, SEL cmd, CGRect bounds)
@@ -192,39 +240,48 @@ static void setBounds(UIView *view, SEL cmd, CGRect bounds)
     state.settingFrame--;
 }
 
-static void setAlpha(UIView *view, SEL cmd, CGFloat alpha)
+static void adjustAlpha(UIView *view, SEL cmd, CGFloat alpha, AlphaSetter setter)
 {
     OneiOSIslandState *state = stateFor(view);
-    if (state) {
+    if (state && !state.settingFrame) {
         state.stockAlpha = alpha;
         if (preferences.mode == ULTRA_ISLAND_OFF)
             alpha = layoutFor(view, state).alpha;
         state.hiddenAlpha = alpha != state.stockAlpha;
     }
-    originalAlpha(view, cmd, alpha);
+    setter(view, cmd, alpha);
+}
+
+static void setAlpha(UIView *view, SEL cmd, CGFloat alpha)
+{
+    adjustAlpha(view, cmd, alpha, originalAlpha);
+}
+
+static void setCurtainAlpha(UIView *view, SEL cmd, CGFloat alpha)
+{
+    adjustAlpha(view, cmd, alpha, originalCurtainAlpha);
 }
 
 static void setElement(UIView *view, SEL cmd, id element)
 {
+    OneiOSIslandState *state = stateFor(view);
+    BOOL changed = state && currentElement(view, @selector(elementViewController)) != element;
     originalElement(view, cmd, element);
-    apply(view, stateFor(view));
+    apply(view, state);
+    if (changed && !layoutController)
+        [state.controller.viewIfLoaded setNeedsLayout];
 }
 
 static void willLayout(id controller, SEL cmd)
 {
-    UIView *view = primaryView(controller, sel_registerName("_primaryContainerView"));
-    if (![view isKindOfClass:containerClass])
-        view = nil;
-    OneiOSIslandState *state = stateFor(view);
-    if (view && !state) {
-        state = [OneiOSIslandState new];
-        state.stockFrame = view.frame;
-        state.stockAlpha = view.alpha;
-        objc_setAssociatedObject(view, &stateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [primaryViews addObject:view];
-    }
+    UIViewController *previous = layoutController;
+    layoutController = controller;
     originalLayout(controller, cmd);
-    apply(view, state);
+    layoutController = previous;
+    // hostWillPerformLayout can create or replace the primary during the original call.
+    UIView *view = primaryFor(controller);
+    if (view)
+        apply(view, track(view, controller, NO));
 }
 
 static BOOL recordPlistStat(void)
@@ -254,7 +311,8 @@ static void reloadPreferences(NSString *source)
         return;
     }
 
-    (void)recordPlistStat();
+    if (!recordPlistStat() && ![source isEqualToString:@"init"])
+        return;
     NSURL *url = [NSURL fileURLWithPath:kOneiOSIslandPrefsPath];
     NSError *readErr = nil;
     NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:url error:&readErr];
@@ -275,12 +333,15 @@ static void reloadPreferences(NSString *source)
         preferences.compact_scale = scale.doubleValue;
     if ([hideActive isKindOfClass:[NSNumber class]])
         preferences.hide_active = hideActive.boolValue;
+    else if ([plist[@"expandOnLiveActivity"] isKindOfClass:[NSNumber class]])
+        preferences.hide_active = ![plist[@"expandOnLiveActivity"] boolValue];
 
     reportedCompact = NO;
-    NSArray<UIView *> *views = primaryViews.allObjects;
+    NSArray<UIView *> *views = trackedViews.allObjects;
     for (UIView *view in views) {
-        apply(view, stateFor(view));
-        [view.superview setNeedsLayout];
+        OneiOSIslandState *state = stateFor(view);
+        apply(view, state);
+        [state.controller.viewIfLoaded setNeedsLayout];
     }
 
     NSLog(@"oneios-island: preferences reloaded (%@) mode=%@ offset=%.2f scale=%.2f hideActive=%d views=%lu plist=%@",
@@ -292,27 +353,36 @@ static void reloadPreferences(NSString *source)
         plist ? @"ok" : (readErr ? readErr.localizedDescription : @"defaults"));
 }
 
-static void installPrefsWatcher(void)
+static void installWakeSocket(void)
 {
-    int fd = open(kOneiOSIslandPrefsDir, O_EVTONLY | O_CLOEXEC);
-    if (fd < 0)
-        fd = open(kOneiOSIslandPrefsDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    // iKernel implements socket readability but does not deliver EVFILT_VNODE.
+    // The datagram is only a wakeup. Never accept settings from the sender.
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (fd < 0)
         return;
-
-    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
-        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_ATTRIB,
+    struct stat st;
+    if (lstat(kIslandWake.sun_path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == geteuid())
+        unlink(kIslandWake.sun_path);
+    if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        bind(fd, (const struct sockaddr *)&kIslandWake, sizeof(kIslandWake)) < 0) {
+        close(fd);
+        return;
+    }
+    chmod(kIslandWake.sun_path, 0600);
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
         dispatch_get_main_queue());
     if (!src) {
+        unlink(kIslandWake.sun_path);
         close(fd);
         return;
     }
     dispatch_source_set_event_handler(src, ^{
-        if (recordPlistStat())
-            reloadPreferences(@"vnode");
+        char byte;
+        while (recv(fd, &byte, sizeof(byte), MSG_DONTWAIT) >= 0) {}
+        reloadPreferences(@"socket");
     });
     dispatch_source_set_cancel_handler(src, ^{ close(fd); });
-    prefsDirSource = src;
+    wakeSource = src;
     dispatch_resume(src);
 }
 
@@ -345,6 +415,7 @@ static void installMethod(Class cls, SEL selector, Method method, IMP replacemen
 static void installHooks(void)
 {
     Class container = objc_getClass("SBSystemApertureContainerView");
+    Class curtain = objc_getClass("_SBSystemApertureMagiciansCurtainView");
     Class controller = objc_getClass("SBSystemApertureViewController");
     SEL primarySelector = sel_registerName("_primaryContainerView");
     SEL layoutSelector = @selector(viewWillLayoutSubviews);
@@ -355,6 +426,8 @@ static void installHooks(void)
     Method primary = checkedMethod(controller, primarySelector, @encode(id), NULL);
     Method layout = checkedMethod(controller, layoutSelector, @encode(void), NULL);
     Method frame = checkedMethod(container, frameSelector, @encode(void), @encode(CGRect));
+    Method curtainFrame = checkedMethod(curtain, frameSelector, @encode(void), @encode(CGRect));
+    Method curtainAlpha = checkedMethod(curtain, alphaSelector, @encode(void), @encode(CGFloat));
     Method bounds = checkedMethod(container, boundsSelector, @encode(void), @encode(CGRect));
     Method alpha = checkedMethod(container, alphaSelector, @encode(void), @encode(CGFloat));
     Method element = checkedMethod(container, elementSelector, @encode(void), @encode(id));
@@ -377,7 +450,13 @@ static void installHooks(void)
     originalBounds = (RectSetter)method_getImplementation(bounds);
     originalAlpha = (AlphaSetter)method_getImplementation(alpha);
     originalElement = (ObjectSetter)method_getImplementation(element);
-    primaryViews = [NSHashTable weakObjectsHashTable];
+    trackedViews = [NSHashTable weakObjectsHashTable];
+    if (curtainFrame && curtainAlpha && [curtain isSubclassOfClass:UIView.class]) {
+        originalCurtainFrame = (RectSetter)method_getImplementation(curtainFrame);
+        originalCurtainAlpha = (AlphaSetter)method_getImplementation(curtainAlpha);
+        installMethod(curtain, frameSelector, curtainFrame, (IMP)setCurtainFrame);
+        installMethod(curtain, alphaSelector, curtainAlpha, (IMP)setCurtainAlpha);
+    }
     installMethod(controller, layoutSelector, layout, (IMP)willLayout);
     installMethod(container, frameSelector, frame, (IMP)setFrame);
     installMethod(container, boundsSelector, bounds, (IMP)setBounds);
@@ -387,12 +466,12 @@ static void installHooks(void)
     uint32_t status = notify_register_dispatch(kOneiOSIslandNotifyName, &notifyToken,
         dispatch_get_main_queue(), ^(int unused) {
             (void)unused;
-            if (recordPlistStat())
-                reloadPreferences(@"notify");
+            reloadPreferences(@"notify");
         });
-    installPrefsWatcher();
+    installWakeSocket();
     reloadPreferences(@"init");
-    NSLog(@"oneios-island: SpringBoard aperture installed (notify=%u vnode=%d)", status, prefsDirSource != nil);
+    NSLog(@"oneios-island: SpringBoard aperture installed (curtain=%d notify=%u socket=%d)",
+        originalCurtainFrame != NULL, status, wakeSource != nil);
 }
 
 __attribute__((constructor))

@@ -47,7 +47,7 @@ public enum DynamicIslandMode: String, Codable, Sendable, CaseIterable, Identifi
 /// Persisted Dynamic Island configuration written to `/private/var/mobile/Library/Preferences/com.oneios.island.plist`.
 public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
     public static let schemaVersionValue = 1
-    public static let topOffsetRange: ClosedRange<Double> = -10.0 ... 8.0
+    public static let topOffsetRange: ClosedRange<Double> = -11.0 ... -4.3
     public static let compactScaleRange: ClosedRange<Double> = 0.30 ... 1.0
 
     public var schemaVersion: Int
@@ -69,7 +69,8 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
     ) {
         self.schemaVersion = schemaVersion
         self.mode = mode
-        self.topOffsetPt = Self.clamp(topOffsetPt.isFinite ? topOffsetPt : -5.5, to: Self.topOffsetRange)
+        // Keep legacy offsets through mode/scale edits. Only the slider uses the narrower effective range.
+        self.topOffsetPt = Self.clamp(topOffsetPt.isFinite ? topOffsetPt : -5.5, to: -11.0 ... 8.0)
         self.compactScale = Self.clamp(compactScale.isFinite ? compactScale : 0.50, to: Self.compactScaleRange)
         self.expandOnLiveActivity = expandOnLiveActivity
         self.deviceProfile = deviceProfile
@@ -118,10 +119,9 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
         if mode == .punchDot && !showsExpanded {
             let scale = Self.clamp(compactScale.isFinite ? compactScale : 0.50, to: Self.compactScaleRange)
             let offset = topOffsetPt.isFinite ? topOffsetPt : -5.5
-            height = Self.clamp(height * scale, to: 24.0 ... 1040.0)
+            top = Self.clamp(top + offset, to: 0.0 ... 6.7)
+            height = max(height * scale, 24.0, 6.7 + 23.0 - top)
             width = Self.clamp(width * scale, to: height ... 480.0)
-            let minimumTop = max(0.0, 6.7 + 23.0 - height)
-            top = Self.clamp(top + offset, to: minimumTop ... 6.7)
         }
         return ComputedGeometry(
             visibleWhenIdle: mode != .off || (expanded && expandOnLiveActivity),

@@ -260,7 +260,7 @@ struct DynamicIslandView: View {
                 Slider(
                     value: islandGeometry(\.topOffsetPt),
                     in: DynamicIslandPreferences.topOffsetRange,
-                    step: 0.5
+                    step: 0.1
                 ) {
                     Text("Top Offset")
                 } onEditingChanged: { editing in
@@ -305,6 +305,7 @@ struct DynamicIslandView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .disabled(prefs.mode == .standard)
             .tint(Color.accentColor)
 
             if let outcome = store.islandSaveOutcome {
@@ -330,7 +331,11 @@ struct DynamicIslandView: View {
 
     private func islandGeometry(_ key: WritableKeyPath<DynamicIslandPreferences, Double>) -> Binding<Double> {
         Binding(
-            get: { store.islandPreferences[keyPath: key] },
+            get: {
+                let value = store.islandPreferences[keyPath: key]
+                let range = DynamicIslandPreferences.topOffsetRange
+                return key == \.topOffsetPt ? min(max(value, range.lowerBound), range.upperBound) : value
+            },
             set: { value in
                 store.islandPreferences[keyPath: key] = value
                 store.scheduleIslandPreview()

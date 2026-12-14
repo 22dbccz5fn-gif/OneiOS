@@ -56,9 +56,11 @@ ultra_island_layout ultra_island_compute(double width, double height, ultra_isla
     double scale = isfinite(preferences.compact_scale) ? preferences.compact_scale : ULTRA_ISLAND_DEFAULT_SCALE;
     double offset = isfinite(preferences.top_offset_pt) ? preferences.top_offset_pt : ULTRA_ISLAND_DEFAULT_OFFSET;
     scale = clamp(scale, 0.30, 1.0);
-    double pill_height = clamp(stock.height * scale, 24.0, height);
+    // Use the same reference top for both curtains and the activity container. A
+    // 24 pt pill over a 23 pt lens used to leave just 1 pt of slider travel.
+    double top = clamp(11.0 + offset, 0.0, lens.y);
+    double pill_height = clamp(stock.height * scale, fmax(24.0, lens.y + lens.height - top), height);
     double pill_width = clamp(stock.width * scale, pill_height, width);
-    double top = clamp(stock.y + offset, fmax(0.0, lens.y + lens.height - pill_height), lens.y);
     result.frame = (ultra_island_rect){(width - pill_width) * 0.5, top, pill_width, pill_height};
     return result;
 }

@@ -104,6 +104,30 @@ static void test_nonfinite_preferences(void)
     stock_frame(ultra_island_compute(480, 1040, stock, 1, false, invalid), expected.frame, 1);
 }
 
+static void test_slider_travel_and_curtains(void)
+{
+    const ultra_island_rect stock = {177, 11, 126, 37};
+    const ultra_island_rect other = {177, 13, 126, 37};
+    ultra_island_rect lens = ultra_island_cutout(480, 1040);
+    ultra_island_preferences prefs = compact;
+    for (int tenth = -110; tenth <= -43; ++tenth) {
+        prefs.top_offset_pt = tenth / 10.0;
+        ultra_island_layout result = ultra_island_compute(480, 1040, stock, 1, false, prefs);
+        same(result.frame.y, 11.0 + prefs.top_offset_pt);
+        same(result.frame.width, 63);
+        covers(result.frame, lens, 480);
+        stock_frame(ultra_island_compute(480, 1040, other, 0.6, false, prefs), result.frame, 0.6);
+    }
+    prefs.top_offset_pt = 8;
+    same(ultra_island_compute(480, 1040, stock, 1, false, prefs).frame.y, lens.y);
+    ultra_island_rect active = {116, 11, 248, 52};
+    stock_frame(ultra_island_compute(480, 1040, active, 1, true, compact), active, 1);
+    prefs = compact;
+    prefs.hide_active = true;
+    stock_frame(ultra_island_compute(480, 1040, active, 1, true, prefs),
+        (ultra_island_rect){178, 5.5, 124, 26}, 1);
+}
+
 int main(void)
 {
     test_models();
@@ -111,6 +135,7 @@ int main(void)
     test_tiers_and_clamps();
     test_modes_and_activity();
     test_nonfinite_preferences();
-    puts("ultra-island geometry: 5 tests passed");
+    test_slider_travel_and_curtains();
+    puts("ultra-island geometry: 6 tests passed");
     return 0;
 }

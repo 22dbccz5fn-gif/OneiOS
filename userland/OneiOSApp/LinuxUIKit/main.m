@@ -46,6 +46,10 @@ static NSString *const kOneiOSRecentLogFile = @"recent.log";
 /* Exact path, keys, and Darwin notification read by userland/ultra-island/UltraIslandTweak.m */
 static NSString *const kOneiOSIslandPlistPath = @"/private/var/mobile/Library/Preferences/com.oneios.island.plist";
 static const char *const kOneiOSIslandNotifyName = "org.oneios.island.changed";
+static const struct sockaddr_un kIslandWake = {
+    .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX,
+    .sun_path = "/private/var/mobile/Library/Preferences/.oneios-island.sock",
+};
 static NSString *const kOneiOSTelemetryUpdatedNotification = @"org.oneios.TelemetryUpdated";
 
 static const double kUltraDefaultTopOffset = -5.5;
@@ -1574,8 +1578,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     const double stockW = 126.0;
     const double stockH = 37.0;
     const double stockY = 11.0;
-    const double activeW = 216.0;
-    const double activeH = 37.0;
+    const double activeW = 248.0;
+    const double activeH = 52.0;
     const double lensY = 6.7;
     const double lensD = 23.0;
 
@@ -1597,14 +1601,13 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         };
     }
     /* punch_dot */
-    if (previewActive) {
+    if (previewActive && !hideActive) {
         return (OneiOSIslandPreviewMetrics){ activeW, activeH, stockY, YES };
     }
     double scale = fmin(fmax(compactScale, 0.30), 1.0);
-    double h = fmin(fmax(stockH * scale, 24.0), 1040.0);
-    double w = fmin(fmax(stockW * scale, h), 480.0);
-    double minTop = fmax(0.0, lensY + lensD - h);
-    double top = fmin(fmax(stockY + topOffsetPt, minTop), lensY);
+    double top = fmin(fmax(stockY + topOffsetPt, 0.0), lensY);
+    double h = fmax((previewActive ? activeH : stockH) * scale, fmax(24.0, lensY + lensD - top));
+    double w = fmin(fmax((previewActive ? activeW : stockW) * scale, h), 480.0);
     return (OneiOSIslandPreviewMetrics){ w, h, top, YES };
 }
 
@@ -1664,9 +1667,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     CGColorSpaceRelease(cs);
 
     /* Scale S24 Ultra 480 pt width cleanly into bezel width */
-    CGFloat screenScale = bezel.size.width / 390.0;
+    CGFloat screenScale = bezel.size.width / 480.0;
     CGFloat cx = CGRectGetMidX(bezel);
-    CGFloat topOrigin = CGRectGetMinY(bezel) + 8.0;
+    CGFloat topOrigin = CGRectGetMinY(bezel);
 
     /* Status bar time "9:41" on left and indicators on right */
     NSDictionary *sbAttrs = @{
@@ -1699,7 +1702,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         [pill stroke];
 
         /* Active Live Activity preview indicators inside expanded pill */
-        if (self.previewActive) {
+        if (self.previewActive && (!self.hideActive || [self.mode isEqualToString:@"standard"])) {
             CGRect dotL = CGRectMake(CGRectGetMinX(pillRect) + 10.0, CGRectGetMidY(pillRect) - 5.0, 10.0, 10.0);
             [UIColor.systemGreenColor setFill];
             [[UIBezierPath bezierPathWithOvalInRect:dotL] fill];
@@ -1817,6 +1820,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     OneiOSSliderCell *_offsetCell;
     OneiOSSliderCell *_scaleCell;
     NSTimer *_previewSaveTimer;
+    double _topOffset;
     NSString *_statusText;
 }
 
@@ -1862,7 +1866,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _geometryReadoutLabel.textAlignment = NSTextAlignmentCenter;
     _geometryReadoutLabel.adjustsFontForContentSizeCategory = YES;
     _geometryReadoutLabel.numberOfLines = 1;
-    _geometryReadoutLabel.text = @"Punch Dot · 63 × 24 pt · y 6.5 pt";
+    _geometryReadoutLabel.adjustsFontSizeToFitWidth = YES;
+    _geometryReadoutLabel.minimumScaleFactor = 0.75;
     [vStack addArrangedSubview:_geometryReadoutLabel];
 
     [NSLayoutConstraint activateConstraints:@[
@@ -1905,10 +1910,10 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
     _offsetCell = [[OneiOSSliderCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     _offsetCell.titleLabel.text = @"Top Offset";
-    _offsetCell.slider.minimumValue = -10.0f;
-    _offsetCell.slider.maximumValue = 8.0f;
+    _offsetCell.slider.minimumValue = -11.0f;
+    _offsetCell.slider.maximumValue = -4.3f;
     _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
-    [_offsetCell.slider addTarget:self action:@selector(onSliderValueChanged) forControlEvents:UIControlEventValueChanged];
+    [_offsetCell.slider addTarget:self action:@selector(onOffsetChanged:) forControlEvents:UIControlEventValueChanged];
     [_offsetCell.slider addTarget:self
                            action:@selector(onSliderTouchEnded)
                  forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
@@ -1952,7 +1957,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 }
 
 - (void)syncPreviewAndLabels {
-    double offset = round((double)_offsetCell.slider.value * 2.0) / 2.0;
+    double offset = _topOffset;
     double scale = round((double)_scaleCell.slider.value * 100.0) / 100.0;
     NSString *mode = [self selectedModeString];
     BOOL hideActive = !_expandSwitch.on;
@@ -1964,6 +1969,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _scaleCell.valueLabel.text = [NSString stringWithFormat:@"%.2fx · %.0f×%.0f pt", scale, m.width, m.height];
 
     BOOL compactEditable = [mode isEqualToString:@"punch_dot"];
+    _expandSwitch.enabled = ![mode isEqualToString:@"standard"];
     _offsetCell.slider.enabled = compactEditable;
     _scaleCell.slider.enabled = compactEditable;
     _offsetCell.titleLabel.textColor = compactEditable ? UIColor.labelColor : UIColor.secondaryLabelColor;
@@ -2007,9 +2013,13 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     BOOL hideActive = NO;
     get_double(plist, @"topOffsetPt", &offset);
     get_double(plist, @"compactScale", &scale);
-    get_bool(plist, @"hideActive", &hideActive);
+    BOOL expand;
+    if (!get_bool(plist, @"hideActive", &hideActive) && get_bool(plist, @"expandOnLiveActivity", &expand))
+        hideActive = !expand;
 
-    _offsetCell.slider.value = (float)fmin(fmax(offset, -10.0), 8.0);
+    // Preserve out-of-range offsets in old plists until the user moves this slider.
+    _topOffset = offset;
+    _offsetCell.slider.value = (float)offset;
     _scaleCell.slider.value = (float)fmin(fmax(scale, 0.30), 1.00);
     _expandSwitch.on = !hideActive;
     [self syncPreviewAndLabels];
@@ -2021,6 +2031,11 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (void)onPreviewToggleChanged {
     [self syncPreviewAndLabels];
+}
+
+- (void)onOffsetChanged:(UISlider *)slider {
+    _topOffset = round((double)slider.value * 10.0) / 10.0;
+    [self onSliderValueChanged];
 }
 
 - (void)onSliderValueChanged {
@@ -2036,7 +2051,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         if (!controller || controller->_previewSaveTimer != timer)
             return;
         controller->_previewSaveTimer = nil;
-        [controller savePreferences];
+        [controller savePreferencesForPreview:YES];
     }];
     [[NSRunLoop mainRunLoop] addTimer:_previewSaveTimer forMode:NSRunLoopCommonModes];
 }
@@ -2049,11 +2064,12 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     [_previewSaveTimer invalidate];
     _previewSaveTimer = nil;
     [self syncPreviewAndLabels];
-    [self savePreferences];
+    [self savePreferencesForPreview:NO];
 }
 
 - (void)resetS24UltraPreset {
     _modeControl.selectedSegmentIndex = 0;
+    _topOffset = kUltraDefaultTopOffset;
     _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
     _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
     _expandSwitch.on = YES;
@@ -2063,6 +2079,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (void)applyStockPreset {
     _modeControl.selectedSegmentIndex = 2;
+    _topOffset = 0.0;
     _offsetCell.slider.value = 0.0f;
     _scaleCell.slider.value = 1.0f;
     _expandSwitch.on = YES;
@@ -2070,8 +2087,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     [self onPrefsChangedImmediate];
 }
 
-- (void)savePreferences {
-    double offset = round((double)_offsetCell.slider.value * 2.0) / 2.0;
+- (void)savePreferencesForPreview:(BOOL)preview {
+    double offset = _topOffset;
     double scale = round((double)_scaleCell.slider.value * 100.0) / 100.0;
     BOOL expand = _expandSwitch.on;
     NSString *mode = [self selectedModeString];
@@ -2099,18 +2116,30 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         return;
     }
 
-    NSString *parent = [kOneiOSIslandPlistPath stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:parent
-                              withIntermediateDirectories:YES
-                                               attributes:@{ NSFilePosixPermissions : @(0755) }
-                                                    error:nil];
-
     NSString *writeErr = nil;
-    BOOL wrote = oneios_atomic_write_data(kOneiOSIslandPlistPath, xmlData, &writeErr);
+    BOOL wrote;
+    if (preview) {
+        // Keep the atomic rename, without forcing a synchronous disk flush during a drag.
+        wrote = [xmlData writeToFile:kOneiOSIslandPlistPath options:NSDataWritingAtomic error:&err];
+        if (!wrote) writeErr = err.localizedDescription;
+    } else {
+        NSString *parent = [kOneiOSIslandPlistPath stringByDeletingLastPathComponent];
+        [[NSFileManager defaultManager] createDirectoryAtPath:parent
+                                  withIntermediateDirectories:YES
+                                                   attributes:@{ NSFilePosixPermissions : @(0755) }
+                                                        error:nil];
+        wrote = oneios_atomic_write_data(kOneiOSIslandPlistPath, xmlData, &writeErr);
+    }
     if (wrote) {
+        int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        BOOL sent = NO;
+        if (fd >= 0) {
+            sent = sendto(fd, "1", 1, MSG_DONTWAIT, (const struct sockaddr *)&kIslandWake, sizeof(kIslandWake)) == 1;
+            close(fd);
+        }
         uint32_t notifyStatus = notify_post(kOneiOSIslandNotifyName);
-        _statusText = notifyStatus == NOTIFY_STATUS_OK
-            ? @"Saved Dynamic Island settings."
+        _statusText = sent ? @"Saved and sent to SpringBoard."
+            : notifyStatus == NOTIFY_STATUS_OK ? @"Saved. Sent a Darwin notification only."
             : [NSString stringWithFormat:@"Saved settings. SpringBoard notification failed (%u).", notifyStatus];
     } else {
         _statusText = [NSString stringWithFormat:@"Save failed: %@.", writeErr ?: @"unknown error"];
@@ -2195,7 +2224,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
             cell.textLabel.adjustsFontForContentSizeCategory = YES;
         }
         if (indexPath.row == 1) {
-            cell.textLabel.text = @"Show Active Live Activities";
+            cell.textLabel.text = @"Expand for Live Activities";
             cell.accessoryView = _expandSwitch;
         } else {
             cell.textLabel.text = @"Preview Active Activity";

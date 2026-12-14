@@ -109,20 +109,7 @@ public final class TelemetryStore {
 
     public func updateIslandMode(_ mode: DynamicIslandMode) {
         islandPreferences.mode = mode
-        switch mode {
-        case .punchDot:
-            if islandPreferences.compactScale > 0.65 {
-                islandPreferences.compactScale = 0.50
-            }
-            if islandPreferences.topOffsetPt == 0.0 {
-                islandPreferences.topOffsetPt = -5.5
-            }
-        case .off:
-            break
-        case .standard:
-            islandPreferences.topOffsetPt = 0.0
-            islandPreferences.compactScale = 1.0
-        }
+        islandPreferences.deviceProfile = mode == .standard ? "iphone18_2" : "samsung_ultra"
         persistIslandPreferences()
     }
 

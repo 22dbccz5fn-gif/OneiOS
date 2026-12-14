@@ -4,7 +4,10 @@ Native Swift 6 / SwiftUI system companion application for iOS 26/27 hosted under
 
 The Linux iKernel guest build uses the companion in `LinuxUIKit/main.m`. Its Island preview follows
 the sliders immediately and writes geometry to SpringBoard at most every 125 ms during a drag,
-then saves the final value on release. Use the OneOS Android app to send a diagnostic bundle or
+then saves the final value on release. The preview uses a 480 pt reference screen and respects
+Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
+[SpringBoard tweak](../ultra-island/README.md) over a local datagram socket and via Darwin notification.
+The updated pair is host-tested only. Use the OneOS Android app to send a diagnostic bundle or
 share opted-in session history.
 
 Both guest app builds use the mint numeral mark on a dark background. The Linux build renders
@@ -32,7 +35,7 @@ opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog
   - Pause/Resume sampling, Copy Snapshot to clipboard, and `ShareLink` export.
 - **Dynamic Island & Display (Samsung Ultra)**:
   - Live interactive punch-hole alignment preview directly above the geometry sliders, with a Live Activity expansion toggle.
-  - Mode selector (`Punch Dot`, `Off`, `Standard`), Top Offset (`-10.0 pt` to `+8.0 pt`), Compact Scale (`0.35x` to `1.00x`), and Samsung Ultra default reset.
+  - Mode selector (`Punch Dot`, `Off`, `Standard`), Top Offset (`-11.0 pt` to `-4.3 pt` from an 11 pt reference), Compact Scale (`0.30x` to `1.00x`), and Samsung Ultra default reset. Moving the pill up extends its height enough to keep the lens covered.
   - Persists to `/private/var/mobile/Library/Preferences/com.oneios.island.plist` and posts Darwin notification `org.oneios.island.changed` for live SpringBoard reload.
   - Status readouts for 120 Hz VRR (LTPO), Always-On Display (AOD), and Double-Tap to Wake (DT2W).
 - **Logs & Debug**:

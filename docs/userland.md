@@ -1134,4 +1134,5 @@ Firmware preparation v16 restores stock account and store Mach services on deman
 For an existing 24B156 iPhone root run `oneios-tool phone ikernel sync-v54` with iOS stopped.
 The migration reads the firmware's original launchd cache, retains local job edits and
 leaves Watch, cloud sync and SEP-dependent DRM policy unchanged. The fresh and migrated
-job tests passed. See [SAPD](sapd.md) for the separate hosted service and native limitations.
+job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
+`org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.

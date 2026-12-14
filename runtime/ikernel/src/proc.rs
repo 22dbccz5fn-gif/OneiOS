@@ -414,6 +414,43 @@ const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dyl
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 
+// xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
+// Keep the catalog client separate from account authentication, provisioning and protected media.
+static NATIVE_SAPD: AtomicBool = AtomicBool::new(false);
+const MESCAL: &[u8] = b"/private/var/oneios/native-sapd/lib/libhakios-mescal.dylib";
+
+fn mescal_client(path: &[u8], enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let path = path
+        .strip_prefix(b"/private/preboot/Cryptexes/OS")
+        .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
+        .unwrap_or(path);
+    matches!(path,
+        b"/Applications/AppStore.app/AppStore"
+        | b"/Applications/Weather.app/Weather"
+        | b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget"
+        | b"/Applications/Music.app/Music"
+        | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
+        | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
+        | b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored"
+        | b"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd"
+        | b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd"
+        | b"/System/Library/PrivateFrameworks/WeatherDaemon.framework/weatherd"
+        | b"/System/Library/Frameworks/WeatherKit.framework/XPCServices/com.apple.weatherkit.authservice.xpc/com.apple.weatherkit.authservice"
+    )
+}
+
+fn service_dylib(program: &CStr) -> Option<&'static [u8]> {
+    let path = program.to_bytes();
+    if mescal_client(path, NATIVE_SAPD.load(Ordering::Relaxed)) {
+        logf!("ikernel: sapd: Mescal client requested for %s", program.as_ptr());
+        return Some(MESCAL);
+    }
+    wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists())
+}
+
 fn ultra_island_dylib_exists() -> bool {
     let mut hp = [0u8; path::kMax];
     if path::resolve(kUltraIslandDylibPath, true, &mut hp, None, None) != 0 {
@@ -619,6 +656,7 @@ pub fn shared_slot(name: &CStr, size: usize) -> *mut c_void {
 
 /// Sets up the process table with the first process (pid 1, task 0).
 pub fn init_first(pid: i32) {
+    NATIVE_SAPD.store(pid == 1 && std::env::var("ONEIOS_NATIVE_SAPD").as_deref() == Ok("1"), Ordering::Relaxed);
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
@@ -1609,10 +1647,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { copy_strings(a[3], &[]) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let ultra_dylib = wants_ultra_island_dylib(effective_gpath.to_bytes(), ultra_island_dylib_exists());
+    let insert = service_dylib(effective_gpath);
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], ultra_dylib) };
-    if ultra_dylib.is_some() && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], insert) };
+    if insert == Some(kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -2081,10 +2119,10 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { copy_strings(a[1], &[]) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let ultra_dylib = wants_ultra_island_dylib(effective_gpath.to_bytes(), ultra_island_dylib_exists());
+    let insert = service_dylib(effective_gpath);
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], ultra_dylib) };
-    if ultra_dylib.is_some() && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], insert) };
+    if insert == Some(kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -2946,6 +2984,32 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_sapd_only_supplies_the_mescal_client_to_catalog_programs() {
+        for target in [
+            b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/System/Cryptexes/OS/Applications/Weather.app/Weather",
+            b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
+        ] {
+            assert!(mescal_client(target, true));
+            assert!(!mescal_client(target, false));
+        }
+        for other in [
+            b"/usr/libexec/akd".as_slice(),
+            b"/usr/libexec/mobileactivationd",
+            b"/usr/libexec/fairplayd.H2",
+            b"/tmp/appstored",
+            b"/var/mobile/Containers/Bundle/Application/foo/AppStore.app/AppStore",
+            b"/Applications/Music.app/Music.old",
+            b"/usr/libexec/locationd",
+        ] {
+            assert!(!mescal_client(other, true));
+        }
+        let entry = merge_dyld_insert_entry(b"/a.dylib", MESCAL);
+        let value = &entry[kDyldInsertPrefix.len()..entry.len() - 1];
+        assert!(value.starts_with(b"/a.dylib:"));
+        assert_eq!(merge_dyld_insert_entry(value, MESCAL), entry);
+    }
 
     #[test]
     fn checked_exec_path_selects_the_installed_gnss_bridge() {

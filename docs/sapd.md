@@ -1,17 +1,52 @@
 # sapd: the App Store's action signature, made on the phone (Rust)
 
-The phone results in this guide apply to hosted XNU. The native iKernel Boot 23 capture did not show
-the SAPD listener starting, a storefront signature, or a successful App Store request. The OneOS SAPD
-patch action and Wi-Fi connectivity alone do not establish that the native guest loaded the service.
-Native storefront browsing and Apple Account sign-in remain unverified.
+## Native iKernel
+
+Native iPhone takeovers start SAPD automatically when the owner has staged an enabled kit.
+Update `bin/xnuhost`, `bin/ikernel` and `bin/oneios-tool` together. An existing OneOS SAPD
+installation needs no new Data seed. The runtime package contains the startup code. The signer,
+Mescal client and Apple assets remain local to the installed image or its add-on.
+
+1. Before launchd, xnuhost runs `oneios-tool sapd native` in the switch namespace. The image's
+   `kernel.kc.gpuaddon` takes precedence for SAPD. A GPU-only sidecar allows the local
+   `overlay/userland/sapd` kit. A disabled or incomplete SAPD sidecar prevents fallback.
+   The tool checks the enabled marker, service configuration, iOS Mach-O types, sidecar CDHashes
+   against the manifest-listed owner trust file or overlay file digests against the manifest,
+   and all four Apple asset sizes and SHA-256 pins. Preparation is offline.
+2. The tool writes the six payload files and a copy of the current launchd cache under
+   `<ikernel-scratch>/native-sapd`. Only those mounts are presented read-only to the guest at
+   `/private/var/oneios/native-sapd` and `/System/Library/xpc/launchd.plist`.
+   The session cache adds the `org.oneios.sapd` job as `mobile` with `SAPD_HOME`, launchd's bootstrap
+   port, keepalive and a 30-second restart throttle. The original cache and its backup stay intact.
+3. After both mounts succeed, iKernel supplies only `libhakios-mescal.dylib` to the specific
+   App Store, Weather, Music and related framework executables listed in `runtime/ikernel/src/proc.rs`
+   (`mescal_client`). Existing library entries are preserved. The runtime leaves account credentials,
+   activation, purchases, entitlements and protected playback to Apple's services.
+4. Session teardown removes the mounts. The next boot revalidates the source before reusing scratch
+   files. Watch, macOS, custom initial programs, an existing or explicitly disabled `org.oneios.sapd`
+   job, and missing or invalid kits skip automatic startup. For rollback, set
+   `oneios-service-addon=0` in the effective boot arguments and restart. Native startup also honors
+   `oneios-sapd-inject=0`, `sheng-gpu-addon=0` and a kit staged with `--disable-sapd`.
+
+**Validation on 2026-12-14.** Host checks covered both kit sources, missing and damaged inputs,
+directory permissions, preservation of the stock cache, client selection and read-only mount teardown.
+The local 0.1.81 kit and the S24 Ultra's installed image fixture both passed staging. On S24 Ultra
+24B156 Boot 26, the switch log recorded `org.oneios.sapd and Mescal client mounted read-only`
+and `oneios-tool phone ikernel status` reached the listener while the signer was warming up.
+Check for `native SAPD: listener responded, signer ready` and
+`ikernel: sapd: Mescal client requested for` in the status and session log respectively.
+Guest stderr goes to `/private/var/tmp/oneios-sapd.log`. Look for a successful signature there
+and verify the requested catalog or forecast in the app. A mount or a listener alone proves neither.
 
 Native iPhone preparation and `phone ikernel sync-v54` now retain or restore the stock
 `appleaccountd`, `appleidsetupd`, `akd`, `amsaccountsd`, `appstored` and `itunesstored`
 Mach services on demand. Existing roots need the original launchd cache for missing definitions.
 The Watch policy is unchanged. The SEP-dependent FairPlay job remains unavailable.
-The separate hosted SAPD kit depends on hosted kernel hooks and is not started by this policy.
-The native service migration passed host tests. Catalog loading, Weather, authentication and
-protected media still need independent verification.
+These stock jobs are independent of SAPD. Native catalog loading, Weather, authentication and
+protected media still need independent verification. The hosted XNU results below apply only to
+that engine.
+
+## Hosted XNU
 
 `tools/sapd` is a small storefront-signing service, written in Rust by OneiOS as a clean port of
 [ipatool](https://github.com/majd/ipatool) v2.7.0's SAP (Mescal) engine. On the iOS boot it listens on

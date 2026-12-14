@@ -4377,6 +4377,11 @@ oneios-tool image patches | addon-merge | sapd-place   # the app's other root ve
                                             #  `addon-merge`, `sapd-place KITDIR`, `sapd-kit DIR`): the status lines, the
                                             #  runtime's boot add-on merged into a set that has its own, and the SAPD
                                             #  service add-on from a fetched kit; each is described in the command list above
+oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR
+                                            #  offline preparation for native iPhone takeover. Use a private
+                                            #  scratch directory. Writes payload/ and launchd.plist when ready.
+                                            #  Exit 0 for ready or off, 1 on failure, 2 for wrong arguments.
+                                            #  xnuhost mounts files only for a fresh sapd-native: ready response.
 oneios-tool sapd kit-fetch --out DIR [--release TAG]
                                             #  the app, on the phone: the SAPD kit without a PC. Downloads
                                             #  sapd-kit-<VERSION>.tar.zst and its .sha256 from the release

@@ -340,7 +340,7 @@ pub struct ProductionFusesDecision {
 }
 
 /// Whether the last whitespace-delimited `<key>=<value>` token in `boot_args` sets `<key>` to `0`.
-fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
+pub(crate) fn boot_arg_is_zero(boot_args: &str, key: &str) -> bool {
     boot_args
         .split_whitespace()
         .filter_map(|tok| tok.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))

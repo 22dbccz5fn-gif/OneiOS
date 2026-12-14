@@ -2763,7 +2763,11 @@ machine runs):
    `ikernel: realtime off (rt_runtime=...)` with `ikernel-realtime=0` or with the kernel's RT throttling off.
 2. xnuhost becomes the child subreaper (`PR_SET_CHILD_SUBREAPER`); SIGTERM, SIGINT, SIGHUP, SIGQUIT and SIGCHLD are
    blocked and read from one signalfd.
-3. The panel: `display::init` (DRM takeover at the panel's mode).
+3. When the native iPhone image has an enabled [SAPD kit](sapd.md#native-ikernel), xnuhost prepares
+   its read-only service and launchd cache mounts before opening the panel. It passes
+   `ONEIOS_NATIVE_SAPD=1` to iKernel only after both mounts succeed. A preparation error leaves
+   the guest on the stock cache. The mounts are released on session exit.
+   Then `display::init` takes over DRM at the panel's mode.
 4. The GPU host when set: `ikernel-gpuhost --scanout @oneios-scanout --mode WxH [--driver DIR] @oneios-ikernel-gpu`,
    with `<runtime>/lib` (and `<runtime>/lib/ikernel-gpu` when present) prepended to `LD_LIBRARY_PATH` so
    `libreims_vgpu.so` resolves to the staged patched library; `--driver DIR` is passed when `ikernel-gpu-driver`

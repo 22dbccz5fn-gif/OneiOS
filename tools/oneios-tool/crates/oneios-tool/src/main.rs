@@ -304,6 +304,9 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("sapd-patch") {
         std::process::exit(oneios_sapd::main(&args[3..]));
     }
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("native") {
+        std::process::exit(oneios_sapd::native::main(&args[3..]));
+    }
     // `sapd kit-fetch` (oneios-sapd kit): the SAPD kit and Apple's four pinned SAP files into an empty directory
     // on the phone (docs/releases.md, "The SAPD kit")
     if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("kit-fetch") {

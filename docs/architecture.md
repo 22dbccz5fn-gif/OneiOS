@@ -120,6 +120,11 @@ back. xnuhost's part: [booter.md](booter.md) 2.9d.
 
 ## Engine mode: `xnu` (default) and `ikernel` (`xnuhost --mode ikernel`)
 
+Native iPhone sessions reuse the owner's enabled [SAPD kit](sapd.md#native-ikernel).
+The packaged CLI prepares its payload and a session copy of the launchd cache. xnuhost mounts
+both read-only, launchd supervises the guest service, and iKernel selects the catalog clients.
+The service and mounts share the lifetime of the native session.
+
 `engine=xnu` is the default hosted XNU path described above. Selecting `engine=ikernel` (or `xnuhost --mode ikernel`)
 switches `xnuhost` into a session supervisor and MIT driver bridge for the separate GPL `ikernel` and `ikernel-gpuhost`
 executables ([booter.md](booter.md) 2.10, [native-runtime.md](native-runtime.md)):

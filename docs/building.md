@@ -1860,6 +1860,12 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+Native iPhone takeover calls `oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR`
+automatically for an installed [SAPD kit](sapd.md#native-ikernel). For an offline staging check, use a
+private, dedicated output directory outside the guest root and image. The command writes only
+`payload/` and `launchd.plist` there. It performs no download, mount or service launch.
+Use `oneios-tool phone ikernel status` to check the live listener.
+
 To rebuild just the iKernel V54 camera provider and pair it with the corresponding profile,
 run the second command with iOS stopped. It also refreshes the other V54 settings.
 

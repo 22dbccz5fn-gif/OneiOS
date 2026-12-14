@@ -293,6 +293,7 @@ pub fn main(config: &Config) -> i32 {
         loge!("ikernel: no ikernel at {} (ikernel-bin=)", s.bin);
         return EXIT_SETUP;
     }
+    let sapd = super::sapd::start(config);
     // 3. Hardware backends (hw-backend=samsung|treble|auto, hw-backend-<bridge>, hw-backend-fallback):
     // must be configured before display::init and before any onebridges driver opens (matching hosted board.rs).
     configure_hw_backends(&config.hw);
@@ -386,7 +387,7 @@ pub fn main(config: &Config) -> i32 {
     let usb_mux = super::usb_mux::start(config);
     let b = bridge.clone();
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
-    let code = run_children(config, &policy, &signals, panel, on_event, &bridge);
+    let code = run_children(config, &policy, &signals, panel, on_event, &bridge, sapd.is_some());
     drop(usb_mux);
     bridge.stop();
     if let Some(link) = control.as_mut() {
@@ -465,6 +466,7 @@ fn run_children(
     panel: Panel,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     bridge: &Bridge,
+    sapd: bool,
 ) -> i32 {
     let s = &config.ikernel;
     let env = env();
@@ -510,6 +512,7 @@ fn run_children(
     let argv = options::argv(s, panel);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref());
+    set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");

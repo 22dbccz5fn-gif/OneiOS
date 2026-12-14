@@ -27,6 +27,7 @@ pub mod panel;
 pub mod pen_link;
 pub mod realtime;
 pub mod run;
+mod sapd;
 pub mod scanout_link;
 pub mod sensors;
 pub mod strips;

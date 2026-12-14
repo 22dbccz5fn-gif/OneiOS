@@ -193,6 +193,11 @@ by the APK's `scripts.sha256` (the largest `guest_manager.apk`, 45,548,812 bytes
 
 ## The SAPD kit
 
+Native runtime packages carry the [SAPD session support](sapd.md#native-ikernel) in
+`bin/oneios-tool`, `bin/xnuhost` and `bin/ikernel`. Update all three together. The runtime
+uses the enabled kit already placed in the owner's image. Its generated scratch directory,
+the guest launchd cache and Apple assets must stay outside release staging.
+
 The SAPD kit is a release asset of its own, `sapd-kit-<VERSION>.tar.zst` with its `.sha256`, on the release
 `sapd-kit-<VERSION>` of `akshaynexus/OneiOS`. It is not part of the runtime package and not part of the APK.
 

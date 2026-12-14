@@ -21,6 +21,14 @@ Read-only ADB snapshot, 2026-12-14, on the owner's rooted Samsung SM-A528B:
 
 The raw `oneios-tool phone hw` files stay in ignored `out/port-baseline/`; they include a binary DTB and device properties and are not for commit. The A52s is unknown to the upstream host matcher before this fork's row; the OneOS app is not installed and `phone status` reported no active session.
 
+## Latest read-only phone check
+
+On 2026-12-14, ADB reconnected to a rooted custom recovery environment (`SAMSUNG_a52sxq`, Android 12, `eng/test-keys`), not the normal Android 17 / One UI system in the earlier baseline. `/data` was mounted read/write by recovery. No phone files or partitions were written, and no Windows or ESP contents were read. Resume hosted checks after the phone is available in normal Android.
+
+## Host build blocker
+
+The 2D-only runtime build was attempted on 2026-12-14 with the pinned Android NDK r28c. Rust and the bare-metal task stub compiled; the final `xnuhost` link failed because `runtime/xnuhost/src/session.rs` calls `android_set_application_target_sdk_version`, which is absent from the NDK's public Android API stubs. AOSP identifies non-NDK platform symbols as private APIs that app code cannot rely on ([Android linker changes for NDK developers](https://android.googlesource.com/platform/bionic/+/HEAD/android-changes-for-ndk-developers.md#private-api-enforced-for-api-level--24)). No runtime package was produced or staged to the phone. This needs a supported upstream fix before the hosted image can be assembled.
+
 ## First hosted attempt requirements
 
 - Build the matching OneiOS kernel/runtime and image profile. Upstream OneiOS currently exposes iOS 27.2.1 (`24B156`) and 27.0.1 (`24A446`) build profiles; the locally prepared HackiOS image is 27.2 (`24B119`) and is not assumed interchangeable.

@@ -2618,11 +2618,11 @@ the boot's stages and their times, then each part's count of lines, its last lin
 milestones.
 
 **The versions line** (2026-11-23, v0.1.19; `imageset::versions_line`, logged by `session.rs`). Right after
-`xnuhost: session ABI`, and again right after `stopping:` (so the last lines of a log, all a user's report often has,
-carry it too), xnuhost writes which runtime, kernel, image and app made the log:
+`xnuhost: session ABI` and when the session ends, xnuhost writes which runtime, kernel, image, app and
+engine made the log:
 
 ```text
-versions: runtime 0.1.19 (git 973e8f7a1b2c), kernel xnu-12377.121.6-ios-27.0.1-24A446-c889b14b24f3, kernel.kc a28fedfdf524, image iOS 27.0.1 24A446 format 1, app versionCode 209
+versions: runtime 0.1.19 (git 973e8f7a1b2c), kernel xnu-12377.121.6-ios-27.0.1-24A446-c889b14b24f3, kernel.kc a28fedfdf524, image iOS 27.0.1 24A446 format 1, app versionCode 209, engine xnu
 ```
 
 `runtime` and `git` (12 hex, ` dirty` when the package was) are `version` and `git.commit` of the runtime's
@@ -2633,7 +2633,8 @@ and `format`. `app` is `ONEIOS_APP_VERSION_CODE`, which the OneOS fork's root sw
 versionCode (the fork's docs/oneios.md "Session flow", from app 0.5.80 (209)); `app unknown` without it (a bench run,
 the scripts of app 0.5.78 and before). Each value that cannot be read (no file, not JSON, a value with a character
 other than `[A-Za-z0-9._+,-]`) is `unknown`, `none` a runtime or image that says it has no kernel; the line never
-stops the session. The two JSON files are read once, at the start (at most 4 MiB each). `oneios-tool log summary`
+stops the session. The engine is the effective runtime (`xnu` or `ikernel`), even when both use takeover mode.
+The two JSON files are read once, at the start (at most 4 MiB each). `oneios-tool log summary`
 prints the log's last versions line as its second line, or `versions: no line`. Tests:
 `imageset::tests::the_versions_line` (the line from files as `runtime/package.sh` and `image manifest` write them,
 missing and bad files), `oneios-log`'s `summary_names_the_versions` (a whole log, a tail, two different lines).

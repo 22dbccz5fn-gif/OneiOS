@@ -124,6 +124,7 @@ dependencies = [
  "libc",
  "onebridges",
  "oneios-switches",
+ "serde_json",
  "xh-core",
 ]
 

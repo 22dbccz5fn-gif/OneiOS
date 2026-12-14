@@ -100,6 +100,8 @@ phone) or host-tested only (CLAUDE.md). A release made by CI still writes the ol
 OneOS checks the OneiOS releases for app and runtime updates and shows release notes in What's New.
 In OneOS, open the iOS screen and choose Hardware options for supported switches and device defaults.
 The iKernel selection verifies both the kernel and GPU host against the staged artifact hashes.
+Users who opt in can choose to share eligible retained performance sessions as well as future
+sessions. Each retained run uses its recorded engine and version when available.
 
 The runtime package:
 

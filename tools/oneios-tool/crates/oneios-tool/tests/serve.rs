@@ -2913,17 +2913,17 @@ fn log_summary_and_plain_error_fields() {
 }
 
 #[test]
-fn telemetry_sessions_attest_the_selected_version_without_log_text() {
+fn telemetry_sessions_attest_the_selected_engine_and_version_without_log_text() {
     let b = Box::new("telemetry-sessions");
-    fn fixture(version: &str, frames: u32) -> String {
+    fn fixture(version: &str, engine: &str, frames: u32) -> String {
         format!(
-            "[0.000] xnuhost I versions: runtime {version} (git test-only)\n\
+            "[0.000] xnuhost I versions: runtime {version} (git test-only), engine {engine}\n\
              [30.000] xnuhost I display: 30 s: flushes {frames}\n\
              [31.000] xnuhost E display: failed at user@example.net\n"
         )
     }
-    let latest = fixture("0.1.81", 3300);
-    let first = fixture("0.1.75", 2400);
+    let latest = fixture("0.1.81", "ikernel", 3300);
+    let first = fixture("0.1.75", "xnu", 2400) + &"retained log padding\n".repeat(4000);
     b.put("stage/session/xnuhost.log", latest.as_bytes());
     b.put("stage/logs/xnuhost-999999999.log", first.as_bytes());
     b.put("stage/logs/xnuhost-1000000000.log", latest.as_bytes());
@@ -2933,9 +2933,11 @@ fn telemetry_sessions_attest_the_selected_version_without_log_text() {
     let sessions = list["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 3, "{list}");
     assert_eq!(sessions[0]["id"], "session");
+    assert_eq!(sessions[0]["runtime_engine"], "ikernel");
     assert_eq!(sessions[1]["id"], "logs/xnuhost-1000000000.log");
     assert_eq!(sessions[1]["fingerprint"], sessions[0]["fingerprint"]);
     assert_eq!(sessions[2]["runtime_version"], "0.1.75");
+    assert_eq!(sessions[2]["runtime_engine"], "xnu");
     let mut request = json!({
         "id": "perf", "cmd": "report-attest", "performance_only": true,
         "session_id": sessions[2]["id"], "session_fingerprint": sessions[2]["fingerprint"],
@@ -2945,6 +2947,7 @@ fn telemetry_sessions_attest_the_selected_version_without_log_text() {
     let selected = s.ask(request.clone());
     assert_eq!(selected["ev"], "ok", "{selected}");
     assert_eq!(selected["metrics"]["runtime_version"], "0.1.75");
+    assert_eq!(selected["metrics"]["runtime_engine"], "xnu");
     assert_eq!(selected["metrics"]["fps"]["avg"], 80.0);
     assert!(!selected.to_string().contains("example.net"));
     use sha2::Digest as _;

@@ -2,6 +2,7 @@
 
 use crate::proto::{Done, Fail};
 use crate::{session_open, Rq};
+use oneios_log::telemetry::{session_metadata, RuntimeEngine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -67,7 +68,13 @@ fn fingerprint(len: u64, head: &[u8], tail: &[u8]) -> String {
     format!("{:x}", h.finalize())
 }
 
-fn preview(file: &mut File) -> io::Result<(String, Option<String>)> {
+struct Preview {
+    fingerprint: String,
+    version: Option<String>,
+    engine: Option<RuntimeEngine>,
+}
+
+fn preview(file: &mut File) -> io::Result<Preview> {
     let len = file.metadata()?.len();
     let mut head = Vec::new();
     (&mut *file).take(PREVIEW_BYTES).read_to_end(&mut head)?;
@@ -76,12 +83,23 @@ fn preview(file: &mut File) -> io::Result<(String, Option<String>)> {
         file.seek(SeekFrom::Start(len - PREVIEW_BYTES))?;
         (&mut *file).take(PREVIEW_BYTES).read_to_end(&mut tail)?;
     }
-    let version = oneios_log::telemetry::session_version(&String::from_utf8_lossy(if len <= PREVIEW_BYTES {
+    if head.len() as u64 != len.min(PREVIEW_BYTES) || (len > PREVIEW_BYTES && tail.len() as u64 != PREVIEW_BYTES) {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the retained log changed while listing"));
+    }
+    let fingerprint = fingerprint(len, &head, &tail);
+    let bytes = if len <= PREVIEW_BYTES {
+        &head
+    } else if len <= 2 * PREVIEW_BYTES {
+        // The two windows cover the full log. Reassemble it to retain startup records
+        // and ignore the overlapping bytes. The fingerprint still uses the original windows.
+        head.extend_from_slice(&tail[(2 * PREVIEW_BYTES - len) as usize..]);
         &head
     } else {
-        &tail
-    }));
-    Ok((fingerprint(len, &head, &tail), version))
+        // A newer boot may have started in the omitted middle of the log.
+        tail.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default()
+    };
+    let (version, engine) = session_metadata(&String::from_utf8_lossy(bytes));
+    Ok(Preview { fingerprint, version, engine })
 }
 
 fn candidates(stage: &str, closed_latest: bool) -> Vec<String> {
@@ -118,9 +136,15 @@ pub(super) fn list(rq: &Rq) -> Result<Done, Fail> {
         .into_iter()
         .filter_map(|id| {
             let mut file = open(&rq.cx.stage, &id).ok()?;
-            let (fingerprint, runtime_version) = preview(&mut file).ok()?;
-            (id != LATEST || closed_latest(rq))
-                .then(|| json!({"id": id, "runtime_version": runtime_version, "fingerprint": fingerprint}))
+            let preview = preview(&mut file).ok()?;
+            (id != LATEST || closed_latest(rq)).then(|| {
+                json!({
+                    "id": id,
+                    "runtime_version": preview.version,
+                    "runtime_engine": preview.engine.map(RuntimeEngine::as_str),
+                    "fingerprint": preview.fingerprint,
+                })
+            })
         })
         .collect();
     Ok(Done::new(format!("{} retained session(s)", sessions.len())).f("sessions", sessions))

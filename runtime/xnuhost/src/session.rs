@@ -696,14 +696,21 @@ pub fn main() -> i32 {
     let app = std::env::var(crate::imageset::APP_VERSION_ENV).ok();
     logi!(
         "{}",
-        VERSIONS.get_or_init(|| crate::imageset::versions_line(&config.runtime, &config.image, app.as_deref()))
+        VERSIONS.get_or_init(|| {
+            let versions = crate::imageset::versions_line(&config.runtime, &config.image, app.as_deref());
+            format!("{versions}, engine {}", config.engine)
+        })
     );
     oneencoder::switches::set_decoder(config.decoder == config::Decoder::Auto, config.decoder_codecs);
     // engine=ikernel (`--mode ikernel`): no XNU, no vCPUs, no guest RAM; xnuhost supervises ikernel and bridges the
     // phone's drivers to it (ikernel_host/run.rs). Nothing of the hosted machine below runs.
     if config.engine == config::Engine::Ikernel {
         session_file("xnuhost.pid", &format!("{}\n", std::process::id()));
-        return crate::ikernel_host::session_main(&config);
+        let exit = crate::ikernel_host::session_main(&config);
+        if let Some(versions) = VERSIONS.get() {
+            logi!("{versions}");
+        }
+        return exit;
     }
     // The switches (docs/switches.md): one line with each one's value, and each set where it acts, once, before any
     // device or bridge starts.

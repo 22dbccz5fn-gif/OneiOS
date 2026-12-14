@@ -2048,12 +2048,18 @@ settings. The report can omit structured telemetry independently of the redacted
 
 For opt-in performance sharing, `serve`'s `telemetry-sessions` lists up to 32 closed retained sessions,
 newest first. `report-attest` with `performance_only: true` and one listed `session_id` returns attested
-FPS, temperatures, battery current and fault counts, and the version recorded for that boot. It never
+FPS, temperatures, battery current and fault counts, and the version recorded for that boot. The picker and
+report also use the engine recorded in that session, when available. Supported identifiers are `xnu`
+(hosted XNU), `gunyah`, and `ikernel` (iKernel with the xnuhost driver bridge). Older logs without
+engine evidence leave the field unset. It never
 returns logs, process names, diagnostic messages, or settings. Include the listed
 `session_fingerprint` to catch a selection that changed after listing. Oversized logs (over 32 MiB)
 and logs without recorded version or performance data are not submitted. The runtime does not upload
 anything: OneOS asks the user before sending. A diagnostic-only text report can use
 `include_metrics: false` to attest without sharing measurements.
+
+Performance reports accept three numeric version components of up to four digits each, an optional
+leading `v`, and one optional alphanumeric suffix of up to 24 characters, such as `0.1.83-boot24fixes`.
 
 Each metrics series includes up to 300 points, sampled across the recorded readings with both endpoints
 retained. Aggregates use all eligible readings. The tracker receives elapsed seconds in `duration_s` and

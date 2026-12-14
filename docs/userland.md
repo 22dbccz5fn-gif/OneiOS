@@ -1127,3 +1127,11 @@ and keep every name within the 16 characters `native_sandbox_grant` compares. Ho
 Phone-proof so far: 0120 and the codec edit are built but **not yet phone-booted**; the next boot must show no
 `failed MACF` line for `RootDomainUserClient` or the video toolbox, and the codec's
 `IOUC … failed MACF` absence with `videocodecd` decoding.
+
+### Native iPhone storefront jobs
+
+Firmware preparation v16 restores stock account and store Mach services on demand.
+For an existing 24B156 iPhone root run `oneios-tool phone ikernel sync-v54` with iOS stopped.
+The migration reads the firmware's original launchd cache, retains local job edits and
+leaves Watch, cloud sync and SEP-dependent DRM policy unchanged. The fresh and migrated
+job tests passed. See [SAPD](sapd.md) for the separate hosted service and native limitations.

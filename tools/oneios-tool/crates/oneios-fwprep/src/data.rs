@@ -533,7 +533,7 @@ pub fn disable_daemons(dir: &Path, watch: bool) -> Result<()> {
         .and_then(|raw| unmarshal(raw).ok())
         .and_then(Value::into_dictionary)
         .unwrap_or_else(Dictionary::new);
-    for label in LAUNCHD_REENABLED_LABELS {
+    for label in LAUNCHD_REENABLED_LABELS.iter().chain(crate::launchd::reenabled_storefront(watch)) {
         disabled.remove(label);
     }
     for label in disabled_labels(watch) {

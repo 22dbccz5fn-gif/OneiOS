@@ -11,12 +11,23 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v15\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v14\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v16\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v15\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
 const WIFIP2PD: &str = "com.apple.wifip2pd";
-const NATIVE_ON_DEMAND_SERVICES: &[&str] = &[DUETEXPERTD, MOBILEASSETD, WIFIP2PD];
+const STOREFRONT: &[&str] = &[
+    "com.apple.appleaccountd",
+    "com.apple.appleidsetupd",
+    "com.apple.akd",
+    "com.apple.amsaccountsd",
+    "com.apple.appstored",
+    "com.apple.itunesstored",
+];
+
+fn native_on_demand_services() -> Vec<&'static str> {
+    [DUETEXPERTD, MOBILEASSETD, WIFIP2PD].into_iter().chain(STOREFRONT.iter().copied()).collect()
+}
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER];
@@ -146,9 +157,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.apsd",
     "com.apple.syncdefaultsd",
     "com.apple.backupd",
-    "com.apple.appleaccountd",
-    "com.apple.appleidsetupd",
-    "com.apple.akd",
     "com.apple.cdpd",
     "com.apple.ind",
     "com.apple.followupd",
@@ -156,9 +164,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.devicecheckd",
     "com.apple.adid",
     "com.apple.amsengagementd",
-    "com.apple.amsaccountsd",
-    "com.apple.appstored",
-    "com.apple.itunesstored",
     "com.apple.bookassetd",
     "com.apple.jetpackassetd",
     "com.apple.watchlistd",
@@ -328,10 +333,10 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                 if stamp == LAUNCHD_PRUNE_VERSION {
                     return Ok(());
                 }
-                if stamp == LAUNCHD_PREVIOUS_VERSION {
-                    // The only v15 cache change is wifip2pd. Keep local job edits made after preparation.
+                if stamp == LAUNCHD_PREVIOUS_VERSION || stamp == b"p1-2-v14\n" {
+                    // Restore missing stock services without rebuilding locally customized caches.
                     if !is_watch(root) {
-                        restore_pruned_jobs(&cache_path, &orig_path, &[WIFIP2PD], false)?;
+                        restore_pruned_jobs(&cache_path, &orig_path, &native_on_demand_services(), false)?;
                     }
                     return write_file_atomic(stamp_path, LAUNCHD_PRUNE_VERSION);
                 }
@@ -377,6 +382,14 @@ pub fn is_mac(root: &Path) -> bool {
     product_name(root) == "macOS"
 }
 
+pub(crate) fn reenabled_storefront(watch: bool) -> &'static [&'static str] {
+    if watch {
+        &[]
+    } else {
+        STOREFRONT
+    }
+}
+
 pub fn disabled_labels(watch: bool) -> Vec<&'static str> {
     if !watch {
         return LAUNCHD_DISABLED_LABELS.to_vec();
@@ -386,6 +399,7 @@ pub fn disabled_labels(watch: bool) -> Vec<&'static str> {
         .copied()
         .filter(|label| !WATCH_OWN_LABELS.contains(label))
         .chain(WATCH_DISABLED_LABELS.iter().copied())
+        .chain(STOREFRONT.iter().copied())
         .collect()
 }
 
@@ -399,7 +413,7 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
     restore_pruned_jobs(
         &xpc.join("launchd.plist"),
         &xpc.join("launchd.plist.orig"),
-        NATIVE_ON_DEMAND_SERVICES,
+        &native_on_demand_services(),
         native_cellular,
     )?;
     if !native_cellular {
@@ -597,6 +611,51 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::data::disable_daemons;
+    #[test]
+    fn stock_store_services_migrate_on_demand_without_enabling_drm_or_cloud() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let mut stock = Dictionary::new();
+        let mut flags = Dictionary::new();
+        for &label in STOREFRONT {
+            assert!(disabled_labels(true).contains(&label));
+            flags.insert(label.into(), b(true));
+            stock.insert(
+                label.into(),
+                dict([
+                    ("Label", s(label)),
+                    ("MachServices", dict([(label, b(true))])),
+                    ("KeepAlive", b(true)),
+                    ("RunAtLoad", b(true)),
+                ]),
+            );
+        }
+        write_plist(db.join("disabled.plist"), &Value::Dictionary(flags)).unwrap();
+        let stock = dict([("LaunchDaemons", Value::Dictionary(stock))]);
+        write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
+        write_plist(xpc.join("launchd.plist"), &dict([("LaunchDaemons", dict([]))])).unwrap();
+        let mut fresh = stock.into_dictionary().unwrap();
+        prune_launchd_doc(&mut fresh);
+        sync_ikernel_daemons(root, false).unwrap();
+        let jobs = parse_launchd_doc(&fs::read(xpc.join("launchd.plist")).unwrap()).unwrap();
+        assert_eq!(jobs, fresh);
+        let disabled = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap().into_dictionary().unwrap();
+        for &label in STOREFRONT {
+            assert!(!disabled.contains_key(label));
+            assert_eq!(
+                jobs["LaunchDaemons"].as_dictionary().unwrap().get(label),
+                Some(&dict([("Label", s(label)), ("MachServices", dict([(label, b(true))]))]))
+            );
+        }
+        for label in ["com.apple.fairplayd.H2", "com.apple.cloudd"] {
+            assert_eq!(disabled.get(label), Some(&b(true)));
+        }
+    }
+
     use crate::plistx::{marshal_xml_indent, write_plist};
     use crate::util::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;

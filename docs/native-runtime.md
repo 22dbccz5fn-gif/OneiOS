@@ -129,7 +129,8 @@ shipping default until phone validation passes.
 - Before starting `ikernel-gpuhost`, `xnuhost` starts its device readers, watches the scratch directory with `inotify`
   for `battery.sock` and `torch.sock`, and binds/listens on `@oneios-scanout`.
 - `ikernel-gpuhost` is launched first (`--scanout @oneios-scanout --mode WxH @oneios-ikernel-gpu`); `xnuhost` waits on
-  its log pipe (blocking `poll` with a 15 s deadline) for `gpu-host: listening on ...`, then spawns `ikernel`. Each
+  its log pipe for `gpu-host: listening on @oneios-ikernel-gpu` and checks the child is still running before spawning
+  `ikernel`. An early exit, broken pipe, or 15-second deadline fails setup and runs session cleanup. Each
   child gets `PR_SET_PDEATHSIG(SIGKILL)` and a dedicated log reader thread (`childlog.rs`) that forwards output to
   `xnuhost.log` and connects host links on demand as `ikernel` announces them (no retry timer loops).
 - On a stop signal (graceful `SIGTERM` to `launchd` for `return-graceful-ms`, or immediate on a second signal) or
@@ -154,6 +155,23 @@ shipping default until phone validation passes.
   `bin/oneios-camera`, answers `IDTS`, and turns the LED off on close.
 - **Audio and volume:** connects to `ikernel: audio link on ADDR`, reads `IDAU`, starts `bin/oneios-audio`, and streams
   frame-aligned 16-bit mono (doubled) or stereo PCM scaled by `IDVL` from `ikernel: volume link on PATH`.
+
+### Lock-screen frame info on 24B156
+
+Boot 23 recorded a backboardd assertion in `IOMFBFlipBook::swap_frame` at 305908.915
+(`frame_info_enabled ()`). SpringBoard lost its remote render context at 305909.041.
+The common PC `0x187eefa30` is libc abort. The shim had returned zero tags to selector 74.
+
+The native shim enumerates `Presentation_time` on selector 74. Selector 72 registers a
+type 3 callback and selector 73 selects its mask. Successful host or CPU front-buffer
+updates report the swap ID and Mach time at handoff. This timestamp estimates presentation
+and does not measure panel scanout. A pending local notification suppresses further sends
+until the listener catches up. Type 5 VSync remains independent.
+
+Host coverage uses `cd runtime/ikernel && cargo test -- --test-threads=1`. Not booted.
+On the phone, check for backboardd setting notification port type 3 and calling selector
+73 with type 3, then lock and unlock repeatedly. Verify the same backboardd and SpringBoard
+processes survive, with renewed framebuffer swaps and no flipbook assertion.
 
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
 

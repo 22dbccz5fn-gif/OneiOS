@@ -257,16 +257,26 @@ fn clear_driver_env() {
     }
 }
 
+/// Match xnuhost's staged layouts. Prefer the packaged shim beside the executable.
+/// Hooks normally live in bin even if the shim was staged in lib.
+fn shim_paths(bin: &std::path::Path, exists: impl Fn(&std::path::Path) -> bool) -> (String, String) {
+    let mut dirs = vec![bin.to_owned()];
+    if let Some(rt) = bin.parent() {
+        dirs.push(rt.join("lib"));
+        dirs.push(rt.join("lib/ikernel-gpu"));
+    }
+    let find = |file: &str| dirs.iter().find(|dir| exists(&dir.join(file))).unwrap_or(&dirs[0]);
+    let shim = find("libidroid_vulkan.so").join("libidroid_vulkan.so");
+    let hooks = find("libmain_hook.so");
+    (shim.to_string_lossy().into_owned(), format!("{}/", hooks.display()))
+}
+
 /// `--driver DIR`: Vulkan through the driver in `DIR` (`libvulkan_freedreno.so`, Mesa's Turnip) in place of the
 /// device's own, by `libidroid_vulkan.so` beside this program.
 fn use_driver(dir: &str) -> bool {
     let Ok(exe) = std::fs::read_link("/proc/self/exe") else { return false };
     let Some(parent) = exe.parent() else { return false };
-    let mut here = parent.to_string_lossy().into_owned();
-    if !here.ends_with('/') {
-        here.push('/');
-    }
-    let shim = format!("{here}libidroid_vulkan.so");
+    let (shim, here) = shim_paths(parent, |p| p.is_file());
     let mut driver = dir.to_string();
     if driver.is_empty() || !driver.ends_with('/') {
         driver.push('/');
@@ -627,6 +637,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_shim_and_hook_locations() {
+        let bin = std::path::Path::new("/rt/bin");
+        let paths =
+            shim_paths(bin, |p| matches!(p.to_str(), Some("/rt/lib/libidroid_vulkan.so" | "/rt/bin/libmain_hook.so")));
+        assert_eq!(paths, ("/rt/lib/libidroid_vulkan.so".into(), "/rt/bin/".into()));
+        assert_eq!(shim_paths(bin, |_| true), ("/rt/bin/libidroid_vulkan.so".into(), "/rt/bin/".into()));
+        assert_eq!(
+            shim_paths(bin, |p| p.starts_with("/rt/lib/ikernel-gpu")),
+            ("/rt/lib/ikernel-gpu/libidroid_vulkan.so".into(), "/rt/lib/ikernel-gpu/".into())
+        );
+    }
 
     #[test]
     fn turnip_only_on_kgsl_adreno_6xx_and_newer() {

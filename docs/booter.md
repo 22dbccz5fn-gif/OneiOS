@@ -2740,7 +2740,7 @@ given; `display=shm` is refused).
 | `ikernel-scratch` | `<data>/ikernel-scratch` | shared memory objects and the battery and torch sockets |
 | `ikernel-program` | `/sbin/launchd` | the first program (a guest path) |
 | `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host; ikernel gets `--gpu @oneios-ikernel-gpu` |
-| `ikernel-gpu-driver` | `auto` (`<runtime>/lib` or `<runtime>/lib/ikernel-gpu` when `libvulkan_freedreno.so` and `libidroid_vulkan.so` are staged, else `off`) | custom Vulkan driver folder passed to `ikernel-gpuhost --driver DIR` (`off` disables it, `DIR` overrides auto-detection) |
+| `ikernel-gpu-driver` | `auto` (`<runtime>/lib` or `<runtime>/lib/ikernel-gpu` for Turnip, with the shim in `bin`, `lib`, or `lib/ikernel-gpu`) | custom Vulkan driver folder passed to `ikernel-gpuhost --driver DIR`. `off` uses the vendor Vulkan driver. Auto selection keeps the vendor driver on unsupported hardware. |
 | `decoder`, `decoder-codecs` | `auto`, `h264,hevc,vp9,av1` | VideoToolbox decoder formats advertised by the native codec socket. `decoder=off` leaves encoding available. |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |

@@ -791,7 +791,7 @@ fn strtoull0(t: &[u8]) -> u64 {
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::log::{log_on, Log};
 use crate::{battery, commpage, gpu, hostlink, identity, iosurface, ipc, path, signals, vm};
@@ -2332,7 +2332,8 @@ struct Connection {
     type_: u32,
     home_button: bool,
     report_queue: u64,
-    fast_path: *mut u32,              // a FastPath client's mapping: u32 size, then the latest event
+    fast_path: *mut u32, // a FastPath client's mapping: u32 size, then the latest event
+    frame_info: Option<Arc<FrameInfoClient>>,
     notify: [u32; kIOMFBNotifyTypes], // io_connect_set_notification_port's ports by type (IOMobileFramebuffer)
     baseband_handle: u64,             // AppleBaseband* user-client handle (0 for non-baseband)
     codec_handle: u64,                // AppleVideoToolboxParavirtualizationUserClient handle
@@ -2345,6 +2346,7 @@ impl Connection {
             home_button: false,
             report_queue: 0,
             fast_path: core::ptr::null_mut(),
+            frame_info: None,
             notify: [0; kIOMFBNotifyTypes],
             baseband_handle: 0,
             codec_handle: 0,
@@ -2697,6 +2699,7 @@ struct SwapEvent {
 }
 #[derive(Default)]
 struct Swap {
+    frame_info: Weak<FrameInfoClient>,
     id: u32,
     surface: Option<SwapSurface>,
     waits: Vec<SwapEvent>,
@@ -2802,6 +2805,11 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
 fn show_swap(swap: &mut Swap, by_host: bool, ready: bool) -> SwapResult {
     let (id, layout) = swap.surface.as_ref().map(|s| (s.id, s.layout)).unwrap_or_default();
     let result = if ready { present(swap, by_host) } else { SwapResult::default() };
+    if result.on_host || result.has_cpu_front {
+        if let Some(client) = swap.frame_info.upgrade() {
+            client.presented(swap.id);
+        }
+    }
     swap_note(swap, id, layout, result);
     result
 }
@@ -3240,7 +3248,72 @@ fn swap_end(mut swap: Swap) {
 // docs/notes.md section 15, patch 0253). One thread per process with a client sends them on an
 // absolute CLOCK_MONOTONIC grid (no drift), SCHED_OTHER only, and parks on a condition (no CPU)
 // while there is no client or the panel is off. IKERNEL_VSYNC=0: selector 72 answers
-// kIOReturnUnsupported for every type again.
+// kIOReturnUnsupported for type 5. Frame info follows swap completion independently.
+
+// 24B156 AccelServer enables frame info only after enumerating a nonempty tag table.
+// _FrameInfoNotifyFunc takes {mask, swap ID, one u64 per selected tag} with bit 31 clear.
+const kFrameInfo: usize = 3;
+const kPresentationTime: &[u8] = b"Presentation_time\0";
+
+struct FrameInfoClient {
+    port: u32,
+    reference: [u64; 8],
+    enabled: AtomicBool,
+}
+
+impl FrameInfoClient {
+    fn presented(&self, id: u32) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        // Like vsync, keep a stalled local listener from accumulating an unbounded Mach queue.
+        let mut pending = 0;
+        if ipc::port_is_receive(self.port) && ipc::peek(self.port, &mut pending, None) {
+            return;
+        }
+        let args = [1, u64::from(id), commpage::absolute_time()];
+        for disposition in [kMachMsgTypeMakeSend, kMachMsgTypeCopySend] {
+            let msg = async_message(self.port, disposition, &self.reference, &args);
+            if ipc::kernel_send(self.port, disposition, &msg[..100 + 8 * args.len()], 0)
+                != u64::from(ipc::MACH_SEND_INVALID_DEST)
+            {
+                break;
+            }
+        }
+    }
+}
+
+fn frame_info_method(c: &mut Connection, selector: u32, input: &[u64], output: &mut [u64], bytes: &mut [u8]) -> i32 {
+    match (selector, input) {
+        (74, [0]) if !output.is_empty() && bytes.len() >= kPresentationTime.len() => {
+            output[0] = 1; // one tag, no shared queue
+            bytes[..kPresentationTime.len()].copy_from_slice(kPresentationTime);
+        }
+        (72, [callback, refcon, 3, ..]) => {
+            let port = c.notify[kFrameInfo];
+            if *callback != 0 && port == 0 {
+                return kIOReturnBadArgument;
+            }
+            c.frame_info = (*callback != 0).then(|| {
+                Arc::new(FrameInfoClient {
+                    port,
+                    reference: vsync_ref(port, *callback, *refcon),
+                    enabled: AtomicBool::new(false),
+                })
+            });
+        }
+        (73, [3, mask]) if *mask <= 1 => {
+            if let Some(client) = &c.frame_info {
+                client.enabled.store(*mask != 0, Ordering::Relaxed);
+            } else {
+                return kIOReturnBadArgument;
+            }
+        }
+        _ => return kIOReturnBadArgument,
+    }
+    0
+}
+
 const kIOMFBNotifyVSync: u64 = 5;
 const kIOMFBNotifyTypes: usize = 16;
 const kOSAsyncCompleteMessageID: u32 = 57;
@@ -3301,7 +3374,8 @@ fn vsync_args(count: u64, timestamp: u64, interval: u64) -> [u64; kVsyncArgs] {
 /// IOUserClient::_sendAsyncResult64's message (64-bit task): the header (msgh_id 57), then
 /// OSNotificationHeader64 {size, type 150, reference}, IOAsyncCompletionContent {result 0} and
 /// the args (packed).
-fn vsync_message(port: u32, disposition: u32, ref_: &[u64; 8], args: &[u64; kVsyncArgs]) -> [u8; kVsyncMessageBytes] {
+fn async_message(port: u32, disposition: u32, ref_: &[u64; 8], args: &[u64]) -> [u8; kVsyncMessageBytes] {
+    let size = 100 + args.len() * 8;
     let mut m = [0u8; kVsyncMessageBytes];
     let mut at = 0usize;
     let mut put = |b: &[u8]| {
@@ -3309,12 +3383,12 @@ fn vsync_message(port: u32, disposition: u32, ref_: &[u64; 8], args: &[u64; kVsy
         at += b.len();
     };
     put(&disposition.to_ne_bytes()); // msgh_bits: the remote right only
-    put(&(kVsyncMessageBytes as u32).to_ne_bytes());
+    put(&(size as u32).to_ne_bytes());
     put(&port.to_ne_bytes()); // remote
     put(&0u32.to_ne_bytes()); // local
     put(&0u32.to_ne_bytes()); // voucher
     put(&kOSAsyncCompleteMessageID.to_ne_bytes());
-    put(&((4 + 8 * kVsyncArgs) as u32).to_ne_bytes()); // notifyHdr.size: content + args
+    put(&((4 + 8 * args.len()) as u32).to_ne_bytes()); // notifyHdr.size: content + args
     put(&kIOAsyncCompletionNotificationType.to_ne_bytes());
     for r in ref_ {
         put(&r.to_ne_bytes());
@@ -3358,7 +3432,7 @@ fn vsync_send(c: &VsyncClient, args: &[u64; kVsyncArgs], dropped: &mut u64) -> b
         }
     }
     for disposition in [kMachMsgTypeMakeSend, kMachMsgTypeCopySend] {
-        let msg = vsync_message(c.port, disposition, &c.ref_, args);
+        let msg = async_message(c.port, disposition, &c.ref_, args);
         if ipc::kernel_send(c.port, disposition, &msg, 0) != u64::from(ipc::MACH_SEND_INVALID_DEST) {
             return true;
         }
@@ -5866,6 +5940,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         );
                     }
                     if type_ < kIOMFBNotifyTypes {
+                        if type_ == kFrameInfo && conns()[cidx].notify[type_] != port {
+                            conns()[cidx].frame_info = None;
+                        }
                         conns()[cidx].notify[type_] = port;
                         if type_ as u64 == kIOMFBNotifyVSync {
                             vsync_set_port(cidx, port);
@@ -5899,6 +5976,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let cidx = rq.kobj_data as usize;
                 let c_node = conns()[cidx].node;
                 if g_nodes()[c_node as usize].cls == b"IOMobileFramebufferShim" {
+                    conns()[cidx].frame_info = None;
                     vsync_close(cidx);
                 }
                 if g_nodes()[c_node as usize].cls == b"IOHIDResource" {
@@ -6512,10 +6590,22 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         swap.surface = Some(surface);
                         break;
                     }
+                    if let Some(client) = &cn.frame_info {
+                        swap.frame_info = Arc::downgrade(client);
+                    }
                     swap_end(swap);
+                } else if selector == 74
+                    || (selector == 72 && scalars.get(2) == Some(&3))
+                    || (selector == 73 && scalars.first() == Some(&3))
+                {
+                    let ret = frame_info_method(&mut conns()[cidx], selector, &scalars, &mut oscal, &mut obytes);
+                    if ret != 0 {
+                        out.ret = ret;
+                        return true;
+                    }
                 } else if selector == 72 {
                     // EnableNotifications. Type 5 (VSync) is delivered by this process's tick thread
-                    // (vsync_ticks). Every other type, 7 (RelbufInfo) among them, is not sent here:
+                    // (vsync_ticks). Remaining types including 7 (RelbufInfo) are unsupported:
                     // kIOReturnUnsupported rather than a silent success on a port that never hears
                     // (as hosted XNU's oneios-display-relbuf=0). IKERNEL_VSYNC=0: type 5 too.
                     match iomfb_notification_request(&scalars, async_, &async_ref) {
@@ -7197,6 +7287,13 @@ mod tests {
             out.ret
         };
 
+        // Frame info needs its own notification port. The type 5 port must never receive it.
+        assert_eq!(call(&[0x1000, 0x2000, 3, 0]), kIOReturnBadArgument);
+        conns()[conn].notify[3] = 0x1703;
+        assert_eq!(call(&[0x1000, 0x2000, 3, 0]), 0);
+        let pending = Arc::downgrade(conns()[conn].frame_info.as_ref().unwrap());
+        assert_eq!(pending.upgrade().unwrap().port, 0x1703);
+
         // Type 7 (RelbufInfo) stays unsupported, as hosted oneios-display-relbuf=0.
         assert_eq!(call(&[0x1000, 0x2000, 7]), kIOReturnUnsupported);
         assert_eq!(vsync_client_of(conn), None);
@@ -7243,6 +7340,7 @@ mod tests {
         let rq = Request { id: 2816, kobj_data: conn as u64, ..Default::default() };
         let mut out = ReplySpec::default();
         assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+        assert!(pending.upgrade().is_none());
         assert_eq!(vsync_client_of(conn), None);
     }
 
@@ -7269,11 +7367,37 @@ mod tests {
     }
 
     #[test]
+    fn frame_info_subscription_follows_the_display_connection() {
+        let mut c = Connection::new(0, 0);
+        let mut output = [0; 2];
+        let mut bytes = [0; 64];
+        assert_eq!(frame_info_method(&mut c, 74, &[0], &mut output, &mut bytes), 0);
+        assert_eq!(output, [1, 0]);
+        assert_eq!(&bytes[..18], b"Presentation_time\0");
+        assert_eq!(frame_info_method(&mut c, 74, &[1], &mut output, &mut bytes), kIOReturnBadArgument);
+        c.notify[3] = 0x1503;
+        let mut call = |selector, input: &[u64]| frame_info_method(&mut c, selector, input, &mut [], &mut []);
+        assert_eq!(call(72, &[0xabc0, 0x77, 3, 0]), 0);
+        assert_eq!(call(73, &[3, 1]), 0);
+        let client = c.frame_info.as_ref().unwrap();
+        assert!(client.enabled.load(Ordering::Relaxed));
+        let pending = Arc::downgrade(client);
+        let m = async_message(client.port, kMachMsgTypeMakeSend, &client.reference, &[1, 9, 0x1_2345_6789]);
+        assert_eq!(u32::from_ne_bytes(m[4..8].try_into().unwrap()), 124);
+        assert_eq!(u32::from_ne_bytes(m[24..28].try_into().unwrap()), 28);
+        assert_eq!(u64::from_ne_bytes(m[116..124].try_into().unwrap()), 0x1_2345_6789);
+        assert_eq!(frame_info_method(&mut c, 73, &[3, 0], &mut [], &mut []), 0);
+        assert!(!pending.upgrade().unwrap().enabled.load(Ordering::Relaxed));
+        assert_eq!(frame_info_method(&mut c, 72, &[0, 0, 3, 0], &mut [], &mut []), 0);
+        assert!(pending.upgrade().is_none());
+    }
+
+    #[test]
     fn vsync_message_is_send_async_result64_with_count_time_interval() {
         let args = vsync_args(0x1_0000_0002, 0xaabb_ccdd_1122_3344, 200_000);
         assert_eq!(args, [2, 1, 0x1122_3344, 0xaabb_ccdd, 200_000, 0]);
         let r = vsync_ref(0x1303, 0xabc0, 0x77);
-        let m = vsync_message(0x1303, kMachMsgTypeMakeSend, &r, &args);
+        let m = async_message(0x1303, kMachMsgTypeMakeSend, &r, &args);
         let w = |o: usize| u32::from_ne_bytes(m[o..o + 4].try_into().unwrap());
         let q = |o: usize| u64::from_ne_bytes(m[o..o + 8].try_into().unwrap());
         assert_eq!(m.len(), 148);

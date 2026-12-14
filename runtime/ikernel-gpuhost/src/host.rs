@@ -682,6 +682,7 @@ impl Client {
 }
 
 struct Waiter {
+    ready: Arc<Condvar>,
     type_: u32,
     reply: Vec<u8>,
     done: bool,
@@ -893,7 +894,6 @@ pub struct Host {
 
     blocks_lock: Mutex<FreeBlocks>,
     lock: Mutex<HostState>,
-    replies_changed: Condvar,
     queues_changed: Condvar,
     events_changed: Condvar,
 
@@ -939,7 +939,6 @@ impl Host {
             trace_lock: Mutex::new(TraceState::default()),
             blocks_lock: Mutex::new(FreeBlocks::default()),
             lock: Mutex::new(HostState::new()),
-            replies_changed: Condvar::new(),
             queues_changed: Condvar::new(),
             events_changed: Condvar::new(),
             display_lock: Mutex::new(DisplayState { failed: false, ids: 1 }),
@@ -1308,14 +1307,24 @@ impl Host {
                         ));
                         std::process::abort();
                     }
-                    let mut bytes = vec![0u8; h_size as usize];
-                    unsafe { std::ptr::copy_nonoverlapping(rec, bytes.as_mut_ptr(), h_size as usize) };
+                    // Copy before advancing the ring. Present notices and ordinary completions fit
+                    // on the stack. Padding can span the rest of the ring and has no payload.
+                    let mut small = [0u8; SIZEOF_RgfxComplete];
+                    let mut large = Vec::new();
+                    let len = if h_type == RGFX_MSG_PAD { 0 } else { h_size as usize };
+                    let bytes = if len <= small.len() {
+                        &mut small[..len]
+                    } else {
+                        large.resize(len, 0);
+                        large.as_mut_slice()
+                    };
+                    unsafe { std::ptr::copy_nonoverlapping(rec, bytes.as_mut_ptr(), len) };
                     consumed += h_size as u64;
                     unsafe { store64(s.ring0_complete().add(K_CONSUMER), consumed) };
                     if h_type == RGFX_MSG_PAD || (h_size as usize) < SIZEOF_RgfxMsgHeader {
                         continue;
                     }
-                    let seqno = get(&bytes, RgfxMsgHeader_seqno);
+                    let seqno = get(bytes, RgfxMsgHeader_seqno);
                     if h_type == K_PRESENT_COPIED {
                         let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(&(surface, block)) = p.presents.get(&seqno) {
@@ -1327,15 +1336,20 @@ impl Host {
                         }
                         continue;
                     }
-                    if h_type == RGFX_EVT_COMPLETE && self.present_answered(seqno, status_of(&bytes)) {
+                    if h_type == RGFX_EVT_COMPLETE && self.present_answered(seqno, status_of(bytes)) {
                         continue;
                     }
                     let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = st.waiters.get_mut(&seqno) {
                         if w.type_ == h_type {
-                            w.reply = bytes;
+                            if len <= small.len() {
+                                w.reply.clear();
+                                w.reply.extend_from_slice(&small[..len]);
+                            } else {
+                                w.reply = large;
+                            }
                             w.done = true;
-                            self.replies_changed.notify_all();
+                            w.ready.notify_one();
                         }
                     }
                 }
@@ -1350,7 +1364,6 @@ impl Host {
                 let mut completed = false;
                 for c in st.clients.values_mut() {
                     let mut client_woke = false;
-                    let c_name = c.shared.name.clone();
                     for qi in 0..c.queues.len() {
                         if self.config.verbose {
                             self.note_posted_idx(c, qi, &mut posted_scratch);
@@ -1360,7 +1373,7 @@ impl Host {
                         if producer == c.queues[qi].last_producer {
                             continue;
                         }
-                        completed |= self.note_completed_idx(c, qi, &c_name, complete, producer);
+                        completed |= self.note_completed_idx(c, qi, complete, producer);
                         c.queues[qi].last_producer = producer;
                         if producer != unsafe { load64(complete.add(K_CONSUMER)) } {
                             c.wakes += 1;
@@ -1489,6 +1502,7 @@ impl Host {
         let s = self.started();
         let data = RGFX_CONTROL_RING_DATA_SIZE;
         let seqno;
+        let ready = (reply_type != 0).then(|| Arc::new(Condvar::new()));
         {
             let posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
             let h_type = get32(&msg, RgfxMsgHeader_type);
@@ -1519,24 +1533,29 @@ impl Host {
                 );
             }
             posting.produced += len as u64;
-            if reply_type != 0 {
+            if let Some(ready) = &ready {
+                // The ring owns its copy. Reuse small request storage for the matching reply, but
+                // don't retain large library chunks while waiting for a compile.
+                msg.clear();
+                if msg.capacity() > 256 {
+                    msg = Vec::new();
+                }
                 let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                st.waiters
-                    .insert(seqno, Waiter { type_: reply_type, reply: Vec::new(), done: false, sent_type: h_type });
+                st.waiters.insert(
+                    seqno,
+                    Waiter { ready: Arc::clone(ready), type_: reply_type, reply: msg, done: false, sent_type: h_type },
+                );
             }
             self.publish_posts(&posting);
         }
         if let Some(o) = out_seqno {
             *o = seqno;
         }
-        if reply_type == 0 {
-            return K_IO_RETURN_SUCCESS;
-        }
+        let Some(ready) = ready else { return K_IO_RETURN_SUCCESS };
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut r = K_IO_RETURN_SUCCESS;
         while !st.waiters.get(&seqno).is_some_and(|w| w.done) {
-            let (guard, _) =
-                self.replies_changed.wait_timeout(st, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = ready.wait_timeout(st, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
             st = guard;
             if st.waiters.get(&seqno).is_some_and(|w| w.done) {
                 break;
@@ -1945,7 +1964,10 @@ impl Host {
                 c.closed.store(true, Ordering::Release);
                 closer = true;
                 c.wakes_changed.notify_all();
-                self.replies_changed.notify_all();
+                // A disconnect can cancel any outstanding call. Ordinary replies wake only their owner.
+                for waiter in st.waiters.values() {
+                    waiter.ready.notify_one();
+                }
                 while st.clients.get(&c.id).is_some_and(|cl| cl.calls != 0) {
                     st = c.wakes_changed.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
@@ -3863,7 +3885,7 @@ impl Host {
         tr.kinds.insert(obj_id, if memoryless { kind.to_ascii_uppercase() } else { kind });
     }
 
-    fn note_completed_idx(&self, c: &mut Client, qi: usize, c_name: &str, complete: *const u8, producer: u64) -> bool {
+    fn note_completed_idx(&self, c: &mut Client, qi: usize, complete: *const u8, producer: u64) -> bool {
         let data = c.queues[qi].create.complete_data_size as u64;
         let last_producer = c.queues[qi].last_producer;
         if data == 0 || producer.wrapping_sub(last_producer) > data {
@@ -3892,6 +3914,7 @@ impl Host {
                     RGFX_EVT_CB_SCHEDULED => "scheduled",
                     _ => "other",
                 };
+                let c_name = &c.shared.name;
                 self.say(&format!("rec {c_name}: seq {seqno} {kind} at {:.2}", trace_now_ms()));
             }
             if w0 == RGFX_EVT_CB_COMPLETE && (w1 as usize) >= SIZEOF_RgfxMsgHeader {
@@ -3915,6 +3938,7 @@ impl Host {
                             if tr.trace_base_ns == 0 {
                                 tr.trace_base_ns = start_ns;
                             }
+                            let c_name = &c.shared.name;
                             let base = tr.trace_base_ns;
                             let text = tr.posted_text.remove(&(queue_obj, seqno));
                             if tr.posted_text.len() > 4096 {
@@ -5221,6 +5245,43 @@ mod tests {
         host.close_context(&second);
         assert_eq!(host.surface_gone(-1, 77), K_IO_RETURN_SUCCESS);
         assert_eq!(host.surface_gone(-1, 78), K_IO_RETURN_ABORTED);
+    }
+
+    #[test]
+    fn control_replies_route_out_of_order_and_preserve_the_full_payload() {
+        let h = TestHarness::new(0, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dev = Arc::downgrade(&h.dev);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev.upgrade().unwrap().drain_control(|_, seqno, _| tx.send(seqno).unwrap());
+        }));
+        let request = |kind| {
+            let host = Arc::clone(&h.host);
+            std::thread::spawn(move || {
+                let mut reply = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let result =
+                    host.post_with(object_destroy(1), kind, Some(&mut reply), None, || Instant::now() >= deadline);
+                (result, reply)
+            })
+        };
+        let first = request(RGFX_EVT_COMPLETE);
+        let a = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = request(RGFX_EVT_SHARED_EVENT_VALUE);
+        let b = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut value = message(RGFX_EVT_SHARED_EVENT_VALUE, SIZEOF_RgfxSharedEventValue);
+        set(&mut value, RgfxMsgHeader_size, SIZEOF_RgfxSharedEventValue as u64);
+        set(&mut value, RgfxMsgHeader_seqno, b);
+        set(&mut value, RgfxSharedEventValue_value, 0x1234_5678_9abc_def0);
+        h.dev.push_control_reply(&h.host, &value);
+        assert_eq!(second.join().unwrap(), (K_IO_RETURN_SUCCESS, value));
+        let mut complete = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+        set(&mut complete, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+        set(&mut complete, RgfxMsgHeader_seqno, a);
+        set(&mut complete, RgfxComplete_status, RGFX_STATUS_REFUSED as u64);
+        h.dev.push_control_reply(&h.host, &complete);
+        assert_eq!(first.join().unwrap(), (K_IO_RETURN_SUCCESS, complete));
+        assert!(h.host.lock.lock().unwrap().waiters.is_empty());
     }
 
     #[test]

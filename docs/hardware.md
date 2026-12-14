@@ -3688,6 +3688,16 @@ guest still gets 0 periods, the capture line's `reads from the helper` and `no f
 
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
+**iKernel V54 rear selection (2026-12-14, host-tested only).** Boot 21 repeatedly reached
+`mode 5 -> starting role 1`. Boot 23 enumerated five lenses but opened only mode 7 (front) twice.
+The guest provider now builds separate dual, dual-wide and triple groups from each V54 port and
+zoom map. Only the wide master starts active by default. Master changes use the physical lens
+identity even after zoom has switched the HAL role. They cannot redirect a front session.
+Control callbacks retain the stream before waiting for its mutex and recheck the active stream
+after locking. This avoids a lock inversion with stop/start. Phone confirmation still requires
+a visible rear preview, `role 1 streaming 1920x1080 NV12`, front and back switches, zoom through
+0.5x/1x/3x/5x, focus, exposure and a saved still.
+
 If the vendor HAL explicitly rejects the selected preview stream configuration, the camera
 helper tries one smaller advertised size of the same aspect ratio on the same physical or logical
 camera. Malformed replies, camera-in-use, permission problems and transport errors do not change
@@ -5703,3 +5713,9 @@ default (`0007-a830`), `virgl_fence_table_init`, the host profile, `scripts/port
 ### S26 Ultra baseband experiment
 
 The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.
+
+### Native IOMobileFramebuffer frame timing
+
+The native 24B156 display bridge reports the swap ID and Mach handoff time through
+type 3 frame-info notifications. See [the native runtime notes](native-runtime.md#lock-screen-frame-info-on-24b156)
+for the selector contract and lock-screen validation steps. Host-tested only.

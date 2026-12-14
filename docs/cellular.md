@@ -92,6 +92,10 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   returned null and CommCenter crashed before opening a QMUX channel. iKernel registers the service when
   its baseband bridge is available and accepts the general-interest subscription. Requests for Apple modem
   filter offload return `kIOReturnUnsupported`. The data bridge uses Qualcomm rmnet.
+  iKernel sends PCI control listeners one event per published `bootstage` change, including recovery
+  from down to AMSS. The initial down snapshot and first AMSS report leave the startup property unchanged.
+  The drop and recovery sequence is host-tested only. S24 Ultra Boot #23 logged a platform power request
+  but no PCI control or QMUX client open, so it does not establish a modem drop or network registration.
 - **24B156 SpringBoard & CoreTelephony symbol audit [F, 2026-12-06]:** concise selector summary from `24B156`:
   - `STTelephonyStateProvider` (SystemStatusServer / SpringBoard status bar): **still present and intact** in `24B156`
     with `subscriptionInfoForSlot:`, `isSIMPresentForSlot:`, `isDualSIMEnabled`, `isCellularRadioCapabilityActive`,

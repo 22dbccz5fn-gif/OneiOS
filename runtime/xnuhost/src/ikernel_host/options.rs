@@ -279,7 +279,8 @@ impl Settings {
                 .map(|p| format!("{}/libidroid_vulkan.so", p.display()))
                 .is_some_and(|p| exists(&p))
                 || exists(&format!("{rt}/bin/libidroid_vulkan.so"))
-                || exists(&format!("{rt}/lib/libidroid_vulkan.so"));
+                || exists(&format!("{rt}/lib/libidroid_vulkan.so"))
+                || exists(&format!("{rt}/lib/ikernel-gpu/libidroid_vulkan.so"));
             if has_shim {
                 let candidates = [format!("{rt}/lib"), format!("{rt}/lib/ikernel-gpu")];
                 self.gpu_driver = candidates
@@ -525,6 +526,17 @@ mod tests {
             )
         });
         assert_eq!(alt.gpu_driver(), Some("/rt/lib/ikernel-gpu"));
+
+        let mut nested = Settings::default();
+        nested.resolve("/rt", "/img", "/data", &|p| {
+            matches!(
+                p,
+                "/rt/bin/ikernel-gpuhost"
+                    | "/rt/lib/ikernel-gpu/libidroid_vulkan.so"
+                    | "/rt/lib/ikernel-gpu/libvulkan_freedreno.so"
+            )
+        });
+        assert_eq!(nested.gpu_driver(), Some("/rt/lib/ikernel-gpu"));
 
         // Missing shim disables auto driver even when Turnip is present.
         let mut no_shim = Settings::default();

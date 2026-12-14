@@ -7,7 +7,7 @@
 //! restarted) says it again. The GPU host says `gpu-host: listening on SOCKET`. xnuhost connects when it reads the
 //! line: no connect is retried on a timer.
 
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 
@@ -43,11 +43,15 @@ pub fn parse(line: &str) -> Option<Event> {
 /// The longest line logged whole; a longer one is cut (iOS's processes write to the same pipe).
 const LINE_MAX: usize = 2048;
 
+pub type Log = BufReader<std::fs::File>;
+
+pub fn reader(fd: OwnedFd) -> Log {
+    BufReader::with_capacity(64 << 10, std::fs::File::from(fd))
+}
+
 /// Reads `fd` until the child and its descendants close it: each line to the log (prefixed `who` unless it already
 /// names its program), each event to `on_event`. Runs on its own thread.
-pub fn follow(fd: OwnedFd, who: &'static str, on_event: impl Fn(Event)) {
-    let file = std::fs::File::from(fd);
-    let mut reader = BufReader::with_capacity(64 << 10, file);
+pub fn follow(mut reader: Log, who: &'static str, on_event: impl Fn(Event)) {
     let mut buf = Vec::with_capacity(256);
     loop {
         buf.clear();
@@ -71,39 +75,52 @@ pub fn follow(fd: OwnedFd, who: &'static str, on_event: impl Fn(Event)) {
     }
 }
 
-/// Reads `fd` until a line that `wanted` takes, at most `timeout_ms` (one poll per read: a blocking wait with a
-/// deadline, not a timer loop). The lines read go to the log. False: the deadline, or the pipe ended.
-pub fn wait_for(fd: &OwnedFd, timeout_ms: u64, wanted: impl Fn(&str) -> bool) -> bool {
+/// Keep the same reader for follow(): one pipe read may contain the banner and later messages.
+/// Poll only before filling an empty buffer so even an unterminated line cannot bypass the deadline.
+pub fn wait_for(reader: &mut Log, timeout_ms: u64, wanted: &str) -> io::Result<()> {
     let deadline = xh_core::time::monotonic_ms() + timeout_ms;
     let mut pending = Vec::new();
-    let mut chunk = [0u8; 4096];
     loop {
         let left = deadline.saturating_sub(xh_core::time::monotonic_ms());
         if left == 0 {
-            return false;
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        let r = unsafe { libc::poll(&mut p, 1, left.min(i32::MAX as u64) as i32) };
-        if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        if r <= 0 {
-            return false;
-        }
-        // SAFETY: reads into `chunk`. Only what is there: the rest of the output stays for `follow`.
-        let n = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len()) };
-        if n <= 0 {
-            return false;
-        }
-        pending.extend_from_slice(&chunk[..n as usize]);
-        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
-            xh_core::logi!("{}", line);
-            if wanted(&line) {
-                return true;
+        if reader.buffer().is_empty() {
+            let mut p = libc::pollfd { fd: reader.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one valid pollfd.
+            let r = unsafe { libc::poll(&mut p, 1, left.min(i32::MAX as u64) as i32) };
+            if r < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
+            if r == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        let chunk = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if chunk.is_empty() {
+            if !pending.is_empty() {
+                xh_core::logi!("{}", String::from_utf8_lossy(&pending));
+            }
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "log closed before readiness"));
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let len = end.unwrap_or(chunk.len());
+        pending.extend_from_slice(&chunk[..len.min(LINE_MAX - pending.len())]);
+        reader.consume(len + usize::from(end.is_some()));
+        if end.is_some() {
+            let line = String::from_utf8_lossy(&pending);
+            xh_core::logi!("{}", line);
+            if line.trim_end_matches('\r') == wanted {
+                return Ok(());
+            }
+            pending.clear();
         }
     }
 }
@@ -140,12 +157,14 @@ mod tests {
             // SAFETY: fresh descriptors.
             unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
         };
-        let text = b"gpu-host: starting\ngpu-host: listening on @x\n";
+        let text = b"gpu-host: listening on @wrong\ngpu-host: listening on @x\nafter\npartial";
         // SAFETY: writes to our pipe.
         unsafe { libc::write(w.as_raw_fd(), text.as_ptr().cast(), text.len()) };
-        assert!(wait_for(&r, 1000, |l| parse(l) == Some(Event::GpuHost)));
-        assert!(!wait_for(&r, 10, |_| true), "nothing more: the deadline");
+        let mut log = reader(r);
+        wait_for(&mut log, 1000, "gpu-host: listening on @x").unwrap();
+        wait_for(&mut log, 1000, "after").unwrap();
+        assert_eq!(wait_for(&mut log, 10, "partial").unwrap_err().kind(), io::ErrorKind::TimedOut);
         drop(w);
-        assert!(!wait_for(&r, 1000, |_| true), "closed");
+        assert_eq!(wait_for(&mut log, 1000, "ready").unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 }

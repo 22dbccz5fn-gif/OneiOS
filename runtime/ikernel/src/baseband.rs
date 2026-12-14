@@ -1387,14 +1387,10 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 let s = shared();
                 let prev_host_stage = s.host_stage.swap(stage, Ordering::AcqRel);
                 let prev_link = s.link.swap(link, Ordering::AcqRel);
-                // Keep `bootstage` at `kStageAMSS (3)` during initial connect (`host_stage 0 -> 0`)
-                // so CommCenter enters mission mode and opens `qmux1`/`qmux2`; only drop `bootstage`
-                // to `0` if a previously-up host modem (`prev_host_stage != 0`) transitions down.
-                if stage != 0 {
-                    s.stage.store(stage, Ordering::Release);
-                } else if prev_host_stage != 0 {
-                    s.stage.store(OB_BB_STAGE_DOWN, Ordering::Release);
-                }
+                // The initial down snapshot leaves the published AMSS stage intact. First bring-up
+                // and recovery both have host_stage 0 -> 3, but only recovery changes bootstage.
+                let stage_changed = (stage != OB_BB_STAGE_DOWN || prev_host_stage != OB_BB_STAGE_DOWN)
+                    && s.stage.swap(stage, Ordering::AcqRel) != stage;
                 #[cfg(not(test))]
                 if stage != prev_host_stage || link != prev_link {
                     logf!(
@@ -1407,7 +1403,7 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 }
                 #[cfg(test)]
                 let _ = prev_link;
-                if stage != prev_host_stage && prev_host_stage != 0 {
+                if stage_changed {
                     // `OneiOSBaseband.cpp`: control event `{ u32 kind=0, u32 pad=0, u64 stage, u64 link }`.
                     let mut ev = [0u8; 24];
                     ev[8..16].copy_from_slice(&u64::from(stage).to_le_bytes());
@@ -3124,10 +3120,20 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
         assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), 0);
 
+        handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
+        assert!(mach_rx.try_recv().is_err());
+
         // 4. Modem comes back `{ link: 1, stage: 3 }` -> restores `bootstage`.
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         assert_eq!(bootstage(), kStageAMSS);
         assert!(link_up());
+        let (port, msg) = mach_rx.try_recv().expect("expected kMessageControlEvent on recovery");
+        assert_eq!(port, 0x8801);
+        assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
+        assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), u64::from(OB_BB_STAGE_AMSS));
+        assert_eq!(u64::from_le_bytes(msg[132..140].try_into().unwrap()), u64::from(OB_BB_LINK_UP));
+        handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
+        assert!(mach_rx.try_recv().is_err());
 
         *TEST_MACH_SINK.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }

@@ -21,11 +21,15 @@ See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
 ### Native Rust ikernel build (Alpha)
 
+`oneios-tool build ikernel guest --guest-parts camera --out out/ikernel-camera-fix` builds
+the signed provider with per-device V54 rear stream groups. See [camera validation](../../docs/hardware.md#7-camera-fable-camera-2026-11-11-camera-2026-11-12).
+
 `oneios-tool build ikernel [--out DIR]` builds the native Rust iOS runtime (`runtime/ikernel` -> `bin/ikernel`,
 `runtime/ikernel-gpuhost` -> `bin/ikernel-gpuhost`, GPL-3.0-or-later ports of `tiann/iDroid`) for Android ARM64 with
 the runtime's pinned NDK. Both `.github/workflows/release.yml` and `scripts/release/release.sh` now pass
-`--with-ikernel` to `oneios-tool build package`, staging `bin/ikernel`, `bin/ikernel-gpuhost`, and `LICENSE.ikernel`
-into the release runtime archive alongside the hosted XNU runtime so users can opt into the alpha native runtime.
+`--with-ikernel` to `oneios-tool build package`. The archive includes both iKernel programs, Reims, Turnip,
+the Vulkan shim and hooks, the signed guest graphics bundle, and licenses. `IKERNEL_DIR` can supply the
+complete prebuilt stack. The package build fails if a required file or matching graphics wire version is missing.
 `oneios-tool build all --with-ikernel` also builds the native lane with shared caches and honors `JOBS` / `--jobs`.
 
 One binary, `oneios-tool`, with a subcommand per tool. Each tool that replaces a Python script is compared with that

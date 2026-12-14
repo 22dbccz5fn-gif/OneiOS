@@ -89,7 +89,7 @@ struct Options {
     /// Build the experimental iOS 16.5 Radeon kit as an additional guest lane.
     #[arg(long)]
     with_radeon: bool,
-    /// Build and stage the Rust ikernel and ikernel-gpuhost executables.
+    /// Build and stage both Rust iKernel ports and the matching GPU stack.
     #[arg(long)]
     with_ikernel: bool,
     /// Omit the camera plugin from the guest kit and image.
@@ -275,7 +275,20 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         ));
     }
     if plan.options.with_ikernel && !plan.options.no_package {
-        lanes.push(Lane::new("ikernel", jobs, vec!["ikernel".into(), "--out".into(), text(&plan.ikernel)]));
+        lanes.push(Lane::new(
+            "ikernel",
+            jobs,
+            vec![
+                "ikernel".into(),
+                "rust".into(),
+                "gpuhost".into(),
+                "gpu".into(),
+                "--gpu-parts".into(),
+                "lib,driver,bundle".into(),
+                "--out".into(),
+                text(&plan.ikernel),
+            ],
+        ));
     }
     lanes.push(runtime_or_package);
     if !plan.options.no_kit && !plan.options.no_sapd {
@@ -868,7 +881,10 @@ mod tests {
         let pkg_lanes = build_lanes(&pkg_plan, 12);
         let native: Vec<_> = pkg_lanes.iter().filter(|lane| lane.name == "ikernel").collect();
         assert_eq!(native.len(), 1);
-        assert_eq!(native[0].args, ["ikernel", "--out", "/repo/out/ikernel"]);
+        assert_eq!(
+            native[0].args,
+            ["ikernel", "rust", "gpuhost", "gpu", "--gpu-parts", "lib,driver,bundle", "--out", "/repo/out/ikernel"]
+        );
         assert_eq!(native[0].jobs, 12);
         let pkg = pkg_lanes.iter().find(|lane| lane.name == "package").unwrap();
         assert!(pkg.args.contains(&"--with-ikernel".to_owned()));

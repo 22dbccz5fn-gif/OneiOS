@@ -2293,7 +2293,9 @@ pub fn bundle_record(root: &Path, bundle: &Path, record: &Path, target: &str, so
         };
     }
     let mut r = Map::new();
-    r.insert("bundle".into(), Value::String(addon_bundle_name(bundle).to_string() + ".bundle"));
+    // The native guest bundle is separate from the hosted kernel add-ons.
+    let name = if bundle.ends_with("reims-graphics.bundle") { "reims-graphics" } else { addon_bundle_name(bundle) };
+    r.insert("bundle".into(), Value::String(name.to_string() + ".bundle"));
     r.insert("target".into(), Value::String(target.into()));
     r.insert("files".into(), Value::Object(files));
     r.insert("cdhashes".into(), Value::Array(cdhashes.into_iter().map(Value::String).collect()));

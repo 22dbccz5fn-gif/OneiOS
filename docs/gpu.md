@@ -2496,6 +2496,17 @@ showed it to iOS (section 5.1), and that patch has compiled but not run. Whether
 writes above have the effect they have on the iPad, and whether MetalCheck passes are all open.
 
 
+### Native iKernel GPU startup and completions
+
+The native runtime package contains the Reims library, matching guest graphics bundle, and a Turnip driver
+with its loader shim and hooks. The GPU host can load components from the supported runtime layouts and
+keeps the vendor Vulkan path on hardware Turnip cannot drive. A configured GPU host that exits before
+readiness now fails setup so One UI can recover without launching an iKernel guest against a dead socket.
+
+The GPU interrupt consumer reuses completion scratch space and wakes each reply waiter individually.
+Boot 23 produced 26,512 sampled completions during hands-on testing. These changes passed host tests and
+Android cross-checks. Scanout counters alone cannot establish whether visible flashing is resolved.
+
 ### Native ikernel KGSL idle boost
 
 Boot 21 on the Galaxy S24 Ultra showed 200 panel flips per ten seconds during a quiet screen, while backboardd used

@@ -968,24 +968,7 @@ fn validate_ikernel(stage: &Path, with_ikernel: bool) -> Result<()> {
     if !stage.join("LICENSE.ikernel").is_file() {
         return fail("--with-ikernel requires LICENSE.ikernel to be staged");
     }
-    for lib in ["lib/libreims_vgpu.so", "lib/libvulkan_freedreno.so"] {
-        let path = stage.join(lib);
-        if path.exists() {
-            if !path.is_file() || !binary_kind(&path)? {
-                return fail(format!("{lib} is not an arm64 ELF shared library"));
-            }
-            mode(&path, 0o755)?;
-        }
-    }
-    let bundle = stage.join("lib/guest/reims-graphics.bundle");
-    if bundle.exists() && (!bundle.join("reims-graphics").is_file() || !bundle.join("Info.plist").is_file()) {
-        return fail("lib/guest/reims-graphics.bundle is missing reims-graphics or Info.plist");
-    }
-    let gpu_licenses = stage.join("lib/LICENSES.ikernel-gpu.txt");
-    if gpu_licenses.is_file() {
-        mode(&gpu_licenses, 0o644)?;
-    }
-    Ok(())
+    crate::build_ikernel::validate_gpu_stack(stage).map_err(Failure::new)
 }
 
 fn elf_check(root: &Path, stage: &Path, ndk: &Ndk) -> Result<()> {
@@ -1205,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn ikernel_package_layout_passes_manifest_and_archive() {
+    fn ikernel_package_rejects_ports_without_gpu() {
         let dir = std::env::temp_dir().join(format!("oneios-pkg-ikernel-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("root");
@@ -1228,32 +1211,8 @@ mod tests {
 
         validate_binaries(&stage).unwrap();
         notices(&root, &stage, "0.0.0-dev", false, false, true).unwrap();
-        validate_ikernel(&stage, true).unwrap();
-        pack::manifest(&stage, "0.0.0-dev", "deadbeef", "0", "1", "0").unwrap();
-
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(stage.join("runtime.json")).unwrap()).unwrap();
-        let files = manifest["files"].as_array().unwrap();
-        let has = |path: &str, want_mode: &str| files.iter().any(|f| f["path"] == path && f["mode"] == want_mode);
-        assert!(has("bin/xnuhost", "0755"));
-        assert!(has("bin/ikernel", "0755"));
-        assert!(has("bin/ikernel-gpuhost", "0755"));
-        assert!(has("LICENSE.ikernel", "0644"));
-        assert!(has("NOTICE", "0644"));
-        let notice = fs::read_to_string(stage.join("NOTICE")).unwrap();
-        assert!(notice.contains("bin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later"));
-
-        let mut members = vec!["runtime.json".to_owned()];
-        members.extend(walk_files(&stage).unwrap().into_iter().filter(|p| p != "runtime.json"));
-        let list = dir.join("members");
-        fs::write(&list, members.join("\n") + "\n").unwrap();
-        let tar_path = dir.join("out.tar");
-        pack::archive(&stage, &list, "1700000000", &tar_path).unwrap();
-        assert!(tar_path.is_file() && tar_path.metadata().unwrap().len() > 0);
-        assert!(members.contains(&"bin/ikernel".to_owned()));
-        assert!(members.contains(&"bin/ikernel-gpuhost".to_owned()));
-        assert!(members.contains(&"LICENSE.ikernel".to_owned()));
-
+        assert!(validate_ikernel(&stage, true).unwrap_err().message.contains("libreims_vgpu.so"));
+        validate_ikernel(&stage, false).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1293,12 +1252,18 @@ mod tests {
         fs::write(ikernel_out.join("gpu/bin/reims-vgpu-compile"), elf).unwrap();
         fs::write(ikernel_out.join("gpu/lib/libreims_vgpu.so"), so).unwrap();
         fs::write(ikernel_out.join("gpu/driver/libidroid_vulkan.so"), so).unwrap();
-        fs::write(ikernel_out.join("gpu/driver/libmain_hook.so"), so).unwrap();
+        for hook in crate::build_ikernel::ADRENOTOOLS_HOOK_LIBS {
+            fs::write(ikernel_out.join("gpu/driver").join(hook), so).unwrap();
+        }
         fs::write(ikernel_out.join("gpu/driver/libvulkan_freedreno.so"), so).unwrap();
         fs::write(ikernel_out.join("gpu/driver/LICENSES.txt"), b"Mesa Turnip MIT\n").unwrap();
-        fs::write(bundle.join("reims-graphics"), b"stub-bundle-bin").unwrap();
+        fs::write(
+            bundle.join("reims-graphics"),
+            oneios_testkit::fixture::signed_macho("org.reims.graphics", 8, true, b"bundle").0,
+        )
+        .unwrap();
         fs::write(bundle.join("Info.plist"), b"<plist/>").unwrap();
-        fs::write(bundle.join("wire-version-7"), b"").unwrap();
+        fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
         crate::build_ikernel::stage_runtime_from_dir(&root, &ikernel_out, &stage).unwrap();
         validate_binaries(&stage).unwrap();
@@ -1315,17 +1280,24 @@ mod tests {
         assert!(has("bin/ikernel-gpuhost", "0755"));
         assert!(has("bin/reims-vgpu-compile", "0755"));
         assert!(has("bin/libidroid_vulkan.so", "0755"));
-        assert!(has("bin/libmain_hook.so", "0755"));
+        for hook in crate::build_ikernel::ADRENOTOOLS_HOOK_LIBS {
+            assert!(has(&format!("bin/{hook}"), "0755"));
+        }
+        assert!(has("lib/guest/reims-graphics.build.json", "0644"));
+        let record: Value =
+            serde_json::from_slice(&fs::read(stage.join("lib/guest/reims-graphics.build.json")).unwrap()).unwrap();
+        assert_eq!(record["bundle"], "reims-graphics.bundle");
         assert!(has("lib/libreims_vgpu.so", "0755"));
         assert!(has("lib/libvulkan_freedreno.so", "0755"));
         assert!(has("lib/guest/reims-graphics.bundle/reims-graphics", "0755"));
         assert!(has("lib/guest/reims-graphics.bundle/Info.plist", "0644"));
-        assert!(has("lib/guest/reims-graphics.bundle/wire-version-7", "0644"));
+        assert!(has("lib/guest/reims-graphics.bundle/wire-version-3", "0644"));
         assert!(has("lib/LICENSES.ikernel-gpu.txt", "0644"));
         assert!(has("LICENSE.ikernel", "0644"));
         assert!(has("NOTICE", "0644"));
 
         let notice = fs::read_to_string(stage.join("NOTICE")).unwrap();
+        assert!(notice.contains("bin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later"));
         assert!(notice.contains("lib/libreims_vgpu.so"));
         assert!(notice.contains("bin/libidroid_vulkan.so"));
         assert!(notice.contains("lib/libvulkan_freedreno.so"));

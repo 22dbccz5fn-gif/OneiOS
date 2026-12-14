@@ -28,7 +28,7 @@ use crate::config::Config;
 use crate::display;
 use crate::session::EXIT_SETUP;
 
-/// How long the GPU host may take to listen before ikernel starts without it (ms).
+/// How long the GPU host may take to listen before setup fails (ms).
 pub const GPU_HOST_START_MS: u64 = 15_000;
 /// The scanout link's socket (abstract namespace): xnuhost listens, the GPU host connects (PROTOCOL.md).
 pub const SCANOUT_SOCKET: &str = "@oneios-scanout";
@@ -238,11 +238,11 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
 }
 
 fn follow_thread(child_log: std::os::fd::OwnedFd, who: &'static str, on_event: Arc<dyn Fn(Event) + Send + Sync>) {
-    follow_thread_with_exit(child_log, who, on_event, None);
+    follow_thread_with_exit(childlog::reader(child_log), who, on_event, None);
 }
 
 fn follow_thread_with_exit(
-    child_log: std::os::fd::OwnedFd,
+    child_log: childlog::Log,
     who: &'static str,
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     on_exit: Option<Box<dyn FnOnce() + Send>>,
@@ -413,6 +413,44 @@ fn configure_hw_backends(hw: &onebridges::hw::HwSettings) {
     );
 }
 
+fn gpu_ready(pid: libc::pid_t, log: &mut childlog::Log) -> bool {
+    let ready = format!("gpu-host: listening on {}", options::GPU_SOCKET);
+    let result = childlog::wait_for(log, GPU_HOST_START_MS, &ready);
+    if let Err(e) = &result {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            loge!("ikernel: gpu-host (pid {}) readiness timed out after {} ms", pid, GPU_HOST_START_MS);
+        } else {
+            loge!("ikernel: gpu-host (pid {}) startup: {}", pid, e);
+        }
+    }
+    gpu_running(pid, result.is_err()) && result.is_ok()
+}
+
+/// Pipe EOF can precede a waitable exit by a scheduler tick. Give an exiting child a bounded
+/// chance to publish its status without hanging on a live process that just closed stderr.
+fn gpu_running(pid: libc::pid_t, failed: bool) -> bool {
+    if failed {
+        // SAFETY: pid is our unreaped child. A kernel without pidfds still gets the nonblocking wait.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as i32;
+        if fd >= 0 {
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: one pollfd and a fresh pidfd owned here.
+            unsafe {
+                libc::poll(&mut p, 1, 100);
+                libc::close(fd);
+            }
+        }
+    }
+    let mut status = 0;
+    // SAFETY: only this child's status, before the supervisor takes over reaping.
+    match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+        0 => return true,
+        -1 => loge!("ikernel: gpu-host (pid {}) wait: {}", pid, std::io::Error::last_os_error()),
+        _ => loge!("ikernel: gpu-host (pid {}) ended during startup ({})", pid, supervisor::status_text(status)),
+    }
+    false
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -425,7 +463,7 @@ fn run_children(
     let env = env();
     bridge.panel.set_scanout_owner(super::scanout_link::drm_kms_owner());
     // 4. the GPU host first: ikernel connects to it at its first Vulkan call
-    let mut scanout_active = false;
+    bridge.panel.set_scanout_active(false);
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
@@ -440,26 +478,28 @@ fn run_children(
         match supervisor::spawn(&argv, &gpu_env, &gpu_policy) {
             Ok(gpu) => {
                 gpu_pid = Some(gpu.pid);
-                let up =
-                    childlog::wait_for(&gpu.log, GPU_HOST_START_MS, |l| childlog::parse(l) == Some(Event::GpuHost));
-                if up {
-                    on_event(Event::GpuHost);
-                    scanout_active = super::scanout_link::drm_listening();
-                } else {
-                    loge!("ikernel: the gpu host did not listen in {} ms: iOS starts without it", GPU_HOST_START_MS);
+                let mut log = childlog::reader(gpu.log);
+                if !gpu_ready(gpu.pid, &mut log) {
+                    supervisor::kill_all();
+                    return EXIT_SETUP;
                 }
+                on_event(Event::GpuHost);
+                bridge.panel.set_scanout_active(super::scanout_link::drm_listening());
                 let panel_on_exit = bridge.panel.clone();
                 follow_thread_with_exit(
-                    gpu.log,
+                    log,
                     "gpu-host",
                     on_event.clone(),
                     Some(Box::new(move || panel_on_exit.set_scanout_active(false))),
                 );
             }
-            Err(e) => loge!("ikernel: the gpu host {}: {}: iOS starts without it", path, e),
+            Err(e) => {
+                loge!("ikernel: cannot start gpu-host {}: {}", path, e);
+                supervisor::kill_all();
+                return EXIT_SETUP;
+            }
         }
     }
-    bridge.panel.set_scanout_active(scanout_active);
     let argv = options::argv(s, panel);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref());
@@ -547,6 +587,20 @@ mod tests {
         };
         // A container's cpuset may hold fewer than /sys lists; never more.
         assert!(count <= cpus.len() && count > 0);
+    }
+
+    #[test]
+    fn gpu_exit_before_ready_blocks_guest_launch() {
+        let policy = Policy { nice_limit: 0, ..Policy::decide(false, None) };
+        let argv = ["/bin/sh", "-c", "echo 'gpu-host: listening on @wrong'; echo 'no graphics device' >&2; exit 1"]
+            .map(String::from);
+        let child = supervisor::spawn(&argv, &[], &policy).unwrap();
+        assert!(!gpu_ready(child.pid, &mut childlog::reader(child.log)));
+        // On kernels without pidfd support the child may still need reaping.
+        // SAFETY: only this test's child, which exits unconditionally.
+        unsafe {
+            libc::waitpid(child.pid, std::ptr::null_mut(), 0);
+        }
     }
 
     #[test]

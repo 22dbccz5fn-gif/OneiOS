@@ -545,9 +545,11 @@ oneios-tool build ikernel ref [--src DIR]                        # C++ reference
 Targets that read upstream iDroid sources (`ref`, `guest`, `gpu`, and `fwprep --fwprep-ref`) extract commit
 `3bf37771725bf09e4e95c1e4a2e5e5575ac6e889` via `git archive` from `IDROID_REF`, `out/ref/idroid`, or a one-commit
 shallow bare fetch into `out/ikernel-cache/idroid.git` (`--src DIR` overrides with a local iDroid checkout). Passing
-`--with-ikernel` (or `WITH_IKERNEL=1`) to `build runtime`, `build package`, or `build all` stages `bin/ikernel`,
-`bin/ikernel-gpuhost`, `LICENSE.ikernel`, and the matching `NOTICE` entry (reusing prebuilt binaries from `IKERNEL_DIR`
-when set).
+`--with-ikernel` (or `WITH_IKERNEL=1`) to `build runtime`, `build package`, or `build all` stages both Rust executables,
+the matching Reims host and shader compiler, Turnip, the Vulkan shim and all four hooks, and the signed
+`reims-graphics.bundle` and notices. It builds the GPU parts `lib,driver,bundle` when `IKERNEL_DIR` is unset.
+An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the
+ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
 
 Phone bring-up and line-by-line diffing against the C++ reference (always requires `--serial SERIAL` or
 `ANDROID_SERIAL`, refuses open xnuhost sessions, and isolates processes in `/sys/fs/cgroup/oneios_ikernel`):
@@ -1810,6 +1812,14 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+To rebuild just the iKernel V54 camera provider and pair it with the corresponding profile,
+run the second command with iOS stopped. It also refreshes the other V54 settings.
+
+```sh
+oneios-tool build ikernel guest --guest-parts camera --out out/ikernel-camera-fix
+oneios-tool phone ikernel sync-v54 --camera-provider out/ikernel-camera-fix/guest/System/Library/MediaCapture/ISP.mediacapture
+```
 
 The hosted keystore archive generator stages selectors 34 and 93 and the unsupported-selector logging hook in
 UniXNU's user client. `kernel/tests/host.sh` checks both replies and the optional AirFair IPC deadline's matcher.

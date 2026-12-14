@@ -1,0 +1,62 @@
+# Native PCI transport on 24B156
+
+## What stopped after open
+
+In [Boot 36](../cellular.md#host-managed-modem-startup) on the S24 Ultra,
+the Android startup client released its NAS client at 322361.809. CommCenter
+opened QMUX1 at 322364.676 and requested ResetModem at 322372.836. The
+capture contains no guest QMUX TX. It does not log individual channel starts.
+
+The 24B156 cache explains a failure between open and the first read.
+`libPCITransport` maps QMUX1 and QMUX2 to interfaces 4 and 5, both
+bidirectional. After `IOABPClass::open_nl` installs an interest callback,
+opens the type-0 client and calls selector 0, `pci::transport::th::init`
+starts each direction through `bh::open`. `abpKernel::startChannelAsync`
+maps PCI 1 and 2 to ABP 0 and 1. The caller waits for both
+`bh::cmdCompletion` callbacks before running `notify` and posting the
+configured asynchronous reads.
+
+The native bridge sent ID 57. On this build, the dispatch queue and run
+loop both reach IOKit's `IODispatchCalloutFromCFMessage`, which returns
+immediately unless the Mach ID is **53**. Async completions use type **150**
+inside that message. A successfully enqueued ID 57 cannot satisfy the wait.
+The phone has yet to confirm whether this explains the entire timeout.
+
+## Interface contract
+
+| Selector | IOABP request | Completion after the refcon and IOReturn |
+| --- | --- | --- |
+| 0, 1 | Synchronous open with one zero scalar, close without scalars | None |
+| 2, 3 | Write, read. Synchronous requests use two zero scalars and a structure. Async requests use a buffer address and length. | One 64-bit byte count for async I/O |
+| 6, 7 | Async abort, start with one ABP direction scalar | No extra arguments |
+
+The async scalar method uses MIG 2866 and three reference words
+`[reserved, callback, refcon]`. A simple message has the callback and
+refcon at offsets 40 and 48, a 32-bit result at 96, then arguments at
+100 with no padding. Command and single-count messages are 100 and 108
+bytes. The receiver derives arity from message length.
+
+OBB1 queues one open for both directions and has no per-direction host
+acknowledgement. The bridge checks the open owner and running proxy before
+completing start. Selector 6 on ABP 0 cancels pending reads. The host has
+no implementation for image transfer (4), register reads (5), time sync
+(8), memory mapping (9 and 10) or time events (11 and 12). These methods
+return unsupported without issuing a callback.
+
+## Recheck
+
+Use the matching local cache and index with
+`oneios-tool sym find IOABPClass abpKernel 3pci9transport IODispatchCalloutFromCFMessage`. The unslid
+24B156 entry points for `sym dis` are `2c7d33a60` (open), `2c7d34328`
+(start), `2c7f8ef8c` (transport init), `2c7f83818` (direction conversion)
+and `18f0f9fdc` (IOKit dispatcher).
+
+Host-tested only. In `runtime/ikernel`,
+`cargo test --locked --offline -- --test-threads=1` passed 253 tests, including both channel starts through
+Mach copyout, rejected opens, malformed callbacks and a socket echo.
+`cargo check --locked --offline --target aarch64-linux-android` passed.
+
+Stage the rebuilt `ikernel` with the matching native runtime. After
+`client #… opens qmux1`, require `guest QMUX iface 4 tx` and nonzero RX
+on the host, plus `rx iface=4` in ikernel. Check for a repeat reset.
+Startup NAS alone cannot establish guest traffic or carrier service.

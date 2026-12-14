@@ -120,9 +120,8 @@ pub const kMessageInterfaceEvent: u32 = 0xe3ff_8101;
 /// Mission-mode `bootstage` property value on `AppleBasebandPCIControl`.
 pub const kStageAMSS: u32 = OB_BB_STAGE_AMSS;
 
-/// Mach notification constants matching `iokit.rs` and `battery.rs`.
+/// 24B156 IONotificationPort dispatch uses the same message ID for interest and async callbacks.
 pub const kOSNotificationMessageID: u32 = 53;
-pub const kOSAsyncCompleteMessageID: u32 = 57;
 pub const kIOAsyncCompletionNotificationType: u32 = 150;
 pub const kIOServiceMessageNotificationType: u32 = 160;
 pub const kIOUCAsync64Flag: u64 = 1;
@@ -418,7 +417,7 @@ impl BasebandDataQueue {
 
 // ---- Mach `sendAsyncResult64` & `IOServiceInterestContent64` Message Builders ----
 
-/// Builds an `IOUserClient::_sendAsyncResult64` Mach message (64-bit task, `msgh_id = 57`, `type = 150`,
+/// Builds an `IOUserClient::_sendAsyncResult64` Mach message (64-bit task, `msgh_id = 53`, `type = 150`,
 /// `OSAsyncReference64`, `IOReturn result`, and `args.len().min(4)` `u64` completion arguments).
 pub fn build_async_result64_msg(
     port: u32,
@@ -435,7 +434,9 @@ pub fn build_async_result64_msg(
     m.extend_from_slice(&port.to_ne_bytes()); // msgh_remote_port
     m.extend_from_slice(&0u32.to_ne_bytes()); // msgh_local_port
     m.extend_from_slice(&0u32.to_ne_bytes()); // msgh_voucher_port
-    m.extend_from_slice(&kOSAsyncCompleteMessageID.to_ne_bytes()); // msgh_id = 57
+
+    // IODispatchCalloutFromCFMessage drops ID 57 before it even reads the notification type.
+    m.extend_from_slice(&kOSNotificationMessageID.to_ne_bytes());
     m.extend_from_slice(&((4 + 8 * nargs) as u32).to_ne_bytes()); // notifyHdr.size
     m.extend_from_slice(&kIOAsyncCompletionNotificationType.to_ne_bytes()); // notifyHdr.type = 150
     let mut r = *async_ref;
@@ -478,27 +479,21 @@ fn send_mach_to_port(port: u32, build: impl Fn(u32) -> Vec<u8>) -> bool {
         return false;
     }
     #[cfg(test)]
-    {
-        let msg = build(kMachMsgTypeMakeSend);
-        if let Some(ref sink) = *TEST_MACH_SINK.lock().unwrap_or_else(PoisonError::into_inner) {
-            sink(port, &msg);
-        }
-        true
+    if let Some(ref sink) = *TEST_MACH_SINK.lock().unwrap_or_else(PoisonError::into_inner) {
+        sink(port, &build(kMachMsgTypeMakeSend));
+        return true;
     }
-    #[cfg(not(test))]
-    {
-        for disposition in [kMachMsgTypeMakeSend, kMachMsgTypeCopySend] {
-            let msg = build(disposition);
-            let rc = ipc::kernel_send(port, disposition, &msg, 0);
-            if rc == u64::from(ipc::MACH_MSG_SUCCESS) {
-                return true;
-            }
-            if rc != u64::from(ipc::MACH_SEND_INVALID_DEST) {
-                return false;
-            }
+    for disposition in [kMachMsgTypeMakeSend, kMachMsgTypeCopySend] {
+        let msg = build(disposition);
+        let rc = ipc::kernel_send(port, disposition, &msg, 0);
+        if rc == u64::from(ipc::MACH_MSG_SUCCESS) {
+            return true;
         }
-        false
+        if rc != u64::from(ipc::MACH_SEND_INVALID_DEST) {
+            return false;
+        }
     }
+    false
 }
 
 fn send_async_result64(port: u32, async_ref: &[u64; 8], result: i32, args: &[u64]) -> bool {
@@ -2198,9 +2193,19 @@ fn control_external_method(handle: u64, req: &MethodRequest<'_>) -> i32 {
 
 fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, resp: &mut MethodResponse) -> i32 {
     let is_async = req.is_async();
+    // IOABP supplies [reserved, callback, refcon]. Never dispatch a partial callback.
+    if matches!(req.selector, 2 | 3 | 6 | 7)
+        && req.async_ref_count != 0
+        && (!is_async || req.async_ref_count < 3 || req.async_ref[1] == 0)
+    {
+        return kIOReturnBadArgument;
+    }
     match req.selector {
         // 0 open
         0 => {
+            if let Err(rc) = send_host_frame(WIRE_BB_OPEN, &iface.to_le_bytes()) {
+                return rc;
+            }
             {
                 let mut st = state_lock();
                 if let Some(rec) = st.clients.get_mut(&handle) {
@@ -2212,7 +2217,6 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
             if iface == OB_BB_IF_QMUX1 || iface == OB_BB_IF_QMUX2 {
                 logf!("ikernel: baseband: interface open iface=%u", iface);
             }
-            let _ = send_host_frame(WIRE_BB_OPEN, &iface.to_le_bytes());
             kIOReturnSuccess
         }
         // 1 close
@@ -2328,45 +2332,32 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
             resp.struct_out.extend_from_slice(&frame[..take]);
             kIOReturnSuccess
         }
-        // 4 sendImage / sendImageAsync: no boot firmware images downloaded here; accepted & dropped.
-        4 => {
-            if is_async {
-                let _ = send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[0, 0]);
-            } else {
-                resp.scalars.resize(req.scalar_out_count, 0);
+        // 24B156 abpKernel converts PCI directions 1/2 to ABP 0/1. Both commands use
+        // bh::cmdCompletion(refcon, result), with no byte-count argument.
+        6 | 7 => {
+            if !is_async || !matches!(req.scalars, [0] | [1]) {
+                return kIOReturnBadArgument;
             }
-            kIOReturnSuccess
-        }
-        // 5 readRegister: zeros.
-        5 => {
-            resp.struct_out.resize(req.struct_out_cap, 0);
-            kIOReturnSuccess
-        }
-        // 6 abortChannelAsync(direction): 0 = IN -> abort pending reads.
-        6 => {
-            if req.scalars.first().copied() == Some(0) {
+            {
+                let st = state_lock();
+                if !st.clients.get(&handle).is_some_and(|rec| rec.open)
+                    || st.channels.get(&iface).and_then(|ch| ch.owner_handle) != Some(handle)
+                    || (req.selector == 7 && !st.proxy_started)
+                {
+                    return kIOReturnNotReady;
+                }
+            }
+            // OBB1 opens both directions together. Abort cancels queued reads on IN only.
+            if req.selector == 6 && req.scalars[0] == 0 {
                 abort_interface_reads(iface, kIOReturnAborted);
             }
-            if is_async {
-                let _ = send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[]);
+            if !send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[]) {
+                return kIOReturnIPCError;
             }
             kIOReturnSuccess
         }
-        // 7 startChannelAsync, 9 mapMemoryAsync, 10 unmapMemoryAsync, 11 registerTimeEvent, 12 deregisterTimeEvent.
-        7 | 9 | 10 | 11 | 12 => {
-            if is_async {
-                let _ = send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[]);
-            }
-            kIOReturnSuccess
-        }
-        // 8 timeSyncAsync(domain, buffer, size).
-        8 => {
-            if is_async {
-                let sz = req.scalars.get(2).copied().unwrap_or(0);
-                let _ = send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[sz]);
-            }
-            kIOReturnSuccess
-        }
+        // OBB1 provides no image transfer, register, time event or memory mapping operation.
+        // Never deliver a successful completion for work the host did not perform.
         _ => kIOReturnUnsupported,
     }
 }
@@ -2806,7 +2797,7 @@ mod tests {
         assert_eq!(u32_at(0), kMachMsgTypeMakeSend);
         assert_eq!(u32_at(4), 108);
         assert_eq!(u32_at(8), 0x1234);
-        assert_eq!(u32_at(20), kOSAsyncCompleteMessageID); // 57
+        assert_eq!(u32_at(20), 53); // IODispatchCalloutFromCFMessage's literal gate
         assert_eq!(u32_at(24), 12); // 4 (result) + 8 (1 arg)
         assert_eq!(u32_at(28), kIOAsyncCompletionNotificationType); // 150
         assert_eq!(u64_at(32), 0x1234 | kIOUCAsync64Flag);
@@ -3043,6 +3034,41 @@ mod tests {
     }
 
     #[test]
+    fn pci_channel_rejects_failed_open_and_malformed_start_without_completion() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_after_fork();
+        init_test_session();
+        set_socket(&CString::new(unique_sock("missing")).unwrap());
+        let client = open_user_client(ServiceKind::Interface(OB_BB_IF_QMUX1), 0, 12).unwrap();
+        let mut resp = MethodResponse::default();
+        let open = MethodRequest { selector: 0, scalars: &[0], ..Default::default() };
+        assert_eq!(external_method(client, &open, &mut resp), kIOReturnNoDevice);
+        assert!(!state_lock().clients[&client].open);
+        let wake = ipc::port_allocate(1);
+        let start = MethodRequest {
+            selector: 7,
+            scalars: &[0],
+            async_port: wake,
+            async_ref: [0, 0x1000, 0x2000, 0, 0, 0, 0, 0],
+            async_ref_count: 3,
+            ..Default::default()
+        };
+        assert_eq!(external_method(client, &start, &mut resp), kIOReturnNotReady);
+        let short = MethodRequest { async_ref_count: 2, ..start.clone() };
+        assert_eq!(external_method(client, &short, &mut resp), kIOReturnBadArgument);
+        let bad_direction = MethodRequest { scalars: &[2], ..start.clone() };
+        assert_eq!(external_method(client, &bad_direction, &mut resp), kIOReturnBadArgument);
+        for selector in [4, 5, 8, 9, 10, 11, 12] {
+            let unsupported = MethodRequest { selector, ..start.clone() };
+            assert_eq!(external_method(client, &unsupported, &mut resp), kIOReturnUnsupported);
+        }
+        let mut buf = [0u8; 256];
+        assert_eq!(ipc::receive_into(wake, 0, buf.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
+        assert_eq!(close_user_client(client), kIOReturnSuccess);
+    }
+
+    #[test]
     fn user_client_lifecycle_qmux1_qmux2_roundtrip_and_async_reads() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         reset_after_fork();
@@ -3107,12 +3133,6 @@ mod tests {
         let c_sock = CString::new(sock_str.as_str()).unwrap();
         set_socket(&c_sock);
         assert!(is_available());
-
-        // Capture Mach async completions & interest messages delivered to ports.
-        let (mach_tx, mach_rx) = mpsc::channel::<(u32, Vec<u8>)>();
-        *TEST_MACH_SINK.lock().unwrap() = Some(Box::new(move |port, msg| {
-            let _ = mach_tx.send((port, msg.to_vec()));
-        }));
 
         // 1. Platform AppleBaseband user client + interest notifications.
         let plat = open_user_client(ServiceKind::Platform, 0, 10).unwrap();
@@ -3225,10 +3245,42 @@ mod tests {
         // 3. QMUX1 async read queued BEFORE write -> host echoes -> guest buffer filled & Mach completion delivered!
         let q1 = open_user_client(ServiceKind::Interface(OB_BB_IF_QMUX1), 0, 12).unwrap();
         assert_eq!(
-            external_method(q1, &MethodRequest { selector: 0, ..Default::default() }, &mut resp),
+            external_method(q1, &MethodRequest { selector: 0, scalars: &[0], ..Default::default() }, &mut resp),
             kIOReturnSuccess
         );
 
+        // PCITransport waits for both direction callbacks before posting reads. Exercise
+        // kernel_send and copyout, including the ID and size gates in the 24B156 dispatcher.
+        crate::proc::init_first(1);
+        let port = ipc::port_allocate(1);
+        for direction in [0, 1] {
+            let start = MethodRequest {
+                selector: 7,
+                scalars: &[direction],
+                async_port: port,
+                async_ref: [0, 0x1_1234_5678, 0x2_0000_0000 + direction, 0, 0, 0, 0, 0],
+                async_ref_count: 3,
+                ..Default::default()
+            };
+            let invalid = MethodRequest { async_port: 0x7fff_ffff, ..start.clone() };
+            assert_eq!(external_method(q1, &invalid, &mut resp), kIOReturnIPCError);
+            assert_eq!(external_method(q1, &start, &mut resp), kIOReturnSuccess);
+            let mut msg = [0u8; 256];
+            let mut size = 0;
+            assert_eq!(ipc::receive_into(port, 0, msg.as_mut_ptr() as u64, 256, &mut size), 0);
+            let word = |off: usize| u32::from_ne_bytes(msg[off..off + 4].try_into().unwrap());
+            assert_eq!((size, word(4), word(8), word(12)), (100, 100, 0, port));
+            assert_eq!((word(20), word(24), word(28)), (53, 4, 150));
+            assert_eq!(&msg[40..48], &start.async_ref[1].to_ne_bytes());
+            assert_eq!(&msg[48..56], &start.async_ref[2].to_ne_bytes());
+            assert_eq!(word(96), 0);
+        }
+
+        // Capture data completions from the caller and the proxy thread, in either order.
+        let (mach_tx, mach_rx) = mpsc::channel::<(u32, Vec<u8>)>();
+        *TEST_MACH_SINK.lock().unwrap() = Some(Box::new(move |port, msg| {
+            let _ = mach_tx.send((port, msg.to_vec()));
+        }));
         let mut rx_guest_buf = [0u8; 64];
         let mut read_req = MethodRequest {
             selector: 3,
@@ -3256,6 +3308,8 @@ mod tests {
         let mut got_read = false;
         for _ in 0..2 {
             let (port, msg) = mach_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(msg.len(), 108);
+            assert_eq!(&msg[20..24], &53u32.to_ne_bytes());
             let arg0 = u64::from_ne_bytes(msg[100..108].try_into().unwrap());
             let status = i32::from_ne_bytes(msg[96..100].try_into().unwrap());
             assert_eq!(status, kIOReturnSuccess);

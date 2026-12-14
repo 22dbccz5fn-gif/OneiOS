@@ -1145,3 +1145,22 @@ job already had RunAtLoad set to false. Boot 28 used the same launchd
 cache hash and did not reproduce that abort in the first minute.
 Removing RunAtLoad does not address this race. Keep the stock widget
 services, event triggers and restart policy intact.
+
+## Ambient clock recovery
+
+Boot 29 on the S24 Ultra (24B156) recorded 38 PosterBoard assertions in ambient role setup.
+All five ClockPoster configurations lacked `com.apple.posterkit.provider.descriptor.identifier`.
+SQLite passed integrity and foreign key checks. None of the five clocks was selected. The
+initial cause of the missing files is unknown.
+
+With iOS stopped, `oneios-tool phone ikernel repair-ambient-clock` checks the last session log
+for repeated `descriptors must have descriptorIdentifiers` failures matching a stored ambient UUID.
+It refuses non-ambient configurations, existing descriptor sidecars and populated descriptor
+directories. It moves only `com.apple.ClockPoster.ClockPosterExtension` into the printed private
+backup directory. It does not inspect selection state or edit the poster database. Check selection
+before using this on another root. To roll back with iOS stopped, move any regenerated extension
+aside, then move the saved extension back under the native root's
+`private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/61/Extensions/`.
+
+On Boot 30 the system rebuilt five descriptors and all five identifier files. The repeated
+assertion stopped through a power-key test. A separate chronod abort preceded first scanout.

@@ -967,6 +967,10 @@ thread IDs to the stack records. Multiple Reims worker names truncate identicall
 For the experimental native USB transport, stage the matching runtime and both session scripts.
 See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.
 
+For repeated ClockPoster ambient descriptor crashes on V54, stop iOS and run
+`oneios-tool phone ikernel repair-ambient-clock` before the next switch. Save the printed
+backup path. See [ambient clock recovery](userland.md#ambient-clock-recovery) for checks and rollback.
+
 For an existing native V54 root, run `oneios-tool phone ikernel sync-v54` with iOS stopped to restore
 PosterBoard’s FaceSuggestions service and its MobileAsset dependency. This clears the old disables and
 restores missing `duetexpertd` and `mobileassetd` jobs from `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup are
@@ -1095,6 +1099,7 @@ $T phone backlight set 5350        # 1..12750; the return writes One UI's own va
 $T phone inject swipe 50 99.5 50 60   # only during a session: home (swipe up from the bottom edge), percent of the screen
 $T phone inject swipe 75 50 10 50     # on the Cover Sheet: the camera page (a 200 ms flick; --ms 1500 is a drag the page takes back)
 $T phone inject tap 50 50             # one tap
+$T phone inject power                 # one power key press during a live takeover
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config

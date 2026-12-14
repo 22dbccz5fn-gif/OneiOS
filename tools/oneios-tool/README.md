@@ -2511,6 +2511,11 @@ both kernel rollback files and verify them against the staged manifest.
 
 ## phone
 
+`oneios-tool phone ikernel repair-ambient-clock` moves the broken V54 ClockPoster tree to a private
+backup with iOS stopped. It requires two matching crashes in the session log, ambient configurations
+without descriptor identifiers and empty descriptor directories. It leaves SQLite alone. See
+[recovery and rollback](../../docs/userland.md#ambient-clock-recovery).
+
 `oneios-tool phone ikernel sync-v54` restores the on-demand `duetexpertd` and `mobileassetd` jobs for Add New
 Wallpaper from the original launchd cache when available and clears the old disables even with native cellular off.
 Run it while iOS is stopped. See [phone staging](../../docs/building.md#6-on-the-phone).
@@ -2574,6 +2579,7 @@ oneios-tool phone touch wake                  # 2,0 then 2,1 to that node, then 
 oneios-tool phone pen status                  # /sys/class/sec/sec_epen/enabled (the S Pen's IC): 1 on, 0 off (read only)
 oneios-tool phone pen wake                    # 2,0 then 2,1 to that node, then reads it back
 oneios-tool phone backlight status            # the panel's level, max_brightness, One UI's own value (read only)
+oneios-tool phone inject power                # live takeover only, checks the native session banner against xnuhost.pid
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
 oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted touch/wait benchmark sequence (e.g. bench/*.seq)

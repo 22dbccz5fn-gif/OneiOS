@@ -870,6 +870,9 @@ fn power_script() -> String {
         session_check_script(),
         r#"
 [ "$OPEN" = open ] || { echo 'guest session closed'; exit 2; }
+p=$(cat /data/local/tmp/oneios/session/xnuhost.pid 2>/dev/null)
+case "$p" in ""|*[!0-9]*) exit 2 ;; esac
+grep -q "xnuhost: session ABI 1, mode takeover, pid ${p}$" /data/local/tmp/oneios/session/xnuhost.log ||
 grep -q 'session: Android takeover' /data/local/tmp/oneios/session/xnuhost.log ||
     { echo 'power injection requires Android takeover'; exit 2; }
 D=
@@ -896,6 +899,14 @@ pub fn inject_power(adb: &Adb) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_power_requires_a_live_takeover_with_the_current_pid() {
+        let script = super::power_script();
+        assert!(script.contains("mode takeover, pid ${p}$"));
+        assert!(script.contains("session: Android takeover"));
+        assert!(script.contains("pmic_pwrkey"));
+        assert!(!script.contains("mode bench"));
+    }
     use super::*;
 
     /// The helper's start is the switch script's line (OneOS `switcher/assets/oneios_switch.sh`, "The guest's

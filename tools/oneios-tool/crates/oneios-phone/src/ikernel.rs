@@ -34,6 +34,45 @@ use std::path::{Path, PathBuf};
 
 /// Where ikernel lives on the phone.
 pub const IK_DIR: &str = "/data/local/tmp/oneios/ikernel";
+/// Preserve the original extension tree on the same filesystem. Never touch
+/// the poster database, the lock-screen provider or any user photo directories.
+const AMBIENT_CLOCK_REPAIR: &str = r#"
+set -eu
+S=/data/local/tmp/oneios
+C=com.apple.ClockPoster.ClockPosterExtension
+P="$S/ikernel-root/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/61/Extensions"
+refuse() { echo "ambient clock: $1"; exit 2; }
+pidof xnuhost ikernel >/dev/null 2>&1 && refuse 'stop iOS first'
+cd "$P/$C" || refuse 'no V54 clock store'
+[ "$(pwd -P)" = "$P/$C" ] || refuse 'unexpected path'
+for d in descriptors staticdescriptors suggestionDescriptors; do
+    [ -d "$d" ] && [ ! -L "$d" ] || refuse 'unexpected descriptor path'
+    entries=$(ls -A "$d") || refuse 'cannot read descriptors'
+    [ -z "$entries" ] || refuse 'descriptor data present'
+done
+[ -d configurations ] && [ ! -L configurations ] || refuse 'no configurations'
+hits=0
+for item in configurations/*; do
+    id=${item##*/}
+    echo "$id" | grep -Eq '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$' || refuse 'unexpected configuration'
+    descriptor="$item/com.apple.posterkit.provider.descriptor.identifier"
+    [ ! -e "$descriptor" ] && [ ! -L "$descriptor" ] || refuse 'configuration has a descriptor'
+    [ -d "$item" ] && [ ! -L "$item" ] && [ -f "$item/com.apple.posterkit.role.identifier" ] &&
+        [ ! -L "$item/com.apple.posterkit.role.identifier" ] &&
+        [ "$(cat "$item/com.apple.posterkit.role.identifier")" = PRPosterRoleAmbient ] || refuse 'non-ambient configuration'
+    n=$(grep -F 'descriptors must have descriptorIdentifiers' "$S/session/xnuhost.log" |
+        grep -Fc "$C:configuration:$id/PRPosterRoleAmbient/" || true)
+    if [ "$n" -ge 2 ]; then hits=$n; fi
+done
+[ "$hits" -ge 2 ] || refuse 'no matching crash loop'
+cd "$P"
+umask 077
+backup=$(mktemp -d "$S/clock-recovery.XXXXXXXX") || exit 2
+pidof xnuhost ikernel >/dev/null 2>&1 && refuse 'session started'
+mv "$C" "$backup/$C"
+echo "ambient clock: saved $C in $backup after $hits matching crashes"
+"#;
+
 /// adb's copy before root checks and places it.
 const PUSH: &str = "/data/local/tmp/oneios-ikernel-push";
 /// The cgroup of every process a boot or a run starts.
@@ -51,6 +90,8 @@ const DEFAULT_MODELS: &str = "SM-S928";
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
+    RepairAmbientClock,
     /// Push `oneios-tool build ikernel`'s output (bin/, guest/, gpu/) to /data/local/tmp/oneios/ikernel, checked
     Stage {
         /// The build's output folder
@@ -1421,6 +1462,12 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Run { opts, timeout, program } => run(&adb, &opts, &program, timeout),
         Command::Boot { opts, gpu, extra } => boot(&adb, &opts, gpu, &extra).map(|_| 0),
         Command::Stop => stop(&adb).map(|_| 0),
+        Command::RepairAmbientClock => {
+            adb.refuse_in_session()?;
+            let reply = adb.root_ok(AMBIENT_CLOCK_REPAIR, "quarantining invalid ambient clock cache")?;
+            println!("{}", reply.trim());
+            Ok(0)
+        }
         Command::Status => status(&adb).map(|_| 0),
         Command::Diff { log, timeout, raw, out, program } => {
             diff(&adb, &log, timeout, raw, out.as_deref(), &program).map(|same| if same { 0 } else { 1 })
@@ -2204,6 +2251,64 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn ambient_clock_quarantine_requires_matching_crashes_and_missing_descriptors() {
+        use std::{fs, os::unix::fs::symlink, process::Command};
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("oneios-clock-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let provider = "com.apple.ClockPoster.ClockPosterExtension";
+        let uuid = "00F6A5E1-6F85-41C6-8BF8-E77E3DB8E7CC";
+        let store =
+            root.join("ikernel-root/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/61");
+        let extension = store.join("Extensions").join(provider);
+        let item = extension.join("configurations").join(uuid);
+        fs::create_dir_all(&item).unwrap();
+        for name in ["descriptors", "staticdescriptors", "suggestionDescriptors"] {
+            fs::create_dir(extension.join(name)).unwrap();
+        }
+        let db = store.join("database.sqlite3");
+        fs::write(&db, "unchanged").unwrap();
+        let role = item.join("com.apple.posterkit.role.identifier");
+        let descriptor = item.join("com.apple.posterkit.provider.descriptor.identifier");
+        fs::write(&role, "PRPosterRoleAmbient").unwrap();
+        fs::create_dir(root.join("session")).unwrap();
+        let log = root.join("session/xnuhost.log");
+        let line = format!(
+            "descriptors must have descriptorIdentifiers {provider}:configuration:{uuid}/PRPosterRoleAmbient/80-0\n"
+        );
+        let run = |active| {
+            let script = super::AMBIENT_CLOCK_REPAIR
+                .replace("S=/data/local/tmp/oneios", "S=$FIXTURE")
+                .replace("pidof xnuhost ikernel", if active { "true" } else { "false" });
+            Command::new("sh").args(["-c", &script]).env("FIXTURE", &root).output().unwrap().status.success()
+        };
+        fs::write(&log, &line).unwrap();
+        assert!(!run(false));
+        fs::write(&log, line.repeat(2)).unwrap();
+        assert!(!run(true));
+        symlink("missing", &descriptor).unwrap();
+        assert!(!run(false));
+        fs::remove_file(&descriptor).unwrap();
+        fs::write(&role, "PRPosterRoleLockScreen").unwrap();
+        assert!(!run(false));
+        fs::write(&role, "PRPosterRoleAmbient").unwrap();
+        let data = extension.join("descriptors/.descriptor");
+        fs::write(&data, "valid").unwrap();
+        assert!(!run(false));
+        fs::remove_file(data).unwrap();
+        assert!(run(false));
+        assert!(!extension.exists());
+        assert!(fs::read_dir(&root).unwrap().any(|entry| entry
+            .unwrap()
+            .path()
+            .join(provider)
+            .join("configurations")
+            .join(uuid)
+            .is_dir()));
+        assert_eq!(fs::read_to_string(db).unwrap(), "unchanged");
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn takeover_status_checks_readiness_without_signing() {
         let script = status_script();

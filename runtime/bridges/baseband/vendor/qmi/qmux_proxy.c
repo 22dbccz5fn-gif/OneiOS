@@ -642,6 +642,50 @@ static bool uim_is_isdr_aid(const uint8_t *v, size_t n)
   return v && n == 1u + sizeof ISDR_AID && v[0] == sizeof ISDR_AID && memcmp(v + 1, ISDR_AID, sizeof ISDR_AID) == 0;
 }
 
+// Native guests can select an explicitly named ordinary UIM app or close their own channel.
+// Do not let implicit selection, a partial ISD-R AID or ambiguous TLVs reach the shared eUICC.
+static bool uim_native_request_allowed(const qmux_proxy *p, uint8_t cid, const qmi_msg *m)
+{
+  if (m->msg == UIM_SEND_APDU) return false;
+  if (m->msg != UIM_OPEN_LOGICAL_CHANNEL && m->msg != UIM_LOGICAL_CHANNEL) return true;
+  uint8_t slot = 0, channel = 0;
+  const uint8_t *aid = NULL;
+  size_t aid_len = 0;
+  for (size_t at = 0; at < m->length; ) {
+    if (m->length - at < 3) return false;
+    uint8_t id = m->tlvs[at];
+    size_t len = (size_t)(m->tlvs[at + 1] | m->tlvs[at + 2] << 8);
+    at += 3;
+    if (len > m->length - at) return false;
+    const uint8_t *v = m->tlvs + at;
+    at += len;
+    switch (id) {
+    case 0x01:
+      if (slot || len != 1 || v[0] < 1 || v[0] > 2) return false;
+      slot = v[0];
+      break;
+    case 0x10:
+      if (aid || len < 6 || len > 17 || v[0] != len - 1) return false;
+      aid = v + 1;
+      aid_len = len - 1;
+      break;
+    case 0x11:
+      if (m->msg != UIM_LOGICAL_CHANNEL) break;
+      if (channel || len != 1 || v[0] < 1 || v[0] > 19) return false;
+      channel = v[0];
+      break;
+    }
+  }
+  if (!slot) return false;
+  if (aid) return !channel && memcmp(aid, ISDR_AID, aid_len) != 0;
+  if (m->msg != UIM_LOGICAL_CHANNEL || !channel) return false;
+  for (unsigned i = 0; i < MAX_UIM_CHANNELS; i++) {
+    if (p->uim_channels[i].active && !p->uim_channels[i].is_isdr && p->uim_channels[i].cid == cid &&
+        p->uim_channels[i].slot == slot && p->uim_channels[i].channel == channel) return true;
+  }
+  return false;
+}
+
 static void uim_channel_record(qmux_proxy *p, uint8_t cid, uint8_t slot, uint8_t ch, bool is_isdr)
 {
   if (!slot || !ch || ch > 19) return;
@@ -1258,6 +1302,10 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     if (service == SVC_BSP && bsp_handle(p, c, &m)) return;
     if (service == SVC_RFS && rfs_handle(p, c, &m)) return;
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_NOT_SUPPORTED, NULL, 0, "fake service");
+    return;
+  }
+  if (service == SVC_UIM && p->cfg.block_euicc_management && !uim_native_request_allowed(p, (uint8_t)cid, &m)) {
+    reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_NOT_SUPPORTED, NULL, 0, "eUICC management unavailable");
     return;
   }
   const qmux_rule *r = find_rule(p, service, m.msg, &m);

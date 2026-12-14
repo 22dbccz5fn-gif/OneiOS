@@ -6,6 +6,9 @@ impl Backend {
     pub fn start(_simulated: bool, _send: super::Callback) -> std::io::Result<Self> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
+    pub fn start_for_native_guest(simulated: bool, send: super::Callback) -> std::io::Result<Self> {
+        Self::start(simulated, send)
+    }
     pub fn push(&self, _kind: u16, _bytes: &[u8]) {}
     pub fn current(&self, _generation: u64) -> bool {
         false

@@ -29,7 +29,14 @@ struct RawCall {
 }
 
 unsafe extern "C" {
-    fn oneios_qmux_new(interface: u32, simulated: bool, out: RawFn, calls: CallsFn, ctx: *mut c_void) -> *mut c_void;
+    fn oneios_qmux_new(
+        interface: u32,
+        simulated: bool,
+        block_euicc_management: bool,
+        out: RawFn,
+        calls: CallsFn,
+        ctx: *mut c_void,
+    ) -> *mut c_void;
     fn oneios_qmux_push(p: *mut c_void, data: *const u8, len: usize);
     fn oneios_qmux_free(p: *mut c_void);
     fn oneios_data_new(out: DataFn, ctx: *mut c_void) -> *mut c_void;
@@ -98,14 +105,21 @@ struct Pipe {
     packets: bool,
 }
 impl Pipe {
-    fn open(shared: &Arc<Shared>, generation: u64, interface: u32, packets: bool, simulated: bool) -> Option<Self> {
+    fn open(
+        shared: &Arc<Shared>,
+        generation: u64,
+        interface: u32,
+        packets: bool,
+        simulated: bool,
+        block_euicc_management: bool,
+    ) -> Option<Self> {
         let ctx = Box::new(Context { shared: shared.clone(), generation, interface });
         // SAFETY: the context lives in the Pipe until after free joins the C readers.
         let ptr = unsafe {
             if packets {
                 oneios_data_new(data, ctx.pointer())
             } else {
-                oneios_qmux_new(interface, simulated, raw, calls, ctx.pointer())
+                oneios_qmux_new(interface, simulated, block_euicc_management, raw, calls, ctx.pointer())
             }
         };
         Some(Self { raw: NonNull::new(ptr)?, _context: ctx, packets })
@@ -145,6 +159,18 @@ pub struct Backend {
 }
 impl Backend {
     pub fn start(simulated: bool, send: super::Callback) -> std::io::Result<Self> {
+        Self::start_with_policy(simulated, false, send)
+    }
+
+    pub fn start_for_native_guest(simulated: bool, send: super::Callback) -> std::io::Result<Self> {
+        Self::start_with_policy(simulated, true, send)
+    }
+
+    fn start_with_policy(
+        simulated: bool,
+        block_euicc_management: bool,
+        send: super::Callback,
+    ) -> std::io::Result<Self> {
         let (queue, recv) = mpsc::sync_channel::<Event>(128);
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
@@ -206,7 +232,8 @@ impl Backend {
                         Some(Request::Open(interface)) => {
                             let slot = &mut slots[(interface - OB_BB_IF_QMUX1) as usize];
                             if slot.is_none() {
-                                *slot = Pipe::open(&state, generation, interface, false, simulated);
+                                *slot =
+                                    Pipe::open(&state, generation, interface, false, simulated, block_euicc_management);
                             }
                             send_state(slot.is_some());
                         }
@@ -222,7 +249,7 @@ impl Backend {
                         }
                         Some(Request::Packet { unit, ip: bytes }) if !simulated => {
                             if ip.is_none() {
-                                ip = Pipe::open(&state, generation, 0, true, false);
+                                ip = Pipe::open(&state, generation, 0, true, false, block_euicc_management);
                             }
                             if let Some(pipe) = &ip {
                                 pipe.push(unit, bytes);

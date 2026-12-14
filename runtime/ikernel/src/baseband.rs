@@ -7,7 +7,7 @@
 //! Ports OneiOS's working hosted driver (`kernel/patches/oneios-hosted/baseband/OneiOSBaseband.cpp`) to `ikernel`'s
 //! native Rust user-space kernel and connects over `<scratch>/baseband.sock` (`OBB1` framed stream, same-UID
 //! `SO_PEERCRED` verified) to xnuhost's [`baseband_link::BasebandServer`] (`onebridges::baseband::backend::Backend`
-//! Qualcomm QRTR/QMUX + `rmnet_data*` + `euicc`).
+//! Qualcomm QRTR/QMUX + `rmnet_data*`). Shared eUICC profile management remains outside this guest link.
 //!
 //! What iOS 27 (`24B156`, `iPhone18,2` / `V54AP`) `CommCenter` (`libIOABP.dylib`, `libPCITransport.dylib`,
 //! `libTelephonyBasebandDynamic.dylib`) and `locationd` open:
@@ -59,13 +59,11 @@ pub const WIRE_BB_PACKET: u16 = 6;
 
 pub const WIRE_BB_INFO_REQ: u16 = 0x0010;
 pub const WIRE_BB_INFO_RESP: u16 = 0x0011;
-pub const WIRE_BB_EUICC_REQ: u16 = 0x0012;
-pub const WIRE_BB_EUICC_RESP: u16 = 0x0013;
+#[cfg(test)]
+const WIRE_BB_EUICC_REQ: u16 = 0x0012;
 pub const WIRE_BB_SET_POWER_REQ: u16 = 0x0014;
 pub const WIRE_BB_SET_DATA_REQ: u16 = 0x0015;
 pub const WIRE_BB_CTRL_RESP: u16 = 0x0016;
-
-pub const EUICC_OP_GET_PROFILES: u8 = 1;
 
 // Interface identifiers (matching `runtime/bridges/proto/bridge.rs` and `OneiOSBaseband.cpp`).
 pub const OB_BB_IF_PBL: u32 = 0;
@@ -1393,7 +1391,7 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 }
             }
         }
-        WIRE_BB_INFO_RESP | WIRE_BB_EUICC_RESP | WIRE_BB_CTRL_RESP if payload.len() >= 4 => {
+        WIRE_BB_INFO_RESP | WIRE_BB_CTRL_RESP if payload.len() >= 4 => {
             let req_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
             let mut st = state_lock();
             if let Some(waiter) = st.sync_replies.get_mut(&req_id) {
@@ -1906,39 +1904,8 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                 Err(e) => e,
             }
         }
-        // OneiOS extension: 0x41 query read-only eUICC profile counts for slot (scalars[0] = 1 or 2).
-        SEL_ONEIOS_QUERY_EUICC => {
-            let slot = u8::try_from(in0).unwrap_or(0);
-            match host_rpc(
-                WIRE_BB_EUICC_REQ,
-                |id| {
-                    let mut b = [0u8; 8];
-                    b[0..4].copy_from_slice(&id.to_le_bytes());
-                    b[4] = EUICC_OP_GET_PROFILES;
-                    b[5] = slot;
-                    b.to_vec()
-                },
-                Duration::from_millis(3000),
-            ) {
-                Ok(raw) if raw.len() == 24 => {
-                    let st = i32::from_le_bytes(raw[4..8].try_into().unwrap());
-                    if st != 0 {
-                        return kIOReturnBadArgument;
-                    }
-                    let enabled = u32::from_le_bytes(raw[12..16].try_into().unwrap());
-                    let disabled = u32::from_le_bytes(raw[16..20].try_into().unwrap());
-                    let unknown = u32::from_le_bytes(raw[20..24].try_into().unwrap());
-                    if resp.scalars.len() >= 3 {
-                        resp.scalars[0] = u64::from(enabled);
-                        resp.scalars[1] = u64::from(disabled);
-                        resp.scalars[2] = u64::from(unknown);
-                    }
-                    kIOReturnSuccess
-                }
-                Ok(_) => kIOReturnError,
-                Err(e) => e,
-            }
-        }
+        // Legacy OneiOS profile query must not inspect the host's shared eUICC.
+        SEL_ONEIOS_QUERY_EUICC => kIOReturnUnsupported,
         // OneiOS extension: 0x42 set radio power (scalars[0]: 0=low-power, 1=online).
         SEL_ONEIOS_SET_RADIO_POWER => {
             let on = in0 != 0;
@@ -2755,18 +2722,7 @@ mod tests {
                         WIRE_BB_PACKET => {
                             let _ = stream.write_all(&encode_wire_frame(WIRE_BB_PACKET, &payload).unwrap());
                         }
-                        WIRE_BB_EUICC_REQ => {
-                            let req_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                            let op = payload[4];
-                            let slot = payload[5];
-                            let mut resp = [0u8; 24];
-                            resp[0..4].copy_from_slice(&req_id.to_le_bytes());
-                            resp[8] = slot;
-                            resp[9] = op;
-                            resp[12..16].copy_from_slice(&2u32.to_le_bytes()); // enabled = 2
-                            resp[16..20].copy_from_slice(&1u32.to_le_bytes()); // disabled = 1
-                            let _ = stream.write_all(&encode_wire_frame(WIRE_BB_EUICC_RESP, &resp).unwrap());
-                        }
+                        WIRE_BB_EUICC_REQ => panic!("profile queries must stay local to the host"),
                         WIRE_BB_SET_POWER_REQ => {
                             let req_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                             let on = u32::from(payload[4] != 0);
@@ -2842,7 +2798,7 @@ mod tests {
         }
         assert_eq!(seen_events, vec![3, 5, 1]);
 
-        // OneiOS eUICC query extension via AppleBasebandUserClient.
+        // Older callers receive an explicit refusal without any request reaching the modem bridge.
         assert_eq!(
             external_method(
                 plat,
@@ -2854,9 +2810,8 @@ mod tests {
                 },
                 &mut resp
             ),
-            kIOReturnSuccess
+            kIOReturnUnsupported
         );
-        assert_eq!(resp.scalars, vec![2, 1, 0]);
 
         // 2. Control client open/close/readLogsAsync.
         let ctrl = open_user_client(ServiceKind::Control, 0, 11).unwrap();

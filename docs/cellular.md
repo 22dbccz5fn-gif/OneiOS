@@ -303,21 +303,21 @@ On a test phone, confirm that the guest opens its modem channel, then check regi
 ordinary calls/texts on a consenting test line. Verify the same functions after returning to One UI. Do not use the
 experiment for emergency or critical calls. To revert, set `s26-cellular=0` and start a new session.
 
-### Read-only native eUICC discovery (Takeover)
+### Native iKernel eUICC boundary (Takeover)
 
-On iKernel, the OneiOS-specific AppleBaseband selector `0x41` requests profile counts for slot 1 or 2.
-The host accepts only `EUICC_OP_GET_PROFILES` on that wire request. The separate QMUX UIM path allows
-selected read-only ES10 queries on a tracked ISD-R logical channel. Neither interface binds iOS Settings
-or CellularPlanDaemon to a profile manager for carrier-authorized download, installation, enable, disable
-or removal. Counts alone cannot identify a profile for deletion.
+iKernel refuses access to the shared eUICC profile store. AppleBaseband selector `0x41` and its legacy
+host request return an unsupported error, and modem info leaves the profile fields clear. The native
+QMUX branch denies raw UIM APDUs and ISD-R logical channel selection. Regular SIM status and network
+registration still use the physical modem and its ready subscriptions. This boundary does not assign
+a dedicated SIM or eUICC to iOS.
 
-With this runtime staged and iOS already running in exclusive Takeover on a supported S24/S25 Ultra, run
+The host-only diagnostic can query the phone's shared eUICC. With iOS running in exclusive Takeover on a supported S24/S25 Ultra, run
 `oneios-tool phone sim profiles --slot 1` (or `--slot 2` to query that physical modem slot).
 This sends only GSMA ES10c GetProfilesInfo through a private QMI UIM logical channel over QRTR and closes the channel
 on success or error. It does not use Android Settings, show identifiers, select a line, provision, enable, or delete
-anything. The runtime helper prints enabled/disabled/unknown counts only. An empty list is distinct from failure.
-The query is deliberately not exposed to guest applications as raw SIM/APDU access. Native settings UI and profile
-mutations are separate work. Host tests are not proof that the Samsung firmware accepts this query in Takeover.
+anything. The counts describe shared hardware, and an empty list is distinct from failure. Isolated iOS profile
+management requires a verified eUICC ownership boundary before download, installation, enable, disable, or removal
+can be exposed to iOS Settings. Dual SIM status and separate logical slot numbers do not establish that boundary.
 
 References: [GSMA SGP.22](https://www.gsma.com/solutions-and-impact/technologies/esim/esim-specification/),
 [libqmi UIM wire schema](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-uim.json),

@@ -11,6 +11,7 @@
 #     "not attached" is re-armed (sys.usb.config none, then One UI's), twice per plug-in at most; it ends on
 #     usb-watch.off and when the session is over; with USB debugging off it does nothing;
 #   - Android takeover replaces accessory,adb with adb using the same re-arm budget and restores One UI's config;
+#   - a failed S24 Ultra composite gets adb alone on the second takeover re-arm, then One UI's config on return;
 #   - the return (oneios_return.sh --usb-restore) puts back only what differs, through init or by the UDC file;
 #   - the session's order: the record in step 1, the watcher after the framework's stop, the watcher ended in the
 #     return's first step and the restore before One UI's zygote starts; no listing of /sys/class/udc or the gadget.
@@ -43,6 +44,14 @@ case "$1" in
   sys.usb.config)
     set_ "$1" "$2"
     [ -e "$T/.fake/no-usb-init" ] && exit 0
+    if [ -e "$T/.fake/blocked-composite" ]; then
+      chmod u+w "$T/config/usb_gadget/g1/UDC"
+      if [ "$2" = sec_charging,adb ]; then
+        set_ init.svc.adbd running; set_ sys.usb.ffs.ready 1; set_ sys.usb.state "$2"
+        chmod a-w "$T/config/usb_gadget/g1/UDC"
+        exit 0
+      fi
+    fi
     if [ "$2" = none ]; then
       : > "$T/config/usb_gadget/g1/UDC"; set_ init.svc.adbd stopped; set_ sys.usb.ffs.ready 0
     else
@@ -375,6 +384,67 @@ SH
   [ -e "$U/.fake/settings-timed-out" ] && [ ! -e "$U/log/setprop" ] && [ ! -s "$U/config/usb_gadget/g1/UDC" ] &&
     ok "usb re-arm (settings timed out): uses bounded read and discards failed output" || bad "usb re-arm (settings timeout)" "$(setprops)"
   rm -f "$U/bin/timeout"
+
+  # Boot 36: the Samsung composite fails to bind even with ffs.ready=1.
+  # Run 18 deterministic ticks, enough for a third attempt if the budget broke.
+  cat > "$U/bin/sleep" <<'SH'
+#!/bin/sh
+[ "$1" = 3 ] || exit 0
+C=$ONEIOS_TEST_ROOT/data/local/tmp/oneios/control
+read -r ticks < "$C/ticks"
+echo "$((ticks + 1))" > "$C/ticks"
+if [ "$ticks" = 17 ]; then touch "$C/usb-watch.off"; fi
+SH
+  rm -f "$U/bin/settings" "$g/configs/b.1/f1"
+  mkdir -p "$g/functions"/{ffs.mtp,ss_acm.0,ss_mon.mtp}
+  ln -s "$g/functions/ffs.mtp" "$g/configs/b.1/f1"
+  ln -s "$g/functions/ss_acm.0" "$g/configs/b.1/f2"
+  ln -s "$g/functions/ffs.adb" "$g/configs/b.1/f3"
+  ln -s "$g/functions/ss_mon.mtp" "$g/configs/b.1/f4"
+  composite_case() {
+    props; echo "$1" > "$C/base/mode"; echo 0 > "$C/ticks"
+    rm -f "$C/usb-watch.off"
+    setp ro.product.model "${2:-SM-S928B}"; setp init.svc.zygote stopped
+    setp sys.usb.config sec_charging,adb; setp sys.usb.state sec_charging,adb
+    setp persist.sys.usb.config sec_charging,adb
+    run_sw --usb-save > /dev/null
+    : > "$g/UDC"; chmod a-w "$g/UDC"
+    printf 'not attached' > "$U/sys/class/udc/$CTRL/state"
+    touch "$U/.fake/blocked-composite"
+    timeout 10 env ONEIOS_TEST_ROOT="$U" sh "$SW" --usb-watch > "$U/composite.log" 2>&1 &&
+      grep -q 'ended (control/usb-watch.off)' "$U/composite.log" || bad "usb watcher: composite did not end"
+    rm -f "$U/.fake/blocked-composite"; chmod u+w "$g/UDC"
+  }
+  local normal='sys.usb.config none|sys.usb.config sec_charging,adb|'
+  composite_case hosted
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: hosted never selects adb alone for failed Samsung composite" ||
+    bad "usb watcher: hosted composite" "$(setprops)"
+  touch "$C/../usb-mux.on"
+  composite_case takeover
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: no adb-only fallback with native mux" || bad "usb watcher: mux composite" "$(setprops)"
+  rm -f "$C/../usb-mux.on"
+  composite_case takeover SM-S938B
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: other models retain composite policy" || bad "usb watcher: wrong model" "$(setprops)"
+  ln -s "$g/functions/extra" "$g/configs/b.1/f5"
+  composite_case takeover
+  [ "$(setprops)" = "$normal$normal" ] &&
+    ok "usb watcher: additional function prevents adb-only fallback" || bad "usb watcher: extra function" "$(setprops)"
+  rm -f "$g/configs/b.1/f5"
+  composite_case takeover
+  [ "$(setprops)" = "${normal}sys.usb.config none|sys.usb.config adb|" ] &&
+    grep -q 'could not be written after the re-arm (EACCES)' "$U/composite.log" &&
+    ! grep -qF "$U/" "$U/composite.log" &&
+    grep -qx "$CTRL" "$g/UDC" && grep -qx 'config=sec_charging,adb' "$C/base/usb" &&
+    [ "$(prop persist.sys.usb.config)" = sec_charging,adb ] &&
+    ok "usb watcher: rejected Samsung rebind uses second slot for adb alone, preserves baseline" ||
+    bad "usb watcher: Samsung fallback" "$(setprops)"
+  check "usb return: restores Samsung composite after adb-only fallback" 0 "usb: sys.usb.config adb -> sec_charging,adb" \
+    env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ "$(prop sys.usb.state)" = sec_charging,adb ] && grep -qx "$CTRL" "$g/UDC" &&
+    ok "usb return: Samsung composite bound again" || bad "usb return: Samsung composite" "$(setprops)"
 
   # ---- the session's order, and no listing
   line() { grep -n -m1 -F -- "$2" "$1" | cut -d: -f1; }

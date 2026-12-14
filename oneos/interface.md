@@ -471,8 +471,9 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    in init's namespace and the root cgroup, never in xnuhost's; not a realtime thread; `control/usb.log`) reads the
    cable every 3 s (`/sys/class/power_supply/usb/online > 0`, or `/sys/class/power_supply/ac/online > 0` for USB-C PD
    host ports on Samsung `sec-battery`) and logs the full gadget state when the cable changes or every 30 s when
-   different. Unplugged puts it offline immediately (zero writes while unplugged); two consecutive online samples are
-   required to come online (so a single-sample VBUS bounce never triggers writes or resets the re-arm budget). Online,
+   different. The watcher reads single-line kernel attributes with shell builtins and shares each full sample
+   with that tick's repair checks. Unplugging immediately suspends writes. It takes two consecutive online
+   samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. Online,
    at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects
    `adb` alone for the session. If `sys.usb.config` or `sys.usb.state` reports `accessory`, the watcher re-arms the
    gadget through `none` and the session config. This takes Android Auto's Android Open Accessory function out of
@@ -486,6 +487,13 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    with `sys.usb.ffs.ready != 1` (`sys.usb.config none`, then the session config, then writing the UDC if still empty;
    twice per debounced plug-in at most, so a wall charger that never enumerates is left alone). With USB debugging off
    it does nothing.
+
+   After a rejected UDC write the watcher rechecks the binding, config, cable and session before cycling USB.
+   On an SM-S928 takeover only, if One UI's `sec_charging,adb` composite still fails to bind after its first
+   re-arm and the next bind also fails, the second attempt can request `adb` alone for this session. This
+   requires the known Samsung function links, the original controller, stopped zygote, ready FunctionFS and
+   no native mux. The switch record and persistent settings stay intact. See the
+   [USB watcher handoff](../docs/port-handoff/usb-watcher.md) for the Boot 36 evidence and validation limits.
 3. **At the return** the watcher ends in step 1 (`control/usb-watch.off`, then its pid; it also ends on the state
    `returning`), and in step 4, before One UI's zygote starts, `usb_restore` puts `sys.usb.config` (with its triggers),
    `adbd` and the UDC file back where they differ from the record if debugging was enabled at the switch. This

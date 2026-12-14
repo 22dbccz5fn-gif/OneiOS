@@ -36,7 +36,7 @@
 # software watchdog closed and fed, the cgroup oneios_session (xnuhost's own),
 # OneOS's boot screen on a surfaceflinger layer until the guest's first frame,
 # and, with USB debugging on, the USB watcher's repairs (sys.usb.config, adbd
-# and the gadget's UDC, using adb alone when the takeover's saved config has Android Open Accessory).
+# and the gadget's UDC, using adb alone for takeover accessory or a failed S24 Ultra composite).
 #
 # The ways back to One UI, none of which needs anything from the guest
 # (docs/oneios.md, "Getting back to One UI"):
@@ -1024,16 +1024,32 @@ usb_name() { # a controller name that is one path component, else nothing
 }
 usb_has_adb() { case ",$1," in *,adb,*) return 0 ;; esac; return 1; }
 usb_has_accessory() { case ",$1," in *,accessory,*) return 0 ;; esac; return 1; }
-usb_now() { # the gadget as it is now, on one line
-    _uc=$(usb_name "$(getprop sys.usb.controller)")
-    _us=""; [ -z "$_uc" ] || _us=$(usb_read "$T/sys/class/udc/$_uc/state")
-    _uo=$(usb_read "$T/sys/class/power_supply/usb/online")
-    _ao=""
-    case "$_uo" in ''|0|*[!0-9]*)
-        _ao=$(usb_read "$T/sys/class/power_supply/ac/online")
-        case "$_ao" in ''|0|*[!0-9]*) _ao="" ;; *) _ao=" (ac $_ao)" ;; esac ;;
+# Kernel attributes are single lines. Clear each value before read, but keep
+# data returned at EOF. No subshell or head | tr for each attribute.
+usb_binding() {
+    bound=""; IFS= read -r bound 2>/dev/null < "$UDC_FILE" || :
+    b=$bound; [ "$b" != none ] || b=""
+}
+usb_udc_state() {
+    udc_state=""; IFS= read -r udc_state 2>/dev/null < "$T/sys/class/udc/$1/state" || :
+}
+usb_cable() {
+    cable_raw=""; IFS= read -r cable_raw 2>/dev/null < "$T/sys/class/power_supply/usb/online" || :
+    cable=0; _ac=""
+    case "$cable_raw" in
+        ''|0|*[!0-9]*)
+            IFS= read -r _ac 2>/dev/null < "$T/sys/class/power_supply/ac/online" || :
+            case "$_ac" in ''|0|*[!0-9]*) _ac="" ;; *) cable=1; _ac=" (ac $_ac)" ;; esac ;;
+        *) cable=1 ;;
     esac
-    echo "state $(getprop sys.usb.state), config $(getprop sys.usb.config), UDC ${_uc:-?} ${_us:-?}; bound '$(usb_read "$UDC_FILE")', adbd $(getprop init.svc.adbd), ffs.ready $(getprop sys.usb.ffs.ready), cable ${_uo}${_ao}"
+}
+usb_now() { # full sample, also used by this tick's repair checks
+    _uc=$(usb_name "$(getprop sys.usb.controller)")
+    udc_state=""; [ -z "$_uc" ] || usb_udc_state "$_uc"
+    ust=$(getprop sys.usb.state); cfg=$(getprop sys.usb.config)
+    usb_binding
+    adbd=$(getprop init.svc.adbd); ffs=$(getprop sys.usb.ffs.ready)
+    now="state $ust, config $cfg, UDC ${_uc:-?} ${udc_state:-?}; bound '$bound', adbd $adbd, ffs.ready $ffs, cable ${cable_raw}${_ac}"
 }
 usb_save() {
     _cfg=$(getprop sys.usb.config)
@@ -1070,7 +1086,8 @@ usb_save() {
             echo "mux_pid=$(usb_read "$_g/idProduct")"
         fi
     } > "$CTL/base/usb"
-    echo "USB of One UI: $(usb_now); USB debugging $([ $_adb = 1 ] && echo on || echo off)"
+    usb_cable; usb_now
+    echo "USB of One UI: $now; USB debugging $([ $_adb = 1 ] && echo on || echo off)"
 }
 
 # --- INTERNAL MODES --------------------------------------------------------
@@ -1249,9 +1266,9 @@ case "$MODE" in
         CFG=$(conf "$U" config)
         usb_has_adb "$CFG" || CFG=$(conf "$U" persist)
         usb_has_adb "$CFG" || CFG=adb
-        BLOCK_AOA=0
+        TAKEOVER_USB=0
         if [ "$(cat "$CTL/base/mode" 2>/dev/null)" = takeover ]; then
-            BLOCK_AOA=1
+            TAKEOVER_USB=1
             usb_has_accessory "$CFG" && CFG=adb
         fi
         CTRL=$(usb_name "$(conf "$U" controller)")
@@ -1267,40 +1284,91 @@ case "$MODE" in
         fi
         OFF=""; [ "$REPAIR" = 1 ] || OFF=" (repairs are off: logged only; remove $STAGE/usb-repair.off to turn them on)"
         act() { [ "$REPAIR" = 1 ] || return 0; "$@"; }
-        udc_put() { [ "$REPAIR" = 1 ] || return 0; echo "$1" 2>/dev/null > "$UDC_FILE"; }
+        udc_put() {
+            [ "$REPAIR" = 1 ] || return 0
+            # Keep only a known errno label, never the shell's diagnostic.
+            if err=$(export LC_ALL=C; printf '%s\n' "$1" 2>&1 > "$UDC_FILE"); then return 0; fi
+            case "$err" in
+                *"No such device or address"*) bind_error=ENXIO ;;
+                *"No such device"*) bind_error=ENODEV ;;
+                *"Device or resource busy"*) bind_error=EBUSY ;;
+                *"Invalid argument"*) bind_error=EINVAL ;;
+                *"Cannot assign requested address"*) bind_error=EADDRNOTAVAIL ;;
+                *"Permission denied"*) bind_error=EACCES ;;
+                *"Operation not permitted"*) bind_error=EPERM ;;
+                *) bind_error=unknown ;;
+            esac
+            return 1
+        }
         usb_ffs_ready() { [ "$(getprop sys.usb.configfs)" != 1 ] || [ "$(getprop sys.usb.ffs.ready)" = 1 ]; }
+        # Boot 36: One UI's sec_charging,adb also includes ffs.mtp. The
+        # composite stayed unbound even with adbd running and ffs.ready=1.
+        # Spend only the second existing re-arm on adb alone. Match the
+        # saved and live Samsung gadget, never edit links or the baseline.
+        usb_failed_composite() {
+            [ "$failed_bind" = 1 ] && [ "$tries" = 1 ] && [ "$REPAIR" = 1 ] &&
+                [ "$TAKEOVER_USB" = 1 ] && [ "$CFG" = sec_charging,adb ] && [ "$cfg" = "$CFG" ] &&
+                [ "$BOUND" = "$CTRL" ] && [ "$(conf "$U" config)" = "$CFG" ] || return 1
+            case "$(getprop ro.product.model)" in SM-S928*) ;; *) return 1 ;; esac
+            _g="$T/config/usb_gadget/g1"; _d="$_g/configs/b.1"
+            [ ! -e "$STAGE/usb-mux.on" ] && [ ! -e "$SESSION/usb-mux/changed" ] &&
+                [ ! -e "$_g/functions/ffs.oneios" ] && [ ! -L "$_d/oneios_mux" ] &&
+                [ "$_d/f1" -ef "$_g/functions/ffs.mtp" ] && [ "$_d/f2" -ef "$_g/functions/ss_acm.0" ] &&
+                [ "$_d/f3" -ef "$_g/functions/ffs.adb" ] && [ "$_d/f4" -ef "$_g/functions/ss_mon.mtp" ] &&
+                [ ! -L "$_d/f5" ] || return 1
+            [ "$(getprop init.svc.zygote)" = stopped ] && [ "$(getprop sys.usb.controller)" = "$CTRL" ] &&
+                [ "$(getprop sys.usb.state)" = "$CFG" ] && [ "$(getprop sys.usb.configfs)" = 1 ] &&
+                [ "$(getprop sys.usb.ffs.ready)" = 1 ] || return 1
+            usb_udc_state "$CTRL"
+            [ "$udc_state" = "not attached" ] && [ -r "$UDC_FILE" ]
+        }
+        usb_bind_failed() {
+            usay "the gadget was unbound: UDC $CTRL could not be written ($bind_error)"
+            fix=$n
+            [ $tries -lt 2 ] || return 0
+            fallback=0
+            usb_failed_composite && fallback=1
+            # A concurrent bind can itself cause EBUSY. Recheck before
+            # cycling the gadget, including after the extra ownership checks.
+            [ "$(getprop sys.usb.config)" = "$cfg" ] || return 0
+            usb_cable
+            if [ "$cable" != 1 ]; then offline=1; online_samples=0; return 0; fi
+            usb_binding
+            [ -z "$b" ] && [ ! -e "$CTL/usb-watch.off" ] || return 0
+            st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
+            case "$st" in starting|running) ;; *) return 0 ;; esac
+            if [ "$fallback" = 1 ] && [ "$st" = running ]; then
+                CFG=adb
+                usay "Samsung composite still unbound after re-arm: using adb alone for takeover"
+            fi
+            usb_rearm_gadget "the gadget was unbound and UDC $CTRL write failed"
+        }
         usb_rearm_gadget() {
+            failed_bind=0
             tries=$((tries + 1)); fix=$n
             usay "$1: re-armed (sys.usb.config none, then $CFG; $tries of 2 for this plug-in)$OFF"
             act setprop sys.usb.config none
             sleep 1
             act setprop sys.usb.config "$CFG"
             sleep 2
-            b=$(usb_read "$UDC_FILE"); [ "$b" != none ] || b=""
+            usb_binding
             if [ -n "$CTRL" ] && [ -z "$b" ] && usb_ffs_ready; then
                 if udc_put "$CTRL"; then usay "UDC $CTRL written after the re-arm$OFF"
-                else usay "UDC $CTRL could not be written after the re-arm"; fi
+                else
+                    failed_bind=1
+                    usay "UDC $CTRL could not be written after the re-arm ($bind_error)"
+                fi
             fi
         }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
-        last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0
+        last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0; failed_bind=0
         while [ ! -e "$CTL/usb-watch.off" ]; do
-            # The shell's own read for the state and the cable (no process per sample, as --cpu-cap does). The
-            # gadget's whole line (usb_now: about 15 processes) only when the cable changed and every 10th sample (30 s):
-            # it is a log line only, the repairs below read what they need (2026-12-08, S25+ procs: watchers at 21 % of a core).
             st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
             case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
-            # A sysfs read may yield data without a newline; keep it even if read reports EOF.
-            # Accept any positive integer on usb/online, or ac/online for USB-C PD host ports on Samsung sec-battery.
-            cable_raw=""; IFS= read -r cable_raw 2>/dev/null < "$T/sys/class/power_supply/usb/online" || :
-            cable=0
-            case "$cable_raw" in ''|0|*[!0-9]*) ;; *) cable=1 ;; esac
-            if [ "$cable" = 0 ]; then
-                _ac=""; IFS= read -r _ac 2>/dev/null < "$T/sys/class/power_supply/ac/online" || :
-                case "$_ac" in ''|0|*[!0-9]*) ;; *) cable=1 ;; esac
-            fi
+            usb_cable
+            full=0
             if [ "$cable" != "$was_cable" ] || [ $((n % 10)) = 0 ]; then
-                now=$(usb_now)
+                usb_now; full=1
                 [ "$now" = "$last" ] || { usay "$now"; last=$now; }
                 was_cable=$cable
             fi
@@ -1313,24 +1381,27 @@ case "$MODE" in
             elif [ "$offline" = 1 ]; then
                 online_samples=$((online_samples + 1))
                 if [ "$online_samples" -ge 2 ]; then
-                    offline=0; plug=$n; tries=0
+                    offline=0; plug=$n; tries=0; failed_bind=0
                     usay "cable=1 for two samples in a row: online after debounce; USB repairs may resume"
                 else
                     usay "cable=1 once: still offline (1 of 2 samples)"
                 fi
             fi
             if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
-                cfg=$(getprop sys.usb.config)
-                b=$(usb_read "$UDC_FILE"); [ "$b" != none ] || b=""
-                if [ "$BLOCK_AOA" = 1 ] && usb_has_accessory "$cfg"; then
+                if [ "$full" = 0 ]; then
+                    cfg=$(getprop sys.usb.config); usb_binding
+                    adbd=$(getprop init.svc.adbd)
+                fi
+                [ -z "$b" ] || failed_bind=0
+                if [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
                     if [ $tries -lt 2 ]; then
                         usb_rearm_gadget "Android Open Accessory in sys.usb.config '$cfg'"
                     fi
                 elif ! usb_has_adb "$cfg"; then
                     usay "adb is gone from the gadget (config '$cfg'): sys.usb.config $CFG again$OFF"
                     act setprop sys.usb.config "$CFG"; fix=$n
-                elif [ "$(getprop init.svc.adbd)" != running ]; then
-                    usay "adbd is '$(getprop init.svc.adbd)': ctl.start adbd$OFF"
+                elif [ "$adbd" != running ]; then
+                    usay "adbd is '$adbd': ctl.start adbd$OFF"
                     act setprop ctl.start adbd; fix=$n
                 elif [ -n "$CTRL" ] && [ -z "$b" ]; then
                     if ! usb_ffs_ready; then
@@ -1341,28 +1412,24 @@ case "$MODE" in
                         usay "the gadget was unbound: UDC $CTRL written$OFF"
                         fix=$n
                     else
-                        usay "the gadget was unbound: UDC $CTRL could not be written (adbd's endpoints not ready yet?)"
-                        if [ $tries -lt 2 ]; then
-                            usb_rearm_gadget "the gadget was unbound and UDC $CTRL write failed"
-                        else
-                            fix=$n
-                        fi
+                        usb_bind_failed
                     fi
                 elif [ "$cable" = 1 ] && [ -n "$CTRL" ] && [ $tries -lt 2 ] && [ $((n - plug)) -ge 5 ]; then
-                    ust=$(getprop sys.usb.state)
-                    st=$(usb_read "$T/sys/class/udc/$CTRL/state")
+                    [ "$full" = 1 ] || ust=$(getprop sys.usb.state)
+                    if [ "$full" = 0 ] || [ "$_uc" != "$CTRL" ]; then usb_udc_state "$CTRL"; fi
                     reason=""
-                    if [ "$BLOCK_AOA" = 1 ] && usb_has_accessory "$ust"; then
+                    if [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$ust"; then
                         reason="Android Open Accessory in sys.usb.state '$ust'"
                     elif [ -n "$ust" ] && ! usb_has_adb "$ust"; then
                         reason="sys.usb.state is '$ust' (no adb; config '$cfg')"
                     else
-                        case "$st" in
+                        case "$udc_state" in
                             "not attached"|attached|powered)
-                                reason="a cable is in for $(((n - plug) * EVERY)) s and UDC $CTRL is '$st'" ;;
+                                reason="a cable is in for $(((n - plug) * EVERY)) s and UDC $CTRL is '$udc_state'" ;;
                             *)
-                                if [ "$(getprop sys.usb.configfs)" = 1 ] && [ "$(getprop sys.usb.ffs.ready)" != 1 ]; then
-                                    reason="a cable is in for $(((n - plug) * EVERY)) s and sys.usb.ffs.ready is '$(getprop sys.usb.ffs.ready)'"
+                                if [ "$(getprop sys.usb.configfs)" = 1 ]; then
+                                    [ "$full" = 1 ] || ffs=$(getprop sys.usb.ffs.ready)
+                                    [ "$ffs" = 1 ] || reason="a cable is in for $(((n - plug) * EVERY)) s and sys.usb.ffs.ready is '$ffs'"
                                 fi ;;
                         esac
                     fi

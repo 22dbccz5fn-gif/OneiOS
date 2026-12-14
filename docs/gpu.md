@@ -2512,6 +2512,25 @@ The GPU interrupt consumer reuses completion scratch space and wakes each reply 
 Boot 23 produced 26,512 sampled completions during hands-on testing. These changes passed host tests and
 Android cross-checks. Scanout counters alone cannot establish whether visible flashing is resolved.
 
+On the S24 Ultra, Boot 24's second capture recorded 24,213 successful GPU presents, eight
+presents still in flight after 50 ms and no scanout release waits. BackBoard accounted for
+26,159 sampled command-buffer completions. At 313517.254 the reported delivery upper bound
+reached 26 ms at p95, with ten frames sent in the surrounding 1.01 seconds. These counters
+do not isolate the cause of each delay.
+
+The GPU host now counts every interrupt and wakes the service thread once per sleep. It
+skips broadcasts when no client or surface reader is waiting. IOSurface retirement visits
+only the retiring queue's outstanding writes up to the completed sequence number. The last
+release pins the block while a CPU lock waits for writers and downloads by offset, closing
+a race that could let a late download address a reused block.
+
+Host tests cover completion delivery, multiple writers, failed downloads and concurrent
+release. The fake device joins its interrupt thread before unmapping the rings, including
+in parallel tests. Android arm64 compilation passed. These changes were **not booted**.
+Stage the rebuilt `bin/ikernel-gpuhost` with its matching runtime. Compare `gpu-host: delivery`,
+`still in flight after 50 ms`, `ikernel: scanout:` and `thermal:` during app switching and
+check visually for stale frames on lock and wake.
+
 Two upstream iDroid changes are now in the Rust port. IOSurface creation normalizes four known
 lossless formats to linear storage before allocation. Unknown compressed formats still return
 `kIOReturnUnsupported`. GPU placement scans run at most twice per second during queue creation

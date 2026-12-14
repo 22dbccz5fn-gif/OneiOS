@@ -4,7 +4,7 @@
 //! ring, clients, region blocks, `Submit`/`SubmitBatch`, shared events, surfaces in place, display events and present
 //! (wired to `display_out.rs` + zero-copy `scanout.rs`), and trace/dump output.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_uint, c_void, CString};
 use std::fmt::Write as _;
 use std::os::fd::RawFd;
@@ -670,6 +670,7 @@ struct Client {
     blocks: BTreeMap<u64, u64>,
     queues: Vec<Queue>,
     wakes: u64,
+    completion_waiters: usize,
     gpu_buffers: u64,
     gpu_ns: u64,
     gpu_longest_ns: u64,
@@ -797,6 +798,7 @@ impl FreeBlocks {
 }
 
 struct HostState {
+    writer_waiters: usize,
     waiters: BTreeMap<u64, Waiter>,
     refused_pipelines: HashMap<u64, RefusedPipeline>,
     clients: BTreeMap<u64, Client>,
@@ -814,6 +816,7 @@ struct HostState {
 impl HostState {
     fn new() -> Self {
         Self {
+            writer_waiters: 0,
             waiters: BTreeMap::new(),
             refused_pipelines: HashMap::new(),
             clients: BTreeMap::new(),
@@ -850,12 +853,52 @@ struct DisplayState {
 #[derive(Default)]
 struct SurfaceState {
     surfaces: BTreeMap<u32, SurfaceBlock>,
+    // One entry per outstanding (queue, surface), ordered by the queue's retirement watermark.
+    writers: BTreeSet<(u64, u64, u32)>,
     serials: u64,
     locks: u64,
     downloads: u64,
     refused: u32,
     downloads_refused: u32,
     waits_out: u32,
+}
+
+impl SurfaceState {
+    fn note_write(&mut self, surface: u32, offset: u64, queue: u64, seqno: u64) {
+        let Some(b) = self.surfaces.get_mut(&surface) else { return };
+        if b.offset != offset {
+            return;
+        }
+        b.written = true;
+        if let Some((_, seq)) = b.writes.iter_mut().find(|(q, _)| *q == queue) {
+            if *seq >= seqno {
+                return;
+            }
+            self.writers.remove(&(queue, *seq, surface));
+            *seq = seqno;
+        } else {
+            b.writes.push((queue, seqno));
+        }
+        self.writers.insert((queue, seqno, surface));
+    }
+
+    fn retire(&mut self, queue: u64, through: u64) {
+        let range = (queue, 0, 0)..=(queue, through, u32::MAX);
+        while let Some(&key @ (_, seq, surface)) = self.writers.range(range.clone()).next() {
+            self.writers.remove(&key);
+            if let Some(b) = self.surfaces.get_mut(&surface) {
+                b.writes.retain(|&w| w != (queue, seq));
+            }
+        }
+    }
+
+    fn remove_surface(&mut self, surface: u32) {
+        if let Some(b) = self.surfaces.remove(&surface) {
+            for (queue, seq) in b.writes {
+                self.writers.remove(&(queue, seq, surface));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -915,6 +958,12 @@ impl SizeCache {
     }
 }
 
+#[derive(Default)]
+struct IrqState {
+    raised: u64,
+    sleeping: bool,
+}
+
 /// The GPU host: holds the graphics device, serves guest clients over `gpulink`, and forwards presented surfaces to
 /// `DisplayOut`.
 pub struct Host {
@@ -924,9 +973,11 @@ pub struct Host {
     deadline_submit: bool,
     started: OnceLock<Started>,
 
-    irq_lock: Mutex<u64>,
+    irq_lock: Mutex<IrqState>,
     irq_changed: Condvar,
     stop_service: AtomicBool,
+    #[cfg(test)]
+    service: Mutex<Option<std::thread::JoinHandle<()>>>,
 
     post_lock: Mutex<PostState>,
     trace_lock: Mutex<TraceState>,
@@ -971,9 +1022,11 @@ impl Host {
             batch_features,
             deadline_submit: std::env::var_os("IKERNEL_GPU_DEADLINE_SUBMIT").as_deref() != Some("0".as_ref()),
             started: OnceLock::new(),
-            irq_lock: Mutex::new(0),
+            irq_lock: Mutex::default(),
             irq_changed: Condvar::new(),
             stop_service: AtomicBool::new(false),
+            #[cfg(test)]
+            service: Mutex::new(None),
             post_lock: Mutex::new(PostState { produced: 0, seqno: 0 }),
             trace_lock: Mutex::new(TraceState::default()),
             blocks_lock: Mutex::new(FreeBlocks::default()),
@@ -1181,10 +1234,14 @@ impl Host {
 
         self.perf.init();
         let this = Arc::clone(self);
-        std::thread::Builder::new()
+        let _service = std::thread::Builder::new()
             .name("gpu-service".into())
             .spawn(move || this.service_loop(consumed))
             .expect("gpu service thread");
+        #[cfg(test)]
+        {
+            *self.service.lock().unwrap() = Some(_service);
+        }
 
         let info_slice =
             unsafe { std::slice::from_raw_parts(region.add(RGFX_DEVICE_INFO_OFFSET as usize), SIZEOF_RgfxDeviceInfo) };
@@ -1303,9 +1360,13 @@ impl Host {
         if vector != RGFX_CONTROL_VECTOR {
             return;
         }
-        let mut raised = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
-        *raised += 1;
-        self.irq_changed.notify_all();
+        let mut irq = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
+        irq.raised += 1;
+        // One service thread. The counter preserves interrupts raised while it is
+        // draining the rings, so only the first raise after parking needs a futex wake.
+        if std::mem::take(&mut irq.sleeping) {
+            self.irq_changed.notify_one();
+        }
     }
 
     // ---- Interrupt service loop ---------------------------------------------------------------------------------
@@ -1322,14 +1383,15 @@ impl Host {
 
         loop {
             {
-                let mut raised = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
-                while *raised == serviced && !self.stop_service.load(Ordering::Acquire) {
-                    raised = self.irq_changed.wait(raised).unwrap_or_else(|e| e.into_inner());
+                let mut irq = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
+                while irq.raised == serviced && !self.stop_service.load(Ordering::Acquire) {
+                    irq.sleeping = true;
+                    irq = self.irq_changed.wait(irq).unwrap_or_else(|e| e.into_inner());
                 }
                 if self.stop_service.load(Ordering::Acquire) {
                     return;
                 }
-                serviced = *raised;
+                serviced = irq.raised;
             }
             loop {
                 let produced = unsafe { load64(s.ring0_complete().add(K_PRODUCER)) };
@@ -1419,11 +1481,11 @@ impl Host {
                             client_woke = true;
                         }
                     }
-                    if client_woke {
+                    if client_woke && c.completion_waiters != 0 {
                         c.shared.wakes_changed.notify_all();
                     }
                 }
-                if completed {
+                if completed && st.writer_waiters != 0 {
                     self.queues_changed.notify_all();
                 }
             }
@@ -1955,6 +2017,7 @@ impl Host {
             blocks: BTreeMap::new(),
             queues: Vec::new(),
             wakes: 0,
+            completion_waiters: 0,
             gpu_buffers: 0,
             gpu_ns: 0,
             gpu_longest_ns: 0,
@@ -2824,9 +2887,15 @@ impl Host {
                         };
                     }
                     let wait_for = next_check.saturating_duration_since(Instant::now());
+                    // Both the counter and the wake generation are protected by Host::lock.
+                    // A completion outside the wait is observed by the next generation check.
+                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    cl.completion_waiters += 1;
                     let (guard, _) = c.wakes_changed.wait_timeout(st, wait_for).unwrap_or_else(|e| e.into_inner());
                     st = guard;
-                    let wakes = st.clients.get(&c.id).map_or(0, |cl| cl.wakes);
+                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    cl.completion_waiters -= 1;
+                    let wakes = cl.wakes;
                     if wakes != inp[0] || c.closed.load(Ordering::Acquire) {
                         rp.out[0] = wakes;
                         return if c.closed.load(Ordering::Acquire) {
@@ -2882,18 +2951,7 @@ impl Host {
                     let off = 24 + i * 16;
                     let p0 = u64::from_le_bytes(struct_in[off..off + 8].try_into().unwrap());
                     let p1 = u64::from_le_bytes(struct_in[off + 8..off + 16].try_into().unwrap());
-                    if let Some(b) = surf.surfaces.get_mut(&(p1 as u32)) {
-                        if b.offset == p0 {
-                            b.written = true;
-                            // Queue retirement is cumulative. A delayed earlier notification
-                            // must neither weaken the fence nor grow the CPU lock snapshot.
-                            if let Some((_, seq)) = b.writes.iter_mut().find(|(queue, _)| *queue == w0) {
-                                *seq = (*seq).max(w1);
-                            } else {
-                                b.writes.push((w0, w1));
-                            }
-                        }
-                    }
+                    surf.note_write(p1 as u32, p0, w0, w1);
                 }
                 K_IO_RETURN_SUCCESS
             }
@@ -2913,14 +2971,13 @@ impl Host {
                     };
                     if q.completed < inp[1] {
                         q.completed = inp[1];
-                        self.queues_changed.notify_all();
+                        if st.writer_waiters != 0 {
+                            self.queues_changed.notify_all();
+                        }
                     }
                 }
-                let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-                for b in surf.surfaces.values_mut() {
-                    b.writes.retain(|w| !(w.0 == inp[0] && w.1 <= inp[1]));
-                }
-                self.surface_changed.notify_all();
+                // Writer waits use queues_changed. Surface lifecycle predicates did not change.
+                self.surface_lock.lock().unwrap_or_else(|e| e.into_inner()).retire(inp[0], inp[1]);
                 K_IO_RETURN_SUCCESS
             }
             _ => K_IO_RETURN_UNSUPPORTED,
@@ -3085,13 +3142,16 @@ impl Host {
         if writes.is_empty() {
             return true;
         }
-        let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (_st, timeout) = self
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.writer_waiters += 1;
+        let (mut st, timeout) = self
             .queues_changed
             .wait_timeout_while(st, Duration::from_millis(500), |st| {
                 writes.iter().any(|&(q, seq)| st.still_runs(q, seq))
             })
             .unwrap_or_else(|e| e.into_inner());
+        st.writer_waiters -= 1;
+        drop(st);
         if timeout.timed_out() {
             self.verbose(&format!("surface {surface}: a read view still has pending writes after 500 ms"));
         }
@@ -3249,7 +3309,7 @@ impl Host {
                 }
             }
             // (One not answered may be the device's yet: its block is not given out again.)
-            surf.surfaces.remove(&surface);
+            surf.remove_surface(surface);
             self.surface_changed.notify_all();
             return if r == K_IO_RETURN_SUCCESS { K_IO_RETURN_UNSUPPORTED } else { r };
         }
@@ -3303,6 +3363,16 @@ impl Host {
                 return K_IO_RETURN_SUCCESS;
             }
             b.releasing = true;
+            #[cfg(test)]
+            self.surface_changed.notify_all();
+            // A CPU lock drops surface_lock while waiting for writers and downloading by
+            // block offset. Keep that offset pinned until it finishes. Mark releasing first
+            // so no new lock can slip in between the last download and BLOCK_RELEASE.
+            drop(
+                self.surface_changed
+                    .wait_while(surf, |s| s.surfaces[&surface_id].syncing)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
             surface_id
         };
         let release = block_release(context, offset, K_SURFACE_TOTAL);
@@ -3318,7 +3388,7 @@ impl Host {
         let status = status_of(&reply);
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         let result = if status == RGFX_STATUS_OK {
-            surf.surfaces.remove(&surface);
+            surf.remove_surface(surface);
             drop(surf);
             let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
             blocks.give_block(s.region(), offset, K_SURFACE_TAKEN);
@@ -3412,11 +3482,13 @@ impl Host {
                     break;
                 }
                 let until = deadline.min(next_qcheck);
+                st.writer_waiters += 1;
                 let (guard, _) = self
                     .queues_changed
                     .wait_timeout(st, until.saturating_duration_since(now))
                     .unwrap_or_else(|e| e.into_inner());
                 st = guard;
+                st.writer_waiters -= 1;
                 if Instant::now() >= next_qcheck {
                     drop(st);
                     let is_gone = peer_gone(fd);
@@ -3447,14 +3519,21 @@ impl Host {
         }
         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut inc_downloads = false;
-        if let Some(now_b) = surf.surfaces.get_mut(&surface) {
+        let SurfaceState { surfaces, writers, .. } = &mut *surf;
+        if let Some(now_b) = surfaces.get_mut(&surface) {
             if now_b.serial == serial {
                 now_b.syncing = false;
                 if result == K_IO_RETURN_SUCCESS {
                     if written {
                         inc_downloads = true;
                     }
-                    now_b.writes.retain(|w| !writes.contains(w));
+                    now_b.writes.retain(|&(queue, seq)| {
+                        if !writes.contains(&(queue, seq)) {
+                            return true;
+                        }
+                        writers.remove(&(queue, seq, surface));
+                        false
+                    });
                     if !read_only {
                         now_b.cpu_gen += 1;
                         unsafe {
@@ -4616,7 +4695,7 @@ impl Host {
                 ));
             }
         }
-        let raised = *self.irq_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let raised = self.irq_lock.lock().unwrap_or_else(|e| e.into_inner()).raised;
         let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             self.say(&format!(
@@ -4808,6 +4887,7 @@ mod tests {
     struct TestHarness {
         host: Arc<Host>,
         dev: Arc<FakeDevice>,
+        ram: *mut c_void,
         region: *mut u8,
         region_size: usize,
         region_fd: OwnedFd,
@@ -4817,7 +4897,22 @@ mod tests {
         fn drop(&mut self) {
             self.host.stop_service.store(true, Ordering::Release);
             self.host.raise(RGFX_CONTROL_VECTOR);
-            unsafe { libc::munmap(self.region as *mut c_void, self.region_size) };
+            // A reply wakes its caller before the IRQ thread finishes walking the rings.
+            // Stop and join it before the harness gives the mapping back to the next test.
+            let service = self.host.service.lock().unwrap().take().unwrap();
+            let result = service.join();
+            self.dev.on_control_doorbell.lock().unwrap_or_else(|e| e.into_inner()).take();
+            unsafe {
+                if !self.ram.is_null() {
+                    let started = self.host.started();
+                    libc::munmap(self.ram, started.ram_size as usize);
+                    libc::close(started.ram_fd);
+                }
+                libc::munmap(self.region as *mut c_void, self.region_size);
+            }
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
         }
     }
 
@@ -4853,7 +4948,7 @@ mod tests {
             }
             let dev = FakeDevice::new(region, region_size as u64, features);
             let host = Host::new(HostConfig::default(), quiet);
-            let (ram_fd, ram_size, _) =
+            let (ram_fd, ram_size, ram) =
                 if with_surface_ram { host.alloc_surface_ram(1024 * 1024) } else { (-1, 0, std::ptr::null_mut()) };
             let ok = host.finish_start(
                 Box::new(ArcDev(Arc::clone(&dev))),
@@ -4865,7 +4960,7 @@ mod tests {
                 ram_size,
             );
             assert!(ok);
-            Self { host, dev, region, region_size, region_fd: unsafe { OwnedFd::from_raw_fd(fd) } }
+            Self { host, dev, ram, region, region_size, region_fd: unsafe { OwnedFd::from_raw_fd(fd) } }
         }
 
         fn rpc(
@@ -4909,6 +5004,17 @@ mod tests {
             let out = buf[gpulink::REPLY_SIZE..got as usize].to_vec();
             (rp, out, recvd_fd)
         }
+    }
+
+    #[test]
+    fn teardown_joins_the_irq_thread_and_releases_doorbell_captures() {
+        let h = TestHarness::new(0, true);
+        let host = Arc::downgrade(&h.host);
+        let captured = Arc::clone(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || captured.raise(RGFX_CONTROL_VECTOR)));
+        h.host.raise(RGFX_CONTROL_VECTOR);
+        drop(h);
+        assert!(host.upgrade().is_none());
     }
 
     #[test]
@@ -5450,6 +5556,118 @@ mod tests {
     }
 
     #[test]
+    fn queue_completion_reaches_the_client_and_the_surface_reader() {
+        let h = TestHarness::new(0, false);
+        let client = h.host.new_client(-1);
+        let queue = 37;
+        let offset = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+        h.host.lock.lock().unwrap().clients.get_mut(&client.id).unwrap().queues.push(Queue {
+            create: QueueInfo {
+                obj_id: queue,
+                submit_offset: 0,
+                complete_offset: offset,
+                submit_data_size: 0,
+                complete_data_size: 4096,
+            },
+            last_producer: 0,
+            completed: 0,
+            posted_seen: 0,
+        });
+        {
+            let mut s = h.host.surface_lock.lock().unwrap();
+            s.surfaces.insert(77, SurfaceBlock { offset: 4096, ..Default::default() });
+            s.note_write(77, 4096, queue, 8);
+        }
+        let reader = h.host.clone();
+        let wait = std::thread::spawn(move || reader.wait_for_surface_writers(1, 77));
+        let mut msg = message(RGFX_EVT_CB_COMPLETE, SIZEOF_RgfxCbComplete);
+        set(&mut msg, RgfxMsgHeader_size, SIZEOF_RgfxCbComplete as u64);
+        set(&mut msg, RgfxMsgHeader_seqno, 8);
+        unsafe {
+            let ring = h.region.add(offset as usize);
+            std::ptr::copy_nonoverlapping(msg.as_ptr(), ring.add(RGFX_RING_HEADER_SIZE as usize), msg.len());
+            store64(ring.add(K_PRODUCER), msg.len() as u64);
+        }
+        h.host.raise(RGFX_CONTROL_VECTOR);
+        h.host.raise(RGFX_CONTROL_VECTOR);
+        let rq = gpulink::Request {
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodWaitCompletions,
+            scalars_in: 1,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        let mut reply = gpulink::Reply::default();
+        assert_eq!(h.host.dispatch(&client, -1, &rq, &[], &mut reply, &mut Vec::new()), K_IO_RETURN_SUCCESS);
+        assert_eq!(reply.out[0], 1);
+        assert!(wait.join().unwrap());
+        let st = h.host.lock.lock().unwrap();
+        assert_eq!(st.writer_waiters, 0);
+        assert_eq!(st.clients[&client.id].completion_waiters, 0);
+    }
+
+    #[test]
+    fn last_release_pins_the_block_during_a_cpu_download() {
+        let h = TestHarness::new(0, false);
+        let offset = h.host.blocks_lock.lock().unwrap().take_block(K_SURFACE_TAKEN, K_PAGE).unwrap();
+        h.host
+            .surface_lock
+            .lock()
+            .unwrap()
+            .surfaces
+            .insert(77, SurfaceBlock { offset, syncing: true, holds: BTreeMap::from([(1, 1)]), ..Default::default() });
+        let dev = h.dev.clone();
+        let host = h.host.clone();
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev.drain_control(|ty, seqno, _| {
+                assert_eq!(ty, RGFX_CMD_BLOCK_RELEASE);
+                let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                dev.push_control_reply(&host, &rep);
+            });
+        }));
+        let host = h.host.clone();
+        let release = std::thread::spawn(move || host.surface_let_go(1, 1, offset, false));
+        let surf = h.host.surface_lock.lock().unwrap();
+        let (mut surf, timeout) = h
+            .host
+            .surface_changed
+            .wait_timeout_while(surf, Duration::from_secs(5), |s| !s.surfaces[&77].releasing)
+            .unwrap();
+        assert!(!timeout.timed_out());
+        assert!(h.dev.doorbells.lock().unwrap().is_empty());
+        surf.surfaces.get_mut(&77).unwrap().syncing = false;
+        drop(surf);
+        h.host.surface_changed.notify_all();
+        assert_eq!(release.join().unwrap(), K_IO_RETURN_SUCCESS);
+        assert!(h.host.surface_lock.lock().unwrap().surfaces.is_empty());
+    }
+
+    #[test]
+    fn retirement_is_scoped_to_the_queue_and_writes_still_in_its_snapshot() {
+        let mut s = SurfaceState::default();
+        for id in [2, 3, 4] {
+            s.surfaces.insert(id, SurfaceBlock { offset: id as u64 * K_PAGE, ..Default::default() });
+            s.note_write(id, id as u64 * K_PAGE, 7, 11);
+        }
+        s.note_write(2, 2 * K_PAGE, 7, 12);
+        s.note_write(2, 2 * K_PAGE, 7, 9);
+        s.note_write(3, 3 * K_PAGE, 8, 10);
+        s.note_write(4, 3 * K_PAGE, 8, 10); // stale offset
+        s.retire(7, 11);
+        assert_eq!(s.surfaces[&2].writes, [(7, 12)]);
+        assert_eq!(s.surfaces[&3].writes, [(8, 10)]);
+        assert!(s.surfaces[&4].writes.is_empty());
+        assert!(s.surfaces[&4].written);
+        assert_eq!(s.writers.len(), 2);
+        s.remove_surface(2);
+        s.retire(8, u64::MAX);
+        assert!(s.writers.is_empty());
+    }
+
+    #[test]
     fn retire_advances_snapshotted_writers_only_for_its_own_queue() {
         let h = TestHarness::new(0, false);
         let client = h.host.new_client(-1);
@@ -5620,16 +5838,18 @@ mod tests {
         rq.input[1] = 0; // read-write
 
         // A rejected download must leave the GPU result dirty and CPU generation unchanged.
-        h.host.surface_lock.lock().unwrap().surfaces.get_mut(&77).unwrap().written = true;
+        h.host.surface_lock.lock().unwrap().note_write(77, surf_off, 7, 8);
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_ABORTED);
         assert!(h.host.surface_lock.lock().unwrap().surfaces[&77].written);
+        assert!(h.host.surface_lock.lock().unwrap().writers.contains(&(7, 8, 77)));
         assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, 0);
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         let gen = unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) };
         assert_eq!(gen, 1);
         assert!(!h.host.surface_lock.lock().unwrap().surfaces[&77].written);
+        assert!(h.host.surface_lock.lock().unwrap().writers.is_empty());
 
         // SurfaceBlockRelease + SurfaceGone
         let mut rq = gpulink::Request {
@@ -5900,6 +6120,7 @@ mod tests {
             blocks: BTreeMap::new(),
             queues: Vec::new(),
             wakes: 0,
+            completion_waiters: 0,
             gpu_buffers: 0,
             gpu_ns: 0,
             gpu_longest_ns: 0,

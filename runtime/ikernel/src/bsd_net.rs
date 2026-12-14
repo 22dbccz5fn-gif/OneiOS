@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, 
 use libc::*;
 use std::ffi::CString;
 
+use crate::bsd_if::NecpRoutes;
 use crate::darwin as d;
 use crate::gen::*;
 use crate::global::{cbuf, Global};
@@ -2628,14 +2629,21 @@ unsafe fn get_ip_recv_opt(fd: c_int, recv_bit: u8) -> Result<c_int, c_int> {
 }
 
 unsafe fn set_ip_multicast_ifindex(fd: c_int, darwin_idx: u32) -> Sys {
-    let linux_idx = match translate_darwin_ifindex_to_linux(darwin_idx) {
-        Ok(i) => i,
+    set_ip_multicast_request(
+        fd,
+        ip_mreqn {
+            imr_multiaddr: in_addr { s_addr: 0 },
+            imr_address: in_addr { s_addr: 0 },
+            imr_ifindex: darwin_idx as c_int,
+        },
+    )
+}
+
+unsafe fn set_ip_multicast_request(fd: c_int, mut mreqn: ip_mreqn) -> Sys {
+    let darwin_idx = mreqn.imr_ifindex as u32;
+    mreqn.imr_ifindex = match translate_darwin_ifindex_to_linux(darwin_idx) {
+        Ok(i) => i as c_int,
         Err(e) => return Sys::fail(e),
-    };
-    let mreqn = ip_mreqn {
-        imr_multiaddr: in_addr { s_addr: 0 },
-        imr_address: in_addr { s_addr: 0 },
-        imr_ifindex: linux_idx as c_int,
     };
     let r =
         setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, ptr::from_ref(&mreqn).cast(), size_of::<ip_mreqn>() as socklen_t);
@@ -3221,6 +3229,15 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             if a[4] != 0 && !vm::range_in_guest(a[3], a[4]) {
                 return Sys::fail(d::EFAULT_);
             }
+            // Darwin IP_MULTICAST_IF takes either an IPv4 address or an indexed ip_mreqn.
+            // A raw guest en0 index can name a completely different device on Android.
+            if level == IPPROTO_IP && opt == IP_MULTICAST_IF && a[4] >= size_of::<ip_mreqn>() as u64 {
+                let mut request: ip_mreqn = zeroed();
+                if !crate::bsd_sysctl::copy_in(ptr::from_mut(&mut request).cast(), a[3], size_of::<ip_mreqn>()) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                return set_ip_multicast_request(fd, request);
+            }
             let r = setsockopt(fd, level, opt, gp(a[3]), a[4] as socklen_t);
             if r == 0 && level == IPPROTO_IP && opt == IP_MULTICAST_IF && (0..FD_CACHE_BITS).contains(&fd) {
                 FD_IP_MC_IFINDEX[fd as usize].store(0, Ordering::Relaxed);
@@ -3300,7 +3317,36 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
 struct NecpClient {
     id: [u8; 16],
     read: bool,
-    requires_awdl: bool,
+    scope: NecpScope,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NecpScope {
+    Primary = 0,
+    Wifi,
+    WifiLinkLocal,
+    Awdl,
+}
+
+impl NecpScope {
+    fn interface(self, routes: NecpRoutes) -> u32 {
+        match self {
+            Self::Primary => routes.primary,
+            Self::Wifi if routes.wifi_addr != 0 => INTERFACE_INDEX,
+            Self::WifiLinkLocal if routes.wifi_ipv6_ll != [0; 16] => INTERFACE_INDEX,
+            Self::Awdl if routes.awdl_ready => bsd_if::IFINDEX_AWDL,
+            _ => 0,
+        }
+    }
+
+    fn changed(self, old: NecpRoutes, new: NecpRoutes) -> bool {
+        let index = self.interface(new);
+        index != self.interface(old)
+            || (index == INTERFACE_INDEX
+                && (old.wifi_ipv6_ll != new.wifi_ipv6_ll
+                    || (self != Self::WifiLinkLocal && old.wifi_addr != new.wifi_addr)))
+    }
 }
 
 #[repr(C)]
@@ -3319,8 +3365,7 @@ struct NecpInner {
     nclients: AtomicUsize, // also sampled to decide whether to watch
     nflows: usize,
     signalled: bool,
-    active_if: u32, // 0 = offline, 4 = en0 (Wi-Fi), 5 = pdp_ip0 (Cellular)
-    awdl_ready: bool,
+    routes: NecpRoutes,
     client: [NecpClient; 4096],
     flow: [NecpFlow; 16384],
 }
@@ -3462,21 +3507,19 @@ unsafe fn stop_unused_route_watch() {
 }
 
 unsafe fn refresh_route() {
-    let (active_if, awdl_ready) = bsd_if::net_necp_interfaces();
+    let routes = bsd_if::net_necp_interfaces();
     unsafe {
         for desc in necp_list().iter_mut() {
             let state_ptr = desc.state.0;
             let _hold = shm::Hold::new(&(*state_ptr).lock);
             let state = &mut (*state_ptr).inner;
-            let primary_changed = active_if != state.active_if;
-            let awdl_changed = awdl_ready != state.awdl_ready;
-            if !primary_changed && !awdl_changed {
+            let old = state.routes;
+            if old == routes {
                 continue;
             }
-            state.active_if = active_if;
-            state.awdl_ready = awdl_ready;
+            state.routes = routes;
             for c in state.clients_mut() {
-                if if c.requires_awdl { awdl_changed } else { primary_changed } {
+                if c.scope.changed(old, routes) {
                     c.read = false;
                 }
             }
@@ -3511,32 +3554,39 @@ fn necp_open() -> Sys {
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
 const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
-fn necp_requires_awdl(mut parameters: &[u8]) -> bool {
+fn necp_scope(mut parameters: &[u8]) -> NecpScope {
     const BOUND_INTERFACE: u8 = 9;
     const REQUIRE_IF_TYPE: u8 = 111;
     const LOCAL_ENDPOINT: u8 = 200;
     const REMOTE_ENDPOINT: u8 = 201;
+    let mut scope = NecpScope::Primary;
     while let Some(header) = parameters.get(..5) {
         let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
-        let Some((value, next)) = parameters[5..].split_at_checked(len) else { return false };
+        let Some((value, next)) = parameters[5..].split_at_checked(len) else { break };
         match header[0] {
-            BOUND_INTERFACE if before_nul(value) == bsd_if::IFNAME_AWDL.to_bytes() => return true,
-            REQUIRE_IF_TYPE if value == [4] => return true, // IFRTYPE_FUNCTIONAL_WIFI_AWDL
-            LOCAL_ENDPOINT | REMOTE_ENDPOINT if value.len() == 28 && value[1] == 30 => {
+            BOUND_INTERFACE if before_nul(value) == bsd_if::IFNAME_AWDL.to_bytes() => return NecpScope::Awdl,
+            REQUIRE_IF_TYPE if value == [4] => return NecpScope::Awdl, // IFRTYPE_FUNCTIONAL_WIFI_AWDL
+            BOUND_INTERFACE if before_nul(value) == b"en0" && scope == NecpScope::Primary => scope = NecpScope::Wifi,
+            REQUIRE_IF_TYPE if value == [3] && scope == NecpScope::Primary => scope = NecpScope::Wifi,
+            LOCAL_ENDPOINT | REMOTE_ENDPOINT if value.len() == 28 && value[..2] == [28, 30] => {
                 let addr = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&value[8..24]).unwrap());
-                let scope = u32::from_ne_bytes(value[24..28].try_into().unwrap());
-                if addr.is_unicast_link_local() && scope == bsd_if::IFINDEX_AWDL {
-                    return true;
+                let index = u32::from_ne_bytes(value[24..28].try_into().unwrap());
+                if addr.is_unicast_link_local() || (value[8] == 0xff && value[9] & 0xf == 2) {
+                    match index {
+                        bsd_if::IFINDEX_AWDL => return NecpScope::Awdl,
+                        INTERFACE_INDEX => scope = NecpScope::WifiLinkLocal,
+                        _ => {}
+                    }
                 }
             }
             _ => {}
         }
         parameters = next;
     }
-    false
+    scope
 }
 
-fn necp_result(id: &[u8; 16], active_if: u32, mtu: u32, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
+fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
     let up = active_if != 0;
     let mut n = 0usize;
     let mut put = |ty: u8, value: &[u8]| {
@@ -3545,10 +3595,10 @@ fn necp_result(id: &[u8; 16], active_if: u32, mtu: u32, out: &mut [u8; NECP_RESU
         out[n + 5..n + 5 + value.len()].copy_from_slice(value);
         n += 5 + value.len();
     };
-    let flags = match active_if {
-        0 => 0u32,
-        bsd_if::IFINDEX_AWDL => 0x2a, // IS_DIRECT | HAS_IPV6 | SATISFIED
-        _ => 0x24,                    // HAS_IPV4 | SATISFIED
+    let flags = match (active_if, scope) {
+        (0, _) => 0u32,
+        (_, NecpScope::Awdl | NecpScope::WifiLinkLocal) => 0x2a, // IS_DIRECT | HAS_IPV6 | SATISFIED
+        _ => 0x24,                                               // HAS_IPV4 | SATISFIED
     };
     put(7, &flags.to_ne_bytes());
     put(1, id); // CLIENT_ID
@@ -3563,6 +3613,8 @@ fn necp_result(id: &[u8; 16], active_if: u32, mtu: u32, out: &mut [u8; NECP_RESU
     }
     n
 }
+
+const NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST: u32 = 0x0200;
 
 // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
 // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
@@ -3618,8 +3670,16 @@ fn necp_action(a: &[u64]) -> Sys {
             }
             let req_index = id.cast::<u32>().read_unaligned();
             let iface = if req_index == INTERFACE_INDEX {
-                // IFRTYPE_FUNCTIONAL_WIFI_INFRA (3), HAS_DNS | IPV4_ROUTABLE (0x1400)
-                necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, 0x1400, bsd_if::net_if_mtu(INTERFACE_INDEX))
+                // Keep COPY_INTERFACE consistent with en0's IFF_MULTICAST for Bonjour browsers.
+                necp_interface(
+                    b"en0",
+                    INTERFACE_INDEX,
+                    1,
+                    3,
+                    0,
+                    0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST,
+                    bsd_if::net_if_mtu(INTERFACE_INDEX),
+                )
             } else if req_index == CELL_INTERFACE_INDEX {
                 // IFRTYPE_FUNCTIONAL_CELLULAR (5), EXPENSIVE | HAS_DNS | IPV4_ROUTABLE (0x1401)
                 necp_interface(
@@ -3641,7 +3701,7 @@ fn necp_action(a: &[u64]) -> Sys {
                     1,
                     4,
                     0,
-                    0x0200,
+                    NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST,
                     bsd_if::net_if_mtu(req_index),
                 )
             } else {
@@ -3686,7 +3746,7 @@ fn necp_action(a: &[u64]) -> Sys {
                     return Sys::fail(d::ENOMEM_);
                 }
                 let parameters = core::slice::from_raw_parts(buf, size);
-                let mut c = NecpClient { id: [0u8; 16], read: false, requires_awdl: necp_requires_awdl(parameters) };
+                let mut c = NecpClient { id: [0u8; 16], read: false, scope: necp_scope(parameters) };
                 if !fill_random(&mut c.id) {
                     return Sys::fail(d::EIO_);
                 }
@@ -3732,7 +3792,7 @@ fn necp_action(a: &[u64]) -> Sys {
                 if size == 0 || a[4] == 0 {
                     return Sys::fail(d::EINVAL_);
                 }
-                let (primary, awdl_ready) = (state.active_if, state.awdl_ready);
+                let routes = state.routes;
                 let c = if want == WILDCARD {
                     state.clients_mut().iter_mut().find(|x| !x.read)
                 } else {
@@ -3744,18 +3804,10 @@ fn necp_action(a: &[u64]) -> Sys {
                 if action != 4 && c.read {
                     return Sys::ok(0); // nothing new
                 }
-                let active_if = if c.requires_awdl {
-                    if awdl_ready {
-                        bsd_if::IFINDEX_AWDL
-                    } else {
-                        0
-                    }
-                } else {
-                    primary
-                };
+                let active_if = c.scope.interface(routes);
                 let mtu = if active_if != 0 { bsd_if::net_if_mtu(active_if) } else { 1500 };
                 let mut out = [0u8; NECP_RESULT_MAX];
-                let n = necp_result(&c.id, active_if, mtu, &mut out);
+                let n = necp_result(&c.id, active_if, c.scope, mtu, &mut out);
                 if size < n {
                     if action == 26 {
                         c.read = true;
@@ -3800,14 +3852,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wifi_necp_follows_its_address_even_when_cellular_stays_primary() {
+        let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, ..Default::default() };
+        let joined = NecpRoutes { wifi_addr: 1, ..cell };
+        let renewed = NecpRoutes { wifi_addr: 2, ..joined };
+        for parameter in [&b"\x09\x04\0\0\0en0\0"[..], &b"\x6f\x01\0\0\0\x03"[..]] {
+            let wifi = necp_scope(parameter);
+            assert_eq!(wifi, NecpScope::Wifi);
+            assert_eq!(wifi.interface(cell), 0);
+            assert_eq!(wifi.interface(joined), INTERFACE_INDEX);
+            assert!(wifi.changed(cell, joined));
+            assert!(wifi.changed(joined, renewed));
+            assert!(!wifi.changed(renewed, renewed));
+            assert!(wifi.changed(renewed, cell));
+            assert!(!NecpScope::Primary.changed(cell, joined));
+            assert!(!NecpScope::Awdl.changed(joined, renewed));
+        }
+    }
+
+    #[test]
     fn awdl_necp_parameters_keep_the_link_local_path_scoped() {
         let mut parameter = vec![9];
         parameter.extend_from_slice(&6u32.to_ne_bytes());
         parameter.extend_from_slice(b"awdl0\0");
-        assert!(necp_requires_awdl(&parameter));
-        assert!(!necp_requires_awdl(&parameter[..10]));
+        assert_eq!(necp_scope(&parameter), NecpScope::Awdl);
+        assert_eq!(necp_scope(&parameter[..10]), NecpScope::Primary);
         parameter[5] = b'x';
-        assert!(!necp_requires_awdl(&parameter));
+        assert_eq!(necp_scope(&parameter), NecpScope::Primary);
 
         let mut endpoint = [0; 33];
         endpoint[0] = 201; // REMOTE_ENDPOINT
@@ -3815,12 +3886,27 @@ mod tests {
         endpoint[5..7].copy_from_slice(&[28, 30]);
         endpoint[13..15].copy_from_slice(&[0xfe, 0x80]);
         endpoint[29..33].copy_from_slice(&bsd_if::IFINDEX_AWDL.to_ne_bytes());
-        assert!(necp_requires_awdl(&endpoint));
+        assert_eq!(necp_scope(&endpoint), NecpScope::Awdl);
         endpoint[13..15].copy_from_slice(&[0x20, 0x01]);
-        assert!(!necp_requires_awdl(&endpoint));
+        assert_eq!(necp_scope(&endpoint), NecpScope::Primary);
+        endpoint[13..29].copy_from_slice(&"ff02::fb".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        assert_eq!(necp_scope(&endpoint), NecpScope::Awdl);
+        endpoint[29..33].copy_from_slice(&INTERFACE_INDEX.to_ne_bytes());
+        let wifi = necp_scope(&endpoint);
+        assert_eq!(wifi, NecpScope::WifiLinkLocal);
+        assert_eq!(necp_scope(&[&endpoint[..], b"\x09\x04\0\0\0en0\0"].concat()), wifi);
+        let joined = NecpRoutes { primary: CELL_INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
+        let ready = NecpRoutes { wifi_ipv6_ll: "fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets(), ..joined };
+        assert_eq!(wifi.interface(joined), 0);
+        assert_eq!(wifi.interface(ready), INTERFACE_INDEX);
+        assert!(wifi.changed(joined, ready));
+        assert!(wifi.changed(ready, joined));
+        assert!(!NecpScope::Primary.changed(joined, ready));
 
         let mut result = [0; NECP_RESULT_MAX];
-        necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, 1420, &mut result);
+        necp_result(&[0; 16], wifi.interface(ready), wifi, 1500, &mut result);
+        assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
+        necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, NecpScope::Awdl, 1420, &mut result);
         assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
         assert_eq!(&darwin_sockaddr_dl(bsd_if::IFINDEX_AWDL)[8..13], b"awdl0");
     }
@@ -4171,10 +4257,130 @@ mod tests {
     }
 
     #[test]
+    fn bonjour_interface_queries_and_indexed_multicast_use_darwin_indexes() {
+        // SAFETY: guest arguments use disjoint slots in one private mapping. No packets leave the host.
+        unsafe {
+            let page = mmap(
+                (vm::kGuestLo + 0x900000) as *mut c_void,
+                vm::kPage as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert!(vm::range_in_guest(page as u64, vm::kPage));
+            let index = page.cast::<u32>();
+            let details = index.add(4).cast::<NecpInterface>();
+            let necp = necp_open();
+            assert_eq!(necp.err, 0);
+            let mut result = Sys::default();
+            let args = [necp.v0, 9, index as u64, 4, details as u64, 256];
+            index.write(INTERFACE_INDEX);
+            assert!(net_call(B_necp_client_action, &args, &mut result));
+            assert_eq!(result, Sys::ok(0));
+            let wifi = details.read();
+            index.write(CELL_INTERFACE_INDEX);
+            assert!(net_call(B_necp_client_action, &args, &mut result));
+            assert_eq!(result, Sys::ok(0));
+            let cell = details.read();
+            net_fd_closed(necp.v0 as c_int);
+            close(necp.v0 as c_int);
+            assert_eq!((wifi.index, wifi.ty, wifi.flags), (4, 3, 0x1600));
+            assert_eq!((cell.index, cell.ty, cell.flags), (5, 5, 0x1401));
+
+            let udp = open_socket(2, SOCK_DGRAM, 0);
+            assert_eq!(udp.err, 0);
+            let request = index.add(8).cast::<ip_mreqn>();
+            request.write(ip_mreqn {
+                imr_multiaddr: in_addr { s_addr: 0 },
+                imr_address: in_addr { s_addr: 0 },
+                imr_ifindex: bsd_if::IFINDEX_LO as c_int,
+            });
+            let set = [udp.v0, 0, 9, request as u64, 12];
+            assert!(net_call(B_setsockopt, &set, &mut result));
+            assert_eq!(result, Sys::ok(0));
+            let size = index.add(4);
+            size.write(4);
+            let get = [udp.v0, 0, 66, index as u64, size as u64];
+            assert!(net_call(B_getsockopt, &get, &mut result));
+            assert_eq!(result, Sys::ok(0));
+            assert_eq!(index.read(), bsd_if::IFINDEX_LO);
+            (*request).imr_ifindex = 999;
+            assert!(net_call(B_setsockopt, &set, &mut result));
+            assert_eq!(result, Sys::fail(d::EADDRNOTAVAIL_));
+            assert_eq!(get_ip_multicast_ifindex(udp.v0 as c_int), Ok(bsd_if::IFINDEX_LO));
+
+            // Exercise actual multicast delivery on lo0, using an ephemeral port and TTL zero.
+            // Linux returns INADDR_ANY for an index-only selection, so a cache check alone
+            // cannot tell whether the request made it to the right socket.
+            let fd = udp.v0 as c_int;
+            let addr = index.add(16).cast::<[u8; 16]>();
+            addr.write([16, 2, 0, 0, 224, 0, 0, 251, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(net_call(B_bind, &[udp.v0, addr as u64, 16], &mut result));
+            assert_eq!(result, Sys::ok(0));
+            size.write(16);
+            assert!(net_call(B_getsockname, &[udp.v0, addr as u64, size as u64], &mut result));
+            assert_eq!(result, Sys::ok(0));
+            let join = request.cast::<ip_mreq>();
+            join.write(ip_mreq {
+                imr_multiaddr: in_addr { s_addr: u32::from_ne_bytes([224, 0, 0, 251]) },
+                imr_interface: in_addr { s_addr: LOOPBACK.to_be() },
+            });
+            let option = |opt: c_int, data, len| socket_option(fd, &[udp.v0, 0, opt as u64, data, len], false);
+            assert_eq!(option(DARWIN_IP_ADD_MEMBERSHIP, join as u64, 8), Sys::ok(0));
+            index.write(0);
+            assert_eq!(option(DARWIN_IP_MULTICAST_TTL, index as u64, 1), Sys::ok(0));
+            index.write(1);
+            assert_eq!(option(DARWIN_IP_MULTICAST_LOOP, index as u64, 1), Sys::ok(0));
+            assert_eq!(option(DARWIN_IP_RECVIF, index as u64, 4), Sys::ok(0));
+            let payload = b"\x08_airplay\x04_tcp\x05local\0";
+            let data = index.add(24).cast::<u8>();
+            ptr::copy_nonoverlapping(payload.as_ptr(), data, payload.len());
+            let send = [udp.v0, data as u64, payload.len() as u64, 0, addr as u64, 16];
+            assert!(net_call(B_sendto, &send, &mut result));
+            assert_eq!(result, Sys::ok(payload.len() as u64));
+            let iov = index.add(32).cast::<iovec>();
+            let header = index.add(40).cast::<DarwinMsghdr>();
+            let control = index.add(56).cast::<u8>();
+            ptr::write_bytes(data, 0, payload.len());
+            iov.write(iovec { iov_base: data.cast(), iov_len: payload.len() });
+            header.write(DarwinMsghdr {
+                name: 0,
+                name_len: 0,
+                iov,
+                count: 1,
+                control: control as u64,
+                control_len: 64,
+                flags: 0,
+            });
+            let timeout = timeval { tv_sec: 1, tv_usec: 0 };
+            assert_eq!(
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr::from_ref(&timeout).cast(), size_of::<timeval>() as _),
+                0
+            );
+            assert_eq!(socket_message(fd, header as u64, 0, true), Sys::ok(payload.len() as u64));
+            assert_eq!(core::slice::from_raw_parts(data, payload.len()), payload);
+            assert_eq!((*header).control_len as usize, DARWIN_CMSG_HEADER + 20);
+            assert_eq!((*control.cast::<DarwinCmsg>()).ty, DARWIN_IP_RECVIF);
+            assert_eq!(
+                core::slice::from_raw_parts(control.add(DARWIN_CMSG_HEADER), 20),
+                darwin_sockaddr_dl(bsd_if::IFINDEX_LO)
+            );
+            assert_eq!(option(DARWIN_IP_DROP_MEMBERSHIP, join as u64, 8), Sys::ok(0));
+            index.write(0);
+            assert_eq!(option(DARWIN_IP_MULTICAST_IF, index as u64, 4), Sys::ok(0));
+            assert_eq!(get_ip_multicast_ifindex(fd), Ok(0));
+            net_fd_closed(udp.v0 as c_int);
+            close(udp.v0 as c_int);
+            munmap(page, vm::kPage as usize);
+        }
+    }
+
+    #[test]
     fn necp_interface_layout_and_result_tlvs() {
         assert_eq!(size_of::<NecpInterface>(), 48);
         assert_eq!(offset_of!(NecpInterface, index), 24);
-        let iface = necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, 0x1400, 1500);
+        let iface = necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, 0x1600, 1500);
         assert_eq!(&iface.name[..4], b"en0\0");
         assert_eq!((iface.index, iface.ty, iface.mtu), (4, 3, 1500));
 
@@ -4185,7 +4391,7 @@ mod tests {
         let client_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let mut out = [0u8; NECP_RESULT_MAX];
 
-        let n_down = necp_result(&client_id, 0, 1500, &mut out);
+        let n_down = necp_result(&client_id, 0, NecpScope::Primary, 1500, &mut out);
         assert_eq!(n_down, 3 * 5 + 16 + 4 + 4);
         assert_eq!(out[0], 7); // FLAGS first
         assert_eq!(u32::from_ne_bytes(out[1..5].try_into().unwrap()), 4);
@@ -4195,7 +4401,7 @@ mod tests {
         assert_eq!(out[30], 2); // POLICY_RESULT
         assert_eq!(u32::from_ne_bytes(out[35..39].try_into().unwrap()), 1);
 
-        let n_up = necp_result(&client_id, INTERFACE_INDEX, 1500, &mut out);
+        let n_up = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, &mut out);
         assert_eq!(n_up, NECP_RESULT_MAX);
         assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0x24);
         assert_eq!(out[39], 5); // INTERFACE_INDEX
@@ -4206,7 +4412,7 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(out[62..66].try_into().unwrap()), 1);
         assert_eq!(u32::from_ne_bytes(out[66..70].try_into().unwrap()), INTERFACE_INDEX);
 
-        let n_cell = necp_result(&client_id, CELL_INTERFACE_INDEX, 1420, &mut out);
+        let n_cell = necp_result(&client_id, CELL_INTERFACE_INDEX, NecpScope::Primary, 1420, &mut out);
         assert_eq!(n_cell, NECP_RESULT_MAX);
         assert_eq!(u32::from_ne_bytes(out[44..48].try_into().unwrap()), CELL_INTERFACE_INDEX);
         assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1420);
@@ -4257,7 +4463,7 @@ mod tests {
             unsafe {
                 let desc = necp_descriptor(fd).unwrap();
                 let state = &mut (*desc.state.0).inner;
-                state.client[0] = NecpClient { id: [7u8; 16], read: false, requires_awdl: false };
+                state.client[0] = NecpClient { id: [7u8; 16], read: false, scope: NecpScope::Primary };
                 state.nclients.store(1, Ordering::SeqCst);
                 state.sync(fd);
             }

@@ -42,10 +42,40 @@ a one-second deadline while the peer remains reachable. Subscribers see presence
 after successful installation. Peer loss cancels retries and removes a possibly installed
 neighbor even if its ACK never arrived.
 
+## AirPlay discovery
+
+Boot 35 recorded Wi-Fi scans and the `wifip2pd` query. Boot 36 on 2026-12-14
+recorded `kern.hv_vmm_present -> 1` for `bluetoothd` at 322363.692 and `-> 0`
+for `wifip2pd` at 322364.390 and `airplayd` at 322444.375. Wi-Fi association
+completed at 322455.442 and the DHCP lease arrived at 322470.815. The AirPlay
+daemon therefore started before the LAN address was ready. Wonder came up but
+closed with zero received action and data frames. The log does not establish
+whether a receiver advertised a service or the phone discovered one.
+
+On hosted XNU, [Batch 13](https://github.com/akshaynexus/OneiOS/commit/fc833875d06e0a200917fc0f9a73d9e91617626e)
+adds `wifip2pd` and `airplayd` to `owner-hide-vmm` when the station starts.
+Hosted XNU warns about `bluetoothd` and `mediaplaybackd` in that list and
+[removes audiomxd](https://github.com/akshaynexus/OneiOS/commit/db553c0764bccc8f816ee14db190bdf133b40af4)
+to preserve haptics. Native iKernel has no such boot argument. Its existing
+policy returns 1 only to `bluetoothd` with a live bridge. The discovery daemons
+already get the same values as on hosted Wi-Fi. Named and numeric queries share
+the same policy, writes to this read-only key return `EPERM`, and name-to-OID
+lookups handle size queries and reject short output buffers.
+
+Native NECP now advertises multicast on `en0`. Browsers bound to `en0` or
+requiring infrastructure Wi-Fi follow its address even when `pdp_ip0` remains
+primary. They get an update on join, address change and disconnect. A scoped
+IPv6 link-local or mDNS endpoint waits for its own interface's link-local
+address. The indexed form of IPv4 `IP_MULTICAST_IF` translates the Darwin
+interface index before passing it to Linux and preserves that index for
+`IP_MULTICAST_IFINDEX` reads. These changes leave listener restrictions,
+pairing and authentication in place.
+
 ## AirPlay mirroring
 
 Boot 24 started `airplayd` and the MediaCodec helper. Its only logged encoder open
-was the 96x96 HEVC warm-up. The capture has no mirroring session.
+was the 96x96 HEVC warm-up. Boot 36 also showed only that encoder warm-up.
+Its subsequent VP9 sessions decoded video. Neither capture shows mirroring.
 
 For VideoToolbox video sessions (`esta`), iKernel now requests variable bitrate for AVC
 and HEVC. This selects the streaming encoder settings even at non-camera resolutions.
@@ -65,7 +95,9 @@ Host checks from the worktree root, without a phone or a guest boot, include
 
 ```sh
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib -- ikernel_host::net_uplink:: ikernel_host::awdl_
-cargo test --manifest-path runtime/ikernel/Cargo.toml -- wifi:: iokit::awdl:: codec::
+(cd runtime/ikernel && cargo test --locked -- --test-threads=16)
+(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)
+(cd runtime/ikernel && cargo check --locked --release --target aarch64-linux-android)
 ```
 
 The changes above are host-tested only. Stage the updated native runtime with matching
@@ -81,7 +113,14 @@ For AirDrop, look for `awdl: Wonder wonder0 up` and an `AWDL: peer` line marked
 compare checksums. Repeat after toggling Wi-Fi. Check that returning to One UI removes
 the session TAP and restores station connectivity.
 
-For AirPlay, mirror a moving screen to an Apple receiver. Look for a full-size
+The Bonjour host test joins the IPv4 mDNS group on loopback at an ephemeral
+port, sends a service name with TTL zero and checks the received interface.
+It does not exercise a receiver or the phone radio.
+
+For AirPlay, first confirm an Apple receiver advertises `_airplay._tcp` or
+`_raop._tcp` on the same LAN. Verify that the receiver appears after the
+phone gets a lease and reappears after Wi-Fi reconnects, including with
+cellular enabled. Complete normal pairing and mirror a moving screen. Look for a full-size
 `ikernel: codec: encode session` with `avc1` or `hvc1` and verify sustained playback
 on the receiver through rotation, stop and restart. The host codec tests exercise
 the socket protocol, packed BGRA input, tile encoding and delayed duplicate replies.

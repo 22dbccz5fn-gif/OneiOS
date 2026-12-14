@@ -6,12 +6,13 @@
 //! Darwin arm64's, from XNU bsd/net/{if,if_var,if_mib,if_media,if_dl,route}.h and
 //! bsd/sys/sockio.h. The single Ethernet interface has the index NECP reports.
 
-use core::ffi::{c_int, c_void, CStr};
+use core::ffi::{c_int, CStr};
 use core::mem::{size_of, zeroed};
 use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::bsd_net::net_loopback;
+use crate::bsd_sysctl::read_blob;
 use crate::darwin as d;
 use crate::path;
 use crate::proc;
@@ -759,26 +760,6 @@ fn net_if_info() -> NetIfInfo {
     net_interfaces().wifi
 }
 
-fn read_blob(data: *const c_void, len: u64, oldp: u64, oldlenp: u64) -> Sys {
-    if oldlenp == 0 {
-        return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
-    }
-    let mut cap: u64 = 0;
-    if oldp != 0 && !copy_in(addr_of_mut!(cap).cast(), oldlenp, size_of::<u64>()) {
-        return Sys::fail(d::EFAULT_);
-    }
-    if !copy_out(oldlenp, addr_of!(len).cast(), size_of::<u64>()) {
-        return Sys::fail(d::EFAULT_);
-    }
-    if oldp != 0 && cap < len {
-        return Sys::fail(d::ENOMEM_);
-    }
-    if oldp != 0 && len != 0 && !copy_out(oldp, data, len as usize) {
-        return Sys::fail(d::EFAULT_);
-    }
-    Sys::ok(0)
-}
-
 fn put_sin(dst: &mut [u8], ip: u32) {
     dst[..16].fill(0);
     dst[0] = 16;
@@ -1166,9 +1147,25 @@ pub fn net_cell_active() -> bool {
     net_interfaces().cell.addr != 0
 }
 
-pub fn net_necp_interfaces() -> (u32, bool) {
+/// One interface walk per refresh, including Wi-Fi when cellular owns the default route.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct NecpRoutes {
+    pub primary: u32,
+    pub wifi_addr: u32,
+    pub wifi_ipv6_ll: [u8; 16],
+    pub awdl_ready: bool,
+}
+
+pub fn net_necp_interfaces() -> NecpRoutes {
     let ifaces = net_interfaces();
-    (ifaces.primary_index, ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()))
+    NecpRoutes {
+        primary: ifaces.primary_index,
+        wifi_addr: ifaces.wifi.addr,
+        // Match the addresses published by NET_RT_IFLIST, including late link-local assignment.
+        wifi_ipv6_ll: ifaces.wifi.ipv6_ll,
+        awdl_ready: ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()),
+    }
 }
 
 pub fn awdl_mac() -> Option<[u8; 6]> {

@@ -93,11 +93,8 @@ fn id() -> &'static identity::Identity {
 
 /// Per-process `kern.hv_vmm_present` policy for `ikernel` mode.
 ///
-/// Matches hosted OneiOS's hide-VMM behavior while keeping ONLY `bluetoothd` on `APPLE_VIRTUAL`:
-/// - `bluetoothd` crashes with SIGSEGV at 0x350 outside VM mode on iOS 27, so it reads `1` when Bluetooth is available.
-/// - `airplayd`, `AirPlayXPCHelper`, `mediaremoted`, `mediaplaybackd`, `audiomxd`, `cameracaptured`, `wifip2pd`,
-///   `sharingd`, `rapportd`, `fairplayd.H2`, `MobileGestaltHelper`, `AppStore`, `Weather`, and all other iOS processes
-///   read `0` (real hardware), keeping AirPlay discovery/routing, camera back streams, and store/media checks enabled.
+/// Native iKernel has no hosted owner-hide-vmm list. Only bluetoothd with a live bridge reads 1
+/// (iOS 27 needs APPLE_VIRTUAL for Bluetooth). The other callers, including airplayd, read 0.
 pub(crate) fn hv_vmm_present_for(exe: &CStr, bt_available: bool) -> i32 {
     i32::from(crate::bt::is_bluetoothd(exe) && bt_available)
 }
@@ -305,7 +302,12 @@ unsafe fn get_raw<T: Copy>(addr: u64) -> T {
     unsafe { (addr as usize as *const T).read_unaligned() }
 }
 
-fn read_value(e: &Entry, oldp: u64, oldlenp: u64) -> Sys {
+fn table_request(e: &Entry, a: &[u64]) -> Sys {
+    if a[4] != 0 {
+        // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy is read-only.
+        return if e.name == "kern.hv_vmm_present" { Sys::fail(d::EPERM_) } else { Sys::ok(0) };
+    }
+    let (oldp, oldlenp) = (a[2], a[3]);
     let v = (e.get)();
     let iv = match v {
         Value::I32(i) | Value::I64(i) => i,
@@ -340,7 +342,7 @@ fn read_value(e: &Entry, oldp: u64, oldlenp: u64) -> Sys {
     }
     // SAFETY: as the C++: oldlenp, oldp are the guest's pointers; src is len readable bytes.
     unsafe {
-        let cap: u64 = get_raw(oldlenp);
+        let cap: u64 = if oldp == 0 { 0 } else { get_raw(oldlenp) };
         // XNU's sysctl_io_number: a 64-bit number read into an int when it fits in one
         // (getpagesize reads hw.pagesize that way).
         if matches!(v, Value::I64(_)) && oldp != 0 && cap == 4 && iv == i32v as i64 {
@@ -457,6 +459,27 @@ fn copy_out_val<T>(dst: u64, v: &T) -> bool {
     copy_out(dst, v as *const T as *const c_void, core::mem::size_of::<T>())
 }
 
+/// Fixed-size sysctl replies, including size-only queries and short output buffers.
+pub(crate) fn read_blob(data: *const c_void, len: u64, oldp: u64, oldlenp: u64) -> Sys {
+    if oldlenp == 0 {
+        return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
+    }
+    let mut cap: u64 = 0;
+    if oldp != 0 && !copy_in(core::ptr::from_mut(&mut cap).cast(), oldlenp, size_of::<u64>()) {
+        return Sys::fail(d::EFAULT_);
+    }
+    if !copy_out_val(oldlenp, &len) {
+        return Sys::fail(d::EFAULT_);
+    }
+    if oldp != 0 && cap < len {
+        return Sys::fail(d::ENOMEM_);
+    }
+    if oldp != 0 && len != 0 && !copy_out(oldp, data, len as usize) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
 /// KERN_PROC_PID: struct kinfo_proc (LP64, 648 bytes on arm64).
 /// Layout: XNU bsd/sys/sysctl.h (kinfo_proc, eproc) and bsd/sys/proc.h (extern_proc),
 /// as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
@@ -526,41 +549,16 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
     if n >= 2 && name(0) == 0 && name(1) == 3 {
         // sysctl.name2oid: newp = name, oldp = int[]
         let nmp = a[4] as usize as *const u8;
-        let mut nl = a[5] as usize;
+        let nl = a[5] as usize;
         // SAFETY: as the C++: the guest's name of newlen bytes.
-        let nm_all: &[u8] = if nl == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, nl) } };
-        while nl != 0 && nm_all[nl - 1] == 0 {
-            nl -= 1;
-        }
-        let nm = &nm_all[..nl];
+        let nm = trim_trailing_nul(if nl == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, nl) } });
+        let nl = nm.len();
+        let reply = |oid: &[c_int]| read_blob(oid.as_ptr().cast(), core::mem::size_of_val(oid) as u64, a[2], a[3]);
         if nm == kIfCountName {
-            let mut cap: u64 = 0;
-            let size: u64 = core::mem::size_of_val(&kIfCountOid) as u64;
-            if a[2] != 0 && !copy_in(&mut cap as *mut u64 as *mut c_void, a[3], 8) {
-                return Sys::fail(d::EFAULT_);
-            }
-            if !copy_out_val(a[3], &size) {
-                return Sys::fail(d::EFAULT_);
-            }
-            if a[2] == 0 {
-                return Sys::ok(0);
-            }
-            if cap < size {
-                return Sys::fail(d::ENOMEM_);
-            }
-            return if copy_out(a[2], kIfCountOid.as_ptr().cast(), size as usize) {
-                Sys::ok(0)
-            } else {
-                Sys::fail(d::EFAULT_)
-            };
+            return reply(&kIfCountOid);
         }
         if nm == kResolve4Name {
-            // SAFETY: as the C++: plain stores to the guest's buffers.
-            unsafe {
-                put_raw::<c_int>(a[2], kResolve4Oid);
-                put_raw::<u64>(a[3], 4);
-            }
-            return Sys::ok(0);
+            return reply(&[kResolve4Oid]);
         }
         let e = by_name(nm);
         ilog!(kTrap, "  name2oid %.*s", nl as c_int, nmp);
@@ -568,35 +566,16 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
             // Unknown: an OID that reads ENOENT until the guest writes a value.
             let dv = dyn_find(nm).or_else(|| dyn_add(nm));
             if let Some(dv) = dv {
-                let oid = kDynBase + dv as c_int;
-                // SAFETY: as the C++.
-                unsafe {
-                    put_raw::<c_int>(a[2], oid);
-                    put_raw::<u64>(a[3], 4);
-                }
                 ilog!(kMissing, "sysctl name2oid %.*s (unknown: settable)", nl as c_int, nmp);
-                return Sys::ok(0);
+                return reply(&[kDynBase + dv as c_int]);
             }
         }
         let Some(e) = e else {
             ilog!(kMissing, "sysctl name2oid %.*s", nl as c_int, nmp);
             return Sys::fail(d::ENOENT_);
         };
-        let ent = &kEntries[e];
-        let mut oid = [0 as c_int; 2];
-        let on: usize = if ent.oid[0] != 0 { 2 } else { 1 };
-        if ent.oid[0] != 0 {
-            oid[0] = ent.oid[0];
-            oid[1] = ent.oid[1];
-        } else {
-            oid[0] = kSyntheticBase + e as c_int;
-        }
-        // SAFETY: as the C++.
-        unsafe {
-            core::ptr::copy_nonoverlapping(oid.as_ptr() as *const u8, a[2] as usize as *mut u8, on * 4);
-            put_raw::<u64>(a[3], (on * 4) as u64);
-        }
-        return Sys::ok(0);
+        let oid = &kEntries[e].oid;
+        return if oid[0] != 0 { reply(&oid[..2]) } else { reply(&[kSyntheticBase + e as c_int]) };
     }
     if n == 1 && name(0) == kResolve4Oid {
         return resolve4(a);
@@ -641,10 +620,7 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         ilog!(kMissing, "sysctl oid %d.%d (%u)", if n > 0 { name(0) } else { -1 }, if n > 1 { name(1) } else { -1 }, n);
         return Sys::fail(d::ENOENT_);
     };
-    if a[4] != 0 {
-        return Sys::ok(0); // writes are accepted and ignored
-    }
-    read_value(&kEntries[e], a[2], a[3])
+    table_request(&kEntries[e], a)
 }
 
 /// sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -688,10 +664,7 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
         ilog!(kMissing, "sysctlbyname %.*s", a[1] as c_int, nmp);
         return Sys::fail(d::ENOENT_);
     };
-    if a[4] != 0 {
-        return Sys::ok(0);
-    }
-    read_value(&kEntries[e], a[2], a[3])
+    table_request(&kEntries[e], a)
 }
 
 #[cfg(test)]
@@ -725,6 +698,65 @@ mod tests {
         ] {
             assert_eq!(hv_vmm_present_for(exe, true), 0, "expected VMM hidden for {:?}", exe);
             assert_eq!(hv_vmm_present_for(exe, false), 0, "expected VMM hidden for {:?}", exe);
+        }
+    }
+
+    #[test]
+    fn vmm_named_and_numeric_syscalls_agree_and_respect_output_sizes() {
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        let name = b"kern.hv_vmm_present\0";
+        let lookup = [0i32, 3]; // CTL_SYSCTL, NAME2OID
+
+        // SAFETY: private page in the guest range for Darwin's output buffers and size_t.
+        unsafe {
+            let page = libc::mmap(
+                (vm::kGuestLo + 0x800000) as *mut c_void,
+                vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert!(vm::range_in_guest(page as u64, vm::kPage));
+            let oid = page.cast::<i32>();
+            let size = oid.add(16).cast::<u64>();
+            let value = oid.add(18);
+            let key = oid.add(20).cast::<u8>();
+            let mib = oid.add(32);
+            core::ptr::copy_nonoverlapping(name.as_ptr(), key, name.len());
+            core::ptr::copy_nonoverlapping(lookup.as_ptr(), mib, lookup.len());
+            for len in [name.len() - 1, name.len()] {
+                let mut args = [mib as u64, 2, oid as u64, size as u64, key as u64, len as u64];
+                oid.write(-1);
+                size.write(1);
+                assert_eq!(crate::bsd::bsd(&mut ctx, 202, &args), Sys::fail(d::ENOMEM_));
+                assert_eq!(oid.read(), -1);
+                args[2] = 0;
+                assert_eq!(crate::bsd::bsd(&mut ctx, 202, &args), Sys::ok(0));
+                let oid_len = size.read();
+                assert!((4..=64).contains(&oid_len) && oid_len % 4 == 0);
+                args[2] = oid as u64;
+                assert_eq!(crate::bsd::bsd(&mut ctx, 202, &args), Sys::ok(0));
+                assert_eq!(size.read(), oid_len);
+                for (call, input, n) in [(274, key as u64, len as u64), (202, oid as u64, oid_len / 4)] {
+                    value.write(1);
+                    let write = [input, n, 0, 0, value as u64, 4];
+                    assert_eq!(crate::bsd::bsd(&mut ctx, call, &write), Sys::fail(d::EPERM_));
+                    let mut query = [input, n, 0, size as u64, 0, 0];
+                    size.write(0);
+                    assert_eq!(crate::bsd::bsd(&mut ctx, call, &query), Sys::ok(0));
+                    assert_eq!(size.read(), 4);
+                    value.write(-1);
+                    query[2] = value as u64;
+                    size.write(1);
+                    assert_eq!(crate::bsd::bsd(&mut ctx, call, &query), Sys::fail(d::ENOMEM_));
+                    assert_eq!(value.read(), -1);
+                    size.write(4);
+                    assert_eq!(crate::bsd::bsd(&mut ctx, call, &query), Sys::ok(0));
+                    assert_eq!((value.read(), size.read()), (0, 4));
+                }
+            }
+            libc::munmap(page, vm::kPage as usize);
         }
     }
 

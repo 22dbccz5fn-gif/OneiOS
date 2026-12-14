@@ -17,3 +17,11 @@ built into the hosted kernel's Wi-Fi archive `kernel/patches/oneios-hosted/net` 
 side: `runtime/bridges/wifi` (station + `awdl.rs` Wonder 1.5 bridge) and `runtime/bridges/devices/virtio_net.rs` at
 `/arm-io/net` (`droidvm,net`; the transport reads its interrupt from the node's `droidvm,intid`). The design and what
 was tested: `docs/hardware.md` sections 3 and 4a.
+
+## Native iKernel
+
+Native `en0` uses Linux sockets. In `runtime/ikernel/src/bsd_net.rs`, scoped IPv6 multicast and
+link-local socket addresses use the same interface mapping as `IPV6_PKTINFO` and group membership.
+An unmapped outgoing scope returns `EADDRNOTAVAIL`. An unknown incoming scope is reported as zero.
+This supports Bonjour on existing interfaces. The hosted AWDL engine and Wonder transport above
+are absent from native sessions. See [hardware section 4a](../../docs/hardware.md#4a-airdrop-airdrop-2026-11-22-corrected-by-quick-share-airdrop-2026-11-23).

@@ -1462,6 +1462,13 @@ impl Default for Address {
     }
 }
 
+// Bonjour sends ff02::fb and replies to link-local peers with a zone in sockaddr_in6.
+// Keep that zone in the same interface namespace as IPV6_PKTINFO and group membership.
+fn has_interface_scope(sa: &sockaddr_in6) -> bool {
+    let ip = std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr);
+    sa.sin6_scope_id != 0 && (ip.is_unicast_link_local() || ip.is_multicast())
+}
+
 impl Address {
     fn ptr(&mut self) -> *mut sockaddr {
         ptr::from_mut(&mut self.storage).cast()
@@ -1494,6 +1501,15 @@ impl Address {
         }
         ptr::copy_nonoverlapping(src, self.ptr().cast(), len);
         self.storage.ss_family = family as sa_family_t;
+        if family == AF_INET6 {
+            let sa = &mut *self.ptr().cast::<sockaddr_in6>();
+            if has_interface_scope(sa) {
+                sa.sin6_scope_id = match translate_darwin_ifindex_to_linux(sa.sin6_scope_id) {
+                    Ok(index) => index,
+                    Err(e) => return e,
+                };
+            }
+        }
         0
     }
 
@@ -1555,6 +1571,12 @@ impl Address {
             }
             AF_INET | AF_INET6 => {
                 let family = if c_int::from(self.storage.ss_family) == AF_INET { 2 } else { 30 };
+                if family == 30 && self.len as usize >= size_of::<sockaddr_in6>() {
+                    let sa = &mut *self.ptr().cast::<sockaddr_in6>();
+                    if has_interface_scope(sa) {
+                        sa.sin6_scope_id = bsd_if::net_if_darwin_index_for_linux(sa.sin6_scope_id).unwrap_or(0);
+                    }
+                }
                 let bytes = self.ptr().cast::<u8>();
                 *bytes = self.len as u8;
                 *bytes.add(1) = family;
@@ -3589,6 +3611,34 @@ fn necp_action(a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bonjour_and_link_local_addresses_translate_interface_scope() {
+        let lo = bsd_if::net_if_linux_index(bsd_if::IFINDEX_LO).unwrap();
+        for ip in ["ff02::fb", "fe80::abcd"] {
+            let mut input = [0u8; 28];
+            input[..2].copy_from_slice(&[28, 30]);
+            input[2..4].copy_from_slice(&5353u16.to_be_bytes());
+            input[8..24].copy_from_slice(&ip.parse::<std::net::Ipv6Addr>().unwrap().octets());
+            let mut addr = Address::default();
+            unsafe {
+                assert_eq!(addr.read_inet(input.as_ptr(), 28), 0);
+                input[24..].copy_from_slice(&999u32.to_ne_bytes());
+                assert_eq!(addr.read_inet(input.as_ptr(), 28), d::EADDRNOTAVAIL_);
+                input[24..].copy_from_slice(&bsd_if::IFINDEX_LO.to_ne_bytes());
+                assert_eq!(addr.read_inet(input.as_ptr(), 28), 0);
+                assert_eq!((*addr.ptr().cast::<sockaddr_in6>()).sin6_scope_id, lo);
+                let mut out = [0u8; 28];
+                let mut cap = 28;
+                addr.write(out.as_mut_ptr(), &mut cap);
+                assert_eq!(out, input);
+                assert_eq!(addr.read_inet(input.as_ptr(), 28), 0);
+                (*addr.ptr().cast::<sockaddr_in6>()).sin6_scope_id = u32::MAX;
+                addr.write(out.as_mut_ptr(), &mut cap);
+                assert_eq!(&out[24..], &[0; 4]);
+            }
+        }
+    }
 
     #[test]
     fn internet_addresses_round_trip_and_report_untruncated_length() {

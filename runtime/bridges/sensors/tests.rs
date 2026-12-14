@@ -386,6 +386,26 @@ fn sns_report(suid: &Suid, events: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
+fn streaming_decoder_accepts_late_suid_and_rejects_malformed_tails() {
+    let id = Writer::new().fixed64(1, ACC.low).fixed64(2, ACC.high).done();
+    let sample = Writer::new().float(1, 2.0).done();
+    let event = Writer::new().fixed32(1, sns::MSG_SENSOR_EVENT).bytes(3, &sample).done();
+    let mut report = Writer::new().bytes(2, &event).bytes(1, &id).done();
+    let (from, events) = sns::events(&report).unwrap();
+    assert_eq!(from, ACC);
+    assert_eq!(events[0].payload, sample);
+    report.push(0x80);
+    assert!(sns::events(&report).is_none());
+    for (tag, mut nested) in [(1, id), (2, event)] {
+        nested.push(0x80);
+        assert!(sns::events(&Writer::new().bytes(tag, &nested).done()).is_none());
+    }
+    let mut bad_sample = sample;
+    bad_sample.push(0x80);
+    assert!(sns::sensor_event(&bad_sample).is_none());
+}
+
+#[test]
 fn only_the_configured_suid_can_supply_sensor_events() {
     let h = hub();
     let mut m = Motion::default();

@@ -69,22 +69,29 @@ fn angular_distance_deg(a: f64, b: f64) -> f64 {
 #[derive(Default)]
 struct OrientationTracker {
     held: u8,
+    flat_candidate: u8,
 }
 
 impl OrientationTracker {
     fn reset(&mut self) {
-        self.held = 0;
+        *self = Self::default();
     }
 
     /// Returns `Some(next)` when orientation changed to a valid `UIDeviceOrientation` (1..=6).
     /// Call [`Self::commit`] only after sending succeeds so a disconnected link never drops the first event.
-    fn pending(&self, accel_ios: [f32; 3]) -> Option<u8> {
+    fn pending(&mut self, accel_ios: [f32; 3]) -> Option<u8> {
         let next = self.classify(accel_ios);
-        (next != 0 && next != self.held).then_some(next)
+        // Brief dips through the flat threshold during a lift can alternate portrait and face-up
+        // on adjacent SSC frames. Confirm only entry into flat, never first delivery, lift or rotation.
+        let confirm_flat = matches!(self.held, 1..=4) && matches!(next, 5 | 6);
+        let waiting = confirm_flat && self.flat_candidate != next;
+        self.flat_candidate = if confirm_flat { next } else { 0 };
+        (!waiting && next != 0 && next != self.held).then_some(next)
     }
 
     fn commit(&mut self, orientation: u8) {
         self.held = orientation;
+        self.flat_candidate = 0;
     }
 
     fn classify(&self, accel_ios: [f32; 3]) -> u8 {
@@ -495,7 +502,7 @@ mod tests {
             ([0.0, 0.0, -STANDARD_GRAVITY], 6, "face down"),
         ];
         for (android_accel, expected, label) in cases {
-            let tracker = OrientationTracker::default();
+            let mut tracker = OrientationTracker::default();
             let ios_g = accel_to_ios_g(android_accel);
             assert_eq!(tracker.pending(ios_g), Some(expected), "{label}");
         }
@@ -523,7 +530,13 @@ mod tests {
 
         // Lay flat face up -> 5, then lift straight into landscape right (4) with zero hysteresis delay.
         let face_up = accel_to_ios_g([0.0, 0.0, STANDARD_GRAVITY]);
+        assert_eq!(tracker.pending(face_up), None);
+        assert_eq!(tracker.pending(tilted_65), None, "one flat frame must not cause a rotation round trip");
+        assert_eq!(tracker.pending(face_up), None);
+        assert_eq!(tracker.pending([0.0, 0.0, 1.0]), None, "opposite faces do not confirm each other");
+        assert_eq!(tracker.pending(face_up), None);
         assert_eq!(tracker.pending(face_up), Some(5));
+        assert_eq!(tracker.pending(face_up), Some(5), "retry after a failed send");
         tracker.commit(5);
         let lift_right = accel_to_ios_g([-STANDARD_GRAVITY * 0.6, 0.0, STANDARD_GRAVITY * 0.8]);
         assert_eq!(tracker.pending(lift_right), Some(4), "lifting from face-up snaps immediately");

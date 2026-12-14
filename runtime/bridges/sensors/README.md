@@ -41,6 +41,10 @@ of up to 1000 ms. Zero (the default) keeps the original request. Each motion
 stream retries unbatched on refusal or timeout. Samples retain their SSC
 timestamps and follow the same delivery and coalescing paths.
 
+SSC report, SUID, event and sample parsing walks protobuf fields directly. This avoids constructing
+temporary field lists even for samples that are later coalesced. The decoder still validates the whole
+report before dispatching events, including reports that put the SUID last.
+
 With coalescing selected by the host, one latest motion frame is kept for the guest.
 The explicit `motion-coalesce=1` opt-in selects this path on SM-S911B (base S23)
 and SM-S948B (S26 Ultra) only; `motion-coalesce=0` restores legacy delivery.

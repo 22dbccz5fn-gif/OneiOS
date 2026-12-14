@@ -1,5 +1,9 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+For iKernel, the guest `ISP.mediacapture` maps each V54 synchronized group to its configured
+rear ports. The selected HAL role can change with zoom while the port identity stays fixed.
+See [the Boot 23 validation notes](../../../docs/hardware.md#7-camera-fable-camera-2026-11-11-camera-2026-11-12).
+
 Owner: fable-camera. The whole path: `docs/hardware.md` section 7. Kernel side: `drivers/camera`. iOS user space:
 `userland/camera`.
 

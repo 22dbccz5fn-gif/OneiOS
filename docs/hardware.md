@@ -1688,6 +1688,16 @@ PowerState|restarting"`) which of the two it was.
 
 ## 4a. AirDrop (airdrop, 2026-11-22; corrected by quick-share-airdrop, 2026-11-23)
 
+**Native iKernel (2026-12-14).** S24 Ultra Boot 23 (`boot23-ipappender/hands-on.log`) showed the Wi-Fi
+control and event sockets, `bluetoothd` opening the Skywalk channel and 128 LE advertising reports.
+These reports do not identify an AirDrop peer. Native sockets now translate IPv6 link-local and multicast
+address scopes between Darwin and Linux, matching Bonjour's packet info and multicast memberships
+(host-tested only). The hosted Wonder bridge and AWDL protocol engine described below still need a
+native data path and `awdl0` interface. Verify discovery and an accepted file transfer with an iPhone
+in both directions before claiming native AirDrop support.
+
+### Historical investigation
+
 The owner's request (2026-11-22): AirDrop does not work in iOS, and its Control Center toggle does not switch; "check
 how Android works with AirDrop and port it over". **Result: AirDrop cannot work in a session yet. Bluetooth was off in
 sessions, so the toggle could not switch (fixed 2026-11-23, not yet booted: section 4), and the guest has no `awdl0`. The radio path exists on this phone: One UI's own
@@ -5527,6 +5537,16 @@ The research behind it: `docs/ports-2026-11-25-hw.md` sections 1 and 2.
   ends a hub string at its first NUL, and the log bundle drops stray NULs (tools/oneios-tool/README.md, log-bundle).
   Host-tested; not yet phone-booted.
   - Transient SEE error events `6` (`NOT_AVAILABLE`) and `4` (`INVALID_STATE`) are now logged with human-readable names.
+
+### Native iKernel Boot 23 motion processing
+
+On the S24 Ultra, the 306041.181 s report counted 14,225 samples each from the accelerometer and gyroscope
+and 1,182 motion frames offered to the guest. The SSC decoder now reads protobuf fields directly without
+building temporary field lists for each report, SUID, event and sample. The physical stream rates are unchanged.
+The orientation sequence at 305775.293, .395 and .446 s was portrait, face-up, portrait. Native iKernel now
+requires two matching frames to go from an upright orientation to flat, adding one frame (about 50 ms at
+20 Hz) for that transition only. Host-tested, not booted. Compare `sensors: orientation ->`, `sensors: 60 s`
+and `thermal: 30 s` under matched use before attributing any CPU or temperature change to this fix.
 
 ### Native iKernel Boot 21 sensor report attribution
 

@@ -48,7 +48,7 @@ ultra_island_layout ultra_island_compute(double width, double height, ultra_isla
         return result;
     }
 
-    if (preferences.mode != ULTRA_ISLAND_PUNCH_DOT || active ||
+    if (preferences.mode != ULTRA_ISLAND_PUNCH_DOT || (active && !preferences.hide_active) ||
         !isfinite(stock.y) || !isfinite(stock.width) || !isfinite(stock.height) ||
         stock.width <= 0.0 || stock.height <= 0.0)
         return result;

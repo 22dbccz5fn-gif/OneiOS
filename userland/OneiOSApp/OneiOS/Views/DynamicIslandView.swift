@@ -98,7 +98,7 @@ struct DynamicIslandView: View {
                     Capsule()
                         .fill(Color.black)
                         .overlay {
-                            if previewExpanded {
+                            if geom.expanded {
                                 HStack(spacing: 10) {
                                     Image(systemName: "music.note")
                                         .font(.system(size: 14, weight: .semibold))
@@ -141,8 +141,8 @@ struct DynamicIslandView: View {
                             .frame(width: 7, height: 7)
                             .offset(x: -2, y: -2)
                     )
-                    .frame(width: 22, height: 22)
-                    .padding(.top, 7.5)
+                    .frame(width: 23, height: 23)
+                    .padding(.top, 6.7)
             }
             .frame(height: 112)
 

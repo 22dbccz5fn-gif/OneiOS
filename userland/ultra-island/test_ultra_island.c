@@ -84,6 +84,12 @@ static void test_modes_and_activity(void)
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, false, off), stock, 0);
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, true, off), stock, 0.8);
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, true, compact), stock, 0.8);
+    ultra_island_preferences keep_compact = compact;
+    keep_compact.hide_active = true;
+    ultra_island_layout compact_active = ultra_island_compute(480, 1040, stock, 0.8, true, keep_compact);
+    same(compact_active.frame.width, 60);
+    covers(compact_active.frame, ultra_island_cutout(480, 1040), 480);
+    same(compact_active.alpha, 0.8);
     off.hide_active = true;
     stock_frame(ultra_island_compute(480, 1040, stock, 0.8, true, off), stock, 0);
     stock_frame(ultra_island_compute(1040, 480, stock, 0.8, false, off), stock, 0.8);

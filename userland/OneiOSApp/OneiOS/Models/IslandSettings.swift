@@ -102,6 +102,7 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
     /// Computed compact pill geometry (in logical points) relative to a 126x37 pt stock iPhone pill.
     public struct ComputedGeometry: Sendable, Equatable {
         public let visibleWhenIdle: Bool
+        public let expanded: Bool
         public let widthPt: Double
         public let heightPt: Double
         public let topPt: Double
@@ -110,10 +111,11 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
 
     public func computedGeometry(expanded: Bool = false) -> ComputedGeometry {
         // QHD+ preview of ultra_island_compute on the 480 x 1040 pt Ultra display.
+        let showsExpanded = expanded && (expandOnLiveActivity || mode == .standard)
         var width = expanded ? 248.0 : 126.0
         var height = expanded ? 52.0 : 37.0
         var top = 11.0
-        if mode == .punchDot && !expanded {
+        if mode == .punchDot && !showsExpanded {
             let scale = Self.clamp(compactScale.isFinite ? compactScale : 0.50, to: Self.compactScaleRange)
             let offset = topOffsetPt.isFinite ? topOffsetPt : -5.5
             height = Self.clamp(height * scale, to: 24.0 ... 1040.0)
@@ -123,6 +125,7 @@ public struct DynamicIslandPreferences: Codable, Sendable, Equatable {
         }
         return ComputedGeometry(
             visibleWhenIdle: mode != .off || (expanded && expandOnLiveActivity),
+            expanded: showsExpanded,
             widthPt: width,
             heightPt: height,
             topPt: top,

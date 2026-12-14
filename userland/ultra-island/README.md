@@ -22,10 +22,11 @@ OneiOS.app writes `/private/var/mobile/Library/Preferences/com.oneios.island.pli
 | `mode` | `punch_dot` | Compact pill while idle. `off` hides the idle pill. `standard` restores stock layout. |
 | `topOffsetPt` | `-5.5` | Shift the stock top in logical points, bounded by camera coverage and the screen edge. |
 | `compactScale` | `0.50` | Scale stock dimensions in compact mode, clamped to 0.30–1.0 with a 24 pt minimum height. |
-| `hideActive` | `false` | In `off` mode, also hide the active presentation. |
+| `hideActive` | `false` | Controls the app's Expand for Live Activities toggle. With expansion disabled, `punch_dot` keeps the active presentation compact and `off` hides it. |
 
-Live Activities, Calls, and Timers keep their stock geometry while active. The tweak treats the outgoing element as
-active until SpringBoard finishes the transition. Select `standard` to restore stock layout and alpha. The launch
+Live Activities, Calls, and Timers expand to stock geometry by default. The tweak treats the outgoing element as
+active until SpringBoard finishes the transition. The preview uses the same 23 pt cutout at y=6.7 pt as the QHD+
+geometry. Select `standard` to restore stock layout and alpha. The launch
 job can also be restored by removing the dylib path and model key from its environment before relaunching SpringBoard.
 
 ## Local verification

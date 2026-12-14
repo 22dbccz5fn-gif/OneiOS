@@ -1600,14 +1600,18 @@ pub fn sync_v54_extra_items(
 }
 
 /// Builds the `IdentityProfile` for `sync-v54` from `/data/local/tmp/oneios/config/xnuhost.conf` (when present)
-/// and the host phone's `gsm.version.baseband` property (falling back to `"1.50.01"` when empty).
+/// and the host phone's `gsm.version.baseband` property when available.
 pub fn load_sync_identity_profile(
     conf_text: Option<&str>,
     host_baseband: Option<&str>,
 ) -> oneios_fwprep::registry::IdentityProfile {
     let mut profile = conf_text.map(oneios_fwprep::registry::IdentityProfile::from_xnuhost_conf).unwrap_or_default();
-    let bb = host_baseband.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1.50.01");
-    profile.baseband_version = Some(bb.to_string());
+    // Use the first populated slot, as in xnuhost's native baseband link. An empty slot list
+    // supplies no firmware evidence. Keep the value safe for the line-based identity file.
+    profile.baseband_version = host_baseband
+        .and_then(|raw| raw.split(',').map(str::trim).find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown")))
+        .filter(|s| s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned);
     profile
 }
 
@@ -1851,7 +1855,7 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
 /// Syncs all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to `/data/local/tmp/oneios/ikernel-root`:
 /// 1. Pulls `/data/local/tmp/oneios/config/xnuhost.conf` (`identity-*`) and host `gsm.version.baseband`, then
 ///    rebuilds V54AP `registry.bin` (exclaves stripped, sRGB gamut, 256-byte linear display pipe, `AppleARMBacklight`,
-///    `AppleSPUHapticsAudioDriver`, OLED/AOD properties, clean `/baseband` IMEI + modem firmware, serial/MLB/model)
+///    `AppleSPUHapticsAudioDriver`, OLED/AOD properties, optional `/baseband` IMEI and firmware version, serial/MLB/model)
 ///    and enriches `System/Library/Caches/idroid/identity`.
 /// 2. Pulls existing preferences, `disabled.plist`, and `System/Library/xpc/launchd.plist`, merges hosted
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
@@ -1933,7 +1937,7 @@ pub fn sync_v54(
          rm -rf \"$P\" && mkdir -p \"$P\"\n\
          CONF=/data/local/tmp/oneios/config/xnuhost.conf\n\
          if [ -e \"$CONF\" ]; then cp \"$CONF\" \"$P/xnuhost.conf\"; else touch \"$P/xnuhost.conf\"; fi\n\
-         getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || true\n\
+         getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || : > \"$P/baseband_version\"\n\
          cp \"$R/System/Library/CoreServices/SystemVersion.plist\" \"$P/SystemVersion.plist\" 2>/dev/null || true\n\
          cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\" 2>/dev/null || true\n\
          if [ -e \"$R/{CAMERA_PREFS}\" ]; then cp \"$R/{CAMERA_PREFS}\" \"$P/com.apple.camera.plist\"; else echo '@@CAMERA_PREFS_ABSENT'; fi\n\
@@ -2668,6 +2672,21 @@ mod tests {
     }
 
     #[test]
+    fn sync_v54_baseband_version_requires_a_host_observation() {
+        for raw in [None, Some(""), Some("  \r\n"), Some(", ,"), Some("Unknown"), Some("bad\nserial=other")] {
+            let profile = load_sync_identity_profile(None, raw);
+            assert_eq!(profile.baseband_version, None, "{raw:?}");
+            let mut identity = String::new();
+            profile.append_identity_lines(0x8150, &mut identity);
+            assert!(!identity.contains("baseband_version="));
+        }
+        for raw in ["S928BXXS6EZJ1,S928BXXS6EZJ1\n", ", S928BXXS6EZJ1", "unknown,S928BXXS6EZJ1"] {
+            let profile = load_sync_identity_profile(None, Some(raw));
+            assert_eq!(profile.baseband_version.as_deref(), Some("S928BXXS6EZJ1"));
+        }
+    }
+
+    #[test]
     fn sync_v54_identity_profile_enriches_identity_and_clears_dont_lock_ever() {
         let conf = "\
 identity-serial=BCDFGH2345
@@ -2681,9 +2700,6 @@ identity-udid-version=2
         assert_eq!(profile.serial.as_deref(), Some("BCDFGH2345"));
         assert_eq!(profile.imei.as_deref(), Some("352099001761481"));
         assert_eq!(profile.baseband_version.as_deref(), Some("S928BXXS6EZJ1"));
-
-        let fallback = load_sync_identity_profile(None, Some("   \n"));
-        assert_eq!(fallback.baseband_version.as_deref(), Some("1.50.01"));
 
         let dir = std::env::temp_dir().join(format!("oneios-sync-v54-id-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

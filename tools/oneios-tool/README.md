@@ -2522,6 +2522,13 @@ and `mobileassetd` for Add New Wallpaper and `passd` and `financed` for Passbook
 With `native-cellular=1` the sync also restores the stock CallKit service on demand alongside CommCenter.
 Run it while iOS is stopped. See [phone staging](../../docs/building.md#6-on-the-phone).
 
+Each V54 sync rebuilds the identity file and registry from the current phone. The first
+reported version in Android's comma-separated `gsm.version.baseband` supplies `baseband_version`
+and the `/baseband` properties `baseband-firmware-version` and `firmware-version`. Empty and
+`unknown` slots are skipped. If the property is unavailable or unusable, the rebuilt files
+omit all three fields even with a configured IMEI. This metadata does not establish modem startup
+or network registration. Re-run sync with the rebuilt host CLI to clear an older placeholder.
+
 Pass `--oneios-app out/ikernel/guest/Applications/OneiOS.app` to install the guest companion on
 an existing V54 root. If a saved Home Screen layout lacks OneiOS, the command adds a page at the
 end. Existing icon placements, folders and widgets stay in their original slots.

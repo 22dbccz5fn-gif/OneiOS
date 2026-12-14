@@ -2030,6 +2030,7 @@ identity-regulatory-model=A3257
                     props: vec![
                         DtProp { name: "name".into(), value: b"baseband\0".to_vec(), placeholder: false },
                         DtProp { name: "compatible".into(), value: b"baseband,n41\0".to_vec(), placeholder: false },
+                        DtProp { name: "firmware-version".into(), value: b"stale\0".to_vec(), placeholder: false },
                     ],
                     children: Vec::new(),
                 },
@@ -2039,6 +2040,13 @@ identity-regulatory-model=A3257
             "identity-serial=BCDFGH2345\nidentity-mlb=BCDFGHJKLMNPQRSTV\nidentity-imei=352099001761481\n\
              identity-model=MXYZ3HN/A\nidentity-ecid=0x1A2B3C4D5E6F\nidentity-udid-version=2\n",
         );
+        // A configured IMEI keeps the identity node, but cannot supply a firmware version.
+        let without_fw = build_registry_with_identity(&dt, true, &profile);
+        let bb = without_fw.children[1].children.iter().find(|c| c.name == "baseband").unwrap();
+        assert!(bb.props.get("device-imei").is_some());
+        assert!(bb.props.get("baseband-firmware-version").is_none());
+        assert!(bb.props.get("firmware-version").is_none());
+
         profile.baseband_version = Some("S928BXXS6EZJ1".into());
         let reg = build_registry_with_identity(&dt, true, &profile);
 
@@ -2074,6 +2082,7 @@ identity-regulatory-model=A3257
         assert!(bb.props.get("compatible").is_none(), "/baseband must not carry hardware compatible");
         assert_eq!(bb.props.get("device-imei"), Some(&Value::Data(padded32("352099001761481").unwrap())));
         assert_eq!(bb.props.get("baseband-firmware-version"), Some(&Value::Data(b"S928BXXS6EZJ1\0".to_vec())));
+        assert_eq!(bb.props.get("firmware-version"), bb.props.get("baseband-firmware-version"));
 
         // disp0 (DeviceTree node) carries MobileGestalt AOD keys; child IOMobileFramebufferShim carries
         // SupportsAOTPowerSaving and MUST NOT carry `primary` (IOMobileFramebuffer.framework's

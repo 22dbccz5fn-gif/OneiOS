@@ -983,9 +983,15 @@ For an existing native V54 root, run the rebuilt `oneios-tool phone ikernel sync
 It clears the old disables and restores missing `duetexpertd` and `mobileassetd` jobs for PosterBoard
 and `passd` and `financed` for [Passbook widgets](userland.md#native-passbook-widget-services).
 It uses `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup
+are missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
 With `native-cellular=1`, the same sync restores missing CallKit listeners on demand.
 Re-run sync after changing cellular policy.
-are missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
+
+The same command refreshes `System/Library/Caches/idroid/identity` and `registry.bin` from the
+current Android `gsm.version.baseband`. It uses the first reported version across slots and skips
+empty or `unknown` entries. If the read fails or supplies no usable version, sync omits
+`baseband_version` and both firmware properties on `/baseband`. Re-syncing replaces any old
+placeholder. The version alone says nothing about [iOS modem startup](cellular.md#boot-34-power-on-and-retries).
 
 To install the OneiOS companion on an existing native V54 root, build the guest app and sync it
 while iOS is stopped:
@@ -1880,6 +1886,10 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds the host and Android tools
 with the v17 on-demand Passbook jobs. Existing V54 roots use [the phone sync step](#6-on-the-phone).
+For the baseband metadata fix, rebuild the host CLI with
+`cargo build --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool` and run
+`tools/oneios-tool/target/debug/oneios-tool phone --serial SERIAL ikernel sync-v54` while iOS is
+stopped. This change requires no new image, on-device tool or runtime binary.
 
 Native iPhone takeover calls `oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR`
 automatically for an installed [SAPD kit](sapd.md#native-ikernel). For an offline staging check, use a

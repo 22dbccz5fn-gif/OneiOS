@@ -2530,6 +2530,16 @@ limit, such as Mali. Metal's own limit still applies. These backports need phone
 See [padded texture transfers](https://github.com/tiann/iDroid/pull/1194) and
 [threadgroup sizing](https://github.com/tiann/iDroid/pull/1132).
 
+### Native screen recording shared events
+
+BackBoard registers an IOSurface shared-event listener when screen recording starts. Reims now
+delivers callbacks on the queue supplied to either a Metal or IOSurface listener. It checks for
+Metal's queue getter before calling it and reads the queue only from a recognized IOSurface listener
+with an object-typed ivar. An unavailable queue uses the existing default dispatch queue. The upstream
+native test covers immediate and deferred signals for both listener classes. On the phone, start
+and stop Screen Recording repeatedly and confirm the saved video plays and BackBoard stays alive.
+See [iDroid #1326](https://github.com/tiann/iDroid/pull/1326).
+
 ### Native ikernel KGSL idle boost
 
 Boot 21 on the Galaxy S24 Ultra showed 200 panel flips per ten seconds during a quiet screen, while backboardd used

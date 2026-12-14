@@ -399,7 +399,7 @@ The bridge treated both as 1, starting NAS discovery and delivering startup even
 A fresh native session now starts with the manager stopped (3, written by `finishStop_sync`).
 An in-session task replacement still sees the previous manager's last write. Selector `0x01`
 requires a single power direction. A low-power acknowledgement clears the guest's power
-acknowledgement. Even a retained NAS endpoint cannot produce a new startup or reset-alive event
+acknowledgement. Even a retained NAS endpoint cannot produce a new startup event
 without an acknowledged power-on. These changes leave the SIM, eUICC and emergency paths alone.
 
 `cd runtime/ikernel && cargo test` passed 245 tests.
@@ -539,3 +539,37 @@ manager startup. It read bootstage 3 and requested a reset at 322372.836.
 The capture through 322377.643 has no guest QMUX TX or RX record and shows a
 `callservicesd` abort at 322373.611. Both SIM slots were absent in One UI.
 This establishes firmware handoff and interface discovery only.
+
+### Boot 36 reset requests and native PCI channel lifetime
+
+The longer `out/session-logs/2026-12-14/boot36/after-return.log` shows one QMUX1
+open (line 216), 160 `ResetModem` requests from 322372.836 to 323177.605
+(lines 306–4639), and no guest QMUX TX or RX. The manager wrote state 1 at
+322454.651 while requests continued. This boot predates the
+[24B156 PCI completion fix](https://github.com/akshaynexus/OneiOS/commit/22dd3c7fc7a8868f788810f766ea2b560bca03e9).
+The log cannot establish whether the new callbacks resolve the initial timeout.
+
+The native bridge used to reply to every reset request with success and a
+reset-detected event, followed by an alive event when the prior power request
+and NAS link were still valid. OBB1 has no modem reset, reset-line query or
+power-cycle operation. Platform selectors `0x00`, `0x03` and `0x06` now return
+`kIOReturnUnsupported`. A request generates no modem events. Acknowledged power
+and host link transitions still drive startup and PCI control notifications.
+
+Within a guest process, only the open handle can read, write, start, abort or
+close its PCI channel. Closing it drops queued frames and completes pending
+reads with `kIOReturnAborted`. Losing the proxy retires its channels, discards
+unsent traffic and fails outstanding reads with `kIOReturnIPCError`. A new
+socket requires a fresh open. OBB1 has no per-direction or per-write modem
+acknowledgement. Local queue acceptance alone cannot establish delivery.
+
+Host-tested only. From `runtime/ikernel`, `cargo test --locked --offline -- --test-threads=1`
+passed 265 tests including reset retries, real link transitions, overlapping
+handles, close and socket loss. From `runtime`,
+`cargo test --locked --offline -p onebridges -p xnuhost --lib baseband` passed
+23 tests. From the repository root,
+`oneios-tool build ikernel rust --out out/bb36-transport/arm64` built Android
+arm64. Stage only the rebuilt `bin/ikernel` on the matching native runtime.
+After `opens qmux1`, require nonzero host `guest QMUX iface 4 tx` and `rx`
+plus guest `rx iface=4`. Check whether `platform ResetModem unsupported`
+recurs. A reduction in requests or carrier service remains unverified.

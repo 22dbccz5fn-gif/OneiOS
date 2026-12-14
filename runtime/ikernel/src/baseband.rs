@@ -13,7 +13,7 @@
 //! `libTelephonyBasebandDynamic.dylib`) and `locationd` open:
 //! - `IODeviceTree:/baseband` (`compatible = "baseband,n41"`, `device_type = "baseband"`, `class = 3`, `imeisv = 14`,
 //!   `baseband-chipset`, `baseband-firmware-version`)
-//! - `AppleBaseband` (`AppleBasebandUserClient`: power, reset, state, `GetBasebandDeviceID`, general-interest events
+//! - `AppleBaseband` (`AppleBasebandUserClient`: power, state, `GetBasebandDeviceID`, general-interest events
 //!   `0xe3ff8000 + n`)
 //! - `AppleBasebandPCIControl` (`AppleBasebandPCIControlUserClient`: `bootstage`, control open/close/logs/tune,
 //!   general-interest event `0xe3ff8100`)
@@ -102,6 +102,7 @@ pub const kIOReturnNoResources: i32 = 0xe000_02be_u32 as i32;
 pub const kIOReturnIPCError: i32 = 0xe000_02bf_u32 as i32;
 pub const kIOReturnNoDevice: i32 = 0xe000_02c0_u32 as i32;
 pub const kIOReturnBadArgument: i32 = 0xe000_02c2_u32 as i32;
+pub const kIOReturnExclusiveAccess: i32 = 0xe000_02c5_u32 as i32;
 pub const kIOReturnUnsupported: i32 = 0xe000_02c7_u32 as i32;
 pub const kIOReturnVMError: i32 = 0xe000_02c8_u32 as i32;
 pub const kIOReturnNotReady: i32 = 0xe000_02d8_u32 as i32;
@@ -949,7 +950,7 @@ pub fn is_available() -> bool {
 /// Identifies the baseband IOKit service family a registry node or user client belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ServiceKind {
-    /// `AppleBaseband` (power, reset, state, device ID, platform interest events `0xe3ff8000+n`).
+    /// `AppleBaseband` (power, state, device ID, platform interest events `0xe3ff8000+n`).
     Platform,
     /// `AppleBasebandPCIControl` (`bootstage`, control open/close/logs/tune, event `0xe3ff8100`).
     Control,
@@ -1134,9 +1135,25 @@ struct PendingRead {
     async_ref: [u64; 8],
 }
 
+impl PendingRead {
+    // Copy while the channel lock still protects this request from close/abort.
+    // Deliver the Mach completion after dropping the lock.
+    fn fill(&self, frame: &[u8]) -> (i32, u64) {
+        let n = (frame.len() as u64).min(self.buf_size);
+        if n > 0 {
+            if !valid_guest_range(self.buf_addr, n) {
+                return (kIOReturnVMError, 0);
+            }
+            // SAFETY: the posted buffer covers the checked guest range.
+            unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), self.buf_addr as usize as *mut u8, n as usize) };
+        }
+        (if n < frame.len() as u64 { kIOReturnOverrun } else { kIOReturnSuccess }, n)
+    }
+}
+
 #[derive(Default)]
 struct InterfaceChannel {
-    owner_handle: Option<u64>,
+    owner_handle: u64,
     rx_queue: VecDeque<Vec<u8>>,
     deepest: usize,
     pending: VecDeque<PendingRead>,
@@ -1184,6 +1201,36 @@ struct ProcessState {
 }
 
 impl ProcessState {
+    fn owned_channel(&mut self, handle: u64, iface: u32) -> Option<&mut InterfaceChannel> {
+        self.channels.get_mut(&iface).filter(|ch| ch.owner_handle == handle)
+    }
+
+    // Ownership and the corresponding OBB1 enqueue must change under the same
+    // lock. An old handle must never reopen a proxy to close or write a channel.
+    fn enqueue(&mut self, kind: u16, payload: &[u8]) -> Result<(), i32> {
+        if !self.proxy_started || self.proxy_stop || self.proxy_wake_fd < 0 {
+            return Err(kIOReturnNotReady);
+        }
+        if self.tx_queue.len() >= kMaxQueue {
+            return Err(kIOReturnNoResources);
+        }
+        self.tx_queue.push_back(encode_wire_frame(kind, payload).ok_or(kIOReturnMessageTooLarge)?);
+        wake_eventfd(self.proxy_wake_fd);
+        Ok(())
+    }
+
+    fn close_channel(&mut self, handle: u64, iface: u32) -> (i32, VecDeque<PendingRead>) {
+        if self.owned_channel(handle, iface).is_none() {
+            return (kIOReturnNotReady, VecDeque::new());
+        }
+        let ch = self.channels.remove(&iface).unwrap();
+        if let Some(rec) = self.clients.get_mut(&handle) {
+            rec.open = false;
+        }
+        let rc = self.enqueue(WIRE_BB_CLOSE, &iface.to_le_bytes()).err().unwrap_or(kIOReturnSuccess);
+        (rc, ch.pending)
+    }
+
     const fn new() -> Self {
         Self {
             next_handle: 1,
@@ -1320,29 +1367,32 @@ fn deliver_host_frame(iface: u32, frame: Vec<u8>) {
     let _ = rx_n;
 
     enum Action {
-        CompleteRead(PendingRead, Vec<u8>),
+        CompleteRead(PendingRead, i32, u64),
         WakeQueue(u32),
         None,
     }
 
     let action = {
         let mut st = state_lock();
-        let owner_handle = st.channels.get(&iface).and_then(|ch| ch.owner_handle);
-        let ch = st.channels.entry(iface).or_default();
+        let Some(ch) = st.channels.get_mut(&iface) else {
+            // A reply in flight at close must not seed a future client's queue.
+            s.counts[5].fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let owner_handle = ch.owner_handle;
         if let Some(pending) = ch.pending.pop_front() {
-            Action::CompleteRead(pending, frame)
+            let (status, n) = pending.fill(&frame);
+            Action::CompleteRead(pending, status, n)
         } else {
             // If the owning user client mapped an IODataQueue, push into it first.
             let mut queued_in_ring = None;
-            if let Some(h) = owner_handle {
-                if let Some(client) = st.clients.get(&h) {
-                    if client.queue_addr != 0 {
-                        // SAFETY: `queue_addr` was allocated and initialized by `map_memory`.
-                        if let Ok(was_empty) =
-                            unsafe { BasebandDataQueue::enqueue(client.queue_addr as usize as *mut u8, &frame) }
-                        {
-                            queued_in_ring = Some(if was_empty { client.notify_port } else { 0 });
-                        }
+            if let Some(client) = st.clients.get(&owner_handle) {
+                if client.queue_addr != 0 {
+                    // SAFETY: `queue_addr` was allocated and initialized by `map_memory`.
+                    if let Ok(was_empty) =
+                        unsafe { BasebandDataQueue::enqueue(client.queue_addr as usize as *mut u8, &frame) }
+                    {
+                        queued_in_ring = Some(if was_empty { client.notify_port } else { 0 });
                     }
                 }
             }
@@ -1353,7 +1403,7 @@ fn deliver_host_frame(iface: u32, frame: Vec<u8>) {
                     Action::None
                 }
             } else {
-                let ch = st.channels.entry(iface).or_default();
+                let ch = st.channels.get_mut(&iface).unwrap();
                 if ch.rx_queue.len() < kMaxQueue {
                     ch.rx_queue.push_back(frame);
                     if ch.rx_queue.len() > ch.deepest {
@@ -1368,17 +1418,9 @@ fn deliver_host_frame(iface: u32, frame: Vec<u8>) {
     };
 
     match action {
-        Action::CompleteRead(p, data) => {
-            let n = (data.len() as u64).min(p.buf_size) as usize;
-            if n > 0 && !valid_guest_range(p.buf_addr, n as u64) {
-                let _ = send_async_result64(p.async_port, &p.async_ref, kIOReturnVMError, &[0]);
-            } else {
-                if n > 0 {
-                    // SAFETY: `valid_guest_range` verified `[p.buf_addr, p.buf_addr + n)`.
-                    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), p.buf_addr as usize as *mut u8, n) };
-                }
-                let status = if (data.len() as u64) > p.buf_size { kIOReturnOverrun } else { kIOReturnSuccess };
-                let _ = send_async_result64(p.async_port, &p.async_ref, status, &[n as u64]);
+        Action::CompleteRead(p, status, n) => {
+            if !send_async_result64(p.async_port, &p.async_ref, status, &[n]) {
+                s.counts[5].fetch_add(1, Ordering::Relaxed);
             }
         }
         Action::WakeQueue(port) => {
@@ -1388,6 +1430,7 @@ fn deliver_host_frame(iface: u32, frame: Vec<u8>) {
     }
 }
 
+#[cfg(test)]
 fn dispatch_interest(service: ServiceKind, message_type: u32, arg_bytes: &[u8]) {
     ipc::modem_event(service, None, kOSNotificationMessageID, |refs| interest_body(refs, message_type, arg_bytes));
 }
@@ -1587,24 +1630,42 @@ fn host_proxy_loop(host_fd: c_int, wake_fd: c_int) {
         }
     }
 
-    // Cleanup on disconnect or stop.
+    // A disconnected socket loses its host ownership. Do not replay unsent
+    // traffic or leave reads waiting for a replacement socket's replies.
+    let s = shared();
+    let hold = shm::Hold::new(&s.lock);
+    let mut st = state_lock();
+    if s.power_owner.load(Ordering::Acquire) as i32 == ipc::current_task() {
+        s.power_owner.store(0, Ordering::Release);
+    }
     // SAFETY: closes both proxy descriptors owned exclusively by this proxy thread.
     unsafe {
         libc::close(host_fd);
         libc::close(wake_fd);
     }
-    let mut st = state_lock();
     st.proxy_started = false;
     st.proxy_stop = false;
     st.proxy_power = ProxyPower::Unknown;
     st.host_qmi = false;
     st.proxy_wake_fd = -1;
+    st.tx_queue.clear();
+    let channels = std::mem::take(&mut st.channels);
+    for ch in channels.values() {
+        if let Some(rec) = st.clients.get_mut(&ch.owner_handle) {
+            rec.open = false;
+        }
+    }
     // Wake any blocked sync callers so they never hang if the host disconnects.
     for w in st.sync_replies.values_mut() {
         w.done = true;
     }
     sync_cond().notify_all();
     PROXY_RUNNING.store(false, Ordering::Release);
+    drop(st);
+    drop(hold);
+    for ch in channels.into_values() {
+        fail_reads(ch.pending, kIOReturnIPCError);
+    }
 }
 
 extern "C" fn host_proxy_entry(arg: *mut c_void) -> *mut c_void {
@@ -1693,21 +1754,8 @@ fn ensure_host_proxy() -> Result<(), i32> {
 }
 
 fn send_host_frame(kind: u16, payload: &[u8]) -> Result<(), i32> {
-    let frame = encode_wire_frame(kind, payload).ok_or(kIOReturnMessageTooLarge)?;
     ensure_host_proxy()?;
-    let wake_fd = {
-        let mut st = state_lock();
-        if !st.proxy_started || st.proxy_wake_fd < 0 {
-            return Err(kIOReturnNotReady);
-        }
-        if st.tx_queue.len() >= kMaxQueue {
-            return Err(kIOReturnNoResources);
-        }
-        st.tx_queue.push_back(frame);
-        st.proxy_wake_fd
-    };
-    wake_eventfd(wake_fd);
-    Ok(())
+    state_lock().enqueue(kind, payload)
 }
 
 fn host_rpc(kind: u16, build_payload: impl FnOnce(u32) -> Vec<u8>, timeout: Duration) -> Result<Vec<u8>, i32> {
@@ -1789,11 +1837,7 @@ pub fn open_user_client(service: ServiceKind, connect_type: u32, node_id: u64) -
     Ok(handle)
 }
 
-fn abort_interface_reads(iface: u32, why: i32) {
-    let pending: Vec<PendingRead> = {
-        let mut st = state_lock();
-        st.channels.get_mut(&iface).map(|ch| ch.pending.drain(..).collect()).unwrap_or_default()
-    };
+fn fail_reads(pending: VecDeque<PendingRead>, why: i32) {
     for p in pending {
         let _ = send_async_result64(p.async_port, &p.async_ref, why, &[0]);
     }
@@ -1802,31 +1846,23 @@ fn abort_interface_reads(iface: u32, why: i32) {
 /// Closes a previously opened baseband user client, releasing any open QMUX channel, aborting pending reads,
 /// and unmapping any `IODataQueue` mapping.
 pub fn close_user_client(handle: u64) -> i32 {
-    let removed = {
+    let (removed, rc, pending) = {
         let mut st = state_lock();
         let Some(rec) = st.clients.remove(&handle) else {
             return kIOReturnBadArgument;
         };
-        if let ServiceKind::Interface(iface) = rec.service {
-            if let Some(ch) = st.channels.get_mut(&iface) {
-                if ch.owner_handle == Some(handle) {
-                    ch.owner_handle = None;
-                }
-            }
-        }
-        rec
+        let (rc, pending) = match rec.service {
+            ServiceKind::Interface(iface) if rec.open => st.close_channel(handle, iface),
+            _ => (kIOReturnSuccess, VecDeque::new()),
+        };
+        (rec, rc, pending)
     };
-    if let ServiceKind::Interface(iface) = removed.service {
-        if removed.open {
-            let _ = send_host_frame(WIRE_BB_CLOSE, &iface.to_le_bytes());
-        }
-        abort_interface_reads(iface, kIOReturnAborted);
-    }
-    #[cfg(not(test))]
+    fail_reads(pending, kIOReturnAborted);
     if removed.queue_addr != 0 && removed.queue_heap.is_none() {
+        #[cfg(not(test))]
         vm::deallocate(removed.queue_addr, removed.queue_size);
     }
-    kIOReturnSuccess
+    rc
 }
 
 /// Maps an `IODataQueueMemory` ring buffer (`memory_type == 0`, 64 KiB) for a baseband user client
@@ -2015,17 +2051,12 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
     let s = shared();
 
     match req.selector {
-        // 0x00 ForceResetModem / ResetModem: only an acknowledged, live modem
-        // can follow reset detected (0) with baseband alive (1).
+        // OBB1 cannot reset the Android-owned modem. A prior power reply
+        // and continuing NAS availability are not a reset/alive transition.
         0x00 => {
             #[cfg(not(test))]
-            logf!("ikernel: baseband: platform ResetModem (bootstage=%u)", bootstage());
-            let _hold = shm::Hold::new(&s.lock);
-            dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase, &[0u8; 8]);
-            if power_acknowledged(s) && transport_ready(s) {
-                dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 1, &[0u8; 8]);
-            }
-            kIOReturnSuccess
+            logf!("ikernel: baseband: platform ResetModem unsupported (bootstage=%u)", bootstage());
+            kIOReturnUnsupported
         }
         // TelephonyBasebandControllerPowerOnModem takes one scalar for BOTH
         // BootController::powerOffModem(0) and BootControllerLegacy::bootModem(1).
@@ -2048,8 +2079,8 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
             }
             kIOReturnSuccess
         }
-        // 0x03 GetReset: 0 = out of reset.
-        0x03 => kIOReturnSuccess,
+        // Neither the reset line (GetReset) nor PowercycleModem is available.
+        0x03 | 0x06 => kIOReturnUnsupported,
         // 0x16 / 0x17 SetManagerState / GetManagerState.
         0x16 => {
             let [next] = req.scalars else { return kIOReturnBadArgument };
@@ -2156,7 +2187,7 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                 Err(e) => e,
             }
         }
-        // All other AppleBaseband selectors (0x02..0x33: EnableModemMux, PowercycleModem, SelfIdentify, SPMI, etc.):
+        // Other AppleBaseband selectors (0x02..0x33: EnableModemMux, SelfIdentify, SPMI, etc.):
         // succeed cleanly with zeroed outputs (matching `OneiOSBaseband.cpp`).
         0x02..=0x33 => kIOReturnSuccess,
         _ => kIOReturnUnsupported,
@@ -2203,15 +2234,22 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
     match req.selector {
         // 0 open
         0 => {
-            if let Err(rc) = send_host_frame(WIRE_BB_OPEN, &iface.to_le_bytes()) {
+            if let Err(rc) = ensure_host_proxy() {
                 return rc;
             }
             {
                 let mut st = state_lock();
-                if let Some(rec) = st.clients.get_mut(&handle) {
-                    rec.open = true;
+                if !st.clients.contains_key(&handle) {
+                    return kIOReturnNotAttached;
                 }
-                st.channels.entry(iface).or_default().owner_handle = Some(handle);
+                if st.channels.contains_key(&iface) {
+                    return kIOReturnExclusiveAccess;
+                }
+                if let Err(rc) = st.enqueue(WIRE_BB_OPEN, &iface.to_le_bytes()) {
+                    return rc;
+                }
+                st.clients.get_mut(&handle).unwrap().open = true;
+                st.channels.insert(iface, InterfaceChannel { owner_handle: handle, ..Default::default() });
             }
             #[cfg(not(test))]
             if iface == OB_BB_IF_QMUX1 || iface == OB_BB_IF_QMUX2 {
@@ -2221,47 +2259,48 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
         }
         // 1 close
         1 => {
-            {
-                let mut st = state_lock();
-                if let Some(rec) = st.clients.get_mut(&handle) {
-                    rec.open = false;
-                }
-            }
+            let (rc, pending) = state_lock().close_channel(handle, iface);
+            fail_reads(pending, kIOReturnAborted);
             #[cfg(not(test))]
-            if iface == OB_BB_IF_QMUX1 || iface == OB_BB_IF_QMUX2 {
+            if rc == kIOReturnSuccess && matches!(iface, OB_BB_IF_QMUX1 | OB_BB_IF_QMUX2) {
                 logf!("ikernel: baseband: interface close iface=%u", iface);
             }
-            let _ = send_host_frame(WIRE_BB_CLOSE, &iface.to_le_bytes());
-            kIOReturnSuccess
+            rc
         }
         // 2 write / writeAsync
         2 => {
-            let payload_bytes: Vec<u8> = if is_async {
-                if req.scalars.len() < 2 || req.scalars[1] > OB_BB_MAX_FRAME as u64 {
+            let mut st = state_lock();
+            if st.owned_channel(handle, iface).is_none() {
+                return kIOReturnNotReady;
+            }
+            let payload_bytes = if is_async {
+                if req.scalars.len() < 2 || req.scalars[1] == 0 || req.scalars[1] > OB_BB_MAX_FRAME as u64 {
                     return kIOReturnBadArgument;
                 }
                 let addr = req.scalars[0];
                 let size = req.scalars[1] as usize;
-                if size > 0 && !valid_guest_range(addr, size as u64) {
+                if !valid_guest_range(addr, size as u64) {
                     return kIOReturnVMError;
                 }
-                let mut buf = vec![0u8; size];
-                if size > 0 {
-                    // SAFETY: `valid_guest_range` verified `[addr, addr + size)`.
-                    unsafe { ptr::copy_nonoverlapping(addr as usize as *const u8, buf.as_mut_ptr(), size) };
-                }
-                buf
+                // SAFETY: `valid_guest_range` verified `[addr, addr + size)`.
+                unsafe { std::slice::from_raw_parts(addr as usize as *const u8, size) }
             } else {
+                if req.struct_in.is_empty() {
+                    return kIOReturnBadArgument;
+                }
                 if req.struct_in.len() > OB_BB_MAX_FRAME {
                     return kIOReturnMessageTooLarge;
                 }
-                req.struct_in.to_vec()
+                req.struct_in
             };
             let size = payload_bytes.len();
             let mut msg = Vec::with_capacity(4 + size);
             msg.extend_from_slice(&iface.to_le_bytes());
-            msg.extend_from_slice(&payload_bytes);
-
+            msg.extend_from_slice(payload_bytes);
+            if let Err(rc) = st.enqueue(WIRE_BB_DATA, &msg) {
+                return rc;
+            }
+            drop(st);
             let s = shared();
             s.counts[1].fetch_add(size as u64, Ordering::Relaxed);
             let tx_n = s.counts[2].fetch_add(1, Ordering::Relaxed) + 1;
@@ -2271,11 +2310,8 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
             }
             #[cfg(test)]
             let _ = tx_n;
-            if send_host_frame(WIRE_BB_DATA, &msg).is_err() {
-                return kIOReturnNoResources;
-            }
-            if is_async {
-                let _ = send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[size as u64]);
+            if is_async && !send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[size as u64]) {
+                return kIOReturnIPCError;
             }
             kIOReturnSuccess
         }
@@ -2290,39 +2326,31 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
                 if !valid_guest_range(buf_addr, buf_size) {
                     return kIOReturnVMError;
                 }
+                let pending = PendingRead { buf_addr, buf_size, async_port: req.async_port, async_ref: req.async_ref };
                 let immediate = {
                     let mut st = state_lock();
-                    let ch = st.channels.entry(iface).or_default();
+                    let Some(ch) = st.owned_channel(handle, iface) else { return kIOReturnNotReady };
                     if let Some(frame) = ch.rx_queue.pop_front() {
-                        Some(frame)
+                        Some(pending.fill(&frame))
                     } else {
                         if ch.pending.len() >= kMaxPending {
                             return kIOReturnNoResources;
                         }
-                        ch.pending.push_back(PendingRead {
-                            buf_addr,
-                            buf_size,
-                            async_port: req.async_port,
-                            async_ref: req.async_ref,
-                        });
+                        ch.pending.push_back(pending);
                         None
                     }
                 };
-                if let Some(frame) = immediate {
-                    let n = (frame.len() as u64).min(buf_size) as usize;
-                    if n > 0 {
-                        // SAFETY: `valid_guest_range` verified `[buf_addr, buf_addr + buf_size)`.
-                        unsafe { ptr::copy_nonoverlapping(frame.as_ptr(), buf_addr as usize as *mut u8, n) };
+                if let Some((status, n)) = immediate {
+                    if !send_async_result64(req.async_port, &req.async_ref, status, &[n]) {
+                        return kIOReturnIPCError;
                     }
-                    let status = if (frame.len() as u64) > buf_size { kIOReturnOverrun } else { kIOReturnSuccess };
-                    let _ = send_async_result64(req.async_port, &req.async_ref, status, &[n as u64]);
                 }
                 return kIOReturnSuccess;
             }
             // Sync read: pop one queued frame if present, else `kIOReturnNotReady`.
             let popped = {
                 let mut st = state_lock();
-                st.channels.get_mut(&iface).and_then(|ch| ch.rx_queue.pop_front())
+                st.owned_channel(handle, iface).and_then(|ch| ch.rx_queue.pop_front())
             };
             let Some(frame) = popped else {
                 return kIOReturnNotReady;
@@ -2338,19 +2366,20 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
             if !is_async || !matches!(req.scalars, [0] | [1]) {
                 return kIOReturnBadArgument;
             }
-            {
-                let st = state_lock();
-                if !st.clients.get(&handle).is_some_and(|rec| rec.open)
-                    || st.channels.get(&iface).and_then(|ch| ch.owner_handle) != Some(handle)
-                    || (req.selector == 7 && !st.proxy_started)
-                {
+            let pending = {
+                let mut st = state_lock();
+                if !st.proxy_started || st.proxy_stop {
                     return kIOReturnNotReady;
                 }
-            }
-            // OBB1 opens both directions together. Abort cancels queued reads on IN only.
-            if req.selector == 6 && req.scalars[0] == 0 {
-                abort_interface_reads(iface, kIOReturnAborted);
-            }
+                let Some(ch) = st.owned_channel(handle, iface) else { return kIOReturnNotReady };
+                // OBB1 opens both directions together. Abort cancels queued reads on IN only.
+                if req.selector == 6 && req.scalars[0] == 0 {
+                    std::mem::take(&mut ch.pending)
+                } else {
+                    VecDeque::new()
+                }
+            };
+            fail_reads(pending, kIOReturnAborted);
             if !send_async_result64(req.async_port, &req.async_ref, kIOReturnSuccess, &[]) {
                 return kIOReturnIPCError;
             }
@@ -3034,6 +3063,101 @@ mod tests {
     }
 
     #[test]
+    fn reset_requests_cannot_turn_an_unchanged_nas_link_into_modem_events() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_after_fork();
+        init_test_session();
+        let wake = ipc::port_allocate(1);
+        let platform = ipc::test_register_interest(add_interest(ServiceKind::Platform, 10, wake, &[1; 8]));
+        let up = [1, 0, 0, 0, 3, 0, 0, 0];
+        handle_host_message(WIRE_BB_STATE, &up);
+        acknowledge_power(shared());
+        let startup = || {
+            for event in [3, 5, 1] {
+                let msg = receive_interest(wake, platform);
+                assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessagePlatformEventBase + event);
+            }
+        };
+        startup();
+        for selector in [0, 0, 3, 6] {
+            let req = MethodRequest { selector, scalar_out_count: 1, ..Default::default() };
+            assert_eq!(platform_external_method(&req, &mut MethodResponse::default()), kIOReturnUnsupported);
+        }
+        handle_host_message(WIRE_BB_STATE, &up);
+        let mut buf = [0u8; 256];
+        assert_eq!(ipc::receive_into(wake, 0, buf.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
+        assert!(power_acknowledged(shared()) && transport_ready(shared()));
+        handle_host_message(WIRE_BB_STATE, &[0; 8]);
+        handle_host_message(WIRE_BB_STATE, &up);
+        startup();
+        assert_eq!(ipc::port_deallocate(platform), 0);
+    }
+
+    #[test]
+    fn qmux_reads_belong_to_one_open_and_end_on_close_or_proxy_loss() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_after_fork();
+        init_test_session();
+        let sock = unique_sock("owner");
+        let listener = UnixListener::bind(&sock).unwrap();
+        set_socket(&CString::new(sock.as_str()).unwrap());
+        let iface = OB_BB_IF_QMUX1;
+        let client = || open_user_client(ServiceKind::Interface(iface), 0, 12).unwrap();
+        let owner = client();
+        let other = client();
+        let mut resp = MethodResponse::default();
+        let open = MethodRequest { selector: 0, scalars: &[0], ..Default::default() };
+        let close = MethodRequest { selector: 1, ..Default::default() };
+        let write = MethodRequest { selector: 2, struct_in: &[1], ..Default::default() };
+        let mut buf = [0u8; 64];
+        let read = MethodRequest {
+            selector: 3,
+            scalars: &[buf.as_mut_ptr() as u64, 64],
+            async_port: 0x7010,
+            async_ref: [0, 0x1234, 0x5678, 0, 0, 0, 0, 0],
+            async_ref_count: 3,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        *TEST_MACH_SINK.lock().unwrap() = Some(Box::new(move |port, msg| {
+            tx.send((port, i32::from_ne_bytes(msg[96..100].try_into().unwrap()), msg[100..].to_vec())).unwrap();
+        }));
+        assert_eq!(external_method(owner, &open, &mut resp), kIOReturnSuccess);
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(external_method(owner, &read, &mut resp), kIOReturnSuccess);
+        assert_eq!(external_method(other, &open, &mut resp), kIOReturnExclusiveAccess);
+        for req in [&read, &write, &close] {
+            assert_eq!(external_method(other, req, &mut resp), kIOReturnNotReady);
+        }
+        assert_eq!(close_user_client(other), kIOReturnSuccess);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(external_method(owner, &close, &mut resp), kIOReturnSuccess);
+        assert_eq!(rx.try_recv().unwrap(), (read.async_port, kIOReturnAborted, vec![0; 8]));
+        deliver_host_frame(iface, vec![9]);
+        assert!(!state_lock().channels.contains_key(&iface));
+        assert_eq!(external_method(owner, &open, &mut resp), kIOReturnSuccess);
+        assert_eq!(external_method(owner, &read, &mut resp), kIOReturnSuccess);
+        let mut wire = [0u8; WIRE_HEADER_LEN * 4 + 12];
+        peer.read_exact(&mut wire).unwrap();
+        let kinds: Vec<_> = WireFramer::new().feed(&wire).into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(kinds, [WIRE_BB_QUERY, WIRE_BB_OPEN, WIRE_BB_CLOSE, WIRE_BB_OPEN]);
+        acknowledge_power(shared());
+        drop(peer);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (read.async_port, kIOReturnIPCError, vec![0; 8]));
+        *TEST_MACH_SINK.lock().unwrap() = None;
+        assert!(!power_acknowledged(shared()));
+        assert!(!state_lock().clients[&owner].open);
+        assert_eq!(external_method(owner, &write, &mut resp), kIOReturnNotReady);
+        assert!(!state_lock().proxy_started);
+        assert_eq!(close_user_client(owner), kIOReturnSuccess);
+        assert_eq!(buf, [0; 64]);
+        std::fs::remove_file(sock).unwrap();
+    }
+
+    #[test]
     fn pci_channel_rejects_failed_open_and_malformed_start_without_completion() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3411,10 +3535,8 @@ mod tests {
         handle_host_message(WIRE_BB_STATE, &[1, 0, 0, 0, 3, 0, 0, 0]);
         assert_eq!(
             external_method(plat, &MethodRequest { selector: 0, ..Default::default() }, &mut resp),
-            kIOReturnSuccess
+            kIOReturnUnsupported
         );
-        let reset = receive_interest(wake, registration);
-        assert_eq!(u32::from_ne_bytes(reset[112..116].try_into().unwrap()), kMessagePlatformEventBase);
         assert_eq!(ipc::receive_into(wake, 0, empty.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
 
         // 7. Clean close & proxy shutdown.

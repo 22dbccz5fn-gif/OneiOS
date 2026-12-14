@@ -5339,6 +5339,12 @@ the phone).** No tile was coded, for two reasons ([codec README](../kernel/patch
 
 ### The video decoder (fix/hw-decode, 2026-11-24; host-tested, built; not yet booted on the phone)
 
+The Rust iKernel route uses its own codec socket and the same MediaCodec helper. Boot 23 advertised an
+empty decode list because the native supervisor passed the codec server's empty default mask. It now
+uses `decoder` and `decoder-codecs` from the session configuration. Check for a populated
+`codec: listening … decode […]` line and a `codec: session N open: decode` line during playback.
+The configuration fix is host-tested and Safari playback still needs phone validation.
+
 **The fault [F, `out/session-logs/2026-11-24-mac-gpumem/live.log`].** YouTube in Safari lagged and the phone got hot.
 The device was an encoder only (card `oneios-encoder`), so `decs` (videocodecd asked it at 108622 s) listed no
 decoder, and iOS decoded the video on the CPU: `oneios-cpu` had com.apple.WebKit.Web at 91-142 %, videocodecd at

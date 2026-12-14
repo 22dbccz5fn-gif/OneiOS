@@ -587,7 +587,6 @@ fn set_switches(config: &Config) {
         Encoder10::Nv12 => oneencoder::switches::TenBit::Nv12,
     };
     oneencoder::switches::set(ten, config.encoder_warmup);
-    oneencoder::switches::set_decoder(config.decoder == crate::config::Decoder::Auto, config.decoder_codecs);
     crate::virtio_gpu::set_blob_entries(config.gpu_blob_entries);
     crate::cpu::UCLAMP_ALL.store(config.uclamp_rule == crate::config::UclampRule::All, Ordering::Relaxed);
     crate::cpu::TIMER_COALESCE.store(config.timer_coalesce, Ordering::Relaxed);
@@ -699,6 +698,7 @@ pub fn main() -> i32 {
         "{}",
         VERSIONS.get_or_init(|| crate::imageset::versions_line(&config.runtime, &config.image, app.as_deref()))
     );
+    oneencoder::switches::set_decoder(config.decoder == config::Decoder::Auto, config.decoder_codecs);
     // engine=ikernel (`--mode ikernel`): no XNU, no vCPUs, no guest RAM; xnuhost supervises ikernel and bridges the
     // phone's drivers to it (ikernel_host/run.rs). Nothing of the hosted machine below runs.
     if config.engine == config::Engine::Ikernel {

@@ -231,7 +231,9 @@ the earlier standalone protocol/policy crates written before `xnuhost --mode ike
   87 seconds from xnuhost startup contained zero CommCenter faults. Scanout continued past the previous
   91-flip stall, reaching 1,102 flips in one 10-second sample and multiple 120 FPS one-second samples with
   zero recorded drops in those windows. The updated executable passed 206 iKernel host tests and built
-  for Android ARM64. The session was left open for hands-on testing.
+  for Android ARM64. The owner confirmed the iOS screen, the Lock Screen clock, and telemetry in the
+  OneiOS app. Hands-on testing also showed display flashes, a lock-button crash in SpringBoard and
+  backboardd, a cellular error, and a rear-camera regression.
 - The app and release entry points still default to hosted XNU (`engine=xnu`).
 
 ## Maintainer handoff

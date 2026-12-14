@@ -405,6 +405,7 @@ impl Bridge {
             *self.codec.lock().unwrap_or_else(|e| e.into_inner()) = CodecServer::start(CodecConfig {
                 socket: self.paths.codec_socket.clone(),
                 helper,
+                codecs: if oneencoder::switches::decoder() { oneencoder::switches::decoder_codecs() } else { 0 },
                 sim,
                 ..CodecConfig::default()
             });

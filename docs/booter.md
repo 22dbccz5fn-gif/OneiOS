@@ -2720,7 +2720,7 @@ launchd job that exits, crashes or is disabled (launchd writes those to logd, no
 backboardd and SpringBoard are spawned and when they exit; today the summary finds them by the first guest line
 that names them, and `oneios-tool ioslog` reads the job states from the Data store after the session.
 
-### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`; 2026-12-12, not booted)
+### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
 `engine=xnu|ikernel` (default `xnu`; `--mode ikernel` is the same as `--set engine=ikernel` and keeps `mode=takeover`,
 the OneOS session; `runtime=` stays the runtime folder) chooses what runs iOS. With `ikernel`, xnuhost starts the
@@ -2741,6 +2741,7 @@ given; `display=shm` is refused).
 | `ikernel-program` | `/sbin/launchd` | the first program (a guest path) |
 | `ikernel-gpu-host` | `auto` (`<runtime>/bin/ikernel-gpuhost` if present, else `off`) | the GPU host; ikernel gets `--gpu @oneios-ikernel-gpu` |
 | `ikernel-gpu-driver` | `auto` (`<runtime>/lib` or `<runtime>/lib/ikernel-gpu` when `libvulkan_freedreno.so` and `libidroid_vulkan.so` are staged, else `off`) | custom Vulkan driver folder passed to `ikernel-gpuhost --driver DIR` (`off` disables it, `DIR` overrides auto-detection) |
+| `decoder`, `decoder-codecs` | `auto`, `h264,hevc,vp9,av1` | VideoToolbox decoder formats advertised by the native codec socket. `decoder=off` leaves encoding available. |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |

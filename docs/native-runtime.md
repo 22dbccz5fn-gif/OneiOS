@@ -153,8 +153,23 @@ shipping default until phone validation passes.
 - **Battery and torch:** `inotify` on the scratch folder + shared `flock` on `PATH.lock` before `connect()`. Battery
   feeds `onebridges::battery` readings as `IDBT` immediately on connect and on change. Torch handles `IDTR` via
   `bin/oneios-camera`, answers `IDTS`, and turns the LED off on close.
-- **Audio and volume:** connects to `ikernel: audio link on ADDR`, reads `IDAU`, starts `bin/oneios-audio`, and streams
-  frame-aligned 16-bit mono (doubled) or stereo PCM scaled by `IDVL` from `ikernel: volume link on PATH`.
+- **Audio and volume.** The native `iDroidAudio.driver` advertises packed 48 kHz stereo S16LE for the speaker's
+  virtual and physical formats. Each nonempty `WriteMix` sends four bytes per frame (left, right) unchanged to
+  `/dev/idroid-audio`. The driver rejects a mismatched frame or packet stride.
+  The 4,800-frame zero timestamp period describes the clock. Callback lengths can vary. Restarting speaker I/O
+  gives CoreAudio a new clock seed. The driver retries an interrupted write once and never waits for queue space.
+  Hostlink sends each TCP client the 16-byte `IDAU` header before the first available PCM block, even when the
+  connection and PCM arrive together. It drops whole records if they end mid-frame, exceed 64 KiB or arrive
+  with more than 200 ms of output pending. The stream has no per-block headers or timestamps.
+  `xnuhost` forwards stereo samples unchanged at `IDVL` unity, scales lower volumes and duplicates mono
+  for `bin/oneios-audio`.
+  Boots 35 and 36 logged `ikernel: audio link: 48000 Hz, 2 channels, 16 bits` before these fixes. Boot 36's
+  shared mixer reported 37 underruns, 2,848 frames dropped and `slips +14794/-815`. Host tests verified
+  opposite-channel ramps byte for byte through the generated driver code and, separately, through real sockets
+  on connect and reconnect. Playback quality remains unverified on the phone.
+  Rebuild with `oneios-tool build ikernel rust guest --guest-parts audio`. While iOS is stopped, stage the
+  rebuilt iKernel and install the driver with
+  `oneios-tool phone ikernel sync-v54 --audio-driver out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver`.
 
 ### Lock-screen frame info on 24B156
 

@@ -1010,10 +1010,34 @@ extern "C" fn audio_main(arg: *mut c_void) -> *mut c_void {
             logf!("ikernel: audio link on %s:%d", bind_label, port + 1);
         }
     }
-    let mut format = [0u32; 4]; // the driver's first record; format[0] == 0: not seen yet
-    let mut may_lag = 0usize; // bytes a client may be behind before it loses cycles (200 ms)
+    forward_speaker(in_fd, ls);
+    if ls >= 0 {
+        unsafe { libc::close(ls) };
+    }
+    unsafe { libc::close(in_fd) };
+    ptr::null_mut()
+}
+
+fn forward_speaker(in_fd: c_int, ls: c_int) {
+    // IDAU is the first record on the blocking reader. Get it before accepting
+    // clients so a simultaneous accept and WriteMix can queue both in order.
+    let mut header = [[0u8; 4]; 4];
+    let n = loop {
+        let n = unsafe { libc::recv(in_fd, header.as_mut_ptr().cast(), size_of_val(&header), libc::MSG_TRUNC) };
+        if n >= 0 || errno() != libc::EINTR {
+            break n;
+        }
+    };
+    let [magic, rate, channels, bits] = header.map(u32::from_le_bytes);
+    if n != 16 || magic != kAudioMagic || rate == 0 || !(1..=8).contains(&channels) || !matches!(bits, 8 | 16 | 24 | 32)
+    {
+        logf!("ikernel: audio link: the device's first write is not a format");
+        return;
+    }
+    logf!("ikernel: speaker: %u Hz, %u channels, %u bits", rate, channels, bits);
+    let frame_bytes = (channels * (bits / 8)) as usize;
+    let may_lag = (rate as usize).saturating_mul(frame_bytes) / 5; // 200 ms
     let mut client: c_int = -1;
-    let mut client_has_format = false;
     let mut out: Vec<u8> = Vec::new(); // what the client's socket has not taken yet
     let mut record = vec![0u8; 1 << 16];
     let drop_client = |client: &mut c_int, out: &mut Vec<u8>| {
@@ -1024,11 +1048,6 @@ extern "C" fn audio_main(arg: *mut c_void) -> *mut c_void {
         out.clear();
     };
     loop {
-        if client >= 0 && !client_has_format && format[0] != 0 {
-            let f = unsafe { core::slice::from_raw_parts(format.as_ptr().cast::<u8>(), size_of_val(&format)) };
-            out.extend_from_slice(f);
-            client_has_format = true;
-        }
         while client >= 0 && !out.is_empty() {
             let w =
                 unsafe { libc::send(client, out.as_ptr().cast(), out.len(), libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
@@ -1081,11 +1100,15 @@ extern "C" fn audio_main(arg: *mut c_void) -> *mut c_void {
                     );
                 }
                 client = fd;
-                client_has_format = false;
+                out.extend_from_slice(header.as_flattened());
             }
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            let r = unsafe { libc::recv(in_fd, record.as_mut_ptr().cast(), record.len(), libc::MSG_DONTWAIT) };
+            // Linux MSG_TRUNC reports the original packet length. Never send a
+            // truncated cycle or shift the next cycle by part of a stereo frame.
+            let r = unsafe {
+                libc::recv(in_fd, record.as_mut_ptr().cast(), record.len(), libc::MSG_DONTWAIT | libc::MSG_TRUNC)
+            };
             if r == 0 {
                 break; // closed by the guest
             }
@@ -1096,31 +1119,13 @@ extern "C" fn audio_main(arg: *mut c_void) -> *mut c_void {
                 }
                 break;
             }
-            if format[0] == 0 {
-                let mut f = [0u32; 4];
-                if r as usize == size_of_val(&f) {
-                    for (i, slot) in f.iter_mut().enumerate() {
-                        *slot = u32::from_ne_bytes(record[i * 4..i * 4 + 4].try_into().unwrap());
-                    }
-                }
-                if f[0] != kAudioMagic || f[1] == 0 || f[2] == 0 || f[3] == 0 {
-                    logf!("ikernel: audio link: the device's first write is not a format");
-                    break;
-                }
-                format = f;
-                may_lag = (f[1] as usize).saturating_mul(f[2] as usize).saturating_mul((f[3] / 8) as usize) / 5;
-                logf!("ikernel: speaker: %u Hz, %u channels, %u bits", f[1], f[2], f[3]);
-            } else if client >= 0 && client_has_format && out.len() <= may_lag {
-                out.extend_from_slice(&record[..r as usize]);
+            let len = r as usize;
+            if client >= 0 && out.len() <= may_lag && len <= record.len() && len.is_multiple_of(frame_bytes) {
+                out.extend_from_slice(&record[..len]);
             }
         }
     }
     drop_client(&mut client, &mut out);
-    if ls >= 0 {
-        unsafe { libc::close(ls) };
-    }
-    unsafe { libc::close(in_fd) };
-    ptr::null_mut()
 }
 
 pub fn audio_open(cloexec: bool) -> c_int {
@@ -1920,6 +1925,47 @@ pub fn changed(shown_by_host: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_forwards_first_and_subsequent_stereo_cycles_bit_exactly() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        // Queue two connects before starting the relay. Each of its first two
+        // polls sees both a connection and a PCM record ready. This also covers
+        // replacing an existing client after the format has been read.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut receiver = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut pair = [-1; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, pair.as_mut_ptr()) }, 0);
+        let [reader, writer] = pair.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let send = |bytes: &[u8]| {
+            assert_eq!(
+                unsafe { libc::send(writer.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), libc::MSG_DONTWAIT) },
+                bytes.len() as isize
+            );
+        };
+        let header = [kAudioMagic, 48000, 2, 16].map(u32::to_le_bytes).concat();
+        let pcm: Vec<u8> = (0..512i16).flat_map(|i| [i16::MIN + i, i16::MAX - i]).flat_map(i16::to_le_bytes).collect();
+        send(&header);
+        send(&pcm[..4]);
+        send(&pcm);
+        send(&[1, 2, 3]); // partial frame
+        send(&vec![0xaa; (1 << 16) + 4]); // truncated record
+        send(&[0; 4]);
+        send(&pcm[4..]);
+        drop(writer);
+        forward_speaker(reader.as_raw_fd(), listener.as_raw_fd());
+        drop(listener);
+        let mut output = Vec::new();
+        first.read_to_end(&mut output).unwrap();
+        assert_eq!(output, [header.as_slice(), &pcm[..4]].concat());
+        output.clear();
+        receiver.read_to_end(&mut output).unwrap();
+        assert_eq!(output, [header.as_slice(), &pcm, &[0; 4], &pcm[4..]].concat());
+    }
 
     #[test]
     fn f16_conversion() {

@@ -110,10 +110,10 @@ fn replace_once(src: &str, needle: &str, replacement: &str, label: &str) -> Resu
     let mut parts = src.splitn(2, needle);
     let head = parts.next().unwrap();
     let Some(tail) = parts.next() else {
-        return Err(format!("camera provider patch failed: missing anchor '{label}'"));
+        return Err(format!("guest source patch failed: missing anchor '{label}'"));
     };
     if tail.contains(needle) {
-        return Err(format!("camera provider patch failed: ambiguous anchor '{label}'"));
+        return Err(format!("guest source patch failed: ambiguous anchor '{label}'"));
     }
     let mut out = String::with_capacity(head.len() + replacement.len() + tail.len());
     out.push_str(head);
@@ -1895,6 +1895,59 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
     Ok(out)
 }
 
+// The HAL hands WriteMix the native, packed stream. A zero-length SOCK_SEQPACKET
+// record looks like EOF to the reader. Only EINTR permits a retry without risking
+// duplicate PCM, and the real-time callback must never wait for space.
+fn patch_audio_driver(source: &str) -> Result<String> {
+    let source = replace_once(
+        source,
+        "static int gSpeaker = -1;",
+        r#"static bool speaker_record(int fd, const void *data, size_t size) {
+  if (!data || !size || fd < 0) return false;
+  ssize_t n = write(fd, data, size);
+  if (n < 0 && errno == EINTR) n = write(fd, data, size);
+  return n == (ssize_t)size;
+}
+static int gSpeaker = -1;"#,
+        "speaker descriptor",
+    )?;
+    let source = replace_once(
+        &source,
+        "if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);",
+        "if (gSpeaker >= 0 && !speaker_record(gSpeaker, format, sizeof format)) { close(gSpeaker); gSpeaker = -1; }",
+        "speaker IDAU",
+    )?;
+    let source = replace_once(
+        &source,
+        "if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
+        "speaker_record(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
+        "speaker WriteMix",
+    )?;
+    let source = replace_once(
+        &source,
+        "f->mBitsPerChannel == own->mBitsPerChannel;",
+        r#"f->mBitsPerChannel == own->mBitsPerChannel &&
+                  (object != kObjStream || (f->mBytesPerFrame == own->mBytesPerFrame &&
+                                            f->mFramesPerPacket == own->mFramesPerPacket &&
+                                            f->mBytesPerPacket == own->mBytesPerPacket));"#,
+        "speaker packed PCM stride",
+    )?;
+    // StartIO establishes a new sample-zero anchor after the final client stops.
+    replace_once(&source, "*outSeed = 1;", "*outSeed = i == kSpeaker ? gAnchorHostTime[i] : 1;", "speaker clock seed")
+}
+
+fn prepare_audio_driver(cache: &Path, src: &Path) -> Result<PathBuf> {
+    let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let patched = patch_audio_driver(&raw)?;
+    let dir = cache.join("guest/audio");
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dst = dir.join("idroid_audio.c");
+    if fs::read_to_string(&dst).ok().as_deref() != Some(&patched) {
+        fs::write(&dst, patched).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(dst)
+}
+
 fn prepare_camera_provider(cache: &Path, src: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let patched = patch_camera_provider(&raw)?;
@@ -1940,14 +1993,15 @@ pub(crate) fn plan_units(
         match part {
             GuestPart::Audio => {
                 let src = require_file(&idroid_src.join("guest/audio/idroid_audio.c"))?;
+                let driver = prepare_audio_driver(cache, &src)?;
                 let plist = require_file(&idroid_src.join("guest/audio/Info.plist"))?;
                 let plist_text = fs::read_to_string(&plist).map_err(|e| format!("{}: {e}", plist.display()))?;
                 let sign_id = parse_bundle_id(&plist_text, "dev.idroid.audio");
                 units.push(GuestUnit {
                     cache_key: "audio".into(),
                     label: "iDroidAudio.driver".into(),
-                    sources: vec![src],
-                    extra_inputs: vec![plist.clone()],
+                    sources: vec![driver],
+                    extra_inputs: vec![src, plist.clone()],
                     entitlements: None,
                     plist_copy: Some((
                         plist,
@@ -2647,9 +2701,26 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::*;
 
+    const AUDIO_FIXTURE: &str = r#"
+static int gSpeaker = -1;
+static void start(void) {
+  const uint32_t format[4] = {0x55414449, 48000, 2, 16};
+  if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
+}
+static void mix(const void *mainBuffer, unsigned frames) {
+  if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+}
+static bool accepts(const Format *f, const Format *own, int object) {
+  return f->mBitsPerChannel == own->mBitsPerChannel;
+}
+static void clock_seed(int i, uint64_t *outSeed) {
+  *outSeed = 1;
+}
+"#;
+
     fn write_fixture_idroid(root: &Path) {
         for (rel, content) in [
-            ("guest/audio/idroid_audio.c", "void IDroidAudio_Create(void) {}\n"),
+            ("guest/audio/idroid_audio.c", AUDIO_FIXTURE),
             (
                 "guest/audio/Info.plist",
                 "<plist><dict><key>CFBundleIdentifier</key><string>dev.idroid.audio</string></dict></plist>",
@@ -3009,6 +3080,9 @@ mod tests {
         );
         assert!(app.entitlements.is_some());
         let audio = by_key("audio");
+        assert_eq!(audio.sources, [cache.join("guest/audio/idroid_audio.c")]);
+        assert_eq!(fs::read_to_string(&audio.sources[0]).unwrap(), patch_audio_driver(AUDIO_FIXTURE).unwrap());
+        assert_eq!(fs::read_to_string(dir.join("guest/audio/idroid_audio.c")).unwrap(), AUDIO_FIXTURE);
         assert_eq!(audio.expected_arch, "arm64e");
         assert_eq!(audio.target, "arm64e-apple-ios27.0");
         assert_eq!(audio.sign_id, "dev.idroid.audio");
@@ -3186,6 +3260,100 @@ int main(void) {
             .unwrap()
             .success());
         let status = Command::new(&binary).current_dir(&dir).status().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(status.success());
+    }
+
+    #[test]
+    fn audio_driver_preserves_stereo_cycles_and_restarts_its_clock() {
+        assert!(patch_audio_driver("").is_err());
+        assert!(patch_audio_driver(&AUDIO_FIXTURE.repeat(2)).is_err());
+        let dir = std::env::temp_dir().join(format!("oneios-speaker-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = [
+            r#"
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+enum { kSpeaker = 0, kObjStream = 3, kBytesPerFrame = 4 };
+typedef struct { unsigned mBitsPerChannel, mBytesPerFrame, mFramesPerPacket, mBytesPerPacket; } Format;
+static uint64_t gAnchorHostTime[] = { 200 };
+static unsigned calls;
+static unsigned closes;
+static int error;
+static unsigned char record[2048];
+static int close_speaker(int fd) {
+  assert(fd == 42);
+  closes++;
+  return 0;
+}
+static ssize_t capture(int fd, const void *src, size_t n) {
+  assert(fd == 42 && n && n <= sizeof record);
+  calls++;
+  if (error) { errno = error; error = 0; return -1; }
+  memcpy(record, src, n);
+  return n;
+}
+#define write capture
+#define close close_speaker
+"#,
+            &patch_audio_driver(AUDIO_FIXTURE).unwrap(),
+            r#"
+int main(void) {
+  const Format fmt = {16, 4, 1, 4};
+  Format padded = fmt;
+  padded.mBytesPerFrame = 8;
+  assert(accepts(&fmt, &fmt, kObjStream) && !accepts(&padded, &fmt, kObjStream));
+  padded = fmt;
+  padded.mBytesPerPacket = 8;
+  assert(!accepts(&padded, &fmt, kObjStream));
+  padded.mFramesPerPacket = 2;
+  padded.mBytesPerPacket = 4;
+  assert(!accepts(&padded, &fmt, kObjStream));
+  uint64_t seed;
+  clock_seed(kSpeaker, &seed);
+  assert(seed == 200);
+  gAnchorHostTime[kSpeaker] = 400;
+  clock_seed(kSpeaker, &seed);
+  assert(seed == 400);
+  gSpeaker = 42;
+  start();
+  const uint32_t header[] = {0x55414449, 48000, 2, 16};
+  assert(calls == 1 && !memcmp(header, record, sizeof header));
+  int16_t pcm[512][2];
+  for (int i = 0; i < 512; ++i) { pcm[i][0] = -32768 + i; pcm[i][1] = 32767 - i; }
+  mix(pcm, 0);
+  mix(NULL, 512);
+  assert(calls == 1);
+  error = EINTR;
+  mix(pcm, 512);
+  assert(calls == 3 && !memcmp(record, pcm, sizeof pcm));
+  error = EAGAIN;
+  mix(pcm, 512);
+  assert(calls == 4);
+  error = EINTR;
+  start();
+  assert(calls == 6 && !memcmp(header, record, sizeof header));
+  error = EAGAIN;
+  start();
+  assert(calls == 7 && closes == 1 && gSpeaker == -1);
+  mix(pcm, 512);
+  assert(calls == 7);
+}
+"#,
+        ]
+        .concat();
+        fs::write(dir.join("speaker.c"), source).unwrap();
+        assert!(Command::new("cc")
+            .current_dir(&dir)
+            .args(["-std=c11", "speaker.c", "-o", "speaker"])
+            .status()
+            .unwrap()
+            .success());
+        let status = Command::new(dir.join("speaker")).status().unwrap();
         let _ = fs::remove_dir_all(&dir);
         assert!(status.success());
     }

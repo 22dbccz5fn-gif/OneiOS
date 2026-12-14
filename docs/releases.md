@@ -433,8 +433,13 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   the script maps versioned `org.jetbrains.kotlin.jvm` requests directly to `org.jetbrains.kotlin:kotlin-gradle-plugin`
   at the version requested by OneOS. This skips the plugin marker POM that
   [failed to resolve in the APK job](https://github.com/akshaynexus/OneiOS/actions/runs/49223084237/job/151429234884).
-  If Maven Central reports a missing artifact, Gradle also checks Google's Central mirror for plugins and
-  project dependencies. The mirror excludes the tribalfs and SESL groups and receives no GitHub credentials.
+  [The next APK run](https://github.com/akshaynexus/OneiOS/actions/runs/49225626698/job/151437516672)
+  failed on the implementation itself. Its log gives no HTTP status. A [repository transport failure](https://docs.gradle.org/current/userguide/graph_resolution.html#sec:repository-disabling)
+  can stop Gradle before it tries a later mirror. Both jobs now put Google's HTTPS mirror of Maven Central
+  first for Kotlin and other Central dependencies, including the plugin classpath. OneOS's repositories
+  still handle missing modules. Android plugins and AndroidX go to Google Maven first. The mirror, Google
+  Maven and Maven Central exclude tribalfs and SESL. Only the configured GitHub Packages repositories
+  receive package credentials.
   Both jobs pass `--parallel --build-cache` plus `maxParallelForks` (via
   `.github/scripts/gradle-test-events.gradle`) so JUnit test classes run across all runner cores. `git submodule update --init
   --remote app` (the head of the branch `.gitmodules` names, `oneios`; the commit recorded in OneiOS is printed beside
@@ -479,6 +484,50 @@ plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files,
   the same SHA-256 (GitHub's `digest`) is left, one with other bytes stops the job.
 - Nothing of Apple's is downloaded. Actions are pinned by commit. A rerun needs Actions write, which the agents'
   token may not have; a push starts a new run.
+
+**Cold APK dependency check.** From the repo root with JDK 21, copy the OneOS root build and catalog into
+a disposable project. Give it an unreachable Central origin in both sets of repositories. The fresh Gradle
+home isolates dependency resolution and leaves existing caches alone. No SDK or package credentials are needed.
+
+```sh
+mkdir -p out
+d=$(mktemp -d "$PWD/out/apk-deps.XXXXXXXX") || exit 1
+mkdir -p "$d/gradle" "$d/user/init.d"
+cp .github/scripts/gradle-central.gradle "$d/user/init.d/"
+cp app/app-android/build.gradle.kts "$d/"
+cp app/app-android/gradle/libs.versions.toml "$d/gradle/"
+cat > "$d/settings.gradle.kts" <<'EOF'
+pluginManagement {
+    repositories {
+        google()
+        maven { name = "MavenRepo"; url = uri("https://127.0.0.1:1/maven2/") }
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        maven { name = "MavenRepo"; url = uri("https://127.0.0.1:1/maven2/") }
+    }
+}
+EOF
+cat >> "$d/build.gradle.kts" <<'EOF'
+val probe by configurations.creating
+dependencies { probe(libs.junit) }
+tasks.register("verifyClasspath") {
+    val jars = probe
+    doLast { println(jars.files) }
+}
+EOF
+GRADLE_USER_HOME="$d/user" app/app-android/gradlew -p "$d" --no-daemon --no-build-cache --info verifyClasspath
+```
+
+On Linux with Gradle 9.8.0 and OneOS `34c5c271`, the old order reproduced the Kotlin plugin error. The
+new order downloaded the 2.4.21 POM, module metadata, Gradle 9.6 variant JAR and JUnit from
+`maven-central.storage-download.googleapis.com` and both Android 9.4.1 plugins from `dl.google.com`.
+The Kotlin plugin JAR matched the SHA-256 from a separate cold Maven Central download. This checks
+dependency resolution only. The two CI jobs still run the guest build and host tests.
 
 **tribalfs' packages.** The SESL9 and oneui-design libraries come from GitHub Packages
 (`maven.pkg.github.com/tribalfs`), whose Maven registry wants a login even for public packages.

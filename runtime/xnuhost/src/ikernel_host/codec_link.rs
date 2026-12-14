@@ -112,7 +112,7 @@ pub const ERR_NO_CODEC: i32 = -12906; // kVTCouldNotFindVideoDecoderErr
 pub const ERR_NO_ENCODER: i32 = -12908; // kVTCouldNotFindVideoEncoderErr
 pub const ERR_NO_MEMORY: i32 = -12904; // kVTAllocationFailedErr
 pub const ERR_REFUSED: i32 = -12910; // kVTVideoDecoderUnsupportedDataFormatErr
-pub const ERR_FAILED: i32 = -12911; // kVTVideoDecoderMalfunctionErr / encode malfunction
+pub const ERR_ENCODER_FAILED: i32 = -12912; // kVTVideoEncoderMalfunctionErr
 pub const ERR_BAD_PARAM: i32 = -12902; // kVTParameterErr
 
 /// Encoder codecs bitmask (`bit 0 = H.264`, `bit 1 = HEVC`).
@@ -646,6 +646,8 @@ struct EncSess {
     height: u32,
     fed: u32,
     coded: u32,
+    sync_requests: u32,
+    bitrate_changes: u32,
     draining: bool,
 }
 
@@ -1119,9 +1121,10 @@ impl Loop {
                 let force_key = (flags & 1) != 0;
                 if let Some(s) = self.enc_sessions.get_mut(&h.session).filter(|s| s.conn == id) {
                     s.fed += 1;
+                    s.sync_requests += u32::from(force_key);
                     self.counters.encode_fed.fetch_add(1, Ordering::Relaxed);
                     if s.encoder.feed(&p[12..], pts_us, force_key).is_err() {
-                        self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_FAILED.to_le_bytes()));
+                        self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_ENCODER_FAILED.to_le_bytes()));
                     } else {
                         self.poll_encoder(h.session);
                     }
@@ -1132,7 +1135,7 @@ impl Loop {
                     s.draining = true;
                     if s.encoder.drain().is_err() {
                         s.draining = false;
-                        self.send(id, &message(MSG_ENC_EOS, h.session, &[]));
+                        self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_ENCODER_FAILED.to_le_bytes()));
                     } else {
                         self.poll_encoder(h.session);
                     }
@@ -1141,7 +1144,11 @@ impl Loop {
             MSG_ENC_SET_BITRATE => {
                 let Some(bitrate_bps) = u(0) else { return false };
                 if let Some(s) = self.enc_sessions.get_mut(&h.session).filter(|s| s.conn == id) {
-                    let _ = s.encoder.set_bitrate(bitrate_bps);
+                    if s.encoder.set_bitrate(bitrate_bps).is_err() {
+                        self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_ENCODER_FAILED.to_le_bytes()));
+                    } else {
+                        s.bitrate_changes += 1;
+                    }
                 }
             }
             MSG_ENC_CLOSE => self.close_encode(h.session, Some(id)),
@@ -1225,7 +1232,7 @@ impl Loop {
                 req.width,
                 req.height
             );
-            return (0, ERR_REFUSED, 0);
+            return (0, ERR_ENCODER_FAILED, 0);
         };
         let waker = self.wake.clone();
         let _ = encoder.wakes(Arc::new(move || wake(&waker)));
@@ -1233,16 +1240,31 @@ impl Loop {
         let session = self.next_session_id();
         self.counters.encode_sessions.fetch_add(1, Ordering::Relaxed);
         logi!(
-            "codec: session {} open: encode {} {}x{} ({})",
+            "codec: session {} open: encode {} {}x{} ({}) requested {:?} bps={} fps={} gop={:?}",
             session,
             codec_name(ENCODER_CODECS[codec]),
             req.width,
             req.height,
-            encoder.coding().text()
+            encoder.coding().text(),
+            cfg.bitrate_mode,
+            cfg.bitrate_bps,
+            cfg.fps,
+            cfg.gop_frames
         );
         self.enc_sessions.insert(
             session,
-            EncSess { conn, encoder, codec, width: req.width, height: req.height, fed: 0, coded: 0, draining: false },
+            EncSess {
+                conn,
+                encoder,
+                codec,
+                width: req.width,
+                height: req.height,
+                fed: 0,
+                coded: 0,
+                sync_requests: 0,
+                bitrate_changes: 0,
+                draining: false,
+            },
         );
         (session, 0, coding)
     }
@@ -1282,7 +1304,7 @@ impl Loop {
                     }
                     Err(_) => {
                         s.draining = false;
-                        out_msgs.push((s.conn, message(MSG_ENC_ERROR, session, &ERR_FAILED.to_le_bytes())));
+                        out_msgs.push((s.conn, message(MSG_ENC_ERROR, session, &ERR_ENCODER_FAILED.to_le_bytes())));
                         break;
                     }
                 }
@@ -1369,13 +1391,15 @@ impl Loop {
         let Some(s) = self.enc_sessions.remove(&session) else { return };
         drop(s.encoder);
         logi!(
-            "codec: session {} closed: encode {} {}x{}, fed {}, coded {}",
+            "codec: session {} closed: encode {} {}x{}, fed {}, coded {}, sync requests {}, bitrate changes {}",
             session,
             codec_name(ENCODER_CODECS[s.codec]),
             s.width,
             s.height,
             s.fed,
-            s.coded
+            s.coded,
+            s.sync_requests,
+            s.bitrate_changes
         );
     }
 
@@ -2088,6 +2112,87 @@ mod tests {
         p.feed(session, 4, &[1]);
         let reused = FrameMsg::decode(&p.recv().1).unwrap();
         assert_eq!((reused.index, reused.error, reused.offset), (0, 0, new.offset));
+    }
+
+    #[test]
+    fn encoder_controls_reach_backend_and_failures_are_not_eos() {
+        struct TestEncoder;
+        impl Backend for TestEncoder {
+            fn name(&self) -> &'static str {
+                "test-encoder"
+            }
+            fn open(&self, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Session>> {
+                None
+            }
+            fn open_with_config(
+                &self,
+                codec: u32,
+                input: u32,
+                w: u32,
+                h: u32,
+                config: &EncoderConfig,
+            ) -> Option<Box<dyn Session>> {
+                assert_eq!((codec, input, w, h), (MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, 128, 128));
+                assert_eq!(
+                    *config,
+                    EncoderConfig {
+                        bitrate_bps: 4_000_000,
+                        fps: 60,
+                        gop_frames: Some(90),
+                        bitrate_mode: BitrateMode::Cbr,
+                        prepend_headers: Some(true)
+                    }
+                );
+                Some(Box::new(TestEncoder))
+            }
+        }
+        impl Session for TestEncoder {
+            fn feed(&mut self, _: &[u8], pts: i64, force_key: bool) -> Result<(), i32> {
+                assert_eq!((pts, force_key), (16_667, true));
+                Err(libc::EIO)
+            }
+            fn set_bitrate(&mut self, bps: u32) -> Result<(), i32> {
+                assert_eq!(bps, 3_500_000);
+                Err(libc::EIO)
+            }
+            fn drain(&mut self) -> Result<(), i32> {
+                Err(libc::EIO)
+            }
+            fn poll(&mut self, _: &mut [u8]) -> Result<oneencoder::backend::Polled, i32> {
+                Ok(Default::default())
+            }
+        }
+        let pool = Arc::new(Pool::create("oneios-codec-test-controls", 1 << 20).unwrap());
+        let server = CodecServer::start_with_backends(
+            CodecConfig { socket: path("controls"), codecs: 1, ..CodecConfig::default() },
+            pool,
+            Arc::new(ChangingFormat),
+            Some(Arc::new(TestEncoder)),
+            None,
+        )
+        .unwrap();
+        let mut p = Peer::connect(&server.path);
+        p.hello_with_backend("changing-format-test");
+        let (sid, err, _) = p.open_encode(EncOpenMsg {
+            codec: 1,
+            width: 128,
+            height: 128,
+            bitrate_bps: 4_000_000,
+            fps: 60,
+            gop_frames: 90,
+            bitrate_mode: 2,
+            prepend_headers: 2,
+            ..Default::default()
+        });
+        assert_eq!(err, 0);
+        p.feed_encode(sid, 16_667, true, &vec![0; 128 * 128 * 3 / 2]);
+        p.send(MSG_ENC_SET_BITRATE, sid, &3_500_000u32.to_le_bytes());
+        p.send(MSG_ENC_DRAIN, sid, &[]);
+        for _ in 0..3 {
+            let (h, payload) = p.recv();
+            assert_eq!((h.kind, h.session), (MSG_ENC_ERROR, sid));
+            assert_eq!(payload, ERR_ENCODER_FAILED.to_le_bytes());
+        }
     }
 
     #[test]

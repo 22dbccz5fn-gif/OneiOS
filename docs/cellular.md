@@ -381,3 +381,37 @@ CommCenter can query the control service's bootstage without opening a
 control client. Check for `PCI CommCenter read bootstage=3`, interface
 matches, a kind 2 open on interface 4 or 5 and bidirectional QMUX traffic.
 Host link readiness does not establish a working guest channel.
+
+### Native manager startup and power direction on 24B156
+
+On the S24 Ultra, Boot 31 with [PCI discovery](https://github.com/akshaynexus/OneiOS/commit/b6ec246bcd2168c9244e117e8fee0ea66e70d0ac)
+reached NAS in 33 ms. Lines 234–247 of `out/session-logs/2026-12-14/boot31/proof.log`
+show one `PowerOnModem` line, host link 1 at stage 3 and six startup callbacks followed by three
+late callbacks. There was no PCI lookup or guest QMUX open. The old log omitted the input scalar.
+It cannot distinguish a request to start the modem from a recovery shutdown.
+
+In the 24B156 shared cache, `ABMServerInternal::init` reads the previous manager state through
+selector `0x17`. Values 0 through 2 trigger unclean shutdown recovery. The old bridge started
+at 0, so a fresh manager entered recovery. `BootController::powerOffModem` passes 0 to
+`TelephonyBasebandControllerPowerOnModem` and `BootControllerLegacy::bootModem` passes 1.
+The bridge treated both as 1, starting NAS discovery and delivering startup events during shutdown.
+
+A fresh native session now starts with the manager stopped (3, written by `finishStop_sync`).
+An in-session task replacement still sees the previous manager's last write. Selector `0x01`
+requires a single power direction. A low-power acknowledgement clears the guest's power
+acknowledgement. Even a retained NAS endpoint cannot produce a new startup or reset-alive event
+without an acknowledged power-on. These changes leave the SIM, eUICC and emergency paths alone.
+
+**Host-tested only, not booted.** `cd runtime/ikernel && cargo test` passed 245 tests.
+From the repository root, `cd runtime && cargo test -p xnuhost -p onebridges --lib baseband`
+passed 18 tests. `oneios-tool build ikernel rust --out out/bb31/arm64` built the Android binary.
+Stage the updated `bin/ikernel` with the existing native runtime. Look for `manager state 3 -> 0`
+and `manager state 0 -> 1` to track manager startup. Check independently for
+`platform PowerOnModem on=1`, NAS link-up, the PCI and QMUX evidence above and a real network
+registration result. An `on=0` request must never start discovery.
+
+[One UI after Boot 31](hardware.md#identifying-the-mobile-data-slot) reported zero active
+subscriptions and disabled satellite support and satellite messaging on both slots.
+Samsung's declared satellite service depends on the Android phone process, unavailable during
+Takeover. No independent satellite transport was identified. Neither carrier registration
+nor satellite availability can be inferred from NAS discovery.

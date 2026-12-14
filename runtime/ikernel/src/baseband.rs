@@ -517,6 +517,11 @@ fn send_queue_wakeup(port: u32) -> bool {
 
 // ---- Cross-Process Shared Memory State (`shm`) ----
 
+// 24B156 ABMServerInternal::finishStop_sync writes 3. A new session has no
+// running manager. Values 0..=2 mean a previous manager was interrupted and
+// cause init to power off the modem before it starts the new manager.
+const MANAGER_STOPPED: u64 = 3;
+
 #[repr(C)]
 struct SharedState {
     lock: shm::Lock,
@@ -544,7 +549,7 @@ impl SharedState {
             link: AtomicU32::new(OB_BB_LINK_DOWN),
             stage: AtomicU32::new(kStageAMSS),
             host_stage: AtomicU32::new(OB_BB_STAGE_DOWN),
-            manager_state: AtomicU64::new(0),
+            manager_state: AtomicU64::new(MANAGER_STOPPED),
             baseband_state: AtomicU64::new(0),
             power_owner: AtomicU64::new(0),
             data_enabled: AtomicU32::new(1),
@@ -1854,6 +1859,32 @@ pub fn external_method(handle: u64, req: &MethodRequest<'_>, resp: &mut MethodRe
     }
 }
 
+fn request_radio_power(on: bool, timeout: Duration) -> Result<bool, i32> {
+    let raw = host_rpc(
+        WIRE_BB_SET_POWER_REQ,
+        |id| {
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&id.to_le_bytes());
+            b[4] = u8::from(on);
+            b.to_vec()
+        },
+        timeout,
+    )?;
+    if raw.len() != 12 || raw[4..8] != [0; 4] {
+        return Err(kIOReturnError);
+    }
+    match u32::from_le_bytes(raw[8..12].try_into().unwrap()) {
+        0 => {
+            let s = shared();
+            let _hold = shm::Hold::new(&s.lock);
+            s.power_owner.store(0, Ordering::Release);
+            Ok(false)
+        }
+        1 => Ok(true),
+        _ => Err(kIOReturnError),
+    }
+}
+
 fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) -> i32 {
     resp.scalars.resize(req.scalar_out_count, 0);
     resp.struct_out.resize(req.struct_out_cap, 0);
@@ -1861,50 +1892,46 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
     let s = shared();
 
     match req.selector {
-        // 0x00 ForceResetModem / ResetModem: emit reset detected (0) then baseband alive (1) so ABM's
-        // ResetDetection never loops on stale crash recovery entries (OneiOSBaseband.cpp:359-367).
+        // 0x00 ForceResetModem / ResetModem: only an acknowledged, live modem
+        // can follow reset detected (0) with baseband alive (1).
         0x00 => {
             #[cfg(not(test))]
             logf!("ikernel: baseband: platform ResetModem (bootstage=%u)", bootstage());
             let _hold = shm::Hold::new(&s.lock);
             dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase, &[0u8; 8]);
-            if transport_ready(s) {
+            if power_acknowledged(s) && transport_ready(s) {
                 dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 1, &[0u8; 8]);
             }
             kIOReturnSuccess
         }
-        // 0x01 PowerOnModem: request radio online + emit powered on (3), baseband up (5), baseband alive (1).
+        // TelephonyBasebandControllerPowerOnModem takes one scalar for BOTH
+        // BootController::powerOffModem(0) and BootControllerLegacy::bootModem(1).
         0x01 => {
-            #[cfg(not(test))]
-            logf!("ikernel: baseband: platform PowerOnModem (bootstage=%u)", bootstage());
-            let reply = host_rpc(
-                WIRE_BB_SET_POWER_REQ,
-                |id| {
-                    let mut b = [0u8; 8];
-                    b[0..4].copy_from_slice(&id.to_le_bytes());
-                    b[4] = 1;
-                    b.to_vec()
-                },
-                Duration::from_millis(500),
-            );
-            let reply = match reply {
-                Ok(raw) if raw.len() == 12 && raw[4..8] == [0; 4] => raw,
-                Ok(_) => return kIOReturnError,
-                Err(rc) => return rc,
+            let on = match req.scalars {
+                [0] => false,
+                [1] => true,
+                _ => return kIOReturnBadArgument,
             };
-            if reply[8..12] != 1u32.to_le_bytes() {
-                let _hold = shm::Hold::new(&s.lock);
-                s.power_owner.store(0, Ordering::Release);
-                return kIOReturnNotReady;
+            #[cfg(not(test))]
+            logf!("ikernel: baseband: platform PowerOnModem on=%u (bootstage=%u)", u32::from(on), bootstage());
+            match request_radio_power(on, Duration::from_millis(500)) {
+                Err(rc) => return rc,
+                Ok(actual) if actual != on => return kIOReturnNotReady,
+                Ok(true) => acknowledge_power(s),
+                Ok(false) => {}
             }
-            acknowledge_power(s);
             kIOReturnSuccess
         }
         // 0x03 GetReset: 0 = out of reset.
         0x03 => kIOReturnSuccess,
         // 0x16 / 0x17 SetManagerState / GetManagerState.
         0x16 => {
-            s.manager_state.store(in0, Ordering::Release);
+            let [next] = req.scalars else { return kIOReturnBadArgument };
+            let previous = s.manager_state.swap(*next, Ordering::AcqRel);
+            if previous != *next {
+                #[cfg(not(test))]
+                logf!("ikernel: baseband: manager state %llu -> %llu", previous, *next);
+            }
             kIOReturnSuccess
         }
         0x17 => {
@@ -1962,33 +1989,14 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
         // OneiOS extension: 0x42 set radio power (scalars[0]: 0=low-power, 1=online).
         SEL_ONEIOS_SET_RADIO_POWER => {
             let on = in0 != 0;
-            match host_rpc(
-                WIRE_BB_SET_POWER_REQ,
-                |id| {
-                    let mut b = [0u8; 8];
-                    b[0..4].copy_from_slice(&id.to_le_bytes());
-                    b[4] = u8::from(on);
-                    b.to_vec()
-                },
-                Duration::from_millis(1500),
-            ) {
-                Ok(raw) if raw.len() == 12 => {
-                    let st = i32::from_le_bytes(raw[4..8].try_into().unwrap());
-                    let actual = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-                    if st != 0 {
-                        return kIOReturnError;
-                    }
-                    if actual == 0 {
-                        let _hold = shm::Hold::new(&s.lock);
-                        s.power_owner.store(0, Ordering::Release);
-                    }
+            match request_radio_power(on, Duration::from_millis(1500)) {
+                Ok(actual) => {
                     if let Some(slot) = resp.scalars.first_mut() {
                         *slot = u64::from(actual);
                     }
                     kIOReturnSuccess
                 }
-                Ok(_) => kIOReturnError,
-                Err(e) => e,
+                Err(rc) => rc,
             }
         }
         // OneiOS extension: 0x43 set cellular data (scalars[0]: 0/1, scalars[1]: optional slot 0..2).
@@ -2712,8 +2720,26 @@ mod tests {
         s.host_stage.store(OB_BB_STAGE_DOWN, Ordering::Release);
         s.link.store(OB_BB_LINK_DOWN, Ordering::Release);
         s.power_owner.store(0, Ordering::Release);
+        s.manager_state.store(MANAGER_STOPPED, Ordering::Release);
         shm::init();
         ipc::init(1);
+    }
+
+    #[test]
+    fn fresh_manager_is_stopped_but_task_replacement_preserves_interrupted_start() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        init_test_session();
+        assert_eq!(SharedState::new().manager_state.into_inner(), 3);
+        let mut resp = MethodResponse::default();
+        let get_manager = MethodRequest { selector: 0x17, scalar_out_count: 1, ..Default::default() };
+        assert_eq!(platform_external_method(&get_manager, &mut resp), kIOReturnSuccess);
+        assert_eq!(resp.scalars, vec![3]);
+        let start = MethodRequest { selector: 0x16, scalars: &[0], ..Default::default() };
+        assert_eq!(platform_external_method(&start, &mut resp), kIOReturnSuccess);
+        reset_after_fork();
+        assert_eq!(platform_external_method(&get_manager, &mut resp), kIOReturnSuccess);
+        assert_eq!(resp.scalars, vec![0]);
     }
 
     #[test]
@@ -2905,26 +2931,20 @@ mod tests {
         );
         assert_eq!(resp.scalars, vec![1]); // GetBasebandDeviceID == 1
 
-        // SetManagerState / GetManagerState round-trip.
-        assert_eq!(
-            external_method(plat, &MethodRequest { selector: 0x16, scalars: &[3], ..Default::default() }, &mut resp),
-            kIOReturnSuccess
-        );
-        assert_eq!(
-            external_method(
-                plat,
-                &MethodRequest { selector: 0x17, scalar_out_count: 1, ..Default::default() },
-                &mut resp
-            ),
-            kIOReturnSuccess
-        );
-        assert_eq!(resp.scalars, vec![3]);
+        // Recovery power-off must not turn a live NAS snapshot into a
+        // platform startup or let late observers inherit an acknowledgement.
+        let power = |scalars| MethodRequest { selector: 1, scalars, ..Default::default() };
+        for invalid in [&[][..], &[2], &[0, 1]] {
+            assert_eq!(external_method(plat, &power(invalid), &mut resp), kIOReturnBadArgument);
+        }
+        assert_eq!(external_method(plat, &power(&[0]), &mut resp), kIOReturnSuccess);
+        assert!(transport_ready(shared()));
+        assert!(!power_acknowledged(shared()));
+        let mut empty = [0u8; 256];
+        assert_eq!(ipc::receive_into(wake, 0, empty.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
 
-        // PowerOnModem fires events 3 (powered on), 5 (baseband up), 1 (baseband alive) in order.
-        assert_eq!(
-            external_method(plat, &MethodRequest { selector: 0x01, ..Default::default() }, &mut resp),
-            kIOReturnSuccess
-        );
+        // Only an explicit on request may complete the startup sequence.
+        assert_eq!(external_method(plat, &power(&[1]), &mut resp), kIOReturnSuccess);
         let mut seen_events = Vec::new();
         for _ in 0..3 {
             let msg = receive_interest(wake, registration);
@@ -2943,11 +2963,7 @@ mod tests {
             assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessagePlatformEventBase + event);
         }
         assert_eq!(ipc::port_deallocate(late_registration), 0);
-        assert_eq!(
-            external_method(plat, &MethodRequest { selector: 1, ..Default::default() }, &mut resp),
-            kIOReturnSuccess
-        );
-        let mut empty = [0u8; 256];
+        assert_eq!(external_method(plat, &power(&[1]), &mut resp), kIOReturnSuccess);
         assert_eq!(ipc::receive_into(wake, 0, empty.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
 
         // Older callers receive an explicit refusal without any request reaching the modem bridge.
@@ -3105,6 +3121,20 @@ mod tests {
             kIOReturnSuccess
         );
         assert_eq!(recv_pdp_packet(0).as_deref(), Some(&ipv4[..]));
+
+        // Power-off retires the acknowledgement even while a QMUX owner
+        // keeps NAS up. NAS recovery alone cannot restart the platform.
+        assert_eq!(external_method(plat, &power(&[0]), &mut resp), kIOReturnSuccess);
+        assert!(!power_acknowledged(shared()));
+        handle_host_message(WIRE_BB_STATE, &[0; 8]);
+        handle_host_message(WIRE_BB_STATE, &[1, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(
+            external_method(plat, &MethodRequest { selector: 0, ..Default::default() }, &mut resp),
+            kIOReturnSuccess
+        );
+        let reset = receive_interest(wake, registration);
+        assert_eq!(u32::from_ne_bytes(reset[112..116].try_into().unwrap()), kMessagePlatformEventBase);
+        assert_eq!(ipc::receive_into(wake, 0, empty.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
 
         // 7. Clean close & proxy shutdown.
         assert_eq!(

@@ -2506,8 +2506,8 @@ both kernel rollback files and verify them against the staged manifest.
 
 ## phone
 
-`oneios-tool phone ikernel sync-v54` restores the on-demand `duetexpertd` job for Add New Wallpaper
-from the original launchd cache when available and clears the old disable even with native cellular off.
+`oneios-tool phone ikernel sync-v54` restores the on-demand `duetexpertd` and `mobileassetd` jobs for Add New
+Wallpaper from the original launchd cache when available and clears the old disables even with native cellular off.
 Run it while iOS is stopped. See [phone staging](../../docs/building.md#6-on-the-phone).
 
 `oneios-tool phone [--serial S] CMD`: the phone on adb. Written against a stand-in (`tests/phone/fake-adb.sh`);

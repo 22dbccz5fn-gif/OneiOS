@@ -162,8 +162,10 @@ The file holds every label with its reason; `roottweak daemons` prints it. Summa
 | disable: telemetry (on by default since 2026-11-23) | 18 | osanalyticshelper (out of keep) and its second job osanalyticshelper.agent (its "agent-init", started by a Trial notification after the network comes up: with only the first disabled it still ran at 15-49% of a CPU, 2026-11-23 20:23; hosted 0094) and the analytics, telemetry and diagnostics uploaders of vphone's base list (analyticsagent, audio, ecosystem, geo, input and wifi analytics, wirelessinsightsd, cloud, hang, USB and SQLite telemetry, diagnosticextensionsd, diagnosticspushd, symptomsd-diag, rtcreportingd, perfpowermetricd). In the session of 2026-11-23 18:24 osanalyticshelper used 55-103 % of a CPU for minutes after the Wi-Fi join (70895 page faults in 10.4 s of its 13.7 s), every guest CPU busy. ReportCrash stays: a crash still gets its `.ips` (OSALog with a writing block does not use the helper); nothing is submitted. A Data store from an older seed gets it from the kernel (hosted 0093, 0053's list; 0092's enable list no longer has them). Both osanalyticshelper jobs, diagnosticextensionsd and symptomsd-diag are `DisableAllowed = false` (row DisableAllowed above): on the sealed root launchd ran them although disabled until hosted 0098 (osanalyticshelper at 31-85 % in the session of 2026-11-24 01:17, with 0093 and 0094 in) | this phone, 2026-11-23 (`kernel/patches/oneios-hosted/README.md`, 0093) |
 | off by default | store 2, fewest 8, bringup-26 9 | Each costs a feature or is unverified on 27; `--group NAME` | vphone; iOSPlus10 iOS 26 |
 
-Native iPhone roots also keep `duetexpertd` on demand for PosterBoard. The v13 launchd policy preserves
-`com.apple.proactive.FaceSuggestions.xpc` without adding a boot-time launch. Older roots can migrate with
+Native iPhone roots keep `duetexpertd` and `mobileassetd` on demand for PosterBoard. The v14 launchd policy
+preserves `com.apple.proactive.FaceSuggestions.xpc` and lets the MobileAsset service prepare DuetExpertCenter's
+data vault. Both start on demand, following the [iDroid wallpaper fix](https://github.com/tiann/iDroid/commit/1fb39fb78295bc339d283f1c2b3d5c9e28b08e0d).
+Older roots can migrate with
 `oneios-tool phone ikernel sync-v54` using the stock cache backup. The watch policy is unchanged.
 Host tests cover fresh and migrated caches. Boot23 recorded PosterBoard exits during display restarts,
 but its host log did not capture the gallery lookup. Verify on the phone by opening Add New Wallpaper

@@ -11,8 +11,10 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v13\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v14\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
+const MOBILEASSETD: &str = "com.apple.mobileassetd";
+const WALLPAPER_SERVICES: &[&str] = &[DUETEXPERTD, MOBILEASSETD];
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER];
@@ -192,7 +194,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.deviceaccessd",
     "com.apple.wifip2pd",
     "com.apple.MobileInternetSharing",
-    "com.apple.mobileassetd",
     "com.apple.analyticsd",
     "com.apple.privacyaccountingd",
     "com.apple.batteryintelligenced",
@@ -228,6 +229,8 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
 pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     // PosterBoard waits for com.apple.proactive.FaceSuggestions.xpc in Add New Wallpaper.
     DUETEXPERTD,
+    // DuetExpertCenterAsset requests its data vault through MobileAsset before serving suggestions.
+    MOBILEASSETD,
     "com.apple.bluetoothuserd",
     "com.apple.videocodecd",
     "com.apple.nanoregistryd",
@@ -303,7 +306,7 @@ const WATCH_OWN_LABELS: &[&str] = &[
     "com.apple.watchpresenced",
 ];
 
-const WATCH_DISABLED_LABELS: &[&str] = &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD];
+const WATCH_DISABLED_LABELS: &[&str] = &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD, MOBILEASSETD];
 
 pub(crate) const LAUNCHD_DISABLED_APP_EXTENSIONS: &[&str] = &[];
 
@@ -397,7 +400,7 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
         for (key, mut job) in stock_jobs {
             let Some(spec) = job.as_dictionary_mut() else { continue };
             let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
-            if label == DUETEXPERTD {
+            if WALLPAPER_SERVICES.contains(&label) {
                 make_on_demand(spec);
             } else if !native_cellular || !CELLULAR_DISABLED_LABELS.contains(&label) {
                 continue;
@@ -588,7 +591,7 @@ mod tests {
         fs::create_dir_all(&db).unwrap();
         fs::create_dir_all(&xpc).unwrap();
         let path = db.join("disabled.plist");
-        write_plist(&path, &dict([(DUETEXPERTD, b(true))])).unwrap();
+        write_plist(&path, &dict([(DUETEXPERTD, b(true)), (MOBILEASSETD, b(true))])).unwrap();
         let services = dict([("com.apple.proactive.FaceSuggestions.xpc", b(true))]);
         let job = dict([
             ("Label", s(DUETEXPERTD)),
@@ -597,7 +600,9 @@ mod tests {
             ("KeepAlive", b(true)),
             ("LaunchEvents", dict([])),
         ]);
-        let stock = dict([("LaunchDaemons", dict([("duet.plist", job)]))]);
+        let assets = dict([("com.apple.mobileassetd", b(true))]);
+        let asset_job = dict([("Label", s(MOBILEASSETD)), ("MachServices", assets.clone()), ("RunAtLoad", b(true))]);
+        let stock = dict([("LaunchDaemons", dict([("duet.plist", job), ("assets.plist", asset_job)]))]);
         write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
         let cache = xpc.join("launchd.plist");
         write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
@@ -607,12 +612,17 @@ mod tests {
             fresh["LaunchDaemons"].as_dictionary().unwrap()["duet.plist"],
             dict([("Label", s(DUETEXPERTD)), ("MachServices", services)])
         );
+        assert_eq!(
+            fresh["LaunchDaemons"].as_dictionary().unwrap()["assets.plist"],
+            dict([("Label", s(MOBILEASSETD)), ("MachServices", assets)])
+        );
         for cellular in [false, true, false] {
             sync_ikernel_daemons(root, cellular).unwrap();
-            assert!(!unmarshal(&fs::read(&path).unwrap()).unwrap().as_dictionary().unwrap().contains_key(DUETEXPERTD));
+            let disabled = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+            assert!(WALLPAPER_SERVICES.iter().all(|label| !disabled.contains_key(*label)));
             assert_eq!(parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(), fresh);
         }
-        assert!(disabled_labels(true).contains(&DUETEXPERTD));
+        assert!(WALLPAPER_SERVICES.iter().all(|label| disabled_labels(true).contains(label)));
     }
 
     #[test]

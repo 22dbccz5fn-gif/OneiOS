@@ -551,6 +551,18 @@ the matching Reims host and shader compiler, Turnip, the Vulkan shim and all fou
 An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
 
+For a split build, run `oneios-tool build ikernel gpu --gpu-parts bundle` on the Xcode host. Transfer only
+`out/ikernel/guest/System/Library/Extensions/reims-graphics.bundle/` to the same relative path on Linux,
+including the empty `wire-version-3` file. Use the same checkout revision on both hosts. Install the Android
+target for Reims with `rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android`
+in addition to the stable targets. On Linux run
+`oneios-tool build ikernel rust gpuhost gpu --gpu-parts lib,driver` with the pinned NDK, CMake, Ninja,
+pkg-config, Bison, Flex, glslangValidator >= 12.2, Meson >= 1.7, and Mesa's Mako, PyYAML and packaging
+dependencies. Then run `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel VERSION`.
+[Release CI](releases.md#ci-and-releases) verifies the guest checksums across that transfer. A local
+`scripts/release/release.sh VERSION --skip-tests --build-only` also needs the native GPU prerequisites
+unless given a complete `IKERNEL_DIR`. The hosted plug-ins have their own prerequisites in section 9.
+
 Phone bring-up and line-by-line diffing against the C++ reference (always requires `--serial SERIAL` or
 `ANDROID_SERIAL`, refuses open xnuhost sessions, and isolates processes in `/sys/fs/cgroup/oneios_ikernel`):
 
@@ -939,8 +951,8 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 ## 6. On the phone
 
 For an existing native V54 root, run `oneios-tool phone ikernel sync-v54` with iOS stopped to restore
-PosterBoard’s FaceSuggestions service. This clears the old `duetexpertd` disable and restores a missing job
-from `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both the job and backup are
+PosterBoard’s FaceSuggestions service and its MobileAsset dependency. This clears the old disables and
+restores missing `duetexpertd` and `mobileassetd` jobs from `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup are
 missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
 
 **A release to a booted session, step by step:** [phone-staging-flow.md](phone-staging-flow.md) has the commands

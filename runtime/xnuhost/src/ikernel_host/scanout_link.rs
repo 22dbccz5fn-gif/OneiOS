@@ -271,16 +271,16 @@ pub fn send_packet(fd: RawFd, pkt: &Packet, attach_fd: Option<RawFd>) -> std::io
     let bytes = pkt.encode();
     let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
     // SAFETY: CMSG_SPACE for one RawFd.
-    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
-    let mut cbuf = vec![0u64; cmsg_space.div_ceil(8)];
+    const SPACE: usize = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    let mut cbuf = [0u64; SPACE.div_ceil(8)];
     // SAFETY: zeroed msghdr filled below.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     if let Some(raw_fd) = attach_fd {
         msg.msg_control = cbuf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as _;
-        // SAFETY: `msg` holds a properly aligned control buffer of `cmsg_space` bytes.
+        msg.msg_controllen = SPACE as _;
+        // SAFETY: `msg` holds a properly aligned control buffer of `SPACE` bytes.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
@@ -317,14 +317,14 @@ fn recv_packet(fd: RawFd) -> RecvPacket {
     let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
     // Space for up to 4 fds so we can receive and close excess fds cleanly if a peer violates the protocol.
     // SAFETY: CMSG_SPACE for 4 RawFds.
-    let cmsg_space = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) as usize };
-    let mut cbuf = vec![0u64; cmsg_space.div_ceil(8)];
+    const SPACE: usize = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) as usize };
+    let mut cbuf = [0u64; SPACE.div_ceil(8)];
     // SAFETY: zeroed msghdr filled below.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_space as _;
+    msg.msg_controllen = SPACE as _;
 
     let n = loop {
         // SAFETY: valid msghdr with live buffers; MSG_CMSG_CLOEXEC ensures received fds are cloexec.
@@ -342,8 +342,9 @@ fn recv_packet(fd: RawFd) -> RecvPacket {
         break r as usize;
     };
 
-    // Collect every received fd as OwnedFd immediately so none can ever leak on any error branch.
-    let mut fds: Vec<OwnedFd> = Vec::new();
+    // Keep at most one descriptor and close extras immediately, even on a malformed packet.
+    let mut received = None;
+    let mut fd_count = 0;
     // SAFETY: walks valid cmsg headers returned by the kernel in `msg`.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -360,7 +361,11 @@ fn recv_packet(fd: RawFd) -> RecvPacket {
                         std::mem::size_of::<RawFd>(),
                     );
                     if raw_fd >= 0 {
-                        fds.push(OwnedFd::from_raw_fd(raw_fd));
+                        let owned = OwnedFd::from_raw_fd(raw_fd);
+                        fd_count += 1;
+                        if received.is_none() {
+                            received = Some(owned);
+                        }
                     }
                 }
             }
@@ -377,11 +382,11 @@ fn recv_packet(fd: RawFd) -> RecvPacket {
     if n != PACKET_LEN {
         return RecvPacket::Proto(ProtoError::BadLen(n));
     }
-    if fds.len() > 1 {
-        return RecvPacket::Proto(ProtoError::BadFdCount { expected: 1, got: fds.len() });
+    if fd_count > 1 {
+        return RecvPacket::Proto(ProtoError::BadFdCount { expected: 1, got: fd_count });
     }
     match Packet::decode(&bytes) {
-        Ok(pkt) => RecvPacket::Msg(pkt, fds.pop()),
+        Ok(pkt) => RecvPacket::Msg(pkt, received),
         Err(e) => RecvPacket::Proto(e),
     }
 }
@@ -690,10 +695,10 @@ struct ShownFrame {
     buffer: u64,
     seq: u32,
     shown_ns: u64,
-    /// Cloned copy of this frame's own commit out-fence when `backend.out_fence_releases_self()` is true
-    /// (Qualcomm `CrtcSdeOutputFence` / `PP_DONE`), so replacing `prev` releases `prev` with its own fence
-    /// instead of stalling 2 VBlanks on Commit N's `out_fence` (and survives `last_out_fence` clearing on `EBUSY`).
+    /// The original KMS descriptor. Even after an EBUSY retry observes completion, Qualcomm
+    /// command mode needs this frame's own PP_DONE fence for RELEASED.
     out_fence: Option<OwnedFd>,
+    fence_signaled: bool,
 }
 
 struct PendingFrame {
@@ -785,7 +790,6 @@ struct Connection {
     retiring: Vec<RetiringBuffer>,
     on_screen: Option<ShownFrame>,
     pending: Option<PendingFrame>,
-    last_out_fence: Option<OwnedFd>,
     /// Out-fence of the blank/restore KMS commit issued on lock (`showing: true -> false`).
     /// While unsignaled, the first post-unlock frame waits in `pending` until this blank boundary retires.
     blank_fence: Option<OwnedFd>,
@@ -809,7 +813,6 @@ impl Connection {
             retiring: Vec::new(),
             on_screen: None,
             pending: None,
-            last_out_fence: None,
             blank_fence: None,
             waiting_busy: false,
             flip_err_logged: false,
@@ -847,11 +850,15 @@ impl Connection {
         }
     }
 
+    fn pending_out_fence(&self) -> Option<&OwnedFd> {
+        self.on_screen.as_ref().filter(|frame| !frame.fence_signaled)?.out_fence.as_ref()
+    }
+
     fn release_all_held(&mut self, backend: &mut dyn ScanoutBackend) {
         if let Some(p) = self.pending.take() {
             let _ = self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref());
         }
-        let wait_fence = self.last_out_fence.as_ref().map(|f| f.as_raw_fd());
+        let wait_fence = self.pending_out_fence().map(AsRawFd::as_raw_fd);
         if let Some(shown) = self.on_screen.take() {
             let restore_fence = backend.restore_with_fence(wait_fence);
             self.kms_owner.store(false, Ordering::Release);
@@ -867,7 +874,6 @@ impl Connection {
             }
         }
         self.reap_retiring(backend);
-        self.last_out_fence = None;
         self.waiting_busy = false;
     }
 
@@ -925,15 +931,7 @@ impl Connection {
                 self.kms_owner.store(true, Ordering::Release);
                 ready.notify_once();
                 let self_release = backend.out_fence_releases_self();
-                let shown_out_fence =
-                    if self_release { out_fence.as_ref().and_then(|f| f.try_clone().ok()) } else { None };
-                let prev = self.on_screen.replace(ShownFrame {
-                    buffer: p.buffer,
-                    seq: p.seq,
-                    shown_ns: now_ns,
-                    out_fence: shown_out_fence,
-                });
-                if prev.is_none() && self.stats.flipped == 1 {
+                if self.on_screen.is_none() && self.stats.flipped == 1 {
                     logi!(
                         "ikernel: scanout: first flip committed (fb={}, acquire_fence={}, out_fence={}, release_fence={})",
                         fb_id,
@@ -942,31 +940,26 @@ impl Connection {
                         if self_release { "prev(sde_output_fence)" } else { "next(drm_out_fence)" }
                     );
                 }
-                self.last_out_fence = out_fence;
+                let prev = self.on_screen.replace(ShownFrame {
+                    buffer: p.buffer,
+                    seq: p.seq,
+                    shown_ns: now_ns,
+                    out_fence,
+                    fence_signaled: false,
+                });
                 if let Some(prev) = prev {
-                    // On Qualcomm command-mode `CrtcSdeOutputFence`, each commit's output_fence signals at THAT
-                    // frame's `PP_DONE` (~6.65 ms after commit), so `prev` is safe to reuse as soon as `prev.out_fence`
-                    // signals (falling back to `last_out_fence` only if dup failed). Standard video-mode DRM drivers
-                    // scan out `prev` until Commit N latches, so they release `prev` with Commit N's `last_out_fence`.
+                    // SCM_RIGHTS duplicates the borrowed fence for the peer. SDE can then move
+                    // its own fence to retirement. Video mode borrows the replacing commit's
+                    // fence, which must stay with the new frame for EBUSY and blanking.
+                    let own_fence = if self_release { prev.out_fence } else { None };
+                    let release_fence = own_fence.as_ref().or_else(|| self.pending_out_fence());
+                    self.send_released(prev.buffer, prev.seq, prev.shown_ns, release_fence)?;
                     if let Some(fbuf) = self.forgotten_active.remove(&prev.buffer) {
-                        let retire_fence = if self_release {
-                            prev.out_fence.as_ref().or(self.last_out_fence.as_ref())
-                        } else {
-                            self.last_out_fence.as_ref()
-                        }
-                        .and_then(|f| f.try_clone().ok());
+                        let retire_fence = own_fence.or_else(|| self.pending_out_fence()?.try_clone().ok());
                         self.retiring.push(RetiringBuffer { buf: fbuf, fence: retire_fence });
                     }
-                    self.reap_retiring(backend);
-                    let release_fence = if self_release {
-                        prev.out_fence.as_ref().or(self.last_out_fence.as_ref())
-                    } else {
-                        self.last_out_fence.as_ref()
-                    };
-                    self.send_released(prev.buffer, prev.seq, prev.shown_ns, release_fence)?;
-                } else {
-                    self.reap_retiring(backend);
                 }
+                self.reap_retiring(backend);
                 self.stats.maybe_log(ready.control.as_ref());
                 Ok(())
             }
@@ -1190,7 +1183,7 @@ impl Connection {
             if let Some(prev) = self.forgotten_active.insert(id, buf) {
                 backend.destroy_buffer(prev.fb);
             }
-        } else if let Some(fence) = self.last_out_fence.as_ref().and_then(|f| f.try_clone().ok()) {
+        } else if let Some(fence) = self.pending_out_fence().and_then(|f| f.try_clone().ok()) {
             self.retiring.push(RetiringBuffer { buf, fence: Some(fence) });
         } else {
             backend.destroy_buffer(buf.fb);
@@ -1487,10 +1480,12 @@ fn receiver_main(
             fds[nfds] = libc::pollfd { fd: c.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             nfds += 1;
             if c.waiting_busy {
-                if let Some(f) = c.last_out_fence.as_ref() {
+                if let Some(f) = c.pending_out_fence() {
                     if backend.fence_completed(f.as_raw_fd()) {
                         // Already signaled: do not poll it again or poll() would return immediately in a 0-ms spin.
-                        c.last_out_fence = None;
+                        if let Some(frame) = c.on_screen.as_mut() {
+                            frame.fence_signaled = true;
+                        }
                         timeout_ms = 8;
                     } else {
                         fence_slot = Some(nfds);
@@ -1539,9 +1534,7 @@ fn receiver_main(
                         // frames cannot sneak onto KMS across the wake boundary before READY(SHOWING) is sent.
                         drop_conn = drain_socket_packets(c, &mut *backend, false, &mut ready);
                         if drop_conn.is_none() {
-                            // Clean unlock resume: never carry over a pre-lock out-fence or EBUSY retry state into
-                            // the first post-unlock frame commit.
-                            c.last_out_fence = None;
+                            // Lock took the old frame and its fence. Reset retry state before resuming.
                             c.waiting_busy = false;
                             c.flip_err_logged = false;
                             if c.blank_fence.as_ref().is_some_and(|f| backend.fence_completed(f.as_raw_fd())) {
@@ -1635,7 +1628,9 @@ fn receiver_main(
             let mut drop_conn = None;
             if let Some(c) = conn.as_mut() {
                 if fence_ready {
-                    c.last_out_fence = None;
+                    if let Some(frame) = c.on_screen.as_mut() {
+                        frame.fence_signaled = true;
+                    }
                 }
                 c.waiting_busy = false;
                 let show = showing_flag.load(Ordering::Acquire) && backend.showing();
@@ -2255,7 +2250,43 @@ mod tests {
     }
 
     #[test]
-    fn pre_signaled_fence_on_ebusy_clears_last_out_fence_and_backs_off() {
+    fn excess_fences_are_rejected_and_every_received_copy_is_closed() {
+        use std::io::Read;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut bytes = [0u8; PACKET_LEN];
+        let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+        let mut control = [0u64; 4];
+        let descriptors = [writer.as_raw_fd(); 2];
+        // SAFETY: the aligned control array has room for both descriptors. The arrays and
+        // socket endpoints live through sendmsg, which duplicates each descriptor.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            let size = std::mem::size_of_val(&descriptors) as u32;
+            msg.msg_controllen = libc::CMSG_SPACE(size) as _;
+            let cm = libc::CMSG_FIRSTHDR(&msg);
+            (*cm).cmsg_level = libc::SOL_SOCKET;
+            (*cm).cmsg_type = libc::SCM_RIGHTS;
+            (*cm).cmsg_len = libc::CMSG_LEN(size) as _;
+            std::ptr::copy_nonoverlapping(descriptors.as_ptr().cast::<u8>(), libc::CMSG_DATA(cm), size as usize);
+            assert_eq!(libc::sendmsg(sender.as_raw_fd(), &msg, 0), PACKET_LEN as isize);
+        }
+        drop(writer);
+        assert!(matches!(
+            recv_packet(receiver.as_raw_fd()),
+            RecvPacket::Proto(ProtoError::BadFdCount { expected: 1, got: 2 })
+        ));
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0, "all copies of the writer must have closed");
+    }
+
+    #[test]
+    fn pre_signaled_fence_on_ebusy_stops_polling_and_backs_off() {
         let sock = format!("@oneios-scanout-test-ebusy-spin-{}", std::process::id());
         let (backend, state) = FakeBackend::new(120_000);
         let mut rx = ScanoutReceiver::start_with_backend(&sock, backend).unwrap();
@@ -2288,7 +2319,7 @@ mod tests {
         )
         .unwrap();
 
-        // Frame 1 commits and stores a pre-signaled eventfd (`dummy_fd()`) as `last_out_fence`.
+        // Frame 1 commits with a pre-signaled eventfd (`dummy_fd()`).
         send_packet(
             client.as_raw_fd(),
             &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() },
@@ -2301,7 +2332,7 @@ mod tests {
                 s = state.1.wait(s).unwrap();
             }
             assert!(kms_owner.load(Ordering::Acquire));
-            // Force 3 consecutive EBUSY results on Frame 2; clearing `last_out_fence` on the first check must back
+            // Force 3 consecutive EBUSY results on Frame 2. Observing completion on the first check must back
             // off for 3 x 8 ms instead of busy-spinning at 0 ms.
             s.ebusy_flips_left = 3;
         }
@@ -2324,7 +2355,7 @@ mod tests {
         {
             let s = state.0.lock().unwrap();
             assert_eq!(s.ebusy_count, 3);
-            assert_eq!(s.fence_completed_checks, 1, "last_out_fence must be cleared on the first signaled check");
+            assert_eq!(s.fence_completed_checks, 1, "a signaled fence must not be polled twice");
             assert_eq!(s.flipped.len(), 2);
         }
 
@@ -2336,6 +2367,44 @@ mod tests {
         let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: non-blocking poll check on test eventfd.
         unsafe { libc::poll(&mut p, 1, 0) > 0 && (p.revents & libc::POLLIN) != 0 }
+    }
+
+    #[test]
+    fn sde_shown_frame_owns_original_fence_until_replaced() {
+        let (mut backend, state) = FakeBackend::with_self_release(120_000, true);
+        let mut sv = [-1; 2];
+        // SAFETY: two output slots and both returned descriptors are newly owned.
+        let (host, peer) = unsafe {
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()), 0);
+            (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1]))
+        };
+        let mut c = Connection::new(host, Arc::new(AtomicBool::new(false)));
+        let mut ready = ReadySignal::new(Box::new(|| {}));
+        let first = unsignaled_fd();
+        let original = first.as_raw_fd();
+        state.0.lock().unwrap().out_fences_to_signal.push(first);
+        for id in [1, 2] {
+            let dmabuf = dummy_fd();
+            let fb = backend.import_buffer(dmabuf.as_raw_fd(), 10, 10, 40, 0, u32::from_le_bytes(*b"AB24"), 0).unwrap();
+            c.buffers.insert(id, CachedBuffer { fb, _dmabuf: dmabuf });
+            c.pending = Some(PendingFrame { transfer: 0, buffer: id, seq: id as u32, acquire_fence: None });
+            c.try_commit_pending(&mut *backend, true, &mut ready).unwrap();
+            if id == 1 {
+                assert_eq!(c.on_screen.as_ref().unwrap().out_fence.as_ref().unwrap().as_raw_fd(), original);
+                let forgotten = c.buffers.remove(&id).unwrap();
+                c.retire_or_destroy(id, forgotten, &mut *backend);
+            }
+        }
+        let (release, fence) = recv_blocking(peer.as_raw_fd());
+        assert_eq!((release.magic, release.seq), (MAGIC_RELEASED, 1));
+        let fence = fence.unwrap();
+        assert!(!fd_is_signaled(fence.as_raw_fd()));
+        assert_eq!(c.retiring[0].fence.as_ref().unwrap().as_raw_fd(), original);
+        assert!(state.0.lock().unwrap().destroyed.is_empty());
+        signal_eventfd(fence.as_raw_fd());
+        c.reap_retiring(&mut *backend);
+        assert_eq!(state.0.lock().unwrap().destroyed, [100]);
+        c.teardown(&mut *backend, false);
     }
 
     #[test]
@@ -2405,7 +2474,7 @@ mod tests {
             "CrtcSdeOutputFence must release prev with prev.out_fence (already signaled), not Commit N's unsignaled fence"
         );
 
-        // Force EBUSY on Frame 3: receiver must still wait on `last_out_fence` (`fence2`), clear `last_out_fence`,
+        // Force EBUSY on Frame 3: receiver must still wait on `fence2`, stop polling it,
         // then commit Frame 3 (with unsignaled `fence3`) and release Frame 2 with its own now-signaled `fence2`!
         {
             let mut s = state.0.lock().unwrap();
@@ -2429,7 +2498,7 @@ mod tests {
         let rel2_fd = rel2_fd.expect("Frame 2 release after EBUSY must carry prev.out_fence");
         assert!(
             fd_is_signaled(rel2_fd.as_raw_fd()),
-            "Frame 2 release must carry Frame 2's signaled fence2 even after EBUSY cleared last_out_fence"
+            "Frame 2 release must carry Frame 2's signaled fence2 even after EBUSY consumed the wake"
         );
 
         rx.stop();

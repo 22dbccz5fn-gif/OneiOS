@@ -2684,6 +2684,33 @@ temperatures. Compare scanout FPS, drops, release waits, 50 ms warnings,
 BackBoard delivery and thermal pressure. Check wallpaper, app transitions and
 lock/wake for stale frames.
 
+### Native scanout fence ownership after Boot 35
+
+On the S24 Ultra, the first flip at 319894.204 reported `acquire_fence=yes`,
+`out_fence=yes` and `release_fence=prev(sde_output_fence)`. The ten seconds
+ending at 319924.390 had 1,105 flips with no skips, drops or busy retries.
+In this path xnuhost duplicated each KMS output fence locally and later closed
+that extra descriptor. Keeping the original on the displayed frame saves one
+duplicate and one close per fenced flip. Scanout socket control data and the
+single received descriptor now use stack storage.
+
+An `EBUSY` retry stops polling a signaled fence but keeps it for `RELEASED`.
+On Qualcomm command-mode panels the peer gets the outgoing frame's own
+`PP_DONE` fence through `SCM_RIGHTS`. If the buffer was forgotten while on
+screen, the original descriptor moves with it until retirement. Video-mode
+DRM still releases the outgoing frame with the replacing commit's fence.
+
+Host checks in `runtime/` (`cargo test --locked -p xnuhost --lib ikernel_host::scanout_link`)
+cover descriptor identity, delayed retirement, malformed packets, busy retries,
+video mode and lock/wake. All 15 scanout tests passed. The full xnuhost library
+rerun passed with 617 tests and three ignored. Android arm64 `cargo check`
+passed. **Not booted**. Stage the rebuilt `bin/xnuhost` in
+the matching native runtime and keep the previous binary for rollback. Repeat
+the drags and locks and compare the first flip, `ikernel: scanout:` totals,
+`gpu-host: the scanout:` release waits and `thermal:` at similar temperatures.
+Check visually for stale frames. This work scales with flips and does not
+explain the system CPU spikes during long gaps between AOD updates.
+
 ### Radeon AIR shader reuse and persistent cache
 
 The Xclipse/Radeon Metal add-on shares live vertex and fragment stages within one Gallium context when the lowered input NIR is identical. Pipeline state such as blending stays separate. Destroying a pipeline drops its reference; the last owner deletes the driver stage. The radeonsi ACO cache is enabled and uses a build ID derived from the Mesa pin, patches, and iOS toolchain. The plug-in prefers Metal's per-process cache container, then Darwin's cache directory, then a process directory under HOME. An existing `MESA_SHADER_CACHE_DIR` wins. `MESA_SHADER_CACHE_DISABLE=true` disables persistence and `RWA_DISABLE_STAGE_CACHE=1` disables stage sharing; neither is set by default. No Qualcomm/Turnip defaults change.

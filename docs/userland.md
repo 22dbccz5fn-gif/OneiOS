@@ -1136,3 +1136,20 @@ The migration reads the firmware's original launchd cache, retains local job edi
 leaves Watch, cloud sync and SEP-dependent DRM policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
+
+### Native iPhone Chrono startup (v17)
+
+Boot 27 on the S24 Ultra (24B156) recorded an early chronod abort
+before the first Vulkan scanout. The matching Boot 21 stack reached
+QuartzCore display enumeration from UIScreen initialization. A later
+chronod process successfully created a GPU context. This is separate
+from the Boot 26 loss of the GPU host.
+
+Firmware preparation and `oneios-tool phone ikernel sync-v54` remove only
+the unconditional RunAtLoad request for chronod when its Mach services
+are present. Launch events, requests from widget clients and the stock
+crash-restart policy remain intact. Watch jobs are unchanged. The sync
+also updates existing iPhone caches without a pristine backup. Host
+tests cover repeated migration, launch triggers and Watch behavior.
+Check the next boot for a live chronod, no early breakpoint and working
+widgets. An early client can still request the service before first scanout.

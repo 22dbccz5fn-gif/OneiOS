@@ -2217,3 +2217,12 @@ cargo run    --manifest-path tools/oneios-gui/Cargo.toml
 ### Radeon compiler cache inputs
 
 The existing Radeon add-on build enables the Mesa shader cache. Its build ID is stable across restaging and changes with the Mesa pin, patch set or iOS toolchain inputs. An existing build directory configured without the cache is reconfigured on its next Radeon build. See [the Radeon cache notes](gpu.md#radeon-air-shader-reuse-and-persistent-cache) for the runtime cache location, rollback switches and hardware validation.
+
+### Updating native V54 camera support
+
+With iOS stopped, stage the rebuilt `xnuhost` and `oneios-camera`
+together. Run `oneios-tool phone ikernel sync-v54 --camera-provider FILE`
+with the matching signed ISP.mediacapture. The migration repairs rear
+stream references and removes stale zoom calibration while preserving
+the user's camera settings. Retry a reported concurrent preference
+change after the writer exits. Check [the hardware guide](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).

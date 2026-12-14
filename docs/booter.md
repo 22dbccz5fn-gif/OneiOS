@@ -3066,3 +3066,11 @@ shared eUICC slot metadata. See [cellular validation and limits](cellular.md#nat
 ### S26 Ultra baseband descriptor
 
 The SM-S948B experiment publishes the guest baseband descriptor only after the native cellular worker starts and the existing eligibility checks pass. It uses the scalar descriptor variant, without importing device-tree links or opaque firmware configuration. See [cellular.md](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).
+
+### Native camera stream changes
+
+The camera link validates a new stream before preempting the active one.
+Each pending start has its own acknowledgement. Controls replay after
+startup, repeated zoom values coalesce and preview processing reuses
+parallel workers. A short socket write retains the frame and advances
+the offset without copying the unsent pixels. See [V54 camera routing](hardware.md#v54-native-camera-routing-on-the-galaxy-s24-ultra).

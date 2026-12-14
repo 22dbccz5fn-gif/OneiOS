@@ -996,7 +996,9 @@ pub fn collect_update_items(
     Ok(items)
 }
 
-fn update_script(items: &[UpdateItem], original_layouts: &[(String, String)]) -> String {
+const CAMERA_PREFS: &str = "private/var/mobile/Library/Preferences/com.apple.camera.plist";
+
+fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
     if items.iter().any(|i| !i.in_root) {
@@ -1012,17 +1014,40 @@ fn update_script(items: &[UpdateItem], original_layouts: &[(String, String)]) ->
             sha = item.sha256,
             rel = item.rel,
         );
-        if let Some((_, original_sha)) = original_layouts.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
+        if let Some((_, original_sha)) = original_files.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
+            // Camera's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
+            let preserve = if item.rel == CAMERA_PREFS { " -p --preserve=xattr" } else { " -p" };
             s += &format!(
                 "if [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
                    rm -f \"{dst}.part\"\n\
-                   cp -p \"{dst}\" \"{dst}.part\"\n\
+                   cp{preserve} \"{dst}\" \"{dst}.part\"\n\
                    cat \"{src}\" > \"{dst}.part\"\n\
                    mv -f \"{dst}.part\" \"{dst}\"\n\
                    echo \"@@UPDATED ikernel-root/{rel} {sha}\"\n\
                  else\n\
-                   echo \"@@SKIPPED {rel} changed after reading; run sync-v54 again to add the icon\"\n\
+                   echo \"@@SKIPPED {rel} changed after reading; run sync-v54 again\"\n\
                  fi\n",
+                rel = item.rel,
+                sha = item.sha256,
+            );
+            continue;
+        }
+        if item.in_root && item.rel == CAMERA_PREFS {
+            // A first-run seed has no previous hash. Never replace a file created since the pull.
+            // Root creates the host file. Without an owner xattr, ikernel's darwin::default_owner
+            // maps /private/var/mobile to guest 501:501, so mode 0600 gives mobile read/write.
+            s += &format!(
+                "mkdir -p \"$(dirname \"{dst}\")\"\n\
+                 rm -f \"{dst}.part\"\n\
+                 cp \"{src}\" \"{dst}.part\"\n\
+                 chmod {mode} \"{dst}.part\"\n\
+                 if ln \"{dst}.part\" \"{dst}\" 2>/dev/null; then\n\
+                   echo \"@@UPDATED ikernel-root/{rel} {sha}\"\n\
+                 elif [ -e \"{dst}\" ]; then\n\
+                   echo \"@@SKIPPED {rel} created after reading; run sync-v54 again\"\n\
+                 else rm -f \"{dst}.part\"; exit 1; fi\n\
+                 rm -f \"{dst}.part\"\n",
+                mode = item.mode,
                 rel = item.rel,
                 sha = item.sha256,
             );
@@ -1053,7 +1078,7 @@ fn update_script(items: &[UpdateItem], original_layouts: &[(String, String)]) ->
     s
 }
 
-fn update_staged(adb: &Adb, items: &[UpdateItem], original_layouts: &[(String, String)]) -> Result<()> {
+fn update_staged(adb: &Adb, items: &[UpdateItem], original_files: &[(String, String)]) -> Result<()> {
     let push_dir = format!("{PUSH}-upd");
     adb.shell(&format!("rm -rf {push_dir} && mkdir -p {push_dir}"))?;
     for (idx, item) in items.iter().enumerate() {
@@ -1061,7 +1086,7 @@ fn update_staged(adb: &Adb, items: &[UpdateItem], original_layouts: &[(String, S
         adb.push(&item.local.display().to_string(), &dest)
             .with_context(|| format!("push {} -> {dest}", item.local.display()))?;
     }
-    let script = update_script(items, original_layouts);
+    let script = update_script(items, original_files);
     let r = adb.root(&script)?;
     if !r.ok() {
         let _ = adb.shell(&format!("rm -rf {push_dir}"));
@@ -1737,8 +1762,8 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
 ///    atomically with SHA-256 verification. CommCenter and its mobile helper are enabled when the session
 ///    configuration sets `native-cellular=1`. Re-run this command after changing that setting.
-/// 3. Patches `CMCapture.framework/V54/AVCaptureSession.plist` (preserving `.idroid-original`) for 1280x720
-///    Back/Front NV12 camera passthrough and seeds `com.apple.camera.plist` JPEG encoding defaults.
+/// 3. Rebuilds the V54 rear groups and front camera from the saved original for 1080p NV12 preview
+///    and 12 MP stills, and seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
 ///    `System/Library/MediaCapture/ISP.mediacapture`.
 /// 5. Applies the verified 24B156 `-[CADisplayMode preferredScale]` @3x patch to `dyld_shared_cache_arm64e.01`
@@ -1815,7 +1840,7 @@ pub fn sync_v54(
          getprop gsm.version.baseband > \"$P/baseband_version\" 2>/dev/null || true\n\
          cp \"$R/System/Library/CoreServices/SystemVersion.plist\" \"$P/SystemVersion.plist\" 2>/dev/null || true\n\
          cp \"$R/private/var/db/com.apple.xpc.launchd/disabled.plist\" \"$P/disabled.plist\" 2>/dev/null || true\n\
-         cp \"$R/private/var/mobile/Library/Preferences/com.apple.camera.plist\" \"$P/com.apple.camera.plist\" 2>/dev/null || true\n\
+         if [ -e \"$R/{CAMERA_PREFS}\" ]; then cp \"$R/{CAMERA_PREFS}\" \"$P/com.apple.camera.plist\"; else echo '@@CAMERA_PREFS_ABSENT'; fi\n\
          cp \"$R/private/var/root/Library/Preferences/.GlobalPreferences.plist\" \"$P/root_GlobalPreferences.plist\" 2>/dev/null || true\n\
          cp \"$R/private/var/preferences/.GlobalPreferences.plist\" \"$P/sys_GlobalPreferences.plist\" 2>/dev/null || true\n\
          LP=\"$R/{launchd_rel}\"\n\
@@ -1827,9 +1852,13 @@ pub fn sync_v54(
            echo 1 > \"$P/has_idroid_dns\"\n\
          fi\n\
          CAM=\"$R/{v54_cam_rel}\"\n\
-         if [ -f \"$CAM\" ]; then\n\
-           [ -f \"$CAM.idroid-original\" ] || cp \"$CAM\" \"$CAM.idroid-original\"\n\
+         if [ -f \"$CAM.idroid-original\" ] || [ -f \"$CAM\" ]; then\n\
+           if [ ! -f \"$CAM.idroid-original\" ]; then\n\
+             cp \"$CAM\" \"$CAM.idroid-original.part\"\n\
+             mv \"$CAM.idroid-original.part\" \"$CAM.idroid-original\"\n\
+           fi\n\
            cp \"$CAM.idroid-original\" \"$P/AVCaptureSession.plist\"\n\
+         else echo '@@V54_CAMERA_ABSENT'\n\
          fi\n"
     );
     if devicetree.is_none() {
@@ -1875,10 +1904,15 @@ pub fn sync_v54(
     let _ =
         adb.pull(&format!("{pull_dir}/SystemVersion.plist"), &cs_dir.join("SystemVersion.plist").display().to_string());
     let _ = adb.pull(&format!("{pull_dir}/disabled.plist"), &launchd_dir.join("disabled.plist").display().to_string());
-    let _ = adb.pull(
-        &format!("{pull_dir}/com.apple.camera.plist"),
-        &prefs_dir.join("com.apple.camera.plist").display().to_string(),
-    );
+    // Only an explicit absence permits first-run defaults. An adb transfer failure must
+    // never replace the saved format, last lens or other Camera preferences.
+    let camera_prefs = root_tmp.join(CAMERA_PREFS);
+    let original_camera_sha = if r.out.lines().any(|line| line == "@@CAMERA_PREFS_ABSENT") {
+        None
+    } else {
+        adb.pull(&format!("{pull_dir}/com.apple.camera.plist"), &camera_prefs.display().to_string())?;
+        Some(sha256_file_local(&camera_prefs)?)
+    };
     let _ = adb.pull(
         &format!("{pull_dir}/root_GlobalPreferences.plist"),
         &root_prefs_dir.join(".GlobalPreferences.plist").display().to_string(),
@@ -1913,9 +1947,12 @@ pub fn sync_v54(
         fs::write(libexec_dir.join("idroid-dns"), b"")?;
     }
     let cam_orig_local = work.join("AVCaptureSession.plist");
-    let has_v54_cam =
-        adb.pull(&format!("{pull_dir}/AVCaptureSession.plist"), &cam_orig_local.display().to_string()).is_ok()
-            && cam_orig_local.exists();
+    let has_v54_cam = !r.out.lines().any(|line| line == "@@V54_CAMERA_ABSENT");
+    if has_v54_cam {
+        adb.pull(&format!("{pull_dir}/AVCaptureSession.plist"), &cam_orig_local.display().to_string())?;
+    } else if camera_provider.is_some() {
+        bail!("--camera-provider requires {v54_cam_rel} or its .idroid-original backup");
+    }
     for name in pref_files {
         let _ = adb.pull(&format!("{pull_dir}/{name}"), &prefs_dir.join(name).display().to_string());
     }
@@ -1979,14 +2016,20 @@ pub fn sync_v54(
             mode: "0644",
             in_root: true,
         },
-        UpdateItem {
-            local: prefs_dir.join("com.apple.camera.plist"),
-            rel: "private/var/mobile/Library/Preferences/com.apple.camera.plist".into(),
+    ];
+    let mut original_files = Vec::new();
+    if original_camera_sha.as_ref() != Some(&sha256_file_local(&camera_prefs)?) {
+        if let Some(sha) = original_camera_sha {
+            original_files.push((CAMERA_PREFS.into(), sha));
+        }
+        items.push(UpdateItem {
+            local: camera_prefs,
+            rel: CAMERA_PREFS.into(),
             sha256: String::new(),
             mode: "0600",
             in_root: true,
-        },
-    ];
+        });
+    }
     if let Some((artifact, _)) = island {
         items.push(UpdateItem {
             local: artifact.to_owned(),
@@ -2069,7 +2112,6 @@ pub fn sync_v54(
         });
     }
     items.extend(oneios_app_items);
-    let mut original_layouts = Vec::new();
     for (name, local) in pulled_sb_icons {
         let raw = fs::read(&local).with_context(|| local.display().to_string())?;
         let updated = match pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID) {
@@ -2082,7 +2124,7 @@ pub fn sync_v54(
         if updated != raw {
             fs::write(&local, &updated).with_context(|| local.display().to_string())?;
             let rel = format!("private/var/mobile/Library/SpringBoard/{name}");
-            original_layouts.push((rel.clone(), hex(&Sha256::digest(&raw))));
+            original_files.push((rel.clone(), hex(&Sha256::digest(&raw))));
             items.push(UpdateItem { local, rel, sha256: String::new(), mode: "0644", in_root: true });
         }
     }
@@ -2097,7 +2139,7 @@ pub fn sync_v54(
             bail!("sync-v54 OneiOS.app clean failed:\n{}{}", pre.out, pre.err);
         }
     }
-    update_staged(adb, &items, &original_layouts)?;
+    update_staged(adb, &items, &original_files)?;
     let _ = fs::remove_dir_all(&work);
     if oneios_app.is_some() {
         let post = adb.root(sync_v54_oneios_app_post_script())?;
@@ -2597,6 +2639,57 @@ identity-udid-version=2
         }
         let invalid = marshal_binary(&dict([("iconLists", strs(&["not a page"]))])).unwrap();
         assert!(pin_bundle_in_icon_state(&invalid, ONEIOS_APP_BUNDLE_ID).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn camera_sync_seeds_once_and_rejects_stale_preference_updates() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("oneios-camera-sync-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let prefs = dir.join("ikernel-root").join(CAMERA_PREFS);
+        let run = |contents: &str, old: Option<&str>| {
+            let upload = dir.join("upload");
+            fs::create_dir(&upload).unwrap();
+            let local = upload.join("f0");
+            fs::write(&local, contents).unwrap();
+            let item = UpdateItem {
+                sha256: sha256_file_local(&local).unwrap(),
+                local,
+                in_root: true,
+                rel: CAMERA_PREFS.into(),
+                mode: "0600",
+            };
+            let snapshots = old.map(|sha| (CAMERA_PREFS.to_owned(), sha.to_owned()));
+            let script = update_script(&[item], snapshots.as_slice())
+                .replace(&format!("{PUSH}-upd"), "$PWD/upload")
+                .replace("/data/local/tmp/oneios", "$PWD");
+            assert!(!script.contains("/data/"));
+            if old.is_some() {
+                assert!(script.contains("cp -p --preserve=xattr "));
+            }
+            let output = std::process::Command::new("sh")
+                .current_dir(&dir)
+                .args(["-c", &format!("pidof() {{ return 1; }}\nsync() {{ :; }}\n{script}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(run("seed", None).contains("@@UPDATED"));
+        assert_eq!(fs::metadata(&prefs).unwrap().permissions().mode() & 0o777, 0o600);
+        let seed_sha = sha256_file_local(&prefs).unwrap();
+        fs::write(&prefs, "user choice").unwrap();
+        assert!(run("second seed", None).contains("@@SKIPPED"));
+        assert!(run("old merge", Some(&seed_sha)).contains("@@SKIPPED"));
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), "user choice");
+        fs::set_permissions(&prefs, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&prefs).unwrap();
+        assert!(run("merged", Some(&sha256_file_local(&prefs).unwrap())).contains("@@UPDATED"));
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), "merged");
+        let after = fs::metadata(&prefs).unwrap();
+        assert_eq!((after.uid(), after.gid(), after.mode()), (before.uid(), before.gid(), before.mode()));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

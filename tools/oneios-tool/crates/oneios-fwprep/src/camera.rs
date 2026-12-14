@@ -21,6 +21,7 @@ pub struct CameraLens {
     pub focal_length: Option<f64>,
     pub lens_f_number: Option<f64>,
     pub has_auto_focus: Option<bool>,
+    pub minimum_focus_distance_mm: Option<i64>,
 }
 
 const DEFAULT_CAMERA_PROFILE: &str = "System/Library/PrivateFrameworks/CMCapture.framework/D27/AVCaptureSession.plist";
@@ -185,7 +186,8 @@ fn lens_port_and_role(name: &str) -> (&'static str, i64) {
 
 /// Default Samsung Galaxy S24 Ultra physical camera lens map at full 12 MP (4000x3000) still geometry with real
 /// optical metadata for Back Wide (24 mm f/1.7), Ultra Wide (13 mm f/2.2), Telephoto (67 mm f/2.4; 5x tele5
-/// switches seamlessly at >=5x zoom), and Front (26 mm f/2.2).
+/// switches at >=5x zoom), and Front (26 mm f/2.2). Boot 27 HAL min_fd in diopters was
+/// 10 / 20 / 2.5 / 5 respectively. V54 minimumFocusDistance is in millimetres (1000 / min_fd).
 pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
     let mut lenses = HashMap::with_capacity(4);
     lenses.insert(
@@ -197,6 +199,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
             focal_length: Some(6.3),
             lens_f_number: Some(1.7),
             has_auto_focus: Some(true),
+            minimum_focus_distance_mm: Some(100),
         },
     );
     lenses.insert(
@@ -208,6 +211,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
             focal_length: Some(2.2),
             lens_f_number: Some(2.2),
             has_auto_focus: Some(true),
+            minimum_focus_distance_mm: Some(50),
         },
     );
     lenses.insert(
@@ -219,6 +223,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
             focal_length: Some(7.9),
             lens_f_number: Some(2.4),
             has_auto_focus: Some(true),
+            minimum_focus_distance_mm: Some(400),
         },
     );
     lenses.insert(
@@ -230,6 +235,7 @@ pub fn s24_ultra_default_lenses() -> HashMap<String, CameraLens> {
             focal_length: Some(3.25),
             lens_f_number: Some(2.2),
             has_auto_focus: Some(true),
+            minimum_focus_distance_mm: Some(200),
         },
     );
     lenses
@@ -276,7 +282,7 @@ fn disable_ane_isp_keys(d: &mut Dictionary) {
 }
 
 /// Resolves `CMCapture.framework/<TARGET>/AVCaptureSession.plist` from `System/Library/Caches/idroid/identity`
-/// (`target_type=V54` or `board=V54AP` on iPhone18,2 -> `V54/AVCaptureSession.plist`), falling back to `D27`, `V54`, `V68`,
+/// (`target_type=V54` or `board=V54AP` on iPhone18,2 -> `V54/AVCaptureSession.plist`), falling back to `V54`, `V68`, `D27`,
 /// or any `<dir>/AVCaptureSession.plist` present under `CMCapture.framework`.
 pub fn camera_profile_path(root: &Path) -> PathBuf {
     let cm_root = root.join(CMCAPTURE_REL);
@@ -296,13 +302,11 @@ pub fn camera_profile_path(root: &Path) -> PathBuf {
             for line in text.lines() {
                 if let Some(val) = line.strip_prefix(prefix).map(str::trim) {
                     if !val.is_empty() {
-                        candidates.push(val.to_string());
-                        let stripped = strip_model_suffix(val);
+                        let val = val.to_ascii_uppercase();
+                        candidates.push(val.clone());
+                        let stripped = strip_model_suffix(&val);
                         if stripped != val && !stripped.is_empty() {
                             candidates.push(stripped.to_string());
-                        }
-                        if stripped.bytes().any(|b| b.is_ascii_lowercase()) {
-                            candidates.push(stripped.to_ascii_uppercase());
                         }
                     }
                 }
@@ -315,7 +319,8 @@ pub fn camera_profile_path(root: &Path) -> PathBuf {
         }
     }
 
-    for fallback in ["D27", "V54", "V68"] {
+    // Keep this order aligned with oneios_load_camera_profile in the native guest provider.
+    for fallback in ["V54", "V68", "D27"] {
         if let Some(cand) = candidate_for(fallback) {
             return cand;
         }
@@ -444,7 +449,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         .unwrap_or_default();
 
     let build_multistream =
-        |existing_presets: Option<&Dictionary>, lens: &CameraLens, max_zoom: f64, is_virtual: bool| -> PlistValue {
+        |existing_presets: Option<&Dictionary>, lens: &CameraLens, max_zoom: f64, auto_focus: bool| -> PlistValue {
             let mut presets = existing_presets.cloned().unwrap_or_default();
             if presets.is_empty() {
                 presets = fallback_presets.clone();
@@ -468,7 +473,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 format.clone()
             };
             let low_video = if has_720p { "720p30".to_string() } else { format.clone() };
-            let af_system = if lens.has_auto_focus == Some(false) { 0 } else { 2 };
+            let af_system = if auto_focus { 2 } else { 0 };
             let make_format_dict = |w: i64, h: i64| -> PlistValue {
                 let mut d = Dictionary::new();
                 d.insert("Width".into(), int(w));
@@ -522,19 +527,11 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             let mut ms = Dictionary::new();
             ms.insert("AVCaptureSessionPresets".into(), PlistValue::Dictionary(presets));
             ms.insert("AVCaptureDeviceFormats".into(), PlistValue::Dictionary(formats));
-            if !is_virtual {
-                ms.insert(
-                    "FigCaptureStreamFormats".into(),
-                    dict([(
-                        format.as_str(),
-                        dict([
-                            ("SensorWidth", int(lens.width)),
-                            ("SensorHeight", int(lens.height)),
-                            ("MaxFrameRate", int(30)),
-                        ]),
-                    )]),
-                );
-            }
+            // V54 also carries FigCaptureStreamFormats on the synchronized devices. Each
+            // CaptureStreamFormat above must resolve to the same named mode as the wide stream.
+            let stream =
+                dict([("SensorWidth", int(lens.width)), ("SensorHeight", int(lens.height)), ("MaxFrameRate", int(30))]);
+            ms.insert("FigCaptureStreamFormats".into(), dict([(format.as_str(), stream)]));
             PlistValue::Dictionary(ms)
         };
 
@@ -559,10 +556,16 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             device.remove("stillImageDepthDataType");
             device.remove("PortraitEffectsMatteMainImageDownscalingFactor");
             device.remove("constituentPhotoCalibrationDataSupported");
+            // V54 calibrates its 4032-pixel readout and GDC corrections against iPhone optics.
+            // The passthrough uses explicit zoom factors and the Android camera's own correction.
+            device.remove("synchronizedStreamsBaseZoomFactorCalibrations");
             device.insert("mediaType".into(), s("vide"));
             device.insert("baseCaptureDeviceUniqueName".into(), s("Back Camera"));
             device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
             let has_af = base_lens.has_auto_focus.unwrap_or(true);
+            if let Some(mm) = required.iter().filter_map(|name| lenses[*name].minimum_focus_distance_mm).min() {
+                device.insert("minimumFocusDistance".into(), int(mm));
+            }
             device.insert("hasAutoFocus".into(), b(has_af));
             device.insert("smoothAutoFocusSupported".into(), b(has_af));
             device.insert("manualFocusSupported".into(), b(has_af));
@@ -602,8 +605,10 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
                 .and_then(|m| m.get("AVCaptureSessionPresets"))
                 .and_then(PlistValue::as_dictionary)
                 .cloned();
-            device
-                .insert("MultiStream".into(), build_multistream(existing_presets.as_ref(), base_lens, max_zoom, true));
+            device.insert(
+                "MultiStream".into(),
+                build_multistream(existing_presets.as_ref(), base_lens, max_zoom, has_af),
+            );
             active.push(PlistValue::Dictionary(device));
             continue;
         }
@@ -649,8 +654,11 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
             .cloned();
         device.insert("stillImageNoiseReductionAndFusionScheme".into(), int(0));
         disable_ane_isp_keys(&mut device);
-        device.insert("MultiStream".into(), build_multistream(existing_presets.as_ref(), lens, 10.0, false));
         let has_af = lens.has_auto_focus.unwrap_or(true);
+        device.insert("MultiStream".into(), build_multistream(existing_presets.as_ref(), lens, 10.0, has_af));
+        if let Some(mm) = lens.minimum_focus_distance_mm {
+            device.insert("minimumFocusDistance".into(), int(mm));
+        }
         device.insert("hasAutoFocus".into(), b(has_af));
         device.insert("smoothAutoFocusSupported".into(), b(has_af));
         device.insert("manualFocusSupported".into(), b(has_af));
@@ -707,7 +715,9 @@ fn write_camera_file(path: &Path, data: &[u8]) -> Result<()> {
 pub fn default_camera_encoding(root: &Path) -> Result<()> {
     let path = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
     let mut prefs = match read_file(&path) {
-        Ok(raw) => unmarshal(&raw)?.into_dictionary().unwrap_or_default(),
+        Ok(raw) => {
+            unmarshal(&raw)?.into_dictionary().ok_or_else(|| errorf!("camera preferences are not a dictionary"))?
+        }
         Err(err) if err.is_not_exist() => Dictionary::new(),
         Err(err) => return Err(err),
     };
@@ -717,7 +727,10 @@ pub fn default_camera_encoding(root: &Path) -> Result<()> {
     prefs.insert("CAMUserPreferenceCaptureEncodingBehavior".into(), int(1));
     // CameraUI otherwise migrates Most Compatible back to High Efficiency
     // on first launch, requesting a file type the software encoder lacks.
-    prefs.insert("CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade".into(), b(true));
+    let migration = "CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade";
+    if !prefs.contains_key(migration) {
+        prefs.insert(migration.into(), b(true));
+    }
     let out = marshal_binary(&PlistValue::Dictionary(prefs))?;
     mkdir_all(path.parent().unwrap_or(Path::new("")), 0o755)?;
     write_file_atomic(&path, &out)
@@ -906,6 +919,29 @@ mod tests {
     }
 
     #[test]
+    fn camera_encoding_seed_preserves_lens_and_migration_preferences_and_rejects_non_dicts() {
+        let root = TempDir::new();
+        let pref = root.join("private/var/mobile/Library/Preferences/com.apple.camera.plist");
+        fs::create_dir_all(pref.parent().unwrap()).unwrap();
+        let migration = "CAMUserPreferenceDidPerformSpatialOverCaptureHighEfficiencyUpgrade";
+        let lens = "LastSelectedLens";
+        write_plist(&pref, &dict([(lens, s("Front Camera")), (migration, b(false))])).unwrap();
+        default_camera_encoding(root.path()).unwrap();
+        let bytes = fs::read(&pref).unwrap();
+        let saved = unmarshal(&bytes).unwrap();
+        let prefs = saved.as_dictionary().unwrap();
+        assert_eq!(prefs[lens], s("Front Camera"));
+        assert_eq!(prefs[migration], b(false));
+        assert_eq!(prefs["CAMUserPreferenceCaptureEncodingBehavior"], int(1));
+        default_camera_encoding(root.path()).unwrap();
+        assert_eq!(fs::read(&pref).unwrap(), bytes);
+        write_plist(&pref, &PlistValue::Array(vec![])).unwrap();
+        let malformed = fs::read(&pref).unwrap();
+        assert!(default_camera_encoding(root.path()).is_err());
+        assert_eq!(fs::read(&pref).unwrap(), malformed);
+    }
+
+    #[test]
     fn test_camera_profile_path_prefers_v68_for_iphone19_4() {
         let dir = TempDir::new();
         let root = dir.path();
@@ -918,6 +954,10 @@ mod tests {
             fs::write(path.join("AVCaptureSession.plist"), b"test").unwrap();
         }
         assert_eq!(camera_profile_path(root), root.join(CMCAPTURE_REL).join("V68/AVCaptureSession.plist"));
+        fs::write(id.join(crate::identity::IDENTITY_FILE), b"board=v68ap\n").unwrap();
+        assert_eq!(camera_profile_path(root), root.join(CMCAPTURE_REL).join("V68/AVCaptureSession.plist"));
+        fs::remove_file(id.join(crate::identity::IDENTITY_FILE)).unwrap();
+        assert_eq!(camera_profile_path(root), root.join(CMCAPTURE_REL).join("V54/AVCaptureSession.plist"));
     }
 
     #[test]
@@ -1199,8 +1239,22 @@ mod tests {
     #[test]
     fn test_configure_camera_profile_s24u_1080p_12mp_af_ae_and_virtual_triple_camera() {
         let mk_dev = |name: &str| {
+            if virtual_camera_requirements(name).is_some() {
+                // Real V54 virtual devices inherit presets and have partial stream overrides.
+                return dict([
+                    ("uniqueName", s(name)),
+                    ("baseCaptureDeviceUniqueName", s("Back Camera")),
+                    ("stillImageDepthDataType", int(8)),
+                    (
+                        "synchronizedStreamsBaseZoomFactorCalibrations",
+                        dict([("PortTypeBack", dict([("referenceSensorReadoutWidth", int(4032))]))]),
+                    ),
+                    ("MultiStream", dict([("FigCaptureStreamFormats", dict([("Photo", dict([]))]))])),
+                ]);
+            }
             dict([
                 ("uniqueName", s(name)),
+                ("minimumFocusDistance", int(1160)),
                 ("manualFocusSupported", b(false)),
                 ("manualExposureSupported", b(false)),
                 ("stillImageDepthDataType", int(8)),
@@ -1234,6 +1288,7 @@ mod tests {
 
         let lenses = s24_ultra_default_lenses();
         let out = configure_camera_profile(&src, &lenses).unwrap();
+        assert_eq!(configure_camera_profile(&out, &lenses).unwrap(), out);
         let parsed = unmarshal(&out).unwrap();
         let devices = parsed.as_dictionary().unwrap().get("AVCaptureDevices").and_then(PlistValue::as_array).unwrap();
         // 4 physical lenses + 3 virtual multi-camera devices (Dual, Dual Wide, Triple).
@@ -1254,6 +1309,36 @@ mod tests {
         assert_eq!(back.get("manualFocusSupported").and_then(PlistValue::as_boolean), Some(true));
         assert_eq!(back.get("manualExposureSupported").and_then(PlistValue::as_boolean), Some(true));
         let back_ms = back.get("MultiStream").and_then(PlistValue::as_dictionary).unwrap();
+        for (name, mm) in [
+            ("Back Camera", 100),
+            ("Back Ultra Wide Camera", 50),
+            ("Back Telephoto Camera", 400),
+            ("Front Camera", 200),
+            ("Back Dual Camera", 100),
+            ("Back Dual Wide Camera", 50),
+            ("Back Triple Camera", 50),
+        ] {
+            let device = by_name(name);
+            assert_eq!(device["minimumFocusDistance"], int(mm), "{name}");
+            let ms = device["MultiStream"].as_dictionary().unwrap();
+            assert_eq!(ms["FigCaptureStreamFormats"], back_ms["FigCaptureStreamFormats"], "{name}");
+            if virtual_camera_requirements(name).is_some() {
+                assert!(!device.contains_key("synchronizedStreamsBaseZoomFactorCalibrations"));
+                assert!(!device.contains_key("iDroidCameraRole"));
+                assert_eq!(device["baseCaptureDeviceUniqueName"], s("Back Camera"));
+            }
+            let presets = ms["AVCaptureSessionPresets"].as_dictionary().unwrap();
+            for preset in
+                ["AVCaptureSessionPresetPhoto", "AVCaptureSessionPresetHigh", "AVCaptureSessionPreset1280x720"]
+            {
+                let mode = presets[preset].as_dictionary().unwrap()["DeviceFormat"].as_string().unwrap();
+                let fmt = ms["AVCaptureDeviceFormats"].as_dictionary().unwrap()[mode].as_dictionary().unwrap();
+                let stream = fmt["CaptureStreamFormat"].as_string().unwrap();
+                let fig = ms["FigCaptureStreamFormats"].as_dictionary().unwrap()[stream].as_dictionary().unwrap();
+                assert_eq!(fig["SensorWidth"], int(4000), "{name} {preset}");
+                assert_eq!(fig["SensorHeight"], int(3000), "{name} {preset}");
+            }
+        }
         let back_fmts = back_ms.get("AVCaptureDeviceFormats").and_then(PlistValue::as_dictionary).unwrap();
         assert!(back_fmts.contains_key("4000x3000"));
         assert!(back_fmts.contains_key("1080p30"));

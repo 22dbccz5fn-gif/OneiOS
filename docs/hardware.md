@@ -5878,3 +5878,24 @@ on 2026-12-14. The inventory lists two IRadioNetwork slots. The package
 depends on Android's phone process, which is unavailable during native
 takeover. No standalone satellite Binder endpoint was identified.
 This does not verify an NTN subscription or a native satellite transport.
+
+### V54 native camera routing on the Galaxy S24 Ultra
+
+Boot 21 recorded rear mode 5 and front mode 7. Boot 27 opened only mode 7,
+without a rear HAL rejection. Both recorded the same dotFix Metal refusal,
+so that line by itself cannot explain the loss of the rear preview.
+The S24 Ultra entered heavy thermal pressure before Camera opened.
+
+The guest provider publishes the rear triple group first. It distinguishes
+the active imaging lens from synchronization and focus sources, applies
+group zoom origins and retains the selected lens across asynchronous
+startup. The V54 profile uses matching 4000 by 3000 still geometry and
+the measured minimum focus distances of 100 mm wide, 50 mm ultrawide,
+400 mm 3x and 200 mm front. The HAL maps tap regions to the preview crop,
+clears stale AF triggers and seeds manual controls from live state. See
+[the camera bridge](../runtime/bridges/camera/README.md#native-ikernel-focus-exposure-and-flash).
+
+Host tests covered group activation, control replay, partial socket writes
+and focus mapping. Phone acceptance requires mode 5 and role 1 streaming,
+front and rear switches, roles 3 through 5, focus on near and far subjects,
+exposure response and a saved still. Sensor limits are lens-specific.

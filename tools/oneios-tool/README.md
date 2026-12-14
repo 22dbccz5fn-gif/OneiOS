@@ -4448,3 +4448,9 @@ Match TIDs with the GPU host stacks in the saved log to identify hot workers.
 `oneios-tool phone ikernel status` reports the takeover root separately from the
 standalone root. It distinguishes image SAPD kit presence from a live `GET /readyz`
 response on the phone. It does not send a signing request or submit account information.
+
+The V54 camera update in `phone ikernel sync-v54 --camera-provider FILE`
+uses the signed ISP.mediacapture with the matching native camera bridge.
+Existing format choices and the selected lens survive migration. A failed
+read stops the update. A concurrent preference change skips that file
+instead of overwriting it. See [camera deployment](../../docs/building.md#updating-native-v54-camera-support).

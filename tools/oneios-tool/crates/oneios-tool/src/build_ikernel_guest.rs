@@ -368,6 +368,15 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  // START is an edge, even at the same point. The helper returns it to IDLE itself.\n",
             "  if (!continuous) oneios_send_u8_ctrl(fd, ONEIOS_OP_AF_TRIGGER, 1u);\n",
             "}\n",
+            "static void oneios_group_role_locked(struct StreamState *state, int fd, uint8_t role) {\n",
+            "  if (state->front || state->role == role) return;\n",
+            "  // Both Samsung teles back the same V54 telephoto port. A Fig primary echo must\n",
+            "  // not undo the BW zoom hook's 5x switch. The hook also handles zooming back out.\n",
+            "  if (state->role == ONEIOS_ROLE_TELE5 && role == ONEIOS_ROLE_TELE3) return;\n",
+            "  state->role = role;\n",
+            "  state->zoomFactor = 1.0f;\n",
+            "  if (fd >= 0) oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role);\n",
+            "}\n",
             "static void oneios_replay_controls_locked(struct StreamState *state, int fd) {\n",
             "  if (fd < 0) return;\n",
             "  if (state->hasAfMode && !state->hasFocusPosition) oneios_send_u8_ctrl(fd, ONEIOS_OP_AF_MODE, state->afMode);\n",
@@ -431,13 +440,11 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    }\n",
             "  } else if (CFEqual(k, CFSTR(\"RegionOfInterestForCameraControls\"))) {\n",
             "    if (oneios_parse_region(v, region)) {\n",
-            "      memcpy(state->afRegion, region, sizeof(region));\n",
+            "      // A START in continuous AF locks the previous focus. A tap needs an AUTO scan.\n",
+            "      oneios_auto_focus_locked(state, fd, false, region);\n",
             "      memcpy(state->aeRegion, region, sizeof(region));\n",
-            "      state->hasAfRegion = true;\n",
             "      state->hasAeRegion = true;\n",
-            "      oneios_send_region_ctrl(fd, ONEIOS_OP_AF_REGION, region);\n",
             "      oneios_send_region_ctrl(fd, ONEIOS_OP_AE_REGION, region);\n",
-            "      oneios_send_u8_ctrl(fd, ONEIOS_OP_AF_TRIGGER, 1u);\n",
             "    }\n",
             "  } else if (oneios_focus_position_key(k)) {\n",
             "    if (oneios_num_double((id)v, &d)) oneios_set_focus_position_locked(state, fd, d);\n",
@@ -533,14 +540,15 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  out[4] = 1000;\n",
             "  return true;\n",
             "}\n",
-            "static void oneios_apply_rear_zoom_and_lens_locked(struct StreamState *state, int fd, float totalZoom, bool isVirtual) {\n",
-            "  if (state->front) {\n",
+            "static void oneios_apply_rear_zoom_and_lens_locked(struct StreamState *state, int fd, float totalZoom, float wideBase) {\n",
+            "  // A standalone ultra-wide or tele stream reports lens-relative zoom, including 1x at its native FOV.\n",
+            "  if (state->front || (wideBase <= 0 && state->physicalRole != ONEIOS_ROLE_WIDE)) {\n",
             "    float z = totalZoom < 1.0f ? 1.0f : (totalZoom > 10.0f ? 10.0f : totalZoom);\n",
             "    state->zoomFactor = z;\n",
             "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, (uint32_t)lroundf(z * 1000.0f));\n",
             "    return;\n",
             "  }\n",
-            "  float optical = isVirtual ? (totalZoom * 0.5f) : totalZoom;\n",
+            "  float optical = wideBase > 0 ? totalZoom / wideBase : totalZoom;\n",
             "  uint8_t targetRole = state->role ? state->role : ONEIOS_ROLE_WIDE;\n",
             "  float lensZoom = optical;\n",
             "  if (optical < 0.95f) {\n",
@@ -900,7 +908,6 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         ),
         concat!(
             "  bool front = state->front;\n",
-            "  uint8_t role = state->role ? state->role : (front ? ONEIOS_ROLE_FRONT : ONEIOS_ROLE_WIDE);\n",
             "  uint64_t expectedSession = state->session;\n",
             "  pthread_mutex_unlock(&state->lock);\n",
             "\n",
@@ -912,9 +919,6 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  }\n",
             "  int nosig = 1;\n",
             "  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));\n",
-            "  if (role != ONEIOS_ROLE_WIDE && role != ONEIOS_ROLE_FRONT) {\n",
-            "    oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role);\n",
-            "  }\n",
             "  int control = fcntl(fd, F_DUPFD_CLOEXEC, 0);\n",
             "  if (control < 0) {\n",
             "    close(fd);\n",
@@ -928,6 +932,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         &out,
         "  state->control = control + 1;\n  state->pumping = true;",
         concat!(
+            "  // A group can change primary while open() is outside the lock. Commit its latest role here.\n",
+            "  if (!state->front && state->role != ONEIOS_ROLE_WIDE)\n",
+            "    oneios_send_u8_ctrl(control, ONEIOS_OP_SELECT_ROLE, state->role);\n",
             "  state->control = control + 1;\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  g_oneios_active_stream = state;\n",
@@ -943,6 +950,10 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
         concat!(
             "  int fd = state->control ? state->control - 1 : -1;\n",
             "  state->control = 0;\n",
+            "  if (state->role != state->physicalRole) {\n",
+            "    state->role = state->physicalRole;\n",
+            "    state->zoomFactor = 1.0f;\n",
+            "  }\n",
             "  pthread_mutex_lock(&g_oneios_active_lock);\n",
             "  if (g_oneios_active_stream == state) g_oneios_active_stream = NULL;\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);"
@@ -1055,7 +1066,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  struct SyncGroupState *sg = CMBaseObjectGetDerivedStorage(o);\n",
             "  if (!sg || !k) return -12780;\n",
             "  @synchronized (sg->props) {\n",
-            "    id primary = sg->props[@\"PrimaryStream\"] ?: (id)sg->masterStream;\n",
+            "    id primary = sg->props[@\"PrimaryStream\"] ?: sg->props[@\"SynchronizationPrimaryStream\"] ?: (id)sg->masterStream;\n",
             "    id value = nil;\n",
             "    if (CFEqual(k, CFSTR(\"SupportedPropertiesDictionary\"))) {\n",
             "      NSDictionary *ro = @{@\"PropertyType\": @\"Collection\", @\"ReadWriteStatus\": @\"ReadOnly\"};\n",
@@ -1068,9 +1079,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    } else if (CFEqual(k, CFSTR(\"SupportedStreams\"))) {\n",
             "      value = (id)sg->streams;\n",
             "    } else if (CFEqual(k, CFSTR(\"ActiveStreams\"))) {\n",
-            "      value = sg->props[@\"ActiveStreams\"] ?: @[primary];\n",
+            "      value = sg->props[@\"ActiveStreams\"] ?: @[];\n",
             "    } else if (CFEqual(k, CFSTR(\"SynchronizationPrimaryStream\"))) {\n",
-            "      value = primary;\n",
+            "      value = sg->props[@\"SynchronizationPrimaryStream\"] ?: primary;\n",
             "    } else if (CFEqual(k, CFSTR(\"PrimaryStreamConfiguration\"))) {\n",
             "      value = @{\n",
             "        @\"PrimaryStream\": primary,\n",
@@ -1094,7 +1105,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  NSArray *members = (NSArray *)sg->streams;\n",
             "  BOOL config = CFEqual(k, CFSTR(\"PrimaryStreamConfiguration\"));\n",
             "  BOOL sync = CFEqual(k, CFSTR(\"SynchronizationPrimaryStream\"));\n",
-            "  NSString *key = sync ? @\"PrimaryStream\" : (NSString *)k;\n",
+            "  BOOL activation = CFEqual(k, CFSTR(\"ActiveStreams\"));\n",
+            "  NSString *key = (NSString *)k;\n",
+            "  if (sync && v && (id)v != [NSNull null] && [members indexOfObjectIdenticalTo:(id)v] == NSNotFound) return -12780;\n",
             "  if (config && v && ![(id)v isKindOfClass:[NSDictionary class]]) return -12780;\n",
             "  NSDictionary *changes = config ? (NSDictionary *)v : (v ? @{key: (id)v} : nil);\n",
             "  for (NSString *name in oneios_primary_keys()) {\n",
@@ -1121,23 +1134,32 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "    } else {\n",
             "      [sg->props removeObjectForKey:key];\n",
             "    }\n",
-            "    // A control-only update must never change the physical lens.\n",
-            "    if (!changes[@\"PrimaryStream\"] && !((config || sync) && !v)) return 0;\n",
-            "    CFTypeRef master = (CFTypeRef)sg->props[@\"PrimaryStream\"] ?: sg->masterStream;\n",
+            "    // BW can activate a singleton before sending a primary configuration. Its synchronization\n",
+            "    // source and AF/AE/AWB sources are separate from the selected imaging lens.\n",
+            "    if (activation && !requested.count) {\n",
+            "      [sg->props removeObjectsForKeys:oneios_primary_keys()];\n",
+            "      [sg->props removeObjectForKey:@\"SynchronizationPrimaryStream\"];\n",
+            "      return 0;\n",
+            "    }\n",
+            "    if (sync && sg->props[@\"PrimaryStream\"]) return 0;\n",
+            "    if (!activation && !sync && !changes[@\"PrimaryStream\"] && !(config && !v)) return 0;\n",
+            "    id selected = sg->props[@\"PrimaryStream\"] ?: sg->props[@\"SynchronizationPrimaryStream\"] ?: (id)sg->masterStream;\n",
+            "    if (activation && [requested indexOfObjectIdenticalTo:selected] == NSNotFound) {\n",
+            "      selected = requested.firstObject;\n",
+            "      sg->props[@\"PrimaryStream\"] = selected;\n",
+            "    }\n",
+            "    CFTypeRef master = (CFTypeRef)selected;\n",
             "    struct StreamState *ms = CMBaseObjectGetDerivedStorage(master);\n",
             "    struct StreamState *wide = CMBaseObjectGetDerivedStorage(sg->masterStream);\n",
             "    // The group can be configured before start_stream, even while the front camera is running.\n",
             "    pthread_mutex_lock(&wide->lock);\n",
-            "    if (!wide->control) wide->role = ms->physicalRole;\n",
+            "    if (!wide->control) oneios_group_role_locked(wide, -1, ms->physicalRole);\n",
             "    pthread_mutex_unlock(&wide->lock);\n",
             "    int fd = -1;\n",
             "    struct StreamState *active = oneios_lock_active_stream(&fd);\n",
             "    if (active) {\n",
-            "      if (!active->front && active->role != ms->physicalRole &&\n",
-            "          [members indexOfObjectIdenticalTo:(id)active->streamObject] != NSNotFound) {\n",
-            "        active->role = ms->physicalRole;\n",
-            "        oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, ms->physicalRole);\n",
-            "      }\n",
+            "      if ([members indexOfObjectIdenticalTo:(id)active->streamObject] != NSNotFound)\n",
+            "        oneios_group_role_locked(active, fd, ms->physicalRole);\n",
             "      oneios_unlock_active_stream(active);\n",
             "    }\n",
             "  }\n",
@@ -1555,14 +1577,26 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "      : 0;\n",
             "}\n",
             "static int oneios_hook_set_zoom(id self, SEL _cmd, float zoom, BOOL cont) {\n",
-            "  // Query CMCapture before taking the stream mutex. The getter can re-enter stream_copy.\n",
-            "  SEL activeSel = sel_registerName(\"activePortTypes\");\n",
-            "  id ports = [self respondsToSelector:activeSel] ? ((id (*)(id, SEL))objc_msgSend)(self, activeSel) : nil;\n",
-            "  bool isVirtual = [ports respondsToSelector:@selector(containsObject:)] && [ports containsObject:@\"PortTypeBackSuperWide\"];\n",
+            "  // The active subset changes during a zoom ramp. Its membership cannot define the zoom origin.\n",
+            "  // Query the device before taking the stream mutex since the getters can re-enter stream_copy.\n",
+            "  double wideBase = 0;\n",
+            "  for (NSString *name in @[@\"clientBaseZoomFactorsByPortType\", @\"baseZoomFactorsByPortType\"]) {\n",
+            "    SEL getter = NSSelectorFromString(name);\n",
+            "    if (![self respondsToSelector:getter]) continue;\n",
+            "    id bases = ((id (*)(id, SEL))objc_msgSend)(self, getter);\n",
+            "    if ([bases isKindOfClass:[NSDictionary class]] && oneios_num_double(bases[@\"PortTypeBack\"], &wideBase)\n",
+            "        && wideBase > 0) break;\n",
+            "  }\n",
+            "  if (wideBase <= 0) {\n",
+            "    SEL activeSel = sel_registerName(\"activePortTypes\");\n",
+            "    id ports = [self respondsToSelector:activeSel] ? ((id (*)(id, SEL))objc_msgSend)(self, activeSel) : nil;\n",
+            "    if ([ports respondsToSelector:@selector(containsObject:)] && [ports containsObject:@\"PortTypeBack\"]\n",
+            "        && [ports containsObject:@\"PortTypeBackSuperWide\"]) wideBase = 2;\n",
+            "  }\n",
             "  int fd = -1;\n",
             "  struct StreamState *st = oneios_lock_active_stream(&fd);\n",
             "  if (st && isfinite(zoom) && zoom > 0.0f) {\n",
-            "    oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, isVirtual);\n",
+            "    oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, (float)wideBase);\n",
             "    oneios_unlock_active_stream(st);\n",
             "  } else if (st) {\n",
             "    oneios_unlock_active_stream(st);\n",
@@ -1845,7 +1879,11 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "        sg->masterStream = CFRetain((CFTypeRef)byPort[@\"PortTypeBack\"]);\n",
             "        sg->props = [[NSMutableDictionary alloc] init];\n",
             "        sg->props[@\"BaseZoomFactorsByPortType\"] = zoom;\n",
-            "        [groups addObject:(id)sgObj];\n",
+            "        // 24B156 copySynchronizedStreamsGroupForStreams:error: tests only firstObject.\n",
+            "        // V54 lists dual before triple. A wide-first request would always hit wide + tele,\n",
+            "        // whose member checks then reject every ultra-wide stream. Publish the superset first.\n",
+            "        if (rearStreams.count == 3) [groups insertObject:(id)sgObj atIndex:0];\n",
+            "        else [groups addObject:(id)sgObj];\n",
             "        CFRelease(sgObj);\n",
             "      }\n",
             "    }\n",
@@ -3056,7 +3094,7 @@ mod tests {
 #include <string.h>
 struct StreamState {
   uint16_t exposureBiasQ8;
-  uint8_t afMode, role;
+  uint8_t afMode, role, physicalRole;
   bool hasAfMode, hasFocusPosition, hasAfRegion, front;
   int32_t afRegion[5];
   float zoomFactor;
@@ -3094,17 +3132,46 @@ int main(void) {
   oneios_auto_focus_locked(&s, 1, false, region);
   oneios_auto_focus_locked(&s, 1, false, region);
   assert(sends[ONEIOS_OP_AF_REGION] == 2 && sends[ONEIOS_OP_AF_TRIGGER] == 2);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, true);
+  assert(s.afMode == 1 && sends[ONEIOS_OP_AF_MODE] == 2);
+  oneios_auto_focus_locked(&s, 1, true, region);
+  assert(s.afMode == 4 && sends[ONEIOS_OP_AF_MODE] == 3);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
   assert(!sends[ONEIOS_OP_SELECT_ROLE]);
   s.front = false;
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, true);
+  s.physicalRole = ONEIOS_ROLE_WIDE;
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 2);
   assert(s.role == ONEIOS_ROLE_ULTRAWIDE);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 2, true);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 2, 2);
   assert(s.role == ONEIOS_ROLE_WIDE);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, true);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
   assert(s.role == ONEIOS_ROLE_TELE3);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 10, true);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 10, 2);
   assert(s.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == 4);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 1);
+  assert(s.role == ONEIOS_ROLE_WIDE);
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 3, 1);
+  assert(s.role == ONEIOS_ROLE_TELE3 && s.zoomFactor == 1);
+  s.physicalRole = s.role = ONEIOS_ROLE_ULTRAWIDE;
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 0);
+  assert(s.role == ONEIOS_ROLE_ULTRAWIDE && sends[ONEIOS_OP_SELECT_ROLE] == 6);
+  s.physicalRole = s.role = ONEIOS_ROLE_TELE3;
+  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 0);
+  assert(s.role == ONEIOS_ROLE_TELE3 && sends[ONEIOS_OP_SELECT_ROLE] == 6);
+  // A pre-start group write may arrive while the front camera owns the transport.
+  struct StreamState front = { .front = true, .role = ONEIOS_ROLE_FRONT };
+  struct StreamState rear = { .role = ONEIOS_ROLE_WIDE, .physicalRole = ONEIOS_ROLE_WIDE };
+  oneios_group_role_locked(&front, 1, ONEIOS_ROLE_ULTRAWIDE);
+  oneios_group_role_locked(&rear, -1, ONEIOS_ROLE_ULTRAWIDE);
+  assert(front.role == ONEIOS_ROLE_FRONT && rear.role == ONEIOS_ROLE_ULTRAWIDE);
+  assert(sends[ONEIOS_OP_SELECT_ROLE] == 6);
+  oneios_group_role_locked(&rear, 1, ONEIOS_ROLE_WIDE);
+  oneios_group_role_locked(&rear, 1, ONEIOS_ROLE_WIDE);
+  assert(sends[ONEIOS_OP_SELECT_ROLE] == 7 && last[ONEIOS_OP_SELECT_ROLE] == ONEIOS_ROLE_WIDE);
+  oneios_apply_rear_zoom_and_lens_locked(&rear, 1, 10, 2);
+  oneios_group_role_locked(&rear, 1, ONEIOS_ROLE_TELE3);
+  assert(rear.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == 8);
+  oneios_apply_rear_zoom_and_lens_locked(&rear, 1, 6, 2);
+  assert(rear.role == ONEIOS_ROLE_TELE3 && sends[ONEIOS_OP_SELECT_ROLE] == 9);
 }
 "#,
         ]
@@ -3170,14 +3237,19 @@ int main(void) {
             "AutoExposureControlStream",
             "AutoFocusControlStream",
             "AutoWhiteBalanceControlStream",
-            "if (!wide->control) wide->role = ms->physicalRole;",
+            "if (!wide->control) oneios_group_role_locked(wide, -1, ms->physicalRole);",
             "indexOfObjectIdenticalTo:(id)active->streamObject",
             "oneios_set_bias_locked(state, fd, d, isGain)",
             "oneios_set_bias_locked(st, fd, bias, false)",
             "synchronizedStreamsClientBaseZoomFactorsByPortType",
             "if (rearStreams.count != zoom.count) continue;",
+            "if (rearStreams.count == 3) [groups insertObject:(id)sgObj atIndex:0];",
+            "clientBaseZoomFactorsByPortType",
+            "if (activation && [requested indexOfObjectIdenticalTo:selected] == NSNotFound)",
+            "oneios_send_u8_ctrl(control, ONEIOS_OP_SELECT_ROLE, state->role)",
+            "oneios_auto_focus_locked(state, fd, false, region);",
             "sg->props[@\"BaseZoomFactorsByPortType\"] = zoom;",
-            "!active->front && active->role != ms->physicalRole",
+            "oneios_group_role_locked(active, fd, ms->physicalRole)",
             "oneios_unlock_active_stream(active)",
             "Back Telephoto Camera",
             "ONEIOS_OP_SELECT_ROLE",

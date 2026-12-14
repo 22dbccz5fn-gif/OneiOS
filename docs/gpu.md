@@ -2656,6 +2656,34 @@ between 320029.334 and 320030.088 during the second lock. The two changes
 do not eliminate the stall. These runs had different thermal conditions and do
 not isolate the performance effect of either change.
 
+### Native display queue ordering after Boot 35
+
+During the second lock, Reims reported 16 and 32 panel frames in successive
+windows with zero drops and zero release waits. MercuryPosterEx completed 30
+buffers in the first window. BackBoard reported 504.8 ms of GPU time over 37
+completions and at most 5 ms from GPU end to host delivery. The 50 ms warning
+measures the wait for a Reims reply after posting. It does not measure time
+spent acquiring the host's present mutex. These logs show concurrent work but
+cannot assign the six delays to individual Vulkan submissions.
+
+The [native Metal scheduler overlay](../runtime/ikernel-gpuhost/patches/metal2vulkan/0013-prioritize-ready-display-and-stage-fence-updaters.patch)
+compares newly ready work with queues that just regained submission room.
+Previously any released hold beat a fresh display command. Now higher effective
+priority wins and the held command wins ties. A fence waiter first sends its
+required producer, following earlier holds if the producer has no staged group.
+This prevents repeatedly selecting the waiter and trying to flush an empty group.
+Event priority inheritance checks the event identity and signal value before
+taking its mutex. Surface holds, reply timing, rendering and thermal limits are unchanged.
+
+Host checks covered 71 GPU host tests and 19 scheduler, fence and event tests
+on Mesa lavapipe without the Vulkan validation layer. **Not booted** for this
+change. Rebuild with `oneios-tool build ikernel gpu --gpu-parts lib` and stage
+the matching runtime with the new `gpu/lib/libreims_vgpu.so`. Keep the previous
+library for rollback. Repeat both Boot 35 drags and locks at comparable starting
+temperatures. Compare scanout FPS, drops, release waits, 50 ms warnings,
+BackBoard delivery and thermal pressure. Check wallpaper, app transitions and
+lock/wake for stale frames.
+
 ### Radeon AIR shader reuse and persistent cache
 
 The Xclipse/Radeon Metal add-on shares live vertex and fragment stages within one Gallium context when the lowered input NIR is identical. Pipeline state such as blending stays separate. Destroying a pipeline drops its reference; the last owner deletes the driver stage. The radeonsi ACO cache is enabled and uses a build ID derived from the Mesa pin, patches, and iOS toolchain. The plug-in prefers Metal's per-process cache container, then Darwin's cache directory, then a process directory under HOME. An existing `MESA_SHADER_CACHE_DIR` wins. `MESA_SHADER_CACHE_DISABLE=true` disables persistence and `RWA_DISABLE_STAGE_CACHE=1` disables stage sharing; neither is set by default. No Qualcomm/Turnip defaults change.

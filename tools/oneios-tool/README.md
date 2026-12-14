@@ -4478,6 +4478,14 @@ Match TIDs with the GPU host stacks in the saved log to identify hot workers.
 `oneios-tool phone ikernel status` reports the takeover root separately from the
 standalone root. It distinguishes image SAPD kit presence from a live `GET /readyz`
 response on the phone. It does not send a signing request or submit account information.
+The counters distinguish the current listener from saved log history where possible.
+DNS failure counts remain visible after a later warm-up timeout. Live uplink status
+reports the type of connection and whether an address, gateway and DNS servers are
+available. The USB summary shows counts and a numeric error code when present.
+
+`phone ikernel sync-v54` now creates only missing SystemConfiguration seeds.
+Existing `com.apple.wifi.plist`, `NetworkInterfaces.plist` and `preferences.plist`
+stay on the phone with their current contents, metadata and user choices.
 
 The V54 camera update in `phone ikernel sync-v54 --camera-provider FILE`
 uses the signed ISP.mediacapture with the matching native camera bridge.

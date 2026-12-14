@@ -674,6 +674,67 @@ pub fn stop(adb: &Adb) -> Result<()> {
     Ok(())
 }
 
+// Summarize locally. No Wi-Fi names, IP addresses, request bodies, account details or
+// free-form service errors may cross adb. A service log can outlive a takeover.
+const TAKEOVER_DIAGNOSTICS: &str = r#"
+if [ "$live" = 1 ]; then
+    uplink="$S/data/ikernel-scratch/uplink.state"
+    if [ ! -f "$uplink" ]; then uplink="/proc/$p/root/data/data/ikernel-scratch/uplink.state"; fi
+    if [ -f "$uplink" ] && [ ! -L "$uplink" ]; then
+        awk -F= '
+            $1=="primary" {pri=$2}
+            $1=="wifi_ifname" {wifi=$2}
+            $1=="cell_ifname" {cell=$2}
+            $1=="wifi_ip" && $2!="" && $2!="0.0.0.0" {ip=1}
+            $1=="wifi_gateway" && $2!="" && $2!="0.0.0.0" {gw=1}
+            $1~/^dns[0-9]+$/ && $2!="" {dns++}
+            END {printf "@@UPLINK primary=%s wifi-ip=%s wifi-gateway=%s dns-servers=%d\n",
+                (pri=="" ? "none" : pri==wifi ? "wifi" : pri==cell ? "cellular" : "other"),
+                (ip ? "yes" : "no"), (gw ? "yes" : "no"), dns+0}' "$uplink"
+    else
+        echo '@@UPLINK state unavailable'
+    fi
+fi
+service_log="$S/ikernel-root/private/var/tmp/oneios-sapd.log"
+if [ -f "$service_log" ] && [ ! -L "$service_log" ]; then
+    scope=saved
+    if [ "$live" = 1 ] && [ "$service_log" -nt "$S/session/xnuhost.pid" ]; then scope=live; fi
+    tail -c 65536 "$service_log" 2>/dev/null | awk -v scope="$scope" '
+        function fault(line) {
+            line=tolower(line)
+            if (line~/dns|name resolution|resolve|lookup|getaddrinfo|name or service|nodename nor servname/) {dns++; return "dns"}
+            if (line~/warm-up did not complete/) return "warmup"
+            if (line~/certificate|tls|ssl/) return "tls"
+            if (line~/connect|network|timed out|timeout|unreachable/) return "network"
+            if (line~/asset|no such file|permission denied/) return "files"
+            if (line~/http/) return "http"
+            return "other"
+        }
+        /^sapd: listening on 127[.]0[.]0[.]1:8099/ {starts++; ok=deferred=bad=warm=ready=dns=0; last=""}
+        /^sapd: signer ready/ {ready=1}
+        /^warning: signer warm-up attempt .* failed/ {warm++; last=fault($0)}
+        /^sign\([0-9]+ bytes\) -> signature / {ok++}
+        /^sign\([0-9]+ bytes\) deferred:/ {deferred++}
+        /^sign\([0-9]+ bytes\) (unavailable|failed):/ {bad++; last=fault($0)}
+        END {printf "@@SAPD %s log tail (%s): ready-event=%d successes=%d deferred=%d failures=%d warmup-warnings=%d dns-errors=%d last-error=%s\n",
+             scope, (starts ? "latest listener" : "partial"), ready+0, ok+0, deferred+0, bad+0, warm+0, dns+0, (last ? last : "none")}'
+else
+    echo '@@SAPD service log unavailable'
+fi
+# Numeric errno only. The kernel ring may have rotated since the disconnect.
+dmesg 2>/dev/null | awk '
+    {s=tolower($0)}
+    s~/dwc3|gadget|configfs|udc|functionfs|ffs[._]/ && s~/fail|busy|not ready|cannot|unable|error|errno|could not|refused/ {
+        errors++
+        if (match(s, /(errno|error|failed|returned|status|ret)[ :=(]+-[0-9][0-9]?[0-9]?[0-9]?([^0-9]|$)/)) {
+            code=substr(s,RSTART,RLENGTH)
+            sub(/^[^-]+/, "", code)
+            if (code+0 >= -4095 && code+0 < 0) last=code+0
+        }
+    }
+    END {if (NR) printf "@@USB kernel buffer: matching errors=%d last-code=%s\n", errors+0, (last ? last : "unavailable")}'
+"#;
+
 pub fn status_script() -> String {
     let mut s = format!("I={IK_DIR}; CG={CGROUP}\n");
     s += "for f in bin/ikernel bin/ikernel-ref bin/fwprep gpu/bin/gpu-host; do if [ -f \"$I/$f\" ]; then echo \"@@FILE $f $(sha256sum < \"$I/$f\" | cut -c1-16)\"; else echo \"@@FILE $f missing\"; fi; done\n";
@@ -690,6 +751,7 @@ if [ -f "$S/ikernel-root/sbin/launchd" ]; then
     p=$(cat "$S/session/xnuhost.pid" 2>/dev/null)
     case "$p" in ''|*[!0-9]*) p=0 ;; esac
     if [ "$p" != 0 ] && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q -- '--mode ikernel'; then
+        live=1
         # Only request the non-signing, non-warming readiness endpoint.
         reply=$(printf 'GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
             timeout 3 toybox nc -w 2 127.0.0.1 8099 2>/dev/null | tr -d '\r')
@@ -701,8 +763,12 @@ warming') echo '@@SAPD listener responded, signer not ready' ;;
             *) echo '@@SAPD no verified readiness reply' ;;
         esac
     else
+        live=0
         echo '@@SAPD no live native takeover'
     fi
+"#;
+    s += TAKEOVER_DIAGNOSTICS;
+    s += r#"
 fi
 "#;
     s
@@ -717,6 +783,8 @@ pub fn status(adb: &Adb) -> Result<()> {
             "TAKEOVER" => println!("native takeover: {rest}"),
             "KIT" => println!("image add-on: {rest}"),
             "SAPD" => println!("native SAPD: {rest}"),
+            "UPLINK" => println!("native network: {rest}"),
+            "USB" => println!("USB: {rest}"),
             "ROOT" => println!("root: {rest} ({IK_DIR}/root)"),
             "PREPARE" => println!("prepare-root: {rest}"),
             "PROCS" => println!("running: {rest} processes in {CGROUP}"),
@@ -1038,6 +1106,13 @@ pub fn collect_update_items(
 }
 
 const CAMERA_PREFS: &str = "private/var/mobile/Library/Preferences/com.apple.camera.plist";
+const NETWORK_DIR: &str = "private/var/preferences/SystemConfiguration";
+const NETWORK_SEEDS: [&str; 3] = ["com.apple.wifi.plist", "NetworkInterfaces.plist", "preferences.plist"];
+
+fn is_network_seed(item: &UpdateItem) -> bool {
+    item.in_root
+        && item.rel.rsplit_once('/').is_some_and(|(dir, name)| dir == NETWORK_DIR && NETWORK_SEEDS.contains(&name))
+}
 
 fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
@@ -1055,6 +1130,37 @@ fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> S
             sha = item.sha256,
             rel = item.rel,
         );
+        if is_network_seed(item) {
+            // fwprep generated defaults against an empty local directory. Existing
+            // iOS Wi-Fi settings, DNS and interface IDs belong to the guest. Never
+            // pull these files off-device or replace them on a routine update.
+            s += &format!(
+                r#"D="$S/ikernel-root/{NETWORK_DIR}"
+if [ -e "{dst}" ] || [ -L "{dst}" ] || [ -L "$D" ]; then
+    echo "@@SKIPPED {rel} already configured"
+else
+    mkdir -p "$D"
+    tmp=$(mktemp "$D/.oneios-seed.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    cat "{src}" > "$tmp"
+    chmod {mode} "$tmp"
+    if ln "$tmp" "{dst}" 2>/dev/null; then
+        echo "@@UPDATED ikernel-root/{rel} {sha}"
+    elif [ -e "{dst}" ] || [ -L "{dst}" ]; then
+        echo "@@SKIPPED {rel} created during sync"
+    else
+        exit 1
+    fi
+    rm -f "$tmp"
+    trap - EXIT
+fi
+"#,
+                rel = item.rel,
+                sha = item.sha256,
+                mode = item.mode,
+            );
+            continue;
+        }
         if let Some((_, original_sha)) = original_files.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
             // Camera's guest owner/mode can differ from Linux's via user.idroid.{owner,mode}.
             let preserve = if item.rel == CAMERA_PREFS { " -p --preserve=xattr" } else { " -p" };
@@ -2271,12 +2377,12 @@ pub fn sync_v54(
         in_root: true,
     });
     let sc_dir = var_dir.join("preferences/SystemConfiguration");
-    for sc_name in ["com.apple.wifi.plist", "NetworkInterfaces.plist", "preferences.plist"] {
+    for sc_name in NETWORK_SEEDS {
         let local = sc_dir.join(sc_name);
         if local.is_file() {
             items.push(UpdateItem {
                 local,
-                rel: format!("private/var/preferences/SystemConfiguration/{sc_name}"),
+                rel: format!("{NETWORK_DIR}/{sc_name}"),
                 sha256: String::new(),
                 mode: "0644",
                 in_root: true,
@@ -2558,6 +2664,46 @@ mod tests {
         assert!(!script.contains("POST "));
         assert!(!script.contains("/sign"));
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn takeover_reports_only_safe_network_and_service_counts() {
+        use std::process::Command;
+        let root = std::env::temp_dir().join(format!("oneios-status-{}", std::process::id()));
+        let service = root.join("ikernel-root/private/var/tmp/oneios-sapd.log");
+        let state = root.join("data/ikernel-scratch/uplink.state");
+        fs::create_dir_all(service.parent().unwrap()).unwrap();
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        fs::create_dir_all(root.join("session")).unwrap();
+        let run = |live: &str| {
+            let script = format!("dmesg() {{ echo 'gadget bind failed: -16 private'; echo 'usb 3-1: gadget busy'; }}\n{TAKEOVER_DIAGNOSTICS}");
+            let output = Command::new("sh").args(["-c", &script]).env("S", &root).env("live", live).output().unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(!text.contains("private") && !text.contains("10.0.") && !text.contains("wlan0"));
+            assert!(text.contains("matching errors=2 last-code=-16"));
+            text
+        };
+        fs::write(&state, "wifi_ssid=private\ndns1=10.0.0.1\n").unwrap();
+        let missing = run("1");
+        assert!(missing.contains("primary=none wifi-ip=no wifi-gateway=no dns-servers=1"));
+        assert!(missing.contains("service log unavailable"));
+        fs::write(&state, "primary=wlan0\nwifi_ifname=wlan0\nwifi_ip=10.0.0.2\nwifi_gateway=10.0.0.1\ndns1=10.0.0.1\n")
+            .unwrap();
+        let marker = root.join("session/xnuhost.pid");
+        fs::File::create(&marker).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        fs::write(&service, "sign(1 bytes) failed: private\nsapd: listening on 127.0.0.1:8099\nwarning: signer warm-up attempt 1 failed (will retry): DNS private\nsign(2 bytes) deferred: signer warming up\nsapd: signer ready\nsign(3 bytes) -> signature 512 bytes\n").unwrap();
+        let live = run("1");
+        assert!(live.contains("primary=wifi wifi-ip=yes wifi-gateway=yes dns-servers=1"));
+        assert!(live.contains("live log tail (latest listener): ready-event=1 successes=1 deferred=1 failures=0 warmup-warnings=1 dns-errors=1 last-error=dns"), "{live}");
+        fs::write(&service, "warning: signer warm-up attempt 2 failed: DNS private\nsapd: listening on 127.0.0.1:8099\nwarning: signer warm-up attempt 10 failed: nodename nor servname provided\nsign(3 bytes) unavailable: signer warm-up did not complete\n").unwrap();
+        assert!(run("1").contains("failures=1 warmup-warnings=1 dns-errors=1 last-error=warmup"));
+        let saved = run("0");
+        assert!(saved.contains("saved log tail") && !saved.contains("@@UPLINK"));
+        fs::File::open(&service).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert!(run("1").contains("saved log tail"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn island_requires_ultra_and_matching_cache() {
         for model in ["SM-S928B", "SM-S938U", "SM-S948N"] {
@@ -2995,6 +3141,68 @@ identity-udid-version=2
         }
         let invalid = marshal_binary(&dict([("iconLists", strs(&["not a page"]))])).unwrap();
         assert!(pin_bundle_in_icon_state(&invalid, ONEIOS_APP_BUNDLE_ID).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sync_seeds_only_missing_network_files_and_leaves_user_configuration_private() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("oneios-network-sync-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let sc = dir.join("ikernel-root").join(NETWORK_DIR);
+        let run = || {
+            let upload = dir.join("upload");
+            fs::create_dir(&upload).unwrap();
+            let items = NETWORK_SEEDS
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let local = upload.join(format!("f{i}"));
+                    fs::write(&local, format!("default-{i}")).unwrap();
+                    UpdateItem {
+                        sha256: sha256_file_local(&local).unwrap(),
+                        local,
+                        in_root: true,
+                        rel: format!("{NETWORK_DIR}/{name}"),
+                        mode: "0644",
+                    }
+                })
+                .collect::<Vec<_>>();
+            let script = update_script(&items, &[])
+                .replace(&format!("{PUSH}-upd"), "$PWD/upload")
+                .replace("/data/local/tmp/oneios", "$PWD");
+            let output = std::process::Command::new("sh")
+                .current_dir(&dir)
+                .args(["-c", &format!("pidof() {{ return 1; }}\nsync() {{ :; }}\n{script}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run().matches("@@UPDATED").count(), 3);
+        let wifi = sc.join(NETWORK_SEEDS[0]);
+        let interfaces = sc.join(NETWORK_SEEDS[1]);
+        let prefs = sc.join(NETWORK_SEEDS[2]);
+        fs::write(&wifi, "private network choices").unwrap();
+        fs::set_permissions(&wifi, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::metadata(&wifi).unwrap();
+        fs::remove_file(&interfaces).unwrap();
+        fs::write(&prefs, "custom DNS and service order").unwrap();
+        let second = run();
+        assert_eq!(second.matches("@@UPDATED").count(), 1);
+        assert_eq!(second.matches("@@SKIPPED").count(), 2);
+        assert!(!second.contains("private network choices"));
+        let after = fs::metadata(&wifi).unwrap();
+        assert_eq!((before.ino(), before.mode()), (after.ino(), after.mode()));
+        assert_eq!(fs::read_to_string(&wifi).unwrap(), "private network choices");
+        assert_eq!(fs::read_to_string(&interfaces).unwrap(), "default-1");
+        assert_eq!(fs::read_to_string(&prefs).unwrap(), "custom DNS and service order");
+        fs::remove_file(&wifi).unwrap();
+        symlink("absent", &wifi).unwrap();
+        assert_eq!(run().matches("@@SKIPPED").count(), 3);
+        assert!(wifi.is_symlink() && !sc.join("absent").exists());
+        assert_eq!(fs::read_dir(&sc).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

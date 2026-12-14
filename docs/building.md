@@ -959,6 +959,15 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 `oneios-tool phone ikernel status` distinguishes the standalone root from the takeover root,
 checks the staged SAPD service, libraries and assets, and queries the loopback readiness
 endpoint during native takeover. A ready signer alone does not verify App Store browsing.
+The status command labels the last 64 KiB of SAPD events as live or saved, summarizes failures
+by category, and shows address, gateway and DNS availability during takeover. Kernel USB error
+counts cover the available ring buffer and can include earlier sessions. Raw service output,
+network names and addresses stay on the phone.
+
+With iOS stopped, `oneios-tool phone ikernel sync-v54` seeds missing SystemConfiguration
+files without reading back or replacing existing Wi-Fi, interface or network preferences.
+It cannot recover a network that was already forgotten. Verify automatic reconnection after
+a second sync and boot.
 
 During native takeover, `oneios-tool phone ikernel diag --stacks --save boot.log`
 prints a one-second GPU worker CPU sample and saves the session log. Match the

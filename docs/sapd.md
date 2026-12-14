@@ -41,6 +41,15 @@ Check for `native SAPD: listener responded, signer ready` and
 Guest stderr goes to `/private/var/tmp/oneios-sapd.log`. Look for a successful signature there
 and verify the requested catalog or forecast in the app. A mount or a listener alone proves neither.
 
+**S24 Ultra Boot 36.** All three kit entries were applied. The saved listener tail had five DNS
+errors, two deferred requests and four failures with zero successful signatures. The last reported
+failure was a warm-up timeout. App Store started before Wi-Fi received a usable address. Use
+`oneios-tool phone ikernel status` to distinguish the live listener reply from those saved events.
+The tool counts only the last 64 KiB, starting at the last listener banner when present. A partial
+tail can omit earlier events. A refreshed native kit uses iKernel resolution at the native SAPD
+home and skips the hosted mDNS wait. Verify the updated kit with a live ready reply, successful
+signature counts and visible catalog results.
+
 Native iPhone preparation and `phone ikernel sync-v54` now retain or restore the stock
 `appleaccountd`, `appleidsetupd`, `akd`, `amsaccountsd`, `appstored` and `itunesstored`
 Mach services on demand. Existing roots need the original launchd cache for missing definitions.

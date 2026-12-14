@@ -190,10 +190,15 @@ and a timeout or interruption lets the child continue. Later launches skip it
 even if the display never started. The worker signals once outside the frame loop.
 
 Host validation passed 243 tests with `cd runtime/ikernel && cargo test -- --test-threads=1`.
-The change was built for Android ARM64. Phone validation is pending. Look for
-`chronod startup: BackBoard swaps ready` or `chronod startup: bounded fallback`
-when the child waits. Verify first-frame delivery, no `chronod` breakpoint with
-`query_displays` at frame 1 (`0x1843d6ea0`, unslid), and a surviving widget service.
+S24 Ultra Boot 31 ran the Android ARM64 build with the Mach handoff changes.
+The log recorded `chronod startup: bounded fallback` at 317155.524 and the first
+Vulkan frame at 317160.373. An earlier worker wake would log
+`chronod startup: BackBoard swaps ready`. There was no display discovery abort.
+GPU client snapshots at 317170.949 and 317222.625 showed unchanged host PIDs for
+chronod, SpringBoard and backboardd across two power-key cycles. All five repaired
+ClockPoster identifiers persisted. The panel returned from AOD to ON in 8 ms
+and 2 ms respectively, so these cycles do not establish sustained AOD.
+PassbookWidgetsExtension-iPhone still ended twice by host signal 9.
 
 ### Always-On Display on existing V54 and V68 registries
 

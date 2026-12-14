@@ -67,20 +67,29 @@ pub struct Touch {
     slots: [Slot; SLOTS],
     cur: usize,
     dropping: bool,
+    records: Vec<u8>,
 }
 
 impl Touch {
     pub fn new(ax: Axis, ay: Axis) -> Touch {
-        Touch { ax, ay, slots: [Slot::default(); SLOTS], cur: 0, dropping: false }
+        Touch {
+            ax,
+            ay,
+            slots: [Slot::default(); SLOTS],
+            cur: 0,
+            dropping: false,
+            // One time record and at most an up/down pair per slot.
+            records: Vec::with_capacity((1 + 2 * SLOTS) * wire::time(0).len()),
+        }
     }
 
     /// One event; at SYN_REPORT the records of the frame (empty when nothing changed). `resync` reads the device's
     /// slots again after a drop: per slot (tracking id, x, y).
-    pub fn event(&mut self, e: &InputEvent, resync: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>) -> Vec<u8> {
+    pub fn event(&mut self, e: &InputEvent, resync: &mut dyn FnMut() -> Option<[(i32, i32, i32); SLOTS]>) -> &[u8] {
         match (e.kind, e.code) {
             (EV_SYN, SYN_DROPPED) => {
                 self.dropping = true;
-                return Vec::new();
+                return &[];
             }
             (EV_SYN, SYN_REPORT) => {
                 if self.dropping {
@@ -101,17 +110,17 @@ impl Touch {
             (EV_ABS, ABS_MT_POSITION_Y) => self.slots[self.cur].y = e.value,
             _ => {}
         }
-        Vec::new()
+        &[]
     }
 
-    fn frame(&mut self, ns: u64) -> Vec<u8> {
-        let mut out = Vec::new();
+    fn frame(&mut self, ns: u64) -> &[u8] {
+        let out = &mut self.records;
+        out.clear();
         for (i, s) in self.slots.iter_mut().enumerate() {
             let phase = if s.sent_id >= 0 && s.id < 0 {
                 Phase::Up
             } else if s.sent_id >= 0 && s.id != s.sent_id {
                 if out.is_empty() {
-                    out.reserve(60);
                     out.extend_from_slice(&wire::time(ns));
                 }
                 // a new contact in the same slot within one frame: the old one lifts first
@@ -130,7 +139,6 @@ impl Touch {
                 continue;
             };
             if out.is_empty() {
-                out.reserve(40);
                 out.extend_from_slice(&wire::time(ns));
             }
             let (x, y) = if phase == Phase::Up { s.sent } else { (s.x, s.y) };
@@ -641,15 +649,13 @@ fn read_main(
                     }
                     let out = match d.touch.as_mut() {
                         Some(t) => t.event(e, &mut || resync(raw)),
-                        None => Vec::new(),
+                        None => &[],
                     };
                     if !out.is_empty() {
                         // Send the touch frame over TCP_NODELAY first so backboardd wakes immediately, then notify
                         // the non-blocking GPU boost hook.
-                        panel.send(&out); // no link yet (or it ended): the event is not iOS's to see
-                        if d.touch.is_some() {
-                            on_touch();
-                        }
+                        panel.send(out); // no link yet (or it ended): the event is not iOS's to see
+                        on_touch();
                     }
                 }
             }
@@ -690,15 +696,15 @@ mod tests {
             assert!(t.event(&e, &mut none).is_empty());
         }
         t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
-        let r = records(&t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(r[0], wire::ClientMsg::Time(1_000_500_000));
         assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Down as u32, x: 0.5, y: 0.25 });
         assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty(), "nothing changed: nothing sent");
         t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 1000), &mut none);
-        let r = records(&t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Move as u32, x: 1.0, y: 0.25 });
         t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, -1), &mut none);
-        let r = records(&t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(r[1], wire::ClientMsg::Touch { finger: 1, phase: Phase::Up as u32, x: 1.0, y: 0.25 });
     }
 
@@ -711,7 +717,7 @@ mod tests {
         t.event(&ev(EV_SYN, SYN_DROPPED, 0), &mut none);
         t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 9), &mut none); // dropped
         let mut lifted = || Some([(-1, 0, 0); SLOTS]);
-        let r = records(&t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut lifted));
+        let r = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut lifted));
         assert_eq!(r.len(), 2);
         assert_eq!(r[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.0, y: 0.0 });
     }
@@ -733,14 +739,14 @@ mod tests {
         t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 1), &mut none);
         t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 250), &mut none);
         t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 500), &mut none);
-        let first = records(&t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        let first = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(first.len(), 2);
 
         // New tracking ID in same slot within one SYN_REPORT: single IDTM + Up(old pos) + Down(new pos).
         t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 2), &mut none);
         t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 750), &mut none);
         t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 1500), &mut none);
-        let rep = records(&t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
+        let rep = records(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none));
         assert_eq!(rep.len(), 3);
         assert_eq!(rep[0], wire::ClientMsg::Time(1_000_500_000));
         assert_eq!(rep[1], wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.25, y: 0.25 });
@@ -973,7 +979,7 @@ mod tests {
         let vol_key = key_record(&ev(EV_KEY, KEY_VOLUMEUP, 1)).unwrap();
 
         let mut combined = Vec::new();
-        combined.extend_from_slice(&finger_down);
+        combined.extend_from_slice(finger_down);
         combined.extend_from_slice(&pen_hover);
         combined.extend_from_slice(&vol_key);
 

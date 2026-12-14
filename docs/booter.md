@@ -2799,7 +2799,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
   to the link time out after 100 ms and end it.
 - Touch and side keys (`touch.rs`): /dev/input/event* read by one thread in one poll, nothing grabbed (the side keys
-  still reach One UI's switch readers). Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
+  still reach One UI's switch readers). The touchscreen's report buffer is allocated once when it opens.
+  Multitouch protocol B: per SYN_REPORT one `IDTM` (the kernel's CLOCK_MONOTONIC
   stamp) and one `IDTC` per slot that changed (finger = slot, x and y 0..1 from the axis ranges); after SYN_DROPPED
   the slots are read again (EVIOCGMTSLOTS) and the difference sent. Volume up/down and power: `IDKY` (consumer page
   0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch|keys, not grabbed`.

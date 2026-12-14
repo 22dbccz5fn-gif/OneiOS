@@ -788,6 +788,24 @@ enum Cmd {
     Quit,
 }
 
+// Keep one extra slot for a validated stop behind already accepted TX (which may owe
+// completions). Once occupied, no more work can follow it until the worker catches up.
+fn enqueue(queue: &mut VecDeque<Cmd>, cmd: Cmd) -> bool {
+    if matches!(cmd, Cmd::Quit) {
+        queue.clear();
+    } else if matches!(queue.back(), Some(Cmd::Quit)) {
+        return false;
+    } else if queue.len() >= CMD_QUEUE_MAX {
+        let Cmd::Guest(frame) = &cmd else { return false };
+        let Some((OW_AWDL_ENABLE, payload)) = parse_guest_control(frame) else { return false };
+        if queue.len() > CMD_QUEUE_MAX || OwAwdlEnable::parse(payload).is_none_or(|en| en.enable != 0) {
+            return false;
+        }
+    }
+    queue.push_back(cmd);
+    true
+}
+
 /// Live Wonder 1.5 AWDL bridge worker for `Wlan`.
 ///
 /// Sleeps on `poll([rx_fd, wake_fd], -1)` while Wonder is active (or `[wake_fd]` while idle): zero polling, instant
@@ -830,15 +848,9 @@ impl AwdlBridge {
     }
 
     fn push(&self, cmd: Cmd) {
-        let mut q = lock(&self.queue);
-        if matches!(cmd, Cmd::Quit) {
-            q.clear();
-            q.push_back(cmd);
-        } else if q.len() < CMD_QUEUE_MAX {
-            q.push_back(cmd);
+        if enqueue(&mut lock(&self.queue), cmd) {
+            self.kick();
         }
-        drop(q);
-        self.kick();
     }
 
     pub fn probe(&self) {
@@ -1257,6 +1269,25 @@ mod tests {
             f.extend_from_slice(&mpdu);
         }
         f
+    }
+
+    #[test]
+    fn saturated_queue_reserves_stop_and_quit_always_wins() {
+        let control = |enable| {
+            let req = OwAwdlEnable { enable, ..Default::default() };
+            Cmd::Guest(proto::frame(&OW_ADDRESS, &[2; 6], OW_AWDL_ENABLE, &[&req.to_bytes()]).unwrap())
+        };
+        let mut queue = VecDeque::from_iter((0..CMD_QUEUE_MAX).map(|_| Cmd::Probe));
+        assert!(!enqueue(&mut queue, control(1)));
+        assert!(!enqueue(&mut queue, Cmd::Guest(Vec::new())));
+        assert!(enqueue(&mut queue, control(0)));
+        assert!(!enqueue(&mut queue, control(0)));
+        assert_eq!(queue.len(), CMD_QUEUE_MAX + 1);
+        assert!(matches!(queue.back(), Some(Cmd::Guest(_))));
+        assert!(enqueue(&mut queue, Cmd::Quit));
+        assert!(!enqueue(&mut queue, control(1)));
+        assert!(matches!(queue.front(), Some(Cmd::Quit)));
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]

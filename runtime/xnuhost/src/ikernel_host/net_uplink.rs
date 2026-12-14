@@ -2767,7 +2767,15 @@ impl Worker {
         match cmd {
             Cmd::Power(on) => self.power(on),
             Cmd::Scan(ssid) => self.scan(ssid.as_deref()),
-            Cmd::ScanReused => self.reuse_done_at = Some(Instant::now() + SCAN_REUSE_DELAY),
+            Cmd::ScanReused => {
+                // A queued off-on cycle may have invalidated the scan since admission.
+                let expiry = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).good_until;
+                if expiry.is_some_and(|t| Instant::now() < t) {
+                    self.reuse_done_at = Some(Instant::now() + SCAN_REUSE_DELAY);
+                } else {
+                    self.scan(None);
+                }
+            }
             Cmd::Join(req) => self.join(req),
             Cmd::Disconnect => self.disconnect(),
             Cmd::Sup(ev) => self.supplicant_event(ev),
@@ -2814,7 +2822,10 @@ impl Worker {
                 l.powered = false;
                 l.set_down();
             });
+            self.reuse_done_at = None;
             let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.list.clear();
+            cache.generation = cache.generation.wrapping_add(1);
             cache.good_until = None;
             cache.busy = false;
             drop(cache);
@@ -2887,6 +2898,16 @@ impl Worker {
     }
 
     fn join(&mut self, req: JoinRequest) {
+        // SET_POWER is asynchronous. A join admitted before the worker turned the radio off
+        // must still finish the guest request without starting the supplicant.
+        if !self.ctl.with_live(|l| l.powered) {
+            self.ctl.with_live(|l| {
+                l.assoc_result = ASSOC_FAILED;
+                l.set_down();
+            });
+            self.post_assoc_done(ASSOC_FAILED, req.modern, req.bssid);
+            return;
+        }
         let Ok(join) = req.to_ow_join() else { return };
         if self.pending.is_some() {
             self.radio.leave(); // the earlier join is cut short: iOS's newest request wins
@@ -4052,6 +4073,47 @@ mod tests {
         fn teardown(&mut self) {
             self.note("teardown".into());
         }
+    }
+
+    #[test]
+    fn power_off_fences_queued_join_and_reused_scan_until_fresh_request() {
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = SupSink::new();
+        sink.forward_to(&ctl);
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio { log: log.clone(), sink, scan: Vec::new(), wrong_password_ssid: Vec::new() }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+        worker.store_scan(vec![ScannedBss::default()], true);
+        let join = jreq(b"Cafe", KEY_NONE, &[], true).encode();
+        // Server accepts these before the worker has processed POWER 0.
+        assert_eq!(ctl.request(-1, CTL_OP_SET_POWER, &[0]).unwrap().0, 0);
+        assert_eq!(ctl.request(-1, CTL_OP_SCAN, &[0]).unwrap().0, 0);
+        assert_eq!(ctl.request(-1, CTL_OP_JOIN, &join).unwrap().0, 0);
+        let queued = std::mem::take(&mut *ctl.queue.lock().unwrap());
+        for cmd in queued {
+            worker.handle(cmd);
+        }
+        let state = ctl.live_snapshot();
+        assert_eq!((state.powered, state.link, state.assoc_result), (false, LINK_OFF, ASSOC_FAILED));
+        assert!(worker.pending.is_none() && worker.reuse_done_at.is_none());
+        assert!(ctl.scan.lock().unwrap().list.is_empty());
+        assert_eq!(*log.lock().unwrap(), ["power 0"]);
+        worker.power(true);
+        worker.handle(Cmd::ScanReused); // queued after off-on: must scan afresh
+        assert!(worker.reuse_done_at.is_none());
+        worker.handle(Cmd::ScanReused);
+        assert!(worker.reuse_done_at.is_some());
+        worker.power(false);
+        assert!(worker.reuse_done_at.is_none());
+        worker.power(true);
+        assert_eq!(ctl.live_snapshot().link, LINK_IDLE);
+        assert_eq!(*log.lock().unwrap(), ["power 0", "power 1", "scan 0", "power 0", "power 1"]);
     }
 
     fn connect_ctl(path: &str) -> OwnedFd {

@@ -180,35 +180,6 @@ fn mac_text(a: &[u8; 6]) -> String {
     a.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
-fn is_reset_cc(kind: u8, packet: &[u8]) -> bool {
-    kind == H4_EVENT && packet.len() >= 6 && packet[0] == 0x0e && packet[3] == 0x03 && packet[4] == 0x0c
-}
-
-/// Tracks active ACL/LE connection handles from standard HCI connection/disconnection events so unsolicited
-/// controller diagnostic ACL packets (such as WCN785x handle `0x0000` or Qualcomm diag handle `0x0edc` emitted
-/// with no live connections) are never forwarded to `bluetoothd`.
-fn track_connection_handles(handles: &mut HashSet<u16>, packet: &[u8]) {
-    let n = packet.len();
-    if n < 2 || usize::from(packet[1]) + 2 != n {
-        return;
-    }
-    match packet[0] {
-        // Connection Complete (0x03): status[2], handle[3..5]
-        0x03 if n >= 5 && packet[2] == 0x00 => {
-            handles.insert(u16::from_le_bytes([packet[3], packet[4]]) & 0x0fff);
-        }
-        // Disconnection Complete (0x05): status[2], handle[3..5]
-        0x05 if n >= 5 && packet[2] == 0x00 => {
-            handles.remove(&(u16::from_le_bytes([packet[3], packet[4]]) & 0x0fff));
-        }
-        // LE Meta (0x3e): LE Connection Complete (0x01), Enhanced (0x0a), Enhanced v2 (0x29)
-        0x3e if n >= 6 && matches!(packet[2], 0x01 | 0x0a | 0x29) && packet[3] == 0x00 => {
-            handles.insert(u16::from_le_bytes([packet[4], packet[5]]) & 0x0fff);
-        }
-        _ => {}
-    }
-}
-
 fn format_cmd_tag(kind: u8, payload: &[u8]) -> String {
     match kind {
         H4_COMMAND if payload.len() >= 2 => format!("{:04x}", u16::from_le_bytes([payload[0], payload[1]])),
@@ -572,10 +543,9 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
     let shared_rx = shared.clone();
     let rx_fn = Box::new(move |kind: u8, packet: &[u8]| {
         let mut st = shared_rx.lock().unwrap_or_else(|e| e.into_inner());
-        if st.swallow_reset && is_reset_cc(kind, packet) {
+        if let Some(status) = hci::reset_status(packet).filter(|_| kind == H4_EVENT && st.swallow_reset) {
             st.swallow_reset = false;
-            st.reset_done = packet[5] == 0;
-            st.active_handles.clear();
+            st.reset_done = status == 0;
             drop(st);
             wake_eventfd(rx_wake_fd);
             return;
@@ -597,7 +567,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
             }
         }
         if kind == H4_EVENT {
-            track_connection_handles(&mut st.active_handles, packet);
+            hci::track_connection_handles(&mut st.active_handles, packet);
         }
         if st.ev_trace.len() < INIT_TRACE_MAX {
             st.ev_trace.push(format_ev_tag(kind, packet));
@@ -715,9 +685,6 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
             for (kind, payload) in frames {
                 if kind == H4_COMMAND && payload.len() >= 2 {
                     guest_cmds += 1;
-                    if u16::from_le_bytes([payload[0], payload[1]]) == 0x0c03 {
-                        shared.lock().unwrap_or_else(|e| e.into_inner()).active_handles.clear();
-                    }
                 }
                 if cmd_trace.len() < INIT_TRACE_MAX {
                     cmd_trace.push(format_cmd_tag(kind, &payload));

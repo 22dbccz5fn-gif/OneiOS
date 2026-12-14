@@ -52,6 +52,10 @@ stages them), `oneios-audio` (dynamic: the NDK's libaaudio), `fake-hal` (the sta
 
 ## Into xnuhost (bridges -> booter)
 
+The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
+The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
+while bridge shutdown takes priority over queued commands.
+
 xnuhost depends on the crate (`runtime/xnuhost/Cargo.toml`) and makes the bridges in `runtime/xnuhost/src/session/
 bridges.rs`; `runtime/build.sh` ships `oneios-audio`, `net/oneios-net.sh`, `wifictl` and the other ctl tools in the
 runtime package's `bin/`. The calls, in the order the session makes them:

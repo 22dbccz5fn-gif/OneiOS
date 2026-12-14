@@ -253,6 +253,10 @@ kernel refuses the operation. The host regression uses UDP sockets for both addr
 families, including loopback and an unknown interface.
 [XNU interface binding](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/in_pcb.c#L3027)
 
+The native Wi-Fi worker rejects queued association requests after power-off and cancels
+delayed scan completions. It discards the scan cache at power-off, so a queued scan after
+the next power-on requests fresh results. iOS still chooses which network to join.
+
 Boot 23 shows `airplayd` started, while the saved Wi-Fi logs show a scan and no completed
 join in that session. AirPlay discovery and streaming remain unverified. On the next
 phone test, join the same Wi-Fi network as the receiver, verify it appears in the
@@ -1228,6 +1232,11 @@ AirPods through Settings > Bluetooth, then verify reconnect and media output sep
 Cloud pairing and the hearing service are pruned in the native firmware policy. These
 services are separate from manual pairing.
 
+The native and hosted Bluetooth paths retire connection handles when the controller
+acknowledges a successful HCI reset. The Bluetooth bridge also clears its LE scan and
+advertising state on successful reset. A rejected reset preserves live connections and
+deferred advertising changes. [Switch Bluetooth reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/ef11d78)
+
 ### The phone [F]
 
 - Controller: Qualcomm WCN785x, SoC name `hamilton`; DT node `bt_kiwi`, `compatible = "qcom,kiwi"` with reset and
@@ -1970,6 +1979,11 @@ without `SET_FILTER` and `SET_FIXED_TX_RATE`, a signal, `wlan0` back after 3 s, 
 **Not run on the phone.**
 
 ### Ported AWDL / AirDrop stack (2026-11-28; backport audits 2026-11-29 & 2026-12-07 from `brunostjohn/ios-on-switch-lmao` `fdf962b832`)
+
+The hosted Wonder bridge reserves a command slot for a validated AWDL disable request
+when the ordinary queue is full. It services earlier accepted work before that request.
+Bridge shutdown remains higher priority. Native iKernel still needs its own AWDL interface,
+control path, and Wonder lifecycle integration.
 
 Instead of GPL-3.0 OWL, OneiOS ports the clean-room `BSD-2-Clause-Patent` AWDL stack and AirDrop kernel/Bluetooth fixes
 from `brunostjohn/ios-on-switch-lmao` (audited through `main` `fdf962b832`: `0150b66424`, `fcb9e9c885`, `0b26efb5b8`,

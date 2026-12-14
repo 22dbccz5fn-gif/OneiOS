@@ -2817,6 +2817,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   retry, no timer. Battery: onebridges::battery (nodes or health HAL; it wakes on change) as `IDBT`, the first report
   at once (ikernel waits up to 2 s for it before launchd). Torch: `IDTR` drives the rear LED through `bin/oneios-camera`
   (started at the first on), answered by `IDTS` (on/off only, max strength 1); off when the link ends.
+- Wi-Fi and Bluetooth: the Wi-Fi worker cancels delayed scan completions and rejects
+  pending joins while powered off. The Bluetooth link retires tracked connections after
+  a successful controller reset completion, including new connections that arrived
+  while the reset was pending.
 - Audio and volume: at `ikernel: audio link on ADDR` xnuhost connects, reads `IDAU`, starts `bin/oneios-audio` (One
   UI's audioserver through AAudio) and writes the PCM to it, 16-bit mono (doubled) or stereo; other sizes are read and
   dropped with one line. At `ikernel: volume link on PATH` it reads `IDVL` (0..1) and scales the PCM by it.

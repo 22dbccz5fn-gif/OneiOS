@@ -208,20 +208,25 @@ no command yet (say so, and add the command).
 ## The iOSOnAnd tracker (2026-11-24)
 
 The public per-phone status of every iOS-on-Android port is on the iOSOnAnd tracker
-(<https://hackios.appaiproxy.com>). This repo is tracked as `akshaynexus/OneiOS`, phone `s24-ultra`, maintained by
-the owner. The `/track` skill (`.claude/skills/track/SKILL.md`) has the commands and the rules.
+(<https://hackios.appaiproxy.com>). This fork is tracked as `22dbccz5fn-gif/OneiOS` for phone `a52s`; the upstream
+`akshaynexus/OneiOS` remains the S24 Ultra project. Follow `.claude/skills/iosonand-tracker/SKILL.md` (canonical copy:
+<https://hackios.appaiproxy.com/SKILL.md>) for tracker commands and rules. The owner's preferences are
+`~/.config/iosonand/agent-prefs.json`: updates `auto` after evidence-producing boots/releases, posts `off`.
 
-- **Agents update it.** As the owner chose at the setup (`auto`, `ask` or `off`, asked once and kept in
-  `~/.config/iosonand/agent-prefs.json`; the `/track` skill): when a phone boot proves an area works, or shows it
+- **Agents update it.** As the owner chose at setup (`auto`, asked once and kept in
+  `~/.config/iosonand/agent-prefs.json`; release/progress posts are `off`): when a phone boot proves an area works, or shows it
   broken or changed (boot, touch, wifi, gpu, thermal, audio, ...), update that area's state with `status-set`: what was seen, the phone, the date, and a
   public source (the pushed commit or doc that records the boot). Do it after the docs are pushed. A change that is
   only built or host-tested changes no state.
 - **Only claim what the repo or a log shows.** Ask the owner before you change a state the owner set by hand.
 - **Ask before posting any image or video** to the tracker (`media-upload`, `--photo`, `update` with files), whatever
   the setting.
-- **The skill for other ports:** `skills/iosonand/SKILL.md` is the generic `iosonand-tracker` skill (canonical copy at
-  `https://hackios.appaiproxy.com/SKILL.md`; link it from a fork's CLAUDE.md or AGENTS.md).
+- **The skill for other ports:** `skills/iosonand/SKILL.md` is OneiOS's generic tracker skill; this fork also carries
+  the current canonical skill at `.claude/skills/iosonand-tracker/SKILL.md`.
 - **Sign in with the gist proof only** (`node cli.mjs login`); never `login --token`. Read `cli.mjs` before the first
   run. No email address, no personal detail, no Apple file in anything sent to the tracker.
-- Not signed in on this machine (`whoami` gives 401): skip the update and tell the owner to run `/track` once.
 - A contributor who ports a phone (CONTRIBUTING.md "Add a device") is pointed at `/track` for their own fork and phone.
+- **Crates and languages:** use crates.io for standard formats and protocols first, then reuse the existing OneiOS
+  workspace crates and iOSPlus10 crates/CLIs at pinned commits. Add only thin Rust glue where those do not cover the
+  task; do not rewrite their logic. Keep new device code in Rust. Use C/C++ only for XNU, IOKit interfaces, patches to
+  existing C/C++ code or vendor ABIs. Do not ship Python. Preserve each reused component's license and attribution.

@@ -1,0 +1,69 @@
+# Host profile for OneiOS on the Samsung Galaxy A52s 5G (SM-A528B / a52sxq / SM7325).
+# This is a hardware record, not an iOS IPSW profile. Defaults live in runtime/bridges/hw/host_device.rs.
+# Read-only live ADB baseline: docs/a52sxq.md, 2026-12-14. No iOS session has booted on this phone.
+
+[host]
+name = "galaxy-a52s"
+label = "Galaxy A52s 5G (SM-A528B, SM7325)"
+models = ["SM-A528B"]
+devices = ["a52sxq"]
+socs = ["SM7325"]
+platforms = ["lahaina"]
+takeover = false
+form = "bar"
+android_os = "Android 17 One UI 9.0"
+build = "CP2A.260605.016"
+kernel = "5.4.302-bone-machine-qgki"
+root = "KernelSU (read-only ADB confirmed uid=0)"
+
+[cpu]
+# MIDR 0x412fd050: CPUs 0-3 Cortex-A55. MIDR 0x411fd411: CPUs 4-7 Cortex-A78.
+# Features: LSE, RCpc, FP16; no paca/pacg. One A78 cpufreq domain is split from the other three by the host kernel.
+topology = "a55-4 + a78-4"
+nvcpu_default = 8
+isa = "armv8.2"
+pac = false
+lse = true
+rcpc = true
+
+[memory]
+# MemTotal 5,490,628 kB; Android reports SwapTotal 8,388,604 kB. Idle MemAvailable varied from 2.64 to 2.73 GiB.
+# iOS guest RAM is not swapped; guest fit is unknown and must be measured before a session.
+mem_total_gb = 5.49
+usable_gb = "[U] guest fit; 2.64-2.73 GiB MemAvailable while idle"
+swap_gb = 8.0
+cma_mib = 292
+
+[gpu]
+# Live gpu_model=Adreno642Lv1; KGSL and DRM nodes exist. No successful OneiOS GPU session; keep software/2D.
+chip_name = "Adreno 642L (Adreno642Lv1)"
+kgsl_device = "/dev/kgsl-3d0"
+dri_device = "/dev/dri/renderD128"
+udmabuf = "not present in the named-node snapshot"
+backend = "2d"
+
+[panel]
+# DRM connector card0-DSI-1: connected, command-mode HS entries.
+native_resolution = "1080x2400"
+refresh_hz = 120
+fallback = "1080x2400@60"
+modes_hz = "120/60"
+guest_frame = "720x1600 @2x, 60 Hz (proposed; not phone-booted)"
+backlight_max = 486
+
+[input]
+touch = "sec_touchscreen (0..4095 X/Y, 10 slots)"
+side_keys = "qpnp_pon (power/volume-down), gpio-keys (volume-up)"
+
+[peripherals]
+wifi_bt = "[U] WCN6750 host bridge not session-tested"
+audio = "[U] WCD9380/TAS256x host bridge not session-tested"
+charger = "[U]"
+camera = "[U]"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
+
+[risk]
+note = "Hosted iOS memory fit is unknown on 6 GB RAM; preserve One UI return safeguards. No takeover or 3D GPU default."

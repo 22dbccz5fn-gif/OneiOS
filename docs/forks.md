@@ -8,6 +8,12 @@ Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; 
 SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
 judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
 
+## Galaxy A52s hosted fork (2026-12-14)
+
+| Repository / branch | Device and additions | Result |
+|---|---|---|
+| [`22dbccz5fn-gif/OneiOS`](https://github.com/22dbccz5fn-gif/OneiOS), `port-a52sxq-hosted` | SM-A528B / `a52sxq` / SM7325 host match; conservative hosted 2D defaults; live baseline and unknowns in [a52sxq.md](a52sxq.md) | Profile code only. No iOS guest boot, display present, touch, GPU acceleration, or return has been verified. |
+
 ## S25 Ultra / S26 Ultra fork review (2026-12-08, `port/s25u-s26u-fork-review`)
 
 Host-tested only, not booted; no S24 Ultra default changed. Details: [s25.md](s25.md) "Fork review of 2026-12-08",

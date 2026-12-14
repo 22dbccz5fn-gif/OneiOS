@@ -30,3 +30,7 @@ build/
 # The debug signing key and other private files of this machine (scripts/release/local-release.sh, docs/releases.md)
 secrets/
 tools/oneios-gui/target-*/
+.env
+.env.*
+cli.mjs
+TRACKER_QUEUE.md

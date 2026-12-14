@@ -1,0 +1,13 @@
+[package]
+name = "a52s-dev"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Thin debug command wrapper for the Galaxy A52s hosted OneiOS port"
+
+[[bin]]
+name = "a52s-dev"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }

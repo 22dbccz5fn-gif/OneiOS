@@ -30,7 +30,7 @@
 //! - Multi-client event-driven `poll(2)` + `eventfd` server (zero `sleep`, zero polling loops, zero realtime threads,
 //!   never touches `/sys/power` or side keys, verifies same-UID `SO_PEERCRED` on every peer).
 //! - Opens the modem backend lazily on first guest connection (`clients: 0 -> 1`).
-//! - Power-on starts QRTR discovery on QMUX1. Only an explicit interface open assigns a guest owner.
+//! - Power-on starts a private NAS watcher. Guest QMUX opens and closes own only their PCI channels.
 //! - On client disconnect (e.g. `CommCenter` restart), closes any QMUX interfaces owned by that client cleanly; when
 //!   the last client disconnects (`clients: 1 -> 0`) or on [`BasebandServer::stop`] / `Drop`, closes the backend
 //!   immediately so QRTR sockets, `rmnet` packet sockets, and Samsung call-audio routing are released for One UI.
@@ -987,10 +987,10 @@ impl BasebandBackend for NativeBasebandBackend {
     fn set_radio_power(&self, on: bool) -> Result<bool, i32> {
         let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
         let backend = st.backend.as_ref().ok_or(-libc::ENOTCONN)?;
-        // Boot 26 never got beyond PowerOnModem. Start the idempotent
-        // transport open on the worker without granting the platform socket
-        // ownership. Only the worker's NAS discovery can announce link-up.
-        if on && !backend.try_push(OB_BB_OPEN, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes()) {
+        // The power request belongs to the session. A PCI close releases
+        // guest clients, but must not tear down the worker's NAS watcher.
+        // Only acknowledge either direction after the worker accepts it.
+        if !backend.try_set_native_power(on) {
             return Err(-libc::EAGAIN);
         }
         st.radio_power_on = on;
@@ -1658,12 +1658,6 @@ fn handle_client_frame(
             let req_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
             let on = payload[4] != 0;
             let resp = match backend.set_radio_power(on) {
-                Ok(false) if qmux_owner[0].is_none() => {
-                    // Release an unclaimed startup pipe. An explicitly opened
-                    // interface remains under its owner's close protocol.
-                    let result = backend.push(OB_BB_CLOSE, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes());
-                    encode_ctrl_resp(req_id, result.err().unwrap_or(0), 0)
-                }
                 Ok(actual) => encode_ctrl_resp(req_id, 0, u32::from(actual)),
                 Err(err) => encode_ctrl_resp(req_id, err, 0),
             };
@@ -1889,12 +1883,43 @@ mod tests {
         guest.write_all(&encode_wire_frame(WIRE_BB_OPEN, &iface).unwrap()).unwrap();
         let _ = read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_STATE);
         drop(platform);
-        let mut data = iface;
-        data.extend(encode_qmux_frame(0, 0, 0, &[0, 1, 0x21, 0, 0, 0]).unwrap());
+        // Allocate a DMS client and leave it live when the guest closes.
+        let mut data = iface.clone();
+        data.extend(encode_qmux_frame(0, 0, 0, &[0, 1, 0x22, 0, 4, 0, 1, 1, 0, 2]).unwrap());
         guest.write_all(&encode_wire_frame(WIRE_BB_DATA, &data).unwrap()).unwrap();
         let reply = read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_DATA);
-        assert_eq!(&parse_qmux_frame(&reply[4..]).unwrap().1[..4], &[1, 1, 0x21, 0]);
+        let (_, sdu) = parse_qmux_frame(&reply[4..]).unwrap();
+        assert_eq!(&sdu[..4], &[1, 1, 0x22, 0]);
+        assert!(sdu.ends_with(&[1, 2, 0, 2, 1]), "expected DMS client 1");
+
+        // Boot 37 closed both PCI interfaces without another platform power
+        // request. Query the worker while neither interface has an owner.
+        let qmux2 = ObBbIf { iface: OB_BB_IF_QMUX2 }.to_bytes();
+        guest.write_all(&encode_wire_frame(WIRE_BB_OPEN, &qmux2).unwrap()).unwrap();
+        let _ = read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_STATE);
+        for (kind, body) in [(WIRE_BB_CLOSE, &qmux2[..]), (WIRE_BB_CLOSE, &iface[..]), (WIRE_BB_QUERY, &[])] {
+            guest.write_all(&encode_wire_frame(kind, body).unwrap()).unwrap();
+        }
+        let up = ObBbState { link: OB_BB_LINK_UP, stage: OB_BB_STAGE_AMSS }.to_bytes();
+        assert_eq!(read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_STATE), up);
+        guest.write_all(&encode_wire_frame(WIRE_BB_OPEN, &iface).unwrap()).unwrap();
+        assert_eq!(read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_STATE), up);
+        // The proxy reuses the first free ID. A retained guest pipe would
+        // give us client 2 even though the link stayed up in both cases.
+        guest.write_all(&encode_wire_frame(WIRE_BB_DATA, &data).unwrap()).unwrap();
+        assert_eq!(read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_DATA), reply);
         server.stop();
+    }
+
+    #[test]
+    fn failed_power_queue_does_not_acknowledge_a_change() {
+        let backend = NativeBasebandBackend::new(BasebandConfig::new(String::new(), true));
+        assert_eq!(backend.set_radio_power(true), Err(-libc::ENOTCONN));
+        backend.open_session(Arc::new(|_| {})).unwrap();
+        backend.session.lock().unwrap().backend.as_ref().unwrap().close();
+        assert_eq!(backend.set_radio_power(false), Err(-libc::EAGAIN));
+        assert!(backend.session.lock().unwrap().radio_power_on);
+        backend.close_session();
     }
 
     #[test]

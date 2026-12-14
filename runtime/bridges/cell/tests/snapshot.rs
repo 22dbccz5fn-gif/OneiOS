@@ -143,6 +143,29 @@ fn no_identifier_is_kept() {
 }
 
 #[test]
+fn modem_route_does_not_imply_a_particular_data_sim() {
+    let route = fixture("esim-data.route");
+    let unconfirmed = CellUplink::ModemRoute { dev: "rmnet_data2".into() };
+    for props in [
+        fixture("s24u-nosim.getprop").as_str(),
+        "",
+        "[gsm.sim.state]: [ABSENT,PIN_REQUIRED]",
+        "[gsm.sim.state]: [READY,LOADED]",
+    ] {
+        let s = Snapshot::parse_session(props, &route);
+        assert_eq!(s.cell_uplink(), unconfirmed);
+        assert!(s.summary().contains("wifi=cell: modem route (rmnet_data2), data SIM unconfirmed"));
+    }
+    let slot2 = "Phone Id=1\n mDataConnectionState=2\n";
+    let both = format!("Phone Id=0\n mDataConnectionState=2\n{slot2}");
+    assert_eq!(Snapshot::parse("", &both, "", &route).cell_uplink(), unconfirmed);
+    assert_eq!(
+        Snapshot::parse("", slot2, "", &route).cell_uplink(),
+        CellUplink::MobileData { dev: "rmnet_data2".into(), slot: 1, rat: None }
+    );
+}
+
+#[test]
 fn session_snapshot_without_dumpsys_reports_mobile_data_uplink() {
     // Inside a session (zygote stopped), xnuhost reads only getprop + `ip -4 route get 1.1.1.1`.
     let s = Snapshot::parse_session(&fixture("esim-data.getprop"), &fixture("esim-data.route"));

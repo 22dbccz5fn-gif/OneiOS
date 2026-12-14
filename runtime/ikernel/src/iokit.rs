@@ -1713,7 +1713,10 @@ fn add_gnss() {
 }
 
 fn add_baseband() {
-    let specs = crate::baseband::register_services();
+    publish_baseband(crate::baseband::register_services());
+}
+
+fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
     if specs.is_empty() {
         return;
     }
@@ -1885,6 +1888,63 @@ fn baseband_service_of_node(node: c_int) -> Option<crate::baseband::ServiceKind>
     let proto = n.props.get(b"ABPInterfaceProtocol").map(|v| v.s.as_slice());
     let unit = n.props.get(b"ABPInterfaceUnit").map(|v| v.num as u32);
     crate::baseband::match_service(&n.cls, proto, unit)
+}
+
+// Hosted AppleBasebandPCIInterface::setup stores the channel in ABPInterfaceProtocol.
+// It never calls setName, so IORegistryEntry::getName defaults to the metaclass.
+// Keep the native channel names as path components and lookup aliases.
+fn registry_name(n: &Node) -> &[u8] {
+    if n.cls == b"AppleBasebandPCIInterface" {
+        &n.cls
+    } else {
+        &n.name
+    }
+}
+
+fn baseband_client_class(n: &Node) -> Option<&[u8]> {
+    if !crate::baseband::is_baseband_class(&n.cls) {
+        return None;
+    }
+    n.props.get(b"IOUserClientClass").map(|v| v.s.as_slice())
+}
+
+fn baseband_connection_class(index: u64) -> Option<&'static [u8]> {
+    conns()
+        .get(index as usize)
+        .filter(|c| c.baseband_handle != 0)
+        .and_then(|c| g_nodes().get(c.node as usize))
+        .and_then(baseband_client_class)
+}
+
+// The 24B156 boot-stage check looks up PCIControl without opening a client.
+// Count the first hit and miss separately. Never print guest dictionaries or modem data.
+fn note_pci_match(m: &Value, count: usize, notification: bool) {
+    let Some(provider) = m.get(b"IOProviderClass") else { return };
+    let (service, iface) = match provider.s.as_slice() {
+        b"AppleBasebandPCIControl" => (c"control", 0),
+        b"AppleBasebandPCIInterface" => {
+            let iface = m.get(b"ABPInterfaceProtocol").and_then(|v| crate::baseband::interface_id_by_name(&v.s));
+            (c"interface", iface.unwrap_or(0))
+        }
+        _ => return,
+    };
+    let key = 0x5043_4900_0000_0000
+        | (u64::from(iface) << 4)
+        | (u64::from(service == c"control") << 3)
+        | (u64::from(notification) << 2)
+        | (u64::from(count == 0) << 1);
+    if !said_before(key) {
+        let op = if notification { c"notify" } else { c"match" };
+        let name = program_name();
+        logf!(
+            "ikernel: baseband: PCI %s %s %s iface=%u matches=%zu",
+            name.as_ptr() as *const c_char,
+            op.as_ptr(),
+            service.as_ptr(),
+            iface,
+            count
+        );
+    }
 }
 
 fn add_environmental_sensors() {
@@ -2174,7 +2234,7 @@ fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
 }
 
 fn name_matches(n: &Node, want: &[u8]) -> bool {
-    if n.name == want {
+    if n.name == want || (want == b"AppleBasebandPCIInterface" && n.cls == want) {
         return true;
     }
     // name@unit
@@ -5446,7 +5506,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             if kind == Kobj::kIoConnect {
-                out.cstr(b"IOUserClient\0");
+                reply_cstr(out, baseband_connection_class(rq.kobj_data).unwrap_or(b"IOUserClient"));
                 return true;
             }
             if !need_node(out) {
@@ -5458,14 +5518,30 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         2801 => {
             // io_object_conforms_to
             let cls = rd.cstr();
+            if kind == Kobj::kIoConnect {
+                let conforms = baseband_connection_class(rq.kobj_data).is_some_and(|client| {
+                    cls == client
+                        || matches!(cls.as_slice(), b"IOUserClient" | b"IOService" | b"IORegistryEntry" | b"OSObject")
+                });
+                out.u32(u32::from(conforms));
+                return true;
+            }
             out.u32(u32::from(node >= 0 && conforms(&g_nodes()[node as usize], &cls)));
             true
         }
         2860 => {
             // io_object_get_superclass(main, obj_name)
             let cls = rd.cstr();
+            if cls == b"IOUserClient" {
+                reply_cstr(out, b"IOService");
+                return true;
+            }
             let mut sup: Vec<u8> = Vec::new();
             for nd in g_nodes().iter() {
+                if baseband_client_class(nd) == Some(cls.as_slice()) {
+                    reply_cstr(out, b"IOUserClient");
+                    return true;
+                }
                 for k in 0..nd.chain.len().saturating_sub(1) {
                     if nd.chain[k] == cls {
                         sup = nd.chain[k + 1].clone();
@@ -5528,6 +5604,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let found = match_all(&m);
+            note_pci_match(&m, found.len(), false);
             if log_on(Log::kMissing) {
                 let desc = nul_terminated(&describe(&m));
                 logf!("IOKit match %s -> %zu", desc.as_ptr() as *const c_char, found.len());
@@ -5552,6 +5629,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 )
             {
                 found = match_all(&m);
+                note_pci_match(&m, found.len(), true);
             }
             if log_on(Log::kMissing) {
                 let tc = nul_terminated(&type_);
@@ -5634,7 +5712,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if !need_node(out) {
                 return true;
             }
-            reply_cstr(out, &g_nodes()[node as usize].name);
+            reply_cstr(out, registry_name(&g_nodes()[node as usize]));
             true
         }
         2854 => {
@@ -5809,6 +5887,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnNotFound;
                 return true;
             };
+            if nm == b"bootstage"
+                && g_nodes()[node as usize].cls == b"AppleBasebandPCIControl"
+                && !said_before(0x5043_4900_0000_0200 | (val.num.min(3) << 1))
+            {
+                let name = program_name();
+                logf!("ikernel: baseband: PCI %s read bootstage=%llu", name.as_ptr() as *const c_char, val.num);
+            }
             let bytes = if rq.id == 2805 || rq.id == 2855 {
                 let mut x = Vec::new();
                 xml(&mut x, &val);
@@ -6388,15 +6473,24 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let async_ = rq.id == 2866;
-            // (wake_port, reference[*:8], ...): kept for selector 72's vsync callback; every
-            // other async call completes at once and they are dropped.
+            // Preserve the caller's count. An empty reference is not an async PCI read.
             let mut async_ref = [0u64; 8];
             let mut async_port = 0u32;
             let mut async_count = 0;
             if async_ {
+                if rd.left() < 4 {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
                 let nref = rd.u32();
+                // The fixed tail contains selector, four counts and four OOL address/size words.
+                const METHOD_HEADER: usize = 5 * 4 + 4 * 8;
+                if nref > async_ref.len() as u32 || rd.left() < nref as usize * 8 + METHOD_HEADER {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
                 async_count = nref;
-                for slot in async_ref.iter_mut().take(nref.min(8) as usize) {
+                for slot in async_ref.iter_mut().take(nref as usize) {
                     *slot = rd.u64();
                 }
                 if rq.nports != 0 {
@@ -6499,7 +6593,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     struct_out_cap,
                     async_port,
                     async_ref,
-                    async_ref_count: if async_ { 8 } else { 0 },
+                    async_ref_count: async_count,
                 };
                 let mut resp = crate::baseband::MethodResponse::default();
                 let r = crate::baseband::external_method(cn.baseband_handle, &req, &mut resp);
@@ -7011,6 +7105,146 @@ mod tests {
     use super::*;
 
     static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn baseband_pci_control_and_qmux_discovery_through_iokit() {
+        use crate::baseband::{self, ServiceKind};
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        let saved = std::mem::replace(
+            reg(),
+            Registry {
+                g_nodes: vec![Node {
+                    name: b"IOResources".to_vec(),
+                    cls: b"IOResources".to_vec(),
+                    chain: chain(&[b"IOResources", b"IOService", b"IORegistryEntry", b"OSObject"]),
+                    planes: 1,
+                    parent: -1,
+                    ..Default::default()
+                }],
+                g_loaded: true,
+                g_dt_root: -1,
+                g_battery: -1,
+                g_backlight: -1,
+            },
+        );
+        let old_iters = iters().len();
+        let old_conns = conns().len();
+        publish_baseband(baseband::service_specs());
+        let call = |kind, index, id, data: &[u8]| {
+            let req = Request {
+                id,
+                kobj_data: index,
+                data: data.as_ptr(),
+                data_size: data.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(kind, &req, &mut out));
+            assert_eq!(out.ret, 0, "IOKit request {id}");
+            out
+        };
+        let index = |reply: ReplySpec, kind| {
+            let mut data = 0;
+            assert_eq!(ipc::kobject_of(reply.ports[0], Some(&mut data)), kind);
+            assert_eq!(ipc::port_deallocate(reply.ports[0]), 0);
+            data
+        };
+        let string = |s: &[u8]| {
+            let mut data = ReplySpec::default();
+            reply_cstr(&mut data, s);
+            data.payload
+        };
+        let mut query = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut query, b"IOProviderClass", vstr(b"AppleBasebandPCIControl"));
+        let mut request = ReplySpec::default();
+        request.inband(&serialize(&query));
+        let control = index(call(Kobj::kIoMain, 0, 2880, &request.payload), Kobj::kIoObject);
+        assert_eq!(baseband_service_of_node(control as c_int), Some(ServiceKind::Control));
+        // TelephonyBasebandControllerIsBootStageDownABP reads the number before IOServiceOpen.
+        let mut property = ReplySpec::default();
+        reply_cstr(&mut property, b"");
+        reply_cstr(&mut property, b"bootstage");
+        property.u32(0);
+        let mut buffer = [0u8; 32];
+        property.u64(buffer.as_mut_ptr() as u64);
+        property.u64(buffer.len() as u64);
+        call(Kobj::kIoObject, control, 2889, &property.payload);
+        let mut stage = Value::default();
+        assert!(BinParser::new(&buffer).parse(&mut stage));
+        assert_eq!((stage.t, stage.bits, stage.num), (T::kNumber, 32, u64::from(baseband::bootstage())));
+
+        let check_client = |node, class: &[u8]| {
+            let conn = index(call(Kobj::kIoObject, node, 2862, &0u32.to_le_bytes()), Kobj::kIoConnect);
+            assert_eq!(index(call(Kobj::kIoConnect, conn, 2817, &[]), Kobj::kIoObject), node);
+            assert_eq!(call(Kobj::kIoConnect, conn, 2800, &[]).payload, string(class));
+            assert_eq!(call(Kobj::kIoMain, 0, 2860, &string(class)).payload, string(b"IOUserClient"));
+            for name in [class, b"IOUserClient", b"IOService"] {
+                assert_eq!(call(Kobj::kIoConnect, conn, 2801, &string(name)).payload, 1u32.to_le_bytes());
+            }
+            assert_eq!(call(Kobj::kIoConnect, conn, 2801, &string(b"AppleBaseband")).payload, 0u32.to_le_bytes());
+            if class == b"AppleBasebandPCIUserClient" {
+                // A wake port alone does not make selector 3 asynchronous. No data is queued.
+                let mut data = [0u8; 56];
+                data[4..8].copy_from_slice(&3u32.to_le_bytes());
+                let mut req = Request {
+                    id: 2866,
+                    kobj_data: conn,
+                    nports: 1,
+                    data: data.as_ptr(),
+                    data_size: data.len() as u32,
+                    ..Default::default()
+                };
+                req.ports[0] = 1;
+                let mut out = ReplySpec::default();
+                assert!(serve(Kobj::kIoConnect, &req, &mut out));
+                assert_eq!(out.ret, baseband::kIOReturnNotReady);
+                data[..4].copy_from_slice(&9u32.to_le_bytes());
+                let mut out = ReplySpec::default();
+                assert!(serve(Kobj::kIoConnect, &req, &mut out));
+                assert_eq!(out.ret, kIOReturnBadArgument);
+            }
+            call(Kobj::kIoConnect, conn, 2816, &[]);
+        };
+        check_client(control, b"AppleBasebandPCIControlUserClient");
+        set_prop(&mut query, b"IOProviderClass", vstr(b"AppleBasebandPCIInterface"));
+        for (proto, iface) in [(b"qmux1", baseband::OB_BB_IF_QMUX1), (b"qmux2", baseband::OB_BB_IF_QMUX2)] {
+            // 24B156 libIOABP supplies the protocol at the top level and omits the unit.
+            set_prop(&mut query, b"ABPInterfaceProtocol", vstr(proto));
+            let mut notify = ReplySpec::default();
+            reply_cstr(&mut notify, b"IOServiceFirstMatch");
+            notify.inband(&serialize(&query));
+            notify.u32(0);
+            let it = index(call(Kobj::kIoMain, 0, 2884, &notify.payload), Kobj::kIoIterator);
+            let node = index(call(Kobj::kIoIterator, it, 2802, &[]), Kobj::kIoObject);
+            assert_eq!(call(Kobj::kIoIterator, it, 2802, &[]).ports, [0]);
+            let mut terminate = ReplySpec::default();
+            reply_cstr(&mut terminate, b"IOServiceTerminate");
+            terminate.inband(&serialize(&query));
+            terminate.u32(0);
+            let it = index(call(Kobj::kIoMain, 0, 2884, &terminate.payload), Kobj::kIoIterator);
+            assert_eq!(call(Kobj::kIoIterator, it, 2802, &[]).ports, [0]);
+            assert_eq!(baseband_service_of_node(node as c_int), Some(ServiceKind::Interface(iface)));
+            assert_eq!(call(Kobj::kIoObject, node, 2810, &[]).payload, string(b"AppleBasebandPCIInterface"));
+            let mut qualified = query.clone();
+            let mut parent = Value { t: T::kDict, ..Default::default() };
+            set_prop(&mut parent, b"IOProviderClass", vstr(b"IOResources"));
+            set_prop(&mut qualified, b"IOParentMatch", parent);
+            set_prop(&mut qualified, b"IONameMatch", vstr(b"AppleBasebandPCIInterface"));
+            set_prop(&mut qualified, b"ABPInterfaceUnit", make_num(0, 32));
+            assert_eq!(match_all(&qualified), [node as c_int]);
+            set_prop(&mut qualified, b"ABPInterfaceUnit", make_num(1, 32));
+            assert!(match_all(&qualified).is_empty());
+            check_client(node, b"AppleBasebandPCIUserClient");
+        }
+        set_prop(&mut query, b"ABPInterfaceProtocol", vstr(b"sahara"));
+        assert!(match_all(&query).is_empty());
+        iters().truncate(old_iters);
+        conns().truncate(old_conns);
+        *reg() = saved;
+    }
 
     #[test]
     fn iomfb_power_requires_one_scalar_before_changing_the_panel() {

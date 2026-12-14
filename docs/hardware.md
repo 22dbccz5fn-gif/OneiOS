@@ -5860,3 +5860,21 @@ The SM-S948B can explicitly request the existing native modem bridge under the [
 The native 24B156 display bridge reports the swap ID and Mach handoff time through
 type 3 frame-info notifications. See [the native runtime notes](native-runtime.md#lock-screen-frame-info-on-24b156)
 for the selector contract and lock-screen validation steps. Host-tested only.
+
+### Identifying the mobile data slot
+
+The cellular parser requires a unique connected data slot. Without a
+telephony registry it can use a single READY SIM. If the route points
+to a modem but the slot is ambiguous or absent, the snapshot labels
+the data SIM unconfirmed. It no longer attributes the route to SIM1.
+Use `oneios-tool phone hw --out logs/phone-hw` in One UI for the list
+of Binder and HIDL interfaces and the declared telephony features.
+GNSS positioning alone does not imply satellite communications.
+
+The SM-S928B on One UI declared `android.hardware.telephony.satellite`
+and resolved `android.telephony.satellite.SatelliteService` to
+`com.android.phone/com.android.internal.telephony.SamsungSatelliteService`
+on 2026-12-14. The inventory lists two IRadioNetwork slots. The package
+depends on Android's phone process, which is unavailable during native
+takeover. No standalone satellite Binder endpoint was identified.
+This does not verify an NTN subscription or a native satellite transport.

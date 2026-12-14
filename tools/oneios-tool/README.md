@@ -3002,6 +3002,8 @@ that one named node: the bridge's own search of `tsp*` folders is not repeated h
 gives iOS the pen (`ONEIOS_PEN_IC=1`); this is the check and the fix by hand. Unit-tested (the scripts name only
 that node); the stand-in phone (`tests/phone`) has no `sec_epen` node, and the commands have not run on the phone.
 
+The inventory includes `services.txt` (Binder and HIDL interfaces) and `telephony-features.txt` (declared telephony, satellite and GPS features). `satellite-service.txt` lists packages resolving the Android satellite service intent. These named queries do not dump subscriptions. An interface or feature does not establish carrier registration or satellite provisioning.
+
 **`phone hw [--out DIR]`** (2026-11-28, from YumikoHayamato/OneiOS `9ff6bbd9`; `crates/oneios-phone/src/hw.rs`). Read
 only, refused during a session: the phone's hardware as its running kernel was given it, the first facts of a new port
 (beside `tools/probe/s25-probe.sh`; [device porting guide](../../docs/porting.md)). Into DIR

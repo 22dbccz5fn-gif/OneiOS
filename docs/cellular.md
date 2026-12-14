@@ -370,3 +370,14 @@ followed by six startup callbacks. The first minute contained only
 platform and IP appender opens. No PCI control or PCI interface open
 was recorded. This establishes host-side NAS discovery only. Carrier
 registration, calls, data and clearance of the cellular alert remain open.
+
+### Native PCI service discovery
+
+The native registry returns AppleBasebandPCIInterface for PCI interface
+name queries, retains channel aliases and exposes the class hierarchy
+of the opened user client. Async calls use the supplied reference count.
+Host tests cover control discovery and both QMUX interfaces. On 24B156,
+CommCenter can query the control service's bootstage without opening a
+control client. Check for `PCI CommCenter read bootstage=3`, interface
+matches, a kind 2 open on interface 4 or 5 and bidirectional QMUX traffic.
+Host link readiness does not establish a working guest channel.

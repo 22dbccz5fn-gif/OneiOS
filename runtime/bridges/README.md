@@ -237,3 +237,7 @@ volume on the speaker was index N of M; set to the maximum for the session: ...`
 end `... put back to index N of M (status S)`. `ONEIOS_AUDIO_HOST_VOLUME=keep`: not touched (One UI's media volume,
 the path before). Beside One UI (system_server runs: `bridgectl audio`) it is not touched either (`... kept:
 system_server runs`): there the volume is AudioService's.
+
+The cell bridge distinguishes a modem route from a confirmed data slot.
+See [Identifying the mobile data slot](../../docs/hardware.md#identifying-the-mobile-data-slot)
+for the fallback when Android's telephony registry is unavailable.

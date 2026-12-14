@@ -25,7 +25,10 @@ use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{offset_of, size_of, zeroed, MaybeUninit};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use sha2::{Digest, Sha384};
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -605,6 +608,57 @@ pub fn dt_baseband_defaults() -> DtBasebandProps {
     DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(DtBasebandProps::default_v54ap)
 }
 
+// 24B156 BootControllerLegacy::prepare stats personalizedFirmwarePath() before it
+// can call PowerOnModem. MSU resolves data type 1 relative to the boot manifest.
+// The Android modem boots its own firmware. Describe that binding in the native
+// root, with no Apple ticket, downloader, or claim about the current link state.
+pub(crate) fn prepare_preboot(root: &Path, registry: &[u8], props: &DtBasebandProps) -> io::Result<[u8; 48]> {
+    // sync-v54 supplies gsm.version.baseband. Its fallback isn't a firmware observation.
+    let version = props
+        .firmware_version
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "1.50.01" && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| io::Error::other("missing host modem version"))?;
+    if registry.is_empty() || !props.chipset.eq_ignore_ascii_case("mav25") {
+        return Err(io::Error::other("missing registry or unsupported modem"));
+    }
+    let manifest = format!(
+        "OneiOS native boot v1\nguest=iPhone18,2/24B156\nregistry-sha384={:X}\ntransport=OBB1/QRTR\nfirmware-owner=Android\nbaseband-version={version}\n",
+        Sha384::digest(registry),
+    );
+    let digest = Sha384::digest(manifest.as_bytes());
+    let key = format!("{digest:X}");
+    let mut dir = root.to_owned();
+    // Single-threaded before the first fork. Never follow guest symlinks with
+    // the host's path semantics, including ones left by a previous session.
+    for part in ["private", "preboot", &key, "usr", "local", "standalone", "firmware", "Baseband", "Mav25"] {
+        dir.push(part);
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::other("non-directory in native Preboot path")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir(&dir)?,
+            Err(e) => return Err(e),
+        }
+    }
+    let file = dir.join("oneios-boot.manifest");
+    match std::fs::File::create_new(&file) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(manifest.as_bytes()) {
+                let _ = std::fs::remove_file(&file);
+                return Err(e);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = file.symlink_metadata()?;
+            if !meta.is_file() || meta.len() != manifest.len() as u64 || std::fs::read(&file)? != manifest.as_bytes() {
+                return Err(io::Error::other("conflicting native boot manifest"));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(digest.into())
+}
+
 fn parse_u32_auto(s: &str) -> Option<u32> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -656,7 +710,10 @@ pub const MOBILEGESTALT_CACHE_REL: &str =
     "private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
 pub const MOBILEGESTALT_MARKER_REL: &str = "private/var/oneios/mobilegestalt-baseband-identity";
 const LAUNCHD_DISABLED_PLIST_REL: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
-const COMMCENTER_LABELS: [&str; 2] = ["com.apple.CommCenter", "com.apple.CommCenterMobileHelper"];
+// Keep in step with fwprep's CELLULAR_DISABLED_LABELS. The launchd job
+// definition still controls activation (CallKit listeners are on demand).
+const COMMCENTER_LABELS: [&str; 3] =
+    ["com.apple.CommCenter", "com.apple.CommCenterMobileHelper", "com.apple.telephonyutilities.callservicesd"];
 
 fn file_stamp(path: &std::path::Path) -> (u64, u64) {
     let Ok(md) = std::fs::metadata(path) else {
@@ -730,7 +787,7 @@ pub fn sync_mobilegestalt_cache_in_root(
     removed
 }
 
-/// Ensures `com.apple.CommCenter` and `com.apple.CommCenterMobileHelper` are not disabled in an
+/// Ensures CommCenter, its mobile helper and callservicesd are not disabled in an
 /// XML `private/var/db/com.apple.xpc.launchd/disabled.plist` when `baseband.sock` is available.
 /// Leaves binary plists (`bplist00`) untouched. Returns `true` if the plist was updated.
 pub fn ensure_commcenter_enabled_in_root(root: &std::path::Path) -> bool {
@@ -810,7 +867,7 @@ pub fn init() {
                     logf!("ikernel: baseband: invalidated stale MobileGestalt cache (bb=%u)", u32::from(avail));
                 }
                 if enabled_cc {
-                    logf!("ikernel: baseband: enabled CommCenter in launchd disabled.plist");
+                    logf!("ikernel: baseband: restored cellular jobs in launchd disabled.plist");
                 }
             }
             #[cfg(test)]
@@ -3346,6 +3403,7 @@ mod tests {
             "<plist version=\"1.0\">\n<dict>\n",
             "\t<key>com.apple.CommCenter</key>\n\t<true/>\n",
             "\t<key>com.apple.CommCenterMobileHelper</key>\n\t<true/>\n",
+            "\t<key>com.apple.telephonyutilities.callservicesd</key>\n\t<true/>\n",
             "\t<key>com.apple.nfcd</key>\n\t<true/>\n",
             "</dict>\n</plist>\n",
         );
@@ -3354,6 +3412,7 @@ mod tests {
         let updated = std::fs::read_to_string(&plist).unwrap();
         assert!(updated.contains("<key>com.apple.CommCenter</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.CommCenterMobileHelper</key>\n\t<false/>"));
+        assert!(updated.contains("<key>com.apple.telephonyutilities.callservicesd</key>\n\t<false/>"));
         assert!(updated.contains("<key>com.apple.nfcd</key>\n\t<true/>"));
         // Idempotent second call.
         assert!(!ensure_commcenter_enabled_in_root(&root));
@@ -3365,6 +3424,60 @@ mod tests {
         assert_eq!(std::fs::read(&plist).unwrap(), bplist);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preboot_tracks_registry_and_real_host_version_and_preserves_other_files() {
+        let root = std::env::temp_dir().join(format!(
+            "oneios-preboot-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut props = DtBasebandProps::default_v54ap();
+        let registry = b"registry for first boot";
+        assert!(prepare_preboot(&root, registry, &props).is_err());
+        props.firmware_version = Some("1.50.01".into());
+        assert!(prepare_preboot(&root, registry, &props).is_err());
+        assert!(!root.join("private").exists());
+        props.firmware_version = Some("S928BXXU4AYB1".into());
+        let digest = prepare_preboot(&root, registry, &props).unwrap();
+        // MSUDataAccessor uses %02X per byte. BootControllerLegacy checks the directory.
+        let key = digest.iter().map(|byte| format!("{byte:02X}")).collect::<String>();
+        let dir = root.join("private/preboot").join(key).join("usr/local/standalone/firmware/Baseband/Mav25");
+        let file = dir.join("oneios-boot.manifest");
+        let manifest = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(Sha384::digest(&manifest)[..], digest);
+        assert!(manifest.contains("firmware-owner=Android\nbaseband-version=S928BXXU4AYB1\n"));
+        assert!(manifest.contains(&format!("registry-sha384={:X}", Sha384::digest(registry))));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(prepare_preboot(&root, registry, &props).unwrap(), digest);
+        assert_ne!(prepare_preboot(&root, b"updated registry", &props).unwrap(), digest);
+        props.firmware_version = Some("S928BXXS6EZJ1".into());
+        assert_ne!(prepare_preboot(&root, registry, &props).unwrap(), digest);
+        props.firmware_version = Some("S928BXXU4AYB1".into());
+        std::fs::write(&file, b"other content").unwrap();
+        assert!(prepare_preboot(&root, registry, &props).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"other content");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preboot_does_not_follow_guest_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "oneios-preboot-link-{}-{}",
+            std::process::id(),
+            NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        let outside = root.join("other");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("private/preboot")).unwrap();
+        let mut props = DtBasebandProps::default_v54ap();
+        props.firmware_version = Some("S928BXXU4AYB1".into());
+        assert!(prepare_preboot(&root, b"registry", &props).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

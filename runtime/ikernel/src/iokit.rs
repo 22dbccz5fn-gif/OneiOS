@@ -8,7 +8,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use crate::global::Global;
+use crate::global::{cbuf, Global};
 use crate::shm;
 
 mod awdl;
@@ -176,33 +176,37 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe { *g_latest_motion.get() = shm::make::<LatestMotion>(1) };
-    invalidate_stale_front_camera_gestalt_cache();
+    prepare_registry();
 }
 
-/// If an existing staged `registry.bin` still carries `/product/front-cam-rotation-isp` (e.g.
-/// V54AP's 270 deg Charleston portrait-sensor flag), unlink the cached MobileGestalt plist once
-/// before `launchd` starts so `MobileGestaltHelper` refreshes `FrontCameraRotationForISP` to 0
-/// after `sanitize_camera_orientation()` strips the property from the in-memory registry.
-fn invalidate_stale_front_camera_gestalt_cache() {
+static NATIVE_BOOT_HASH: std::sync::OnceLock<[u8; 48]> = std::sync::OnceLock::new();
+
+/// Read the staged registry once before launchd and share the native boot digest across forks.
+fn prepare_registry() {
     let mut reg_hp = [0u8; path::kMax];
-    path::resolve(c"/System/Library/Caches/idroid/registry.bin", true, &mut reg_hp, None, None);
-    // SAFETY: NUL-terminated host path.
-    let fd = unsafe { libc::open(reg_hp.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
+    if path::resolve(c"/System/Library/Caches/idroid/registry.bin", true, &mut reg_hp, None, None) != 0 {
         return;
     }
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 16384];
-    loop {
-        // SAFETY: reading into `tmp`.
-        let r = unsafe { libc::read(fd, tmp.as_mut_ptr().cast(), tmp.len()) };
-        if r <= 0 {
-            break;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(buf) = std::fs::read(std::ffi::OsStr::from_bytes(cbuf(&reg_hp).to_bytes())) else { return };
+    if crate::baseband::is_available()
+        && identity::get().machine() == c"iPhone18,2"
+        && identity::get().os_build() == c"24B156"
+    {
+        let root = std::path::Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
+        match crate::baseband::prepare_preboot(root, &buf, &crate::baseband::dt_baseband_defaults()) {
+            Ok(hash) => {
+                let _ = NATIVE_BOOT_HASH.set(hash);
+                logf!("ikernel: baseband: native Preboot manifest ready (Mav25, Android-managed)");
+            }
+            Err(e) => {
+                let reason = std::ffi::CString::new(e.to_string()).unwrap_or_default();
+                logf!("ikernel: baseband: native Preboot unavailable (%s)", reason.as_ptr());
+            }
         }
-        buf.extend_from_slice(&tmp[..r as usize]);
     }
-    // SAFETY: closing our descriptor.
-    unsafe { libc::close(fd) };
+    // Older V54AP registries carry a 270 degree camera rotation. Force MobileGestalt to
+    // refresh once after sanitize_camera_orientation strips it from the in-memory tree.
     const NEEDLE: &[u8] = b"front-cam-rotation-isp";
     if !buf.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
         return;
@@ -1716,9 +1720,24 @@ fn add_baseband() {
     publish_baseband(crate::baseband::register_services());
 }
 
+fn publish_native_boot_hash(chosen: &mut Value, hash: &[u8; 48]) {
+    // Preserve a root's own boot metadata. An all-zero DT template has no digest.
+    let key = b"boot-manifest-hash";
+    if chosen.get(key).is_none_or(|v| v.t == T::kData && v.s.iter().all(|&b| b == 0)) {
+        set_prop(chosen, key, vbytes(hash));
+    }
+}
+
 fn publish_baseband(specs: Vec<crate::baseband::ServiceSpec>) {
     if specs.is_empty() {
         return;
+    }
+    if let Some(hash) = NATIVE_BOOT_HASH.get() {
+        let chosen = from_path(b"IODeviceTree:/chosen");
+        let asmb = from_path(b"IODeviceTree:/chosen/asmb");
+        if chosen >= 0 && (asmb < 0 || g_nodes()[asmb as usize].props.get(b"lp-nsih").is_none()) {
+            publish_native_boot_hash(&mut g_nodes()[chosen as usize].props, hash);
+        }
     }
     let defs = crate::baseband::dt_baseband_defaults();
     let mut chipset_z = defs.chipset.as_bytes().to_vec();
@@ -7109,6 +7128,25 @@ mod tests {
     use super::*;
 
     static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn baseband_manifest_is_binary_chosen_data_and_preserves_existing_metadata() {
+        let mut chosen = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut chosen, b"display-scale", vbytes(&3u32.to_le_bytes()));
+        let digest = [0xc3; 48];
+        publish_native_boot_hash(&mut chosen, &digest);
+        let mut decoded = Value::default();
+        assert!(BinParser::new(&serialize(&chosen)).parse(&mut decoded));
+        let hash = decoded.get(b"boot-manifest-hash").unwrap();
+        assert_eq!(hash.t, T::kData);
+        assert_eq!(hash.s, digest);
+        publish_native_boot_hash(&mut chosen, &[0x37; 48]);
+        assert!(equal(&chosen, &decoded));
+        set_prop(&mut chosen, b"boot-manifest-hash", vbytes(&[0; 48]));
+        publish_native_boot_hash(&mut chosen, &digest);
+        assert!(equal(&chosen, &decoded));
+        assert_eq!(chosen.get(b"display-scale").unwrap().s, 3u32.to_le_bytes());
+    }
 
     #[test]
     fn baseband_pci_control_and_qmux_discovery_through_iokit() {

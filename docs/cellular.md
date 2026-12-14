@@ -415,3 +415,42 @@ subscriptions and disabled satellite support and satellite messaging on both slo
 Samsung's declared satellite service depends on the Android phone process, unavailable during
 Takeover. No independent satellite transport was identified. Neither carrier registration
 nor satellite availability can be inferred from NAS discovery.
+
+### Native Preboot lookup on 24B156
+
+[Boot 33](https://github.com/akshaynexus/OneiOS/commit/7fa0230cee0cf8c121356d9436d6b5388360c7f6)
+shows the two manager writes at lines 240 and 701 of
+`out/session-logs/2026-12-14/boot33/final.log`. The log alone cannot identify the cause
+of the 90-second interval. The local 24B156 cache shows a prerequisite for the power request.
+`BootModule::boot_sync` calls `BootControllerLegacy::prepare` before `bootModem`.
+Preparation calls `stat64` on `capabilities::radio::personalizedFirmwarePath()` and fails
+if the directory is missing. For Mav25, MSUDataAccessor resolves personalized data type 1
+under `/private/preboot/<uppercase digest>/usr/local/standalone/firmware/Baseband`,
+then TelephonyCapabilities appends `/Mav25`. MSU reads `/chosen/asmb lp-nsih` first
+and falls back to `/chosen boot-manifest-hash`.
+
+A native iPhone18,2 / 24B156 root with a baseband socket and a host firmware version
+from `sync-v54` now gets a local `oneios-boot.manifest` in that Mav25 directory before
+launchd starts. It records Android firmware ownership, the transport, the staged firmware
+version and SHA-384 of the staged registry. The directory key and the 48-byte DeviceTree
+property are SHA-384 of that manifest. Existing nonzero boot hashes and local policy data
+take precedence. Missing firmware versions, the sync fallback `1.50.01`, conflicting
+manifest contents and symlinks in the directory path prevent publication of the new digest.
+The manifest contains no Apple firmware or signatures. Verified boot, modem power, NAS
+discovery, interface ownership and SIM policy are unchanged.
+
+With the socket present, the runtime also clears stale XML launchd disable entries for
+`com.apple.telephonyutilities.callservicesd` alongside CommCenter and its helper.
+[The sync-v54 launchd policy](https://github.com/akshaynexus/OneiOS/commit/4804d11673fefc96d55f6fcc1b729e7bbc288fd2)
+keeps the CallKit listeners on demand. Binary disable plists are left untouched.
+
+Host checks passed with `cd runtime/ikernel && cargo test --locked` (248 tests) and
+`cd runtime && cargo test --locked -p xnuhost -p onebridges --lib baseband` (18 tests),
+each from the repository root. `oneios-tool build ikernel rust --out out/bb33/arm64`
+built the Android binary. For an already synced root, stage `bin/ikernel` alone for
+the Preboot change. No image rebuild is needed. Reverting that binary stops publishing
+the new digest. The manifest can remain on disk.
+
+Check for `native Preboot manifest ready`, then separately for `PowerOnModem on=1`,
+`host state link=1 stage=3`, an interface open with `kind=2 iface=4` or `5`, and
+nonzero QMUX TX and RX. Directory preparation alone proves none of the later steps.

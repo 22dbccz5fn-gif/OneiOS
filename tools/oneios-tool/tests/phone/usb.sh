@@ -10,6 +10,7 @@
 #     gets its UDC back; adb dropped from the gadget and adbd stopped are put back; a cable whose UDC never leaves
 #     "not attached" is re-armed (sys.usb.config none, then One UI's), twice per plug-in at most; it ends on
 #     usb-watch.off and when the session is over; with USB debugging off it does nothing;
+#   - Android takeover replaces accessory,adb with adb using the same re-arm budget and restores One UI's config;
 #   - the return (oneios_return.sh --usb-restore) puts back only what differs, through init or by the UDC file;
 #   - the session's order: the record in step 1, the watcher after the framework's stop, the watcher ended in the
 #     return's first step and the restore before One UI's zygote starts; no listing of /sys/class/udc or the gadget.
@@ -159,6 +160,48 @@ SH
   wait_for 10 sh -c "! kill -0 $wp" && grep -q "the session is over: the watcher ends" "$U/usb2.log" && ok "usb watcher: ends when the return begins" ||
     { bad "usb watcher: did not end with the session"; kill "$wp" 2>/dev/null; }
   wait "$wp" 2>/dev/null; echo running > "$C/state"
+
+  # Keep the debuggable gadget without Android Open Accessory during takeover.
+  props; echo takeover > "$C/base/mode"
+  setp sys.usb.config accessory,adb; setp sys.usb.state accessory,adb; setp persist.sys.usb.config accessory,adb
+  run_sw --usb-save > /dev/null 2>&1
+  rm -f "$C/usb-watch.off" "$U/log/sleep"
+  run_sw --usb-watch > "$U/usb-aoa.log" 2>&1 & wp=$!
+  wait_for 10 grep -qx 'sys.usb.config adb' "$U/log/setprop" &&
+    grep -q "Android Open Accessory in sys.usb.config 'accessory,adb': re-armed" "$U/usb-aoa.log" &&
+    [ "$(setprops)" = 'sys.usb.config none|sys.usb.config adb|' ] &&
+    [ "$(prop sys.usb.state)" = adb ] && [ "$(prop init.svc.adbd)" = running ] &&
+    [ "$(prop persist.sys.usb.config)" = accessory,adb ] && grep -qx 'config=accessory,adb' "$C/base/usb" &&
+    ok "usb watcher: takeover switches accessory,adb to adb and keeps One UI's baseline" ||
+    bad "usb watcher: takeover accessory config" "$(setprops)"
+
+  # Catch an active accessory configuration even when the requested config is already adb.
+  setp sys.usb.state adb,accessory
+  wait_for 10 grep -q "Android Open Accessory in sys.usb.state 'adb,accessory': re-armed.*2 of 2" "$U/usb-aoa.log" &&
+    wait_for 10 grep -qx 'sys.usb.state=adb' "$U/props" &&
+    ok "usb watcher: takeover clears the active accessory state even with adb requested" ||
+    bad "usb watcher: takeover accessory state" "$(setprops)"
+  setp sys.usb.config accessory,adb; setp sys.usb.state accessory,adb
+  p0=$(polls); wait_for 10 polls_past $((p0 + 12))
+  [ "$(setprops)" = 'sys.usb.config none|sys.usb.config adb|sys.usb.config none|sys.usb.config adb|' ] &&
+    ok "usb watcher: takeover accessory retains the two-rearm budget" ||
+    bad "usb watcher: takeover accessory re-arm budget" "$(setprops)"
+  touch "$C/usb-watch.off"; wait_for 10 sh -c "! kill -0 $wp"; wait "$wp" 2>/dev/null
+  setp sys.usb.config adb; setp sys.usb.state adb
+  check "usb return: restores One UI's saved accessory configuration" 0 "usb: sys.usb.config adb -> accessory,adb" \
+    env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ "$(prop sys.usb.state)" = accessory,adb ] && [ "$(prop init.svc.adbd)" = running ] &&
+    ok "usb return: accessory and adb both restored" || bad "usb return: accessory state" "$(setprops)"
+
+  # Hosted sessions use their ordinary saved USB functions.
+  rm -f "$C/base/mode" "$C/usb-watch.off" "$U/log/sleep" "$U/log/setprop"
+  run_sw --usb-watch > "$U/usb-hosted-aoa.log" 2>&1 & wp=$!
+  wait_for 10 polls_past 10
+  touch "$C/usb-watch.off"; wait_for 10 sh -c "! kill -0 $wp"; wait "$wp" 2>/dev/null
+  [ ! -e "$U/log/setprop" ] && [ "$(prop sys.usb.state)" = accessory,adb ] &&
+    ok "usb watcher: hosted sessions keep One UI's accessory configuration" ||
+    bad "usb watcher: accessory guard escaped takeover mode" "$(setprops)"
+
   # USB debugging off at the switch
   props; printf '%s\n' "sys.usb.config=mtp" "sys.usb.state=mtp" "persist.sys.usb.config=mtp" "sys.usb.controller=$CTRL" "init.svc.adbd=stopped" > "$U/props"
   run_sw --usb-save > /dev/null 2>&1

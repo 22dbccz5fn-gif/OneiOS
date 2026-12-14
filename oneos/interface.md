@@ -468,17 +468,23 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    host ports on Samsung `sec-battery`) and logs the full gadget state when the cable changes or every 30 s when
    different. Unplugged puts it offline immediately (zero writes while unplugged); two consecutive online samples are
    required to come online (so a single-sample VBUS bounce never triggers writes or resets the re-arm budget). Online,
-   at most one repair every 21 s, each only back to One UI's own values: adb gone from `sys.usb.config` (One UI's
-   config again); `adbd` not running (`ctl.start adbd`); the UDC file empty (One UI's `sys.usb.controller` written into
+   at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects
+   `adb` alone for the session. If `sys.usb.config` or `sys.usb.state` reports `accessory`, the watcher re-arms the
+   gadget through `none` and the session config. This takes Android Auto's Android Open Accessory function out of
+   the gadget while retaining Android's USB ADB transport. Apple USB pairing and usbmux require a separate transport.
+   [Android Open Accessory protocol](https://source.android.com/docs/core/interaction/accessories/protocol)
+   Other repairs restore adb gone from `sys.usb.config` (session config again), restart a stopped
+   `adbd` (`ctl.start adbd`), or bind the UDC when its file is empty (One UI's `sys.usb.controller` written into
    it even when the switch happened unplugged with an empty UDC, once FunctionFS is ready on configfs phones,
    falling through immediately to a `none` -> config re-arm if the kernel rejects the write); online for 15 s with `sys.usb.state` missing `adb`,
    `/sys/class/udc/<sys.usb.controller>/state` still `not attached`, `attached` or `powered`, or `sys.usb.configfs=1`
-   with `sys.usb.ffs.ready != 1` (`sys.usb.config none`, then One UI's config, then writing the UDC if still empty;
+   with `sys.usb.ffs.ready != 1` (`sys.usb.config none`, then the session config, then writing the UDC if still empty;
    twice per debounced plug-in at most, so a wall charger that never enumerates is left alone). With USB debugging off
    it does nothing.
 3. **At the return** the watcher ends in step 1 (`control/usb-watch.off`, then its pid; it also ends on the state
    `returning`), and in step 4, before One UI's zygote starts, `usb_restore` puts `sys.usb.config` (with its triggers),
-   `adbd` and the UDC file back where they differ from the record if debugging was enabled at the switch. It checks
+   `adbd` and the UDC file back where they differ from the record if debugging was enabled at the switch. This
+   restores an `accessory,adb` config saved before takeover. It checks
    FunctionFS readiness before a manual configfs bind (`return.log`: `usb: before the restore: ...`,
    `usb: after the restore: ...`). Logged only; never a reason for the failsafe. **adb over USB is not back with
    `usb_restore` alone**: One UI's own framework sets the gadget up again when it starts (at UsbDeviceManager's start

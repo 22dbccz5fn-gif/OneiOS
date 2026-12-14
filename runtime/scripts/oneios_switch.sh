@@ -36,7 +36,7 @@
 # software watchdog closed and fed, the cgroup oneios_session (xnuhost's own),
 # OneOS's boot screen on a surfaceflinger layer until the guest's first frame,
 # and, with USB debugging on, the USB watcher's repairs (sys.usb.config, adbd
-# and the gadget's UDC, each only back to One UI's own value).
+# and the gadget's UDC, using adb alone when the takeover's saved config has Android Open Accessory).
 #
 # The ways back to One UI, none of which needs anything from the guest
 # (docs/oneios.md, "Getting back to One UI"):
@@ -1011,17 +1011,19 @@ pol_name() { pn=${1#/sys/devices/system/cpu/cpufreq/}; echo "${pn%/scaling_max_f
 # session nobody re-arms the gadget: whatever unbinds it, or drops adb from it,
 # stays (the S24 Ultra, 2026-11-13: a cable plugged in during the session, and
 # the Mac saw no USB device at all). usb_save records it while One UI is whole
-# (control/base/usb); the session's USB watcher (--usb-watch) keeps adb on it,
-# with One UI's own values only; the return puts back what differs.
+# (control/base/usb); the session's USB watcher (--usb-watch) keeps adb on it.
+# The return puts back any recorded values that differ.
 # Only named files and properties: sys.usb.controller names the UDC, and
-# /sys/class/udc is never listed. Nothing is written but sys.usb.config (One
-# UI's value), ctl.start adbd and the gadget's UDC file (One UI's controller).
+# /sys/class/udc is never listed. The watcher writes only sys.usb.config, ctl.start
+# adbd and the gadget's UDC file (One UI's controller). During Android takeover,
+# the session config must exclude Android Open Accessory.
 UDC_FILE="$T/config/usb_gadget/g1/UDC"
 usb_read() { head -c 64 "$1" 2>/dev/null | tr -d '\n'; }      # one named file, one line
 usb_name() { # a controller name that is one path component, else nothing
     case "$1" in ''|.|..|*/*|*[!A-Za-z0-9._:-]*) echo "" ;; *) echo "$1" ;; esac
 }
 usb_has_adb() { case ",$1," in *,adb,*) return 0 ;; esac; return 1; }
+usb_has_accessory() { case ",$1," in *,accessory,*) return 0 ;; esac; return 1; }
 usb_now() { # the gadget as it is now, on one line
     _uc=$(usb_name "$(getprop sys.usb.controller)")
     _us=""; [ -z "$_uc" ] || _us=$(usb_read "$T/sys/class/udc/$_uc/state")
@@ -1219,13 +1221,14 @@ case "$MODE" in
         # Unplugged puts it offline at once: no repair at all while unplugged. Two
         # online samples in a row bring it online again (a one-sample VBUS bounce
         # does not, and does not reset the re-arm budget). Online, at most one
-        # repair every 21 s, in this order: adb gone from sys.usb.config (One UI's
-        # value again); adbd not running (ctl.start adbd); the UDC file empty
+        # repair every 21 s, in this order: Android Open Accessory active during
+        # takeover (re-arm without accessory); adb gone from sys.usb.config (session
+        # config again); adbd not running (ctl.start adbd); the UDC file empty
         # (One UI's controller written, even when the switch happened unplugged,
         # falling through to a re-arm if the kernel rejects the write); online for
         # 15 s with sys.usb.state missing adb, the UDC still "not attached",
         # "attached" or "powered", or configfs ffs.ready != 1 (sys.usb.config none,
-        # then One UI's: init or the HAL binds it again; twice per debounced
+        # then the session config: init or the HAL binds it again; twice per debounced
         # plug-in at most, so a charger that never enumerates is left alone). Not
         # with USB debugging off at the switch. Ends on control/usb-watch.off, or
         # when the session is over. Not the way back: nothing of the return waits
@@ -1237,6 +1240,11 @@ case "$MODE" in
         CFG=$(conf "$U" config)
         usb_has_adb "$CFG" || CFG=$(conf "$U" persist)
         usb_has_adb "$CFG" || CFG=adb
+        BLOCK_AOA=0
+        if [ "$(cat "$CTL/base/mode" 2>/dev/null)" = takeover ]; then
+            BLOCK_AOA=1
+            usb_has_accessory "$CFG" && CFG=adb
+        fi
         CTRL=$(usb_name "$(conf "$U" controller)")
         [ -n "$CTRL" ] || CTRL=$(usb_name "$(getprop sys.usb.controller)")
         BOUND=$(conf "$U" udc)
@@ -1305,7 +1313,11 @@ case "$MODE" in
             if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
                 cfg=$(getprop sys.usb.config)
                 b=$(usb_read "$UDC_FILE"); [ "$b" != none ] || b=""
-                if ! usb_has_adb "$cfg"; then
+                if [ "$BLOCK_AOA" = 1 ] && usb_has_accessory "$cfg"; then
+                    if [ $tries -lt 2 ]; then
+                        usb_rearm_gadget "Android Open Accessory in sys.usb.config '$cfg'"
+                    fi
+                elif ! usb_has_adb "$cfg"; then
                     usay "adb is gone from the gadget (config '$cfg'): sys.usb.config $CFG again$OFF"
                     act setprop sys.usb.config "$CFG"; fix=$n
                 elif [ "$(getprop init.svc.adbd)" != running ]; then
@@ -1331,7 +1343,9 @@ case "$MODE" in
                     ust=$(getprop sys.usb.state)
                     st=$(usb_read "$T/sys/class/udc/$CTRL/state")
                     reason=""
-                    if [ -n "$ust" ] && ! usb_has_adb "$ust"; then
+                    if [ "$BLOCK_AOA" = 1 ] && usb_has_accessory "$ust"; then
+                        reason="Android Open Accessory in sys.usb.state '$ust'"
+                    elif [ -n "$ust" ] && ! usb_has_adb "$ust"; then
                         reason="sys.usb.state is '$ust' (no adb; config '$cfg')"
                     else
                         case "$st" in

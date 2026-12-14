@@ -1517,10 +1517,16 @@ fn native_passthrough() {
         // A 170 ms burst after priming exceeds the hosted drift controller's soft backlog limit.
         play(&expected[..8192 * 2], 8192 * 2);
         play(&[i16::MAX, i16::MIN], 2);
+        // Boot 37 lost 32,816 frames after filling the 24,000-frame ring. Reproduce more
+        // than that backlog at once on the physical route, with a nonzero wrap offset.
+        let large_burst = hal == Hal::MmapExclusive && !dead && !stall;
+        if large_burst {
+            play(&expected, expected.len());
+        }
         let stats = run.stats();
         assert_eq!((stats.slips_up, stats.slips_down, stats.silence, stats.dropped), (0, 0, 0, 0));
-        assert_eq!(stats.underruns, 3);
-        assert_eq!(stats.played as usize * 2, expected.len() + 8192 * 2 + 2);
+        assert_eq!(stats.underruns, if large_burst { 4 } else { 3 });
+        assert_eq!(stats.played as usize * 2, expected.len() * (1 + usize::from(large_burst)) + 8192 * 2 + 2);
         assert_eq!(stats.played, stats.r#in);
         assert_eq!(fake.last_out().mmap, hal == Hal::MmapExclusive && !dead && !stall);
         assert_eq!(fake.k().out_opens, if dead || stall { 2 } else { 1 });

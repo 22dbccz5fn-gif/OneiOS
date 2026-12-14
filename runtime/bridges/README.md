@@ -60,7 +60,8 @@ server list while offline. The [AirPlay checks](../../docs/airdrop.md) cover Bon
 On native iKernel, `baseband/backend/serving.rs` borrows a private NAS client
 before QMUX1 carries guest requests. Only a validated Get Serving System reply
 on the physical backend can establish [host-managed firmware](../../docs/cellular.md#host-managed-modem-startup).
-The guest must open its own operating channel. There is no periodic status poll.
+The guest must open its own operating channel. A [separate discovery context](baseband/README.md)
+keeps the NAS watcher alive across guest interface closes. There is no periodic status poll.
 
 ## Into xnuhost (bridges -> booter)
 
@@ -257,12 +258,14 @@ system_server runs`): there the volume is AudioService's.
 Native iKernel playback starts on the first complete IDAU frame. For 48 kHz interleaved stereo S16,
 `AU_START_PASSTHROUGH` in `AU_START.reserved` tells the helper to copy the volume-adjusted PCM to AAudio
 unchanged, including quiet samples and partial chunks. Hosted virtio-snd keeps its clock correction and fades.
-Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it), preserves bursts up to the
-500 ms ring capacity, and supplies silence while priming or after the queue runs dry. MMAP starts with silence
+Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it). Its ring holds up to
+72,000 stereo frames (1.5 seconds) for bursts, without waiting for a full ring to play. Hosted playback
+retains its 500 ms capacity. The writer supplies silence while priming or after the queue runs dry. MMAP starts with silence
 until the first server read. A stalled MMAP stream reopens on the mixer with the same mode and requeues
 guest frames the server has yet to read. A route change can still leave a gap. Host-tested with
 `cd runtime && cargo test --locked -p onebridges --lib native_passthrough` against fake MMAP and mixer
-reads, including stalled streams. Not booted on the phone. Stage matching `xnuhost` and `oneios-audio`,
+reads, including stalled streams and a 65,537-frame native MMAP burst. Boot 37 verified passthrough but
+overflowed the earlier 500 ms ring. To check the larger ring, stage matching `xnuhost` and `oneios-audio`,
 check for `PCM passthrough`, `slips +0/-0`, `0 frames of silence cut`, and `0 frames dropped` during
 playback, and listen for distortion on steady playback and after pauses.
 

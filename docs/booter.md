@@ -3088,7 +3088,11 @@ shared eUICC slot metadata. See [cellular validation and limits](cellular.md#nat
 On a native V54AP 24B156 root with a host firmware manifest, the CommCenter child
 can request this discovery before entering dyld. The host must complete an actual
 NAS request on the operating transport to select [host-managed modem startup](cellular.md#host-managed-modem-startup).
-This does not assign the QMUX channel to the platform connection.
+This does not assign the QMUX channel to the platform connection. The native
+worker retains its own NAS watcher while powered. Closing a guest PCI interface
+releases its clients without repeating the NAS startup request on reopen. Power-off
+releases the watcher. A rejected power request returns `-EAGAIN` without changing
+the power preference. See the [Boot 37 QMUX lifetime analysis](port-handoff/qmux-lifetime.md).
 
 ### S26 Ultra baseband descriptor
 

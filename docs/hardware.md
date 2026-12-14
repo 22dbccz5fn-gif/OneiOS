@@ -2883,6 +2883,13 @@ stereo S16 packets to AAudio. The helper preserves unread samples on MMAP fallba
 virtio-snd keeps its existing drift correction. See [the bridge](../runtime/bridges/README.md) for
 buffering and volume controls.
 
+On Boot 37, all 150,784 frames reached the helper. The MMAP output logged no sample slips or
+silence cuts, but 71 overflows discarded 32,816 frames in the first ten seconds. A host replay
+of a 65,537-frame burst displaced the very first stereo pair. The native helper now allocates
+a 72,000-frame ring at stream start, keeps the 32 ms target and copies each packet in up to
+two contiguous spans. The same test preserves every sample through wraparound. This adds
+192,000 bytes per active native helper. Long sustained producer overrun can still exhaust the ring.
+
 Host checks cover all 65,536 sample values at unity gain and bit-exact playback through simulated
 MMAP, mixer, burst and stalled-stream recovery. Update `ikernel`, `xnuhost`, `oneios-audio` and
 the signed `iDroidAudio.driver` together. On the phone verify `PCM passthrough`, `slips +0/-0`,
@@ -5881,7 +5888,11 @@ is a host-only diagnostic. Native iOS has no independently assigned eUICC.
 The [native firmware handoff](cellular.md#host-managed-modem-startup) requires a
 live serving-system reply before using Android firmware. The bootstrap client
 is released before guest traffic. Missing or ambiguous SIMs leave the data slot
-unassigned. Guest QMUX traffic and carrier registration require independent proof.
+unassigned. Boot 37 on the S24 Ultra recorded bidirectional guest QMUX1 traffic and
+1,697 reset requests. One online request triggered 1,693 private NAS exchanges because PCI
+closes also tore down discovery. [Separating power from channel lifetime](port-handoff/qmux-lifetime.md)
+retains the watcher across closes. Real NAS loss still invalidates the saved state. Both SIM slots
+reported absent on return. Carrier registration remains unverified.
 
 ### S26 Ultra baseband experiment
 

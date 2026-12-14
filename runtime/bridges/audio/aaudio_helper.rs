@@ -203,6 +203,9 @@ pub trait AStream: Send + Sync {
 pub const RATE: u32 = 48000;
 /// 500 ms of stereo at 48 kHz (a new track's stall and a burst)
 pub const RING_FRAMES: u32 = 24000;
+/// Boot 37 filled 24,000 frames and displaced another 32,816 within one sound.
+/// Allocate room for a 1.5 s burst at native START, independently of the 32 ms playback target.
+const NATIVE_RING_FRAMES: u32 = RATE * 3 / 2;
 /// the largest AAudio burst taken as it is
 const MAX_BURST: u32 = 9600;
 const IN_PERIOD: usize = 240;
@@ -522,6 +525,10 @@ pub struct Ring {
 }
 
 impl Ring {
+    fn capacity_frames(&self) -> u32 {
+        (self.ring.len() / 2) as u32
+    }
+
     fn new() -> Ring {
         Ring {
             ring: vec![0; RING_FRAMES as usize * 2],
@@ -622,7 +629,7 @@ impl Ring {
 
     fn silent(&self, at: u32, frames: u32) -> bool {
         (0..frames).all(|i| {
-            let f = 2 * ((at + i) % RING_FRAMES) as usize;
+            let f = 2 * ((at + i) % self.capacity_frames()) as usize;
             (-1..=1).contains(&self.ring[f]) && (-1..=1).contains(&self.ring[f + 1])
         })
     }
@@ -1419,7 +1426,10 @@ impl Helper {
         // Native MMAP gets a full buffer before requestStart. Some HALs accept only a partial write before
         // START, so let the blocking writer finish priming and check for a real read in that case.
         if output && self.ring().passthrough {
-            eprintln!("oneios-audio: speaker: PCM passthrough, target {target_ms} ms");
+            eprintln!(
+                "oneios-audio: speaker: PCM passthrough, target {target_ms} ms, burst capacity {} ms",
+                frames_ms(NATIVE_RING_FRAMES)
+            );
             if out_path != OutPath::Legacy {
                 let _ = prefill_speaker(&*stream);
             }
@@ -1764,7 +1774,7 @@ impl Helper {
                 && r.silent(r.head, CHUNK)
             {
                 cut = true; // a backlog's silence: dropped, the level comes down at once
-                r.head = (r.head + CHUNK) % RING_FRAMES;
+                r.head = (r.head + CHUNK) % r.capacity_frames();
                 r.count -= CHUNK;
                 r.stats.silence += u64::from(CHUNK);
                 r.discontinuity = true; // smooth across the cut if live audio follows a dropped silent gap
@@ -1901,12 +1911,12 @@ impl Helper {
                 }
             }
             let dst = if passthrough { &mut chunk } else { &mut from };
-            let first = 2 * take.min(RING_FRAMES - r.head) as usize;
+            let first = 2 * take.min(r.capacity_frames() - r.head) as usize;
             let start = 2 * r.head as usize;
             let samples = 2 * take as usize;
             dst[..first].copy_from_slice(&r.ring[start..start + first]);
             dst[first..samples].copy_from_slice(&r.ring[..samples - first]);
-            r.head = (r.head + take) % RING_FRAMES;
+            r.head = (r.head + take) % r.capacity_frames();
             r.count -= take;
             r.stats.played += u64::from(take);
             if play && r.count < r.stats.fill_min {
@@ -2020,10 +2030,11 @@ impl Helper {
             let left: u32 = pending.iter().map(|s| (s.end - s.start.max(read)).max(0) as u32).sum();
             let mut r = self.ring();
             // A real overflow may have overwritten the oldest pending samples. Never rewind into new data.
-            let restore = if r.discontinuity { 0 } else { left.min(RING_FRAMES - r.count) };
+            let capacity = r.capacity_frames();
+            let restore = if r.discontinuity { 0 } else { left.min(capacity - r.count) };
             r.stats.played = r.stats.played.saturating_sub(u64::from(left));
             r.stats.dropped += u64::from(left - restore);
-            r.head = (r.head + RING_FRAMES - restore) % RING_FRAMES;
+            r.head = (r.head + capacity - restore) % capacity;
             r.count += restore;
         }
     }
@@ -2212,6 +2223,9 @@ impl Helper {
             r.passthrough = passthrough;
             r.priming = true;
             if start != Start::ResumePassthrough {
+                // A route reopen retains unplayed frames and their original wrap boundary.
+                let capacity = if passthrough { NATIVE_RING_FRAMES } else { RING_FRAMES };
+                r.ring.resize(capacity as usize * 2, 0);
                 r.head = 0;
                 r.count = 0;
                 r.restart();
@@ -2352,30 +2366,31 @@ impl Helper {
         // of a short sound is all there is of it.
         // Native bursts may be larger than the hosted clock controller's backlog limit. Preserve them
         // up to the physical ring boundary, then displace only what the new packet needs.
+        let capacity = r.capacity_frames();
         let limit = if r.passthrough || !r.consuming {
-            RING_FRAMES
+            capacity
         } else {
-            (r.allowance + ms_frames(40)).max(r.target + ms_frames(60)).min(RING_FRAMES)
+            (r.allowance + ms_frames(40)).max(r.target + ms_frames(60)).min(capacity)
         };
         if r.count + frames > limit {
             // far ahead of the DAC: drop the oldest audio down to the target
             let mut keep = if r.passthrough { r.count } else { r.target.min(r.count) };
-            if keep + frames > RING_FRAMES {
-                keep = RING_FRAMES - frames;
+            if keep + frames > capacity {
+                keep = capacity - frames;
             }
-            r.head = (r.head + r.count - keep) % RING_FRAMES;
+            r.head = (r.head + r.count - keep) % capacity;
             r.stats.overflows += 1;
             r.generation += 1; // the level after a stall is no reference for the drift
             r.discontinuity = true; // smooth across the skipped samples in the writer
             r.stats.dropped += u64::from(r.count - keep);
             r.count = keep;
         }
-        for i in 0..frames {
-            let at = 2 * ((r.head + r.count + i) % RING_FRAMES) as usize;
-            r.ring[at] = pcm[2 * i as usize];
-            r.ring[at + 1] = pcm[2 * i as usize + 1];
-        }
-        r.stats.pcm_peak = pcm_peak(&pcm[..2 * frames as usize], r.stats.pcm_peak);
+        let at = 2 * ((r.head + r.count) % capacity) as usize;
+        let samples = &pcm[..2 * frames as usize];
+        let first = samples.len().min(r.ring.len() - at);
+        r.ring[at..at + first].copy_from_slice(&samples[..first]);
+        r.ring[..samples.len() - first].copy_from_slice(&samples[first..]);
+        r.stats.pcm_peak = pcm_peak(samples, r.stats.pcm_peak);
         r.stats.pcm_frames += u64::from(frames);
         r.count += frames;
         if r.count > r.stats.fill_max {

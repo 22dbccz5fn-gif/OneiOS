@@ -7,6 +7,10 @@ the sliders immediately and writes geometry to SpringBoard at most every 125 ms 
 then saves the final value on release. Use the OneOS Android app to send a diagnostic bundle or
 share opted-in session history.
 
+Both guest app builds use the mint numeral mark on a dark background. The Linux build renders
+opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog holds the
+1024 px rendering of the same mark and lets iOS derive its appearance variants.
+
 ## Features
 
 - **Liquid Glass UI**: Uses native Apple iOS 26/27 Liquid Glass APIs (`GlassEffectContainer`, `.glassEffect(...)`, `.glassEffectID(...)`) guarded by `#if compiler(>=6.2)` and `#available(iOS 26.0, *)`, with an adaptive `.ultraThinMaterial` fallback so the project compiles on both Xcode 26/27 SDKs and older SDKs.

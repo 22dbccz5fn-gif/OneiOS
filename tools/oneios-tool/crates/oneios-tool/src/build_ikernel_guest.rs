@@ -2472,86 +2472,33 @@ fn zlib_stored(raw: &[u8]) -> Vec<u8> {
     z
 }
 
-/// Renders a crisp, valid RGBA PNG emblem for `OneiOS.app` (indigo-to-cyan gradient with concentric
-/// orbital glass ring and Ultra punch-hole core) using pure Rust with zero external crates.
+/// Renders the OneiOS mark at Home Screen or asset-catalog scale as an opaque PNG.
 pub(crate) fn render_oneios_icon_png(size: u32) -> Vec<u8> {
     let w = size.max(1);
-    let h = size.max(1);
-    let stride = 1 + (w as usize) * 4;
+    let h = w;
+    let stride = 1 + (w as usize) * 3;
     let mut raw = Vec::with_capacity(stride * (h as usize));
-    let inv = 1.0f64 / f64::from(w);
-    let aa = 1.6 * inv;
-
-    let clamp01 = |v: f64| v.clamp(0.0, 1.0);
-    let smoothstep = |e0: f64, e1: f64, x: f64| -> f64 {
-        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let inv = 1.0 / f64::from(w);
+    let strokes =
+        [((0.361, 0.394), (0.526, 0.260)), ((0.526, 0.260), (0.526, 0.742)), ((0.372, 0.742), (0.668, 0.742))];
 
     for y in 0..h {
-        raw.push(0x00); // PNG filter type 0 (None)
+        raw.push(0); // PNG filter: None.
         let fy = (f64::from(y) + 0.5) * inv;
         for x in 0..w {
             let fx = (f64::from(x) + 0.5) * inv;
-
-            // Diagonal indigo -> royal blue -> cyan background gradient.
-            let g = clamp01(fx * 0.62 + fy * 0.58 - 0.10);
-            let mut r = if g < 0.5 { lerp(24.0, 49.0, g * 2.0) } else { lerp(49.0, 8.0, (g - 0.5) * 2.0) };
-            let mut gr = if g < 0.5 { lerp(24.0, 74.0, g * 2.0) } else { lerp(74.0, 186.0, (g - 0.5) * 2.0) };
-            let mut b = if g < 0.5 { lerp(78.0, 206.0, g * 2.0) } else { lerp(206.0, 224.0, (g - 0.5) * 2.0) };
-
-            // Subtle upper-left Liquid Glass highlight bloom.
-            let hl_dx = fx - 0.30;
-            let hl_dy = fy - 0.22;
-            let hl = (1.0 - (hl_dx * hl_dx + hl_dy * hl_dy).sqrt() * 1.45).max(0.0);
-            let hl_a = hl * hl * 0.28;
-            r = lerp(r, 255.0, hl_a);
-            gr = lerp(gr, 255.0, hl_a);
-            b = lerp(b, 255.0, hl_a);
-
-            // Centered emblem coordinates.
-            let dx = fx - 0.5;
-            let dy = fy - 0.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            // Outer translucent glass disc backdrop.
-            let disc_a = (1.0 - smoothstep(0.39 - aa, 0.39 + aa, dist)) * 0.14;
-            r = lerp(r, 255.0, disc_a);
-            gr = lerp(gr, 255.0, disc_a);
-            b = lerp(b, 255.0, disc_a);
-
-            // Primary "O" orbital ring (radius 0.295, half-width 0.058).
-            let ring_d = (dist - 0.295).abs();
-            let ring_a = 1.0 - smoothstep(0.056 - aa, 0.056 + aa, ring_d);
-            if ring_a > 0.0 {
-                let sheen = clamp01(0.55 - dy * 1.1);
-                let rr = lerp(195.0, 255.0, sheen);
-                let rg = lerp(238.0, 255.0, sheen);
-                let rb = 255.0;
-                r = lerp(r, rr, ring_a * 0.94);
-                gr = lerp(gr, rg, ring_a * 0.94);
-                b = lerp(b, rb, ring_a * 0.94);
+            let distance = strokes.iter().fold(f64::INFINITY, |nearest, &((ax, ay), (bx, by))| {
+                let (dx, dy) = (bx - ax, by - ay);
+                let at = (((fx - ax) * dx + (fy - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                nearest.min((fx - ax - at * dx).hypot(fy - ay - at * dy))
+            });
+            let coverage = ((0.066 - distance) / inv + 0.5).clamp(0.0, 1.0);
+            let glow = (1.0 - (fx - 0.27).hypot(fy - 0.19) * 1.18).max(0.0).powi(2);
+            let background = [10.0 + 14.0 * glow, 24.0 + 47.0 * glow, 27.0 + 43.0 * glow];
+            let mark = [111.0 + 133.0 * (1.0 - fy), 216.0 + 37.0 * (1.0 - fy), 175.0 + 74.0 * (1.0 - fy)];
+            for (background, mark) in background.into_iter().zip(mark) {
+                raw.push((background + (mark - background) * coverage).round() as u8);
             }
-
-            // Inner cyan halo ring + Ultra punch-hole dark center dot.
-            let inner_halo = 1.0 - smoothstep(0.115 - aa, 0.115 + aa, dist);
-            if inner_halo > 0.0 {
-                r = lerp(r, 56.0, inner_halo * 0.85);
-                gr = lerp(gr, 224.0, inner_halo * 0.85);
-                b = lerp(b, 250.0, inner_halo * 0.85);
-            }
-            let core_a = 1.0 - smoothstep(0.062 - aa, 0.062 + aa, dist);
-            if core_a > 0.0 {
-                r = lerp(r, 12.0, core_a);
-                gr = lerp(gr, 18.0, core_a);
-                b = lerp(b, 38.0, core_a);
-            }
-
-            raw.push(r.round().clamp(0.0, 255.0) as u8);
-            raw.push(gr.round().clamp(0.0, 255.0) as u8);
-            raw.push(b.round().clamp(0.0, 255.0) as u8);
-            raw.push(255u8);
         }
     }
 
@@ -2561,7 +2508,7 @@ pub(crate) fn render_oneios_icon_png(size: u32) -> Vec<u8> {
     ihdr[0..4].copy_from_slice(&w.to_be_bytes());
     ihdr[4..8].copy_from_slice(&h.to_be_bytes());
     ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // RGBA
+    ihdr[9] = 2; // RGB
     push_png_chunk(&mut png, b"IHDR", &ihdr);
     let idat = zlib_stored(&raw);
     push_png_chunk(&mut png, b"IDAT", &idat);
@@ -2916,7 +2863,7 @@ mod tests {
                         assert_eq!(u32::from_be_bytes(data[0..4].try_into().unwrap()), size);
                         assert_eq!(u32::from_be_bytes(data[4..8].try_into().unwrap()), size);
                         assert_eq!(data[8], 8);
-                        assert_eq!(data[9], 6);
+                        assert_eq!(data[9], 2);
                         saw_ihdr = true;
                     }
                     b"IDAT" => {

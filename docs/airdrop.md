@@ -1,7 +1,7 @@
 # Native Wi-Fi, AirDrop and AirPlay
 
 These notes apply to `engine=ikernel` on the Galaxy S24 Ultra. The hosted XNU path has separate
-[hardware notes](hardware.md#native-ikernel-awdl).
+[hardware notes](hardware.md).
 
 ## Wi-Fi association and DHCP
 
@@ -40,13 +40,30 @@ a one-second deadline while the peer remains reachable. Subscribers see presence
 after successful installation. Peer loss cancels retries and removes a possibly installed
 neighbor even if its ACK never arrived.
 
+## AirPlay mirroring
+
+Boot 24 started `airplayd` and the MediaCodec helper. Its only logged encoder open
+was the 96x96 HEVC warm-up. The capture has no mirroring session.
+
+For VideoToolbox video sessions (`esta`), iKernel now requests variable bitrate for AVC
+and HEVC. This selects the streaming encoder settings even at non-camera resolutions.
+HEIC tiles (`ests`) still use independent intra frames. The encoder converts presentation
+times to microseconds for MediaCodec, falling back to frame duration or 30 fps when a
+timestamp is missing, repeated or moves backwards. A late output cannot consume a
+different frame. iOS receives its original frame ID and sample timing.
+
+The parallel strip workers pack into a reusable socket packet. The socket writer
+retains that packet across partial writes, avoiding two full-frame copies. The client
+checks the 32 MiB link limit before opening a session and counts queued submissions
+toward its pending-frame limit. A successful encode requires a guest acknowledgment.
+
 ## Validation
 
 Host checks from the worktree root, without a phone or a guest boot, include
 
 ```sh
 cargo test --manifest-path runtime/Cargo.toml -p xnuhost --lib -- ikernel_host::net_uplink:: ikernel_host::awdl_
-cargo test --manifest-path runtime/ikernel/Cargo.toml -- wifi:: iokit::awdl::
+cargo test --manifest-path runtime/ikernel/Cargo.toml -- wifi:: iokit::awdl:: codec::
 ```
 
 The changes above are host-tested only. Stage the updated native runtime with matching
@@ -61,3 +78,9 @@ For AirDrop, look for `awdl: Wonder wonder0 up` and an `AWDL: peer` line marked
 `reachable`. Verify visibility on an Apple peer, accept a file in each direction and
 compare checksums. Repeat after toggling Wi-Fi. Check that returning to One UI removes
 the session TAP and restores station connectivity.
+
+For AirPlay, mirror a moving screen to an Apple receiver. Look for a full-size
+`ikernel: codec: encode session` with `avc1` or `hvc1` and verify sustained playback
+on the receiver through rotation, stop and restart. The host codec tests exercise
+the socket protocol, packed BGRA input, tile encoding and delayed duplicate replies.
+They do not measure hardware latency or establish receiver compatibility.

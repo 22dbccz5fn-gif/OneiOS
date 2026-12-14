@@ -1304,6 +1304,28 @@ impl AtomOut {
     }
 }
 
+/// Numeric, non-negative CMTime from the big-endian VideoToolbox request.
+fn cm_time_us(time: &[u8; 24]) -> Option<i64> {
+    let value = be64(&time[..8]) as i64;
+    let scale = be32(&time[8..12]) as i32;
+    let flags = be32(&time[12..16]);
+    // Valid, possibly rounded, and neither infinite nor indefinite.
+    if flags & 0x1d != 1 || value < 0 || scale <= 0 {
+        return None;
+    }
+    i64::try_from(i128::from(value) * 1_000_000 / i128::from(scale)).ok()
+}
+
+fn encoder_pts_us(last: Option<i64>, pts: &[u8; 24], duration: &[u8; 24]) -> Option<i64> {
+    if let Some(us) = cm_time_us(pts).filter(|&us| last.is_none_or(|prev| us > prev)) {
+        return Some(us);
+    }
+    // The host echoes timestamps as correlation keys. Give missing, repeated or
+    // regressing samples a unique timestamp at the supplied cadence (default 30 fps).
+    let step = cm_time_us(duration).filter(|&us| us > 0).unwrap_or(1_000_000 / 30);
+    last.map_or(Some(0), |prev| prev.checked_add(step))
+}
+
 fn cm_time_little(big: &[u8; 24]) -> [u8; 24] {
     let value = be64(&big[0..8]);
     let scale = be32(&big[8..12]);
@@ -1961,6 +1983,7 @@ enum SessionEvent {
 
 struct EncodeFrameItem {
     frame_id: i64,
+    host_pts_us: i64,
     uuid: [u8; 16],
     pts: [u8; 24],
     duration: [u8; 24],
@@ -1981,8 +2004,16 @@ struct SessionShared {
     // Guest reply rendezvous (Dbuf, Demt, Efds, Eemt, TEcd, TEem).
     awaited_request: u64,
     reply: Option<GuestReply>,
-    // Pending encode frames keyed by `frame_id` (matching `pts_us` passed to `codec_link`).
+    // Match codec_link replies by their echoed timestamp, independently of the guest frame ID.
     enc_frames: VecDeque<EncodeFrameItem>,
+}
+
+impl SessionShared {
+    fn can_queue_encode(&self) -> bool {
+        !self.stopping
+            && self.enc_frames.len() + self.events.iter().filter(|e| matches!(e, SessionEvent::EncodeFrame(_))).count()
+                < 64
+    }
 }
 
 struct Session {
@@ -2059,20 +2090,22 @@ struct LinkIo {
     wake: OwnedFd,
     stop: AtomicBool,
     dead: AtomicBool,
-    tx: Mutex<VecDeque<u8>>,
+    // Owned packets and their partial-write offsets. Keep raw frames in the
+    // strip workers' original allocation all the way to send(2).
+    tx: Mutex<VecDeque<(Arc<Vec<u8>>, usize)>>,
     next_tag: AtomicU32,
     pending_opens: Mutex<HashMap<u32, Arc<(Mutex<PendingOpen>, Condvar)>>>,
     session_routes: Mutex<HashMap<u32, (bool, Arc<(Mutex<SessionShared>, Condvar)>)>>,
 }
 
 impl LinkIo {
-    fn send(&self, bytes: &[u8]) -> bool {
+    fn send(&self, bytes: impl Into<Arc<Vec<u8>>>) -> bool {
         if self.dead.load(Ordering::Acquire) {
             return false;
         }
         {
             let mut tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            tx.extend(bytes);
+            tx.push_back((bytes.into(), 0));
         }
         wake_eventfd(self.wake.as_raw_fd());
         true
@@ -2086,7 +2119,7 @@ impl LinkIo {
         payload[0..4].copy_from_slice(&codec_idx.to_le_bytes());
         payload[4..8].copy_from_slice(&width.to_le_bytes());
         payload[8..12].copy_from_slice(&height.to_le_bytes());
-        if !self.send(&ocdc_message(MSG_OPEN, tag, &payload)) {
+        if !self.send(ocdc_message(MSG_OPEN, tag, &payload)) {
             self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
             return (0, VT_MALFUNCTION);
         }
@@ -2111,11 +2144,14 @@ impl LinkIo {
         self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).insert(tag, waiter.clone());
         let mut payload = [0u8; 36];
         let gop = if tiles { 1u32 } else { u32::MAX };
-        let fields = [codec_idx, fourcc, width, height, 0, gop, 0, 0, 2];
+        // Explicit VBR selects the low-latency video path for HEVC as well as AVC.
+        // HEIC tiles retain all-intra still-image rate control.
+        let bitrate_mode = if tiles { 0 } else { 1 };
+        let fields = [codec_idx, fourcc, width, height, 0, gop, 0, bitrate_mode, 2];
         for (i, v) in fields.into_iter().enumerate() {
             payload[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        if !self.send(&ocdc_message(MSG_ENC_OPEN, tag, &payload)) {
+        if !self.send(ocdc_message(MSG_ENC_OPEN, tag, &payload)) {
             self.pending_opens.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag);
             return (0, VT_MALFUNCTION, 1);
         }
@@ -2189,8 +2225,8 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
         }
         if fds[1].revents & libc::POLLOUT != 0 {
             let mut tx = io.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            while !tx.is_empty() {
-                let (slice, _) = tx.as_slices();
+            while let Some((packet, offset)) = tx.front_mut() {
+                let slice = &packet[*offset..];
                 // SAFETY: nonblocking send on valid socket.
                 let n = unsafe { libc::send(sock_fd, slice.as_ptr().cast(), slice.len(), libc::MSG_NOSIGNAL) };
                 if n < 0 {
@@ -2205,7 +2241,10 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
                 if n == 0 {
                     break;
                 }
-                tx.drain(..n as usize);
+                *offset += n as usize;
+                if *offset == packet.len() {
+                    tx.pop_front();
+                }
             }
         }
         if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
@@ -2460,7 +2499,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         }
                     }
                     // Immediately release the client pool slot back to `codec_link`.
-                    let _ = arg.io.send(&ocdc_message(MSG_RELEASE, arg.host_session, &frame.index.to_le_bytes()));
+                    let _ = arg.io.send(ocdc_message(MSG_RELEASE, arg.host_session, &frame.index.to_le_bytes()));
                 }
 
                 let elapsed_us = {
@@ -2499,7 +2538,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     }
                 };
                 if need_drain {
-                    let _ = arg.io.send(&ocdc_message(MSG_DRAIN, arg.host_session, &[]));
+                    let _ = arg.io.send(ocdc_message(MSG_DRAIN, arg.host_session, &[]));
                 }
             }
             SessionEvent::DecodeEos => {
@@ -2510,7 +2549,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     was
                 };
                 if was_draining {
-                    let _ = arg.io.send(&ocdc_message(MSG_RESTART, arg.host_session, &[]));
+                    let _ = arg.io.send(ocdc_message(MSG_RESTART, arg.host_session, &[]));
                     let pending = {
                         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         let dropped: Vec<i64> = g.outstanding.drain(..).collect();
@@ -2677,13 +2716,15 @@ fn emit_encoded_frame(
         sent += chunk;
         first = false;
         if last {
-            let _ = wait_guest_reply(&arg.shared, &arg.queue, req, &msg);
-            if error == 0 {
+            let reply = wait_guest_reply(&arg.shared, &arg.queue, req, &msg);
+            if error == 0 && reply.is_some_and(|r| r.error == 0) {
                 COUNTERS.record_encode_ok();
             }
             break;
         }
-        let _ = enqueue_guest(&arg.queue, &msg);
+        if !enqueue_guest(&arg.queue, &msg) {
+            break;
+        }
     }
 }
 
@@ -2697,7 +2738,10 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     let mut pps = Vec::<u8>::new();
     let mut described = false;
     let raw_size = (arg.coded_w as usize) * (arg.coded_h as usize) * 3 / 2 * arg.output_sample_bytes;
-    let mut pack_buf = vec![0u8; 12 + raw_size];
+    let header =
+        OcdcHeader { kind: MSG_ENC_FEED, flags: 0, session: arg.host_session, len: (12 + raw_size) as u32 }.encode();
+    let mut packet = Arc::new(vec![0; OCDC_HEADER_LEN + 12 + raw_size]);
+    let mut last_pts_us = None;
 
     loop {
         let ev = {
@@ -2732,8 +2776,23 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
         };
 
         match ev {
-            SessionEvent::EncodeFrame(item) => {
-                pack_buf[0..8].copy_from_slice(&item.frame_id.to_le_bytes());
+            SessionEvent::EncodeFrame(mut item) => {
+                if !arg.tiles {
+                    let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration) else {
+                        emit_encoded_frame(&arg, &item, None, false, VT_PARAMETER_ERR, &vps, &sps, &pps);
+                        continue;
+                    };
+                    item.host_pts_us = pts;
+                }
+                // Reuse the previous packet once the nonblocking writer has finished.
+                // If it is still in flight, allocate a fresh one without cloning its pixels.
+                if Arc::get_mut(&mut packet).is_none() {
+                    packet = Arc::new(vec![0; OCDC_HEADER_LEN + 12 + raw_size]);
+                }
+                let bytes = Arc::get_mut(&mut packet).unwrap();
+                bytes[..OCDC_HEADER_LEN].copy_from_slice(&header);
+                let pack_buf = &mut bytes[OCDC_HEADER_LEN..];
+                pack_buf[0..8].copy_from_slice(&item.host_pts_us.to_le_bytes());
                 let flags = if arg.tiles { 1u32 } else { 0u32 };
                 pack_buf[8..12].copy_from_slice(&flags.to_le_bytes());
                 let copied = host_bridge::with_surface(item.surface_id, true, |layout, base| {
@@ -2755,11 +2814,13 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     emit_encoded_frame(&arg, &item, None, false, VT_MALFUNCTION, &vps, &sps, &pps);
                     continue;
                 }
-                {
-                    let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.enc_frames.push_back(item);
+                last_pts_us = Some(item.host_pts_us);
+                if arg.io.send(packet.clone()) {
+                    // This worker consumes the reply event only after recording the frame.
+                    lock.lock().unwrap_or_else(PoisonError::into_inner).enc_frames.push_back(item);
+                } else {
+                    emit_encoded_frame(&arg, &item, None, false, VT_MALFUNCTION, &vps, &sps, &pps);
                 }
-                let _ = arg.io.send(&ocdc_message(MSG_ENC_FEED, arg.host_session, &pack_buf));
             }
             SessionEvent::EncodedPacket { pts, flags, data } => {
                 let mut avcc = Vec::with_capacity(data.len() + 64);
@@ -2833,11 +2894,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 if picture {
                     let matched = {
                         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                        g.enc_frames
-                            .iter()
-                            .position(|f| f.frame_id == pts)
-                            .and_then(|pos| g.enc_frames.remove(pos))
-                            .or_else(|| g.enc_frames.pop_front())
+                        g.enc_frames.iter().position(|f| f.host_pts_us == pts).and_then(|pos| g.enc_frames.remove(pos))
                     };
                     if let Some(frame) = matched {
                         if !described {
@@ -2859,7 +2916,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     }
                 };
                 if need_drain {
-                    let _ = arg.io.send(&ocdc_message(MSG_ENC_DRAIN, arg.host_session, &[]));
+                    let _ = arg.io.send(ocdc_message(MSG_ENC_DRAIN, arg.host_session, &[]));
                 }
             }
             SessionEvent::EncodeEos => {
@@ -3041,7 +3098,7 @@ impl Client {
             s.host_session = 0;
             io.session_routes.lock().unwrap_or_else(PoisonError::into_inner).remove(&sid);
             let close_kind = if s.encoder { MSG_ENC_CLOSE } else { MSG_CLOSE };
-            let _ = io.send(&ocdc_message(close_kind, sid, &[]));
+            let _ = io.send(ocdc_message(close_kind, sid, &[]));
         }
         let (lock, _) = &*s.shared;
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3565,7 +3622,7 @@ impl Client {
             g.outstanding.push(frame_id);
             g.given_at.insert(frame_id, Instant::now());
         }
-        if !self.io.send(&ocdc_message(MSG_FEED, s.host_session, &payload)) {
+        if !self.io.send(ocdc_message(MSG_FEED, s.host_session, &payload)) {
             return VT_MALFUNCTION;
         }
         0
@@ -3593,6 +3650,10 @@ impl Client {
         }
         let coded_w = if is_hevc(codec) && w < MIN_CODED_SIZE { MIN_CODED_SIZE } else { w };
         let coded_h = if is_hevc(codec) && h < MIN_CODED_SIZE { MIN_CODED_SIZE } else { h };
+        let raw_size = u64::from(coded_w) * u64::from(coded_h) * 3 / 2 * if ten_bit { 2 } else { 1 };
+        if raw_size + 12 > OCDC_MAX_PAYLOAD as u64 {
+            return VT_PARAMETER_ERR;
+        }
         let fourcc = if ten_bit { MEDIA_PIXFMT_P010 } else { MEDIA_PIXFMT_NV12 };
 
         let s = self.sessions.get_mut(uuid).unwrap();
@@ -3731,11 +3792,12 @@ impl Client {
         let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
         let (lock, cv) = &*s.shared;
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.enc_frames.len() >= 64 {
+        if !g.can_queue_encode() {
             return VT_MALFUNCTION;
         }
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             frame_id,
+            host_pts_us: 0,
             uuid: frame_uuid,
             pts,
             duration: dur,
@@ -3796,11 +3858,12 @@ impl Client {
         let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
         let (lock, cv) = &*s.shared;
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.enc_frames.len() >= 64 {
+        if !g.can_queue_encode() {
             return VT_MALFUNCTION;
         }
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             frame_id: tile_id,
+            host_pts_us: tile_id,
             uuid: tile_uuid,
             pts: [0u8; 24],
             duration: [0u8; 24],
@@ -4173,6 +4236,34 @@ mod tests {
         d
     }
 
+    fn test_time(value: i64, scale: i32, flags: u32) -> [u8; 24] {
+        let mut t = [0; 24];
+        t[..8].copy_from_slice(&value.to_be_bytes());
+        t[8..12].copy_from_slice(&scale.to_be_bytes());
+        t[12..16].copy_from_slice(&flags.to_be_bytes());
+        t
+    }
+
+    #[test]
+    fn encoder_timestamps_are_monotonic_microseconds() {
+        let pts = test_time(75, 60, 3);
+        let dur = test_time(1, 60, 1);
+        assert_eq!(encoder_pts_us(None, &pts, &dur), Some(1_250_000));
+        assert_eq!(encoder_pts_us(Some(1_250_000), &pts, &dur), Some(1_266_666));
+        assert_eq!(encoder_pts_us(Some(1_260_000), &pts, &[0; 24]), Some(1_293_333));
+        assert_eq!(encoder_pts_us(None, &[0; 24], &dur), Some(0));
+        assert_eq!(encoder_pts_us(Some(i64::MAX), &pts, &dur), None);
+        for bad in [
+            test_time(1, 0, 1),
+            test_time(-1, 1, 1),
+            test_time(i64::MAX, 1, 1),
+            test_time(1, 1, 17),
+            test_time(1, 1, 5),
+        ] {
+            assert_eq!(cm_time_us(&bad), None);
+        }
+    }
+
     const TEST_BGRA_FRAME_ID: i64 = 501;
 
     /// Starts a mock `codec_link` server answering HELLO (4 decoders + 2 encoders), OPEN, FEED -> FRAME,
@@ -4214,6 +4305,7 @@ mod tests {
             msg.extend_from_slice(&reply);
             send_with_fd(fd, &msg, pool_fd.as_raw_fd());
 
+            let mut enc_feeds = 0;
             let mut dec_w = 0u32;
             let mut dec_h = 0u32;
             while let Some((h, p)) = recv_ocdc(fd) {
@@ -4255,6 +4347,9 @@ mod tests {
                         assert!(send_all_blocking(fd, &ocdc_message(MSG_EOS, h.session, &[])));
                     }
                     MSG_ENC_OPEN => {
+                        let tiles = p[8..12] == 96u32.to_le_bytes();
+                        assert_eq!(p[20..24], if tiles { 1u32 } else { u32::MAX }.to_le_bytes());
+                        assert_eq!(p[28..32], u32::from(!tiles).to_le_bytes());
                         let mut r = [0u8; 12];
                         r[0..4].copy_from_slice(&h.session.to_le_bytes());
                         r[4..8].copy_from_slice(&0i32.to_le_bytes());
@@ -4263,7 +4358,13 @@ mod tests {
                     }
                     MSG_ENC_FEED => {
                         let pts = i64::from_le_bytes(p[0..8].try_into().unwrap());
-                        if pts == TEST_BGRA_FRAME_ID {
+                        enc_feeds += 1;
+                        if enc_feeds == 2 {
+                            assert_eq!(pts, 1_250_000);
+                            // A delayed duplicate of frame 0 must not consume frame 501.
+                            let mut stale = vec![0; 12];
+                            stale.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xde, 0xad]);
+                            assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_CODED, h.session, &stale)));
                             let (luma, chroma) = p[12..].split_at(128 * 128);
                             assert!(luma.iter().all(|&v| v == 82));
                             assert_eq!(chroma.len(), 128 * 64);
@@ -4641,7 +4742,7 @@ mod tests {
         );
         let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 6);
         frame.s64(cc(b",frm"), TEST_BGRA_FRAME_ID);
-        frame.para(cc(b",pts"), cc(b"=tim"), &[0; 24]);
+        frame.para(cc(b",pts"), cc(b"=tim"), &test_time(75, 60, 1));
         frame.uuid(cc(b",uui"), &[0x55; 16]);
         send_guest_msg(handle, send_addr, &frame.into_bytes(), &[bgra_surface]);
         assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
@@ -4650,7 +4751,9 @@ mod tests {
         assert_eq!(header.msg_type, cc(b"Eemt"));
         assert_eq!(param_s64(&eemt, cc(b",frm")), Some(TEST_BGRA_FRAME_ID));
         assert_eq!(param_s32(&eemt, cc(b",err")), Some(0));
-        assert!(find_param(&eemt, cc(b",sbf")).is_some());
+        let sample = find_param(&eemt, cc(b",sbf")).unwrap().value;
+        assert!(sample.windows(4).any(|v| v == [0x65, 0x88, 0x84, 0x21]));
+        assert!(sample.windows(24).any(|v| v == cm_time_little(&test_time(75, 60, 1))));
         let mut reply = VtWriter::new(cc(b"Eemt"), FLAG_GUEST_REPLY, &uuid, header.request);
         reply.s32(cc(b",err"), 0);
         send_guest_msg(handle, send_addr, &reply.into_bytes(), &[]);

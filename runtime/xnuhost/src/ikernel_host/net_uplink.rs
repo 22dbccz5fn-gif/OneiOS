@@ -1216,6 +1216,11 @@ fn parse_bootp(bootp: &[u8], expected_xid: u32, expected_mac: [u8; 6]) -> Option
     if msg_type == 0 || (msg_type != DHCP_NAK && (yiaddr.is_unspecified() || lifetime == Some(0))) {
         return None;
     }
+    // An incomplete ACK must not turn a finite lease into an untracked address.
+    // An explicit 0xffffffff lifetime is the permanent-lease case.
+    if msg_type == DHCP_ACK && (lifetime.is_none() || server_id.is_none()) {
+        return None;
+    }
     Some(DhcpLease { msg_type, xid, ip: yiaddr, server_id, lifetime, renewal, rebinding, netmask, router, dns })
 }
 
@@ -2996,13 +3001,26 @@ impl Worker {
 
     // DHCP never tears down a healthy Wi-Fi association. Publish only actual IP address changes.
     fn update_address(&self, link: Option<&InterfaceLink>) {
-        let (old, new) = self.ctl.with_live(|live| {
+        let (old, new, recovered) = self.ctl.with_live(|live| {
             let old = live.ipv4;
+            if let (None, Some(l)) = (old, link) {
+                // Initial DHCP can fail before configure() discovers the real BSSID
+                // and channel. Complete that association on the successful retry.
+                let prev_bssid = live.bssid;
+                live.set_up(l, live.keyed);
+                return (old, live.ipv4, Some((live.clone(), prev_bssid)));
+            }
             live.ipv4 = link.map(|l| (l.ip, l.prefix));
             live.gateway = link.and_then(|l| l.gateway);
             live.dns = link.map_or_else(Vec::new, |l| l.dns.iter().copied().take(4).collect());
-            (old, live.ipv4)
+            (old, live.ipv4, None)
         });
+        if let Some((st, prev_bssid)) = recovered {
+            if st.bssid != prev_bssid {
+                self.remember_current_bss(&st);
+                self.ctl.post_80211(APPLE80211_M_BSSID_CHANGED, &[]);
+            }
+        }
         if old != new {
             if let Some((ip, prefix)) = old {
                 self.ctl.post_inet(KEV_INET_ADDR_DELETED, ip, prefix);
@@ -3241,6 +3259,11 @@ impl Worker {
         }
     }
 
+    fn remember_current_bss(&self, st: &LiveWifi) {
+        let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.current = cache.list.iter().find(|b| b.bssid == st.bssid && b.ssid.as_bytes() == st.ssid).cloned();
+    }
+
     /// A join that worked, in the hosted driver's order: the link for the network configuration, the join's
     /// result, the network's name and access point, the Apple80211 link event, then the first signal record.
     fn joined(&mut self, p: &Pending, link: Option<InterfaceLink>) {
@@ -3255,10 +3278,7 @@ impl Worker {
             }
             l.clone()
         });
-        {
-            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-            cache.current = cache.list.iter().find(|b| b.bssid == st.bssid && b.ssid.as_bytes() == st.ssid).cloned();
-        }
+        self.remember_current_bss(&st);
         logi!(
             "ikernel: wifi control: join done: joined {} ({} MHz, {} dBm, {} Mb/s){}",
             String::from_utf8_lossy(&st.ssid),
@@ -3818,7 +3838,7 @@ impl Radio for RealRadio {
             }
         }
         self.drop_wifi_link();
-        Some(self.configure(&state.ssid, Some(state.bssid)))
+        Some(self.configure(&state.ssid, (state.bssid != [0; 6]).then_some(state.bssid)))
     }
 
     fn leave(&mut self) {
@@ -4021,6 +4041,9 @@ mod tests {
         assert_eq!(timer.rebind, now + Duration::from_secs(105));
         ack.lifetime = Some(u32::MAX);
         assert!(LeaseTimer::from_ack(&ack, now).is_none());
+        let mut incomplete = packet.clone();
+        incomplete[249] = 255; // end before option 51
+        assert!(parse_bootp(&incomplete, 123, mac).is_none());
         packet[16..20].fill(0);
         assert!(parse_bootp(&packet, 123, mac).is_none());
         packet[242] = DHCP_NAK;
@@ -4377,6 +4400,39 @@ mod tests {
         fn teardown(&mut self) {
             self.note("teardown".into());
         }
+    }
+
+    #[test]
+    fn delayed_dhcp_completes_the_association_without_a_second_join() {
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN")));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio {
+                log: log.clone(),
+                sink: SupSink::new(),
+                scan: Vec::new(),
+                wrong_password_ssid: Vec::new(),
+            }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+        let p = Pending { ssid: b"Home".to_vec(), bssid: [0; 6], deadline: Instant::now(), modern: true, keyed: true };
+        worker.store_scan(vec![ScannedBss { ssid: "Home".into(), bssid: [7; 6], ..ScannedBss::default() }], true);
+        worker.joined(&p, None);
+        assert!(ctl.live_snapshot().ipv4.is_none());
+        let link = worker.radio.configure(&p.ssid, None).unwrap();
+        worker.update_address(Some(&link));
+        let live = ctl.live_snapshot();
+        assert_eq!((live.link, live.keyed, live.bssid, live.freq_mhz), (LINK_UP, true, [7; 6], 5180));
+        assert_eq!(live.ipv4, Some((link.ip, 24)));
+        assert_eq!(ctl.scan.lock().unwrap().current.as_ref().unwrap().bssid, [7; 6]);
+        worker.update_address(None);
+        assert_eq!(ctl.live_snapshot().link, LINK_UP);
+        assert!(ctl.live_snapshot().ipv4.is_none());
+        assert_eq!(*log.lock().unwrap(), ["configure Home"]);
     }
 
     #[test]

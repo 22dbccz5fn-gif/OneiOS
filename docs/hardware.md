@@ -1731,9 +1731,11 @@ PowerState|restarting"`) which of the two it was.
 control and event sockets, `bluetoothd` opening the Skywalk channel and 128 LE advertising reports.
 These reports do not identify an AirDrop peer. Native sockets now translate IPv6 link-local and multicast
 address scopes between Darwin and Linux, matching Bonjour's packet info and multicast memberships
-(host-tested only). The hosted Wonder bridge and AWDL protocol engine described below still need a
-native data path and `awdl0` interface. Verify discovery and an accepted file transfer with an iPhone
-in both directions before claiming native AirDrop support.
+(host-tested only). Boot 24 reached Wonder radio discovery, native `awdl0` TAP creation and
+`wifip2pd` startup. It recorded a guest Wi-Fi leave 111 seconds after association and a rejoin
+to the same AP. It did not show active AWDL, a file transfer or a mirroring stream. See
+[native Wi-Fi, AirDrop and AirPlay](airdrop.md) for DHCP renewal, AirLink peer recovery,
+VideoToolbox streaming and phone validation steps. Those fixes are host-tested only.
 
 ### Historical investigation
 

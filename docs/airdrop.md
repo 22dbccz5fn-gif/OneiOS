@@ -19,7 +19,9 @@ missing the AP in a later scan used to replace this record with a rates-only fal
 iKernel checks both the SSID and BSSID against the live link. It also avoids replaying
 join, disconnect and power requests after losing a reply.
 
-The host requires a DHCP ACK before assigning an offered address. The Wi-Fi worker uses
+The host requires a DHCP ACK with a server identifier and lifetime before assigning an
+offered address. If initial DHCP fails, a successful retry fills in the BSSID and
+channel on the existing association. The Wi-Fi worker uses
 the lease's T1 and T2 deadlines, defaulting to half and seven-eighths of the lease.
 It renews on the station interface, rebroadcasts at T2 if necessary and reacquires an
 address after a NAK or expiry without leaving the Wi-Fi network. Normal renewal leaves

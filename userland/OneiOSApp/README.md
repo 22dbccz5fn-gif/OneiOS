@@ -22,7 +22,7 @@ Native Swift 6 / SwiftUI system companion application for iOS 26/27 hosted under
   - Rolling 120-sample `LineMark` / `AreaMark` charts for Temperature History (with `43 C`, `46 C`, and `49 C` `RuleMark` thresholds), Frame Rate vs KGSL GPU Clock, and CPU Cluster & Memory/Swap.
   - Pause/Resume sampling, Copy Snapshot to clipboard, and `ShareLink` export.
 - **Dynamic Island & Display (Samsung Ultra)**:
-  - Live interactive punch-hole alignment preview with Live Activity expansion toggle.
+  - Live interactive punch-hole alignment preview directly above the geometry sliders, with a Live Activity expansion toggle.
   - Mode selector (`Punch Dot`, `Off`, `Standard`), Top Offset (`-10.0 pt` to `+8.0 pt`), Compact Scale (`0.35x` to `1.00x`), and Samsung Ultra default reset.
   - Persists to `/private/var/mobile/Library/Preferences/com.oneios.island.plist` and posts Darwin notification `org.oneios.island.changed` for live SpringBoard reload.
   - Status readouts for 120 Hz VRR (LTPO), Always-On Display (AOD), and Double-Tap to Wake (DT2W).

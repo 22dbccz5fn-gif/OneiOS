@@ -28,7 +28,8 @@ schedules layout on the main queue. Physical alignment and live updates still ne
 | `hideActive` | `false` | Controls the app's Expand for Live Activities toggle. With expansion disabled, `punch_dot` keeps the active presentation compact and `off` hides it. |
 
 Live Activities, Calls, and Timers expand to stock geometry by default. The tweak treats the outgoing element as
-active until SpringBoard finishes the transition. The preview uses the same 23 pt cutout at y=6.7 pt as the QHD+
+active until SpringBoard finishes the transition. Standard and stock active layouts bypass coordinate conversion,
+and alpha changes in Standard and Punch Dot modes use the system value directly. The preview uses the same 23 pt cutout at y=6.7 pt as the QHD+
 geometry. Select `standard` to restore stock layout and alpha. The launch
 job can also be restored by removing the dylib path and model key from its environment before relaunching SpringBoard.
 

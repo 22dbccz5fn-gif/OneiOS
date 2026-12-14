@@ -4962,6 +4962,12 @@ The phone's image has had `pen=auto` in `overlay/userland/xnuhost.conf` since 20
 set's `pen=`, `pen-rotate=` and `pen-mirror=` until 2026-11-22 (then `config.c`, now `config.rs`; test in `config/tests.rs`), so the pen
 had never run on the phone before that fix.
 
+Native iKernel uses `pen=auto` on supported images. It forwards hover, contact, pressure, height, tilt,
+barrel button and eraser through the `IDPN` digitizer service. Stationary hover height and tilt changes
+are forwarded at the same panel rate as hover motion. `ONEIOS_IKERNEL_PEN_MODE=touch` selects tip-only touch
+compatibility. Boot 23 opened `sec_e-pen` in StylusHover mode and registered the guest digitizer. Its capture
+contains no first live pen event, so the native stroke and hover path still needs a hands-on check.
+
 ### The phone
 
 - [F] The pen's input device is `sec_e-pen` (event11 on the owner's phone on 2026-11-10 and in the session of

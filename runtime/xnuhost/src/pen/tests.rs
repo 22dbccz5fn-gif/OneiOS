@@ -303,6 +303,27 @@ fn the_s24_ultras_pen() {
 }
 
 #[test]
+fn stationary_hover_delivers_height_and_tilt() {
+    let cap = Capture::default();
+    let mut source = Source::new(&cap, s24_pen(), 0, false);
+    let start = 20_000_000_000;
+    source.feed(&[ev(start, EV_ABS, ABS_DISTANCE, 50), ev(start, EV_KEY, BTN_TOOL_PEN, 1), ev(start, 0, 0, 0)], start);
+    assert_eq!(syns(&cap.take()), 1);
+
+    for (i, axis, sample) in [(1, ABS_DISTANCE, 40), (2, ABS_TILT_X, 15), (3, ABS_TILT_Y, -15)] {
+        let at = start + (i - 1) * source.period_ns + 1_000_000;
+        source.feed(&[ev(at, EV_ABS, axis, sample), ev(at, 0, 0, 0)], at);
+        assert!(cap.take().is_empty());
+        let due = start + i * source.period_ns;
+        assert_eq!(source.due(), due);
+        source.tick(due);
+        let got = cap.take();
+        assert_eq!(syns(&got), 1);
+        assert_eq!(value(&got, EV_ABS, axis), Some(sample));
+    }
+}
+
+#[test]
 fn coalescing() {
     // The coalescing (spen-lag, 2026-11-22: ~480 frames a second, each a HID report, made backboardd take 100-160 % of
     // a CPU): at most one frame per 8.33 ms but the edges, which go at once; the held frame goes at its time (tick); the

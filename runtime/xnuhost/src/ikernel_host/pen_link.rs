@@ -11,9 +11,9 @@
 //! it on display-off, and restores it cleanly on `Bright::shutdown()`.
 //!
 //! Two wire modes into `ikernel`'s panel link ([`super::panel::Panel`]):
-//! - [`PenMode::TouchCompat`] (default): forwards tip contact onto dedicated touch slot [`PEN_TOUCH_SLOT`] (`4`) via
+//! - [`PenMode::TouchCompat`] (compatibility override): forwards tip contact onto dedicated touch slot [`PEN_TOUCH_SLOT`] (`4`) via
 //!   standard `IDTM` + `IDTC` records so S Pen drawing/tapping works immediately with unmodified `ikernel`.
-//! - [`PenMode::StylusWire`]: emits `IDTM` (20 B) + `IDPN` (40 B) carrying hover, tip contact, pressure (`0..1`),
+//! - [`PenMode::StylusWire`] (default): emits `IDTM` (20 B) + `IDPN` (40 B) carrying hover, tip contact, pressure (`0..1`),
 //!   hover height (`0..1`), tilt X/Y (degrees), barrel button, and eraser flags for `ikernel`'s `Digitizer/Stylus`
 //!   (`0x0d/0x20`) HID service.
 

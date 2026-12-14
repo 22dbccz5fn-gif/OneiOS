@@ -61,14 +61,24 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
 {
     CGRect stock = state.stockFrame;
     ultra_island_rect local = {stock.origin.x, stock.origin.y, stock.size.width, stock.size.height};
-    id<UICoordinateSpace> space = view.window.windowScene.effectiveGeometry.coordinateSpace;
-    UIView *parent = view.superview;
-    if (preferences.mode == ULTRA_ISLAND_STANDARD || !space || !parent || !CGAffineTransformIsIdentity(view.transform))
-        return (ultra_island_layout){local, state.stockAlpha};
+    ultra_island_layout stockLayout = {local, state.stockAlpha};
+    if (preferences.mode == ULTRA_ISLAND_STANDARD)
+        return stockLayout;
 
     BOOL active = currentElement(view, @selector(elementViewController)) != nil ||
         outgoingElement(view, @selector(outgoingElementViewController)) != nil;
+    if (active && !preferences.hide_active)
+        return stockLayout;
+
+    UIView *parent = view.superview;
+    id<UICoordinateSpace> space = view.window.windowScene.effectiveGeometry.coordinateSpace;
+    if (!space || !parent || !CGAffineTransformIsIdentity(view.transform))
+        return stockLayout;
+
     CGRect viewport = space.bounds;
+    if (preferences.mode == ULTRA_ISLAND_OFF)
+        return ultra_island_compute(viewport.size.width, viewport.size.height,
+            local, state.stockAlpha, active, preferences);
     CGRect inWindow = CGRectOffset([parent convertRect:stock toCoordinateSpace:space],
         -CGRectGetMinX(viewport), -CGRectGetMinY(viewport));
     ultra_island_rect input = {inWindow.origin.x, inWindow.origin.y, inWindow.size.width, inWindow.size.height};
@@ -187,7 +197,8 @@ static void setAlpha(UIView *view, SEL cmd, CGFloat alpha)
     OneiOSIslandState *state = stateFor(view);
     if (state) {
         state.stockAlpha = alpha;
-        alpha = layoutFor(view, state).alpha;
+        if (preferences.mode == ULTRA_ISLAND_OFF)
+            alpha = layoutFor(view, state).alpha;
         state.hiddenAlpha = alpha != state.stockAlpha;
     }
     originalAlpha(view, cmd, alpha);

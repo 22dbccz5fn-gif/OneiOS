@@ -2239,8 +2239,8 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   once with the newest position; any other frame goes when 8.33 ms (`XH_PEN_PERIOD_NS`, 120 Hz) have passed since the
   last send, by the frames' own kernel times (the read's time when a frame's is not within the last second); until then the newest is held and `input.rs`' poll wakes for it when its
   time comes (`Source::due`, `Source::tick`); the pressure sent is the most of the frames folded together while the tip
-  was down; a hovering frame within one guest pixel of the last one sent (`Source::set_panel`, the guest's frame) is not
-  sent. No `MSC_TIMESTAMP` on the pen's device (the
+  was down. Hover motion within one guest pixel (`Source::set_panel`, the guest frame) is suppressed only while height
+  and tilt remain unchanged. No `MSC_TIMESTAMP` on the pen's device (the
   guest's scan-time code is the touch screen's). Log lines: `pen: /dev/input/eventN "NAME": read only, not grabbed; x
   A..B, y ..., pressure ..., distance ..., tilt x ... (res R); keys: ...; turned D degrees (why)`, or `pen: none found:
   why`; `pen: the guest's pen device is /arm-io/input-1 (the host's pen); oneios-pen=1`; `pen: the first event from

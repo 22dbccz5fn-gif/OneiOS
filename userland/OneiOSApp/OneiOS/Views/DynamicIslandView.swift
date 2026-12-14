@@ -19,8 +19,8 @@ struct DynamicIslandView: View {
             LiquidGlassGroup(spacing: 14) {
                 VStack(spacing: 14) {
                     interactivePreviewCard
-                    modeSelectorCard
                     geometryTuningCard
+                    modeSelectorCard
                     displayCapabilitiesCard
                 }
                 .padding(.horizontal, 16)

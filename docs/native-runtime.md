@@ -173,6 +173,28 @@ On the phone, check for backboardd setting notification port type 3 and calling 
 73 with type 3, then lock and unlock repeatedly. Verify the same backboardd and SpringBoard
 processes survive, with renewed framebuffer swaps and no flipbook assertion.
 
+### Chrono startup on native 24B156 iPhones
+
+S24 Ultra Boots 24, 25, 27 and 30 trapped in `chronod` during display discovery.
+On Boot 30, ChronoKit's SwiftUI setup reached `UIScreen`, `CADisplay displays` and
+QuartzCore's `query_displays` at 316761.945. The first Vulkan frame followed at
+316763.452. QuartzCore gives the render server five seconds to answer. The
+[stock launchd job](userland.md#chrono-startup-on-v54) already had `RunAtLoad` off.
+
+With a GPU present, ikernel lets the first stock ChronoCore `chronod` child wait
+up to three seconds after resume and before dyld entry. BackBoard's first
+`SwapEnd` that starts its swap worker wakes the child through a process-shared
+futex. Worker startup indicates that BackBoard has begun submitting swaps. The
+wait does not require physical scanout. Earlier worker startup skips the wait,
+and a timeout or interruption lets the child continue. Later launches skip it
+even if the display never started. The worker signals once outside the frame loop.
+
+Host validation passed 243 tests with `cd runtime/ikernel && cargo test -- --test-threads=1`.
+The change was built for Android ARM64. Phone validation is pending. Look for
+`chronod startup: BackBoard swaps ready` or `chronod startup: bounded fallback`
+when the child waits. Verify first-frame delivery, no `chronod` breakpoint with
+`query_displays` at frame 1 (`0x1843d6ea0`, unslid), and a surviving widget service.
+
 ### Always-On Display on existing V54 and V68 registries
 
 On runtime updates, iKernel fills missing OLED, burn-in mitigation and always-on-time

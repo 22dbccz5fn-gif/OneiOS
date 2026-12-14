@@ -154,6 +154,7 @@ struct Proc {
 #[repr(C)]
 struct Table {
     lock: shm::Lock,
+    chrono_start: ChronoStart,
     events: AtomicU32,       // bumped on every exec, fork and exit (EVFILT_PROC)
     slots: [*mut c_void; 8], // shared kernel objects other modules keep (by name below)
     next_pid: i32,
@@ -939,6 +940,41 @@ fn apply_ui_sched_tier(path: &[u8]) {
     }
 }
 
+// On 24B156 ChronoKit instantiates SwiftUI before servicing requests. QuartzCore
+// aborts if CASGetDisplays cannot reach the render server within five seconds.
+// Give only the first chronod child a head start for BackBoard, never launchd.
+// The shared process table starts zeroed. A timeout also consumes this one chance.
+#[derive(Default)]
+struct ChronoStart(AtomicU32);
+
+impl ChronoStart {
+    const CLAIMED: u32 = 1;
+    const READY: u32 = 2;
+
+    fn wait_once(&self, timeout_ns: i64) -> Option<bool> {
+        self.0.compare_exchange(0, Self::CLAIMED, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        // FUTEX_WAIT rechecks CLAIMED if the worker arrived between the CAS and
+        // the syscall. Fail open on timeout or interruption even without a panel.
+        shm::wait(&self.0, Self::CLAIMED, timeout_ns, None);
+        Some(self.0.load(Ordering::Acquire) == Self::READY)
+    }
+
+    fn ready(&self) {
+        if self.0.swap(Self::READY, Ordering::AcqRel) == Self::CLAIMED {
+            shm::futex_wake_one(&self.0);
+        }
+    }
+}
+
+pub(crate) fn backboard_swaps_started() {
+    // SAFETY: the swap worker runs after init_first. The table is shared across fork.
+    unsafe { (*table_ptr()).chrono_start.ready() };
+}
+
+fn chrono_display_client(path: &CStr) -> bool {
+    path == c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"
+}
+
 /// Replaces this process's guest image with `path` and enters it (dyld). The strings are
 /// copied before the old image goes. Used by the first process, posix_spawn's child and
 /// execve. argv and envp are null-terminated arrays of C strings.
@@ -1068,6 +1104,21 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         unsafe { shm::wait(&(*self_ptr()).suspend_seq, seq, -1, None) };
     }
 
+    if chrono_display_client(path_cstr)
+        && g_self.load(Ordering::Relaxed) != 0
+        && identity::phone()
+        && identity::get().os_build() == c"24B156"
+        && gpu::present()
+    {
+        // SAFETY: init_first allocated the process table before this child forked.
+        let start = unsafe { &(*table_ptr()).chrono_start };
+        if let Some(ready) = start.wait_once(3_000_000_000) {
+            logf!(
+                "ikernel: chronod startup: %s",
+                if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
+            );
+        }
+    }
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     enter_guest(&r);
@@ -2984,6 +3035,38 @@ pub fn task_suspend_resume(task: c_int, suspend: bool) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrono_start_only_for_stock_daemon() {
+        assert!(chrono_display_client(c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"));
+        assert!(!chrono_display_client(c"/usr/libexec/backboardd"));
+        assert!(!chrono_display_client(c"/sbin/launchd"));
+        assert!(!chrono_display_client(c"/Applications/Other.app/chronod"));
+    }
+
+    #[test]
+    fn chrono_start_skips_ready_display_and_never_retries_a_timeout() {
+        let ready = ChronoStart::default();
+        ready.ready();
+        assert_eq!(ready.wait_once(0), None);
+        let headless = ChronoStart::default();
+        assert_eq!(headless.wait_once(0), Some(false));
+        assert_eq!(headless.wait_once(0), None);
+        headless.ready();
+        assert_eq!(headless.wait_once(0), None);
+    }
+
+    #[test]
+    fn chrono_start_handles_worker_racing_the_first_client() {
+        let start = ChronoStart::default();
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| start.wait_once(1_000_000_000));
+            start.ready();
+            assert_ne!(client.join().unwrap(), Some(false));
+        });
+        assert_eq!(start.wait_once(0), None);
+    }
+
     #[test]
     fn native_sapd_only_supplies_the_mescal_client_to_catalog_programs() {
         for target in [

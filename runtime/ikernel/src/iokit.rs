@@ -3125,6 +3125,10 @@ fn enqueue_blank_swap(queue: &mut VecDeque<Swap>) {
 }
 
 extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
+    // SwapEnd starts this worker once per process. Publish readiness outside the frame loop.
+    if program_name() == b"backboardd\0" {
+        crate::proc::backboard_swaps_started();
+    }
     boost_interactive_thread();
     let mut shown: Vec<SwapEvent> = Vec::new(); // the signals of the swap on the glass
     let mut settle = false;

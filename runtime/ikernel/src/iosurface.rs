@@ -1329,14 +1329,14 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             //   the GPU host BEFORE bumping kStSeed so both mid-lock GPU samples and surfaces
             //   imported onto the GPU during a CPU write (e.g. Widget -> App handoff) re-upload
             //   the completed CPU pixels cleanly instead of showing blank/torn frames.
-            if index == 2 {
-                if word(&l, kStOnGpu).load(Ordering::Acquire) != 0 {
-                    gpu::surface_lock(id, read_only);
-                }
-            } else if !read_only {
+            if index == 3 && !read_only {
                 core::sync::atomic::fence(Ordering::SeqCst);
-                if word(&l, kStOnGpu).load(Ordering::SeqCst) != 0 {
-                    gpu::surface_lock(id, false);
+            }
+            if (index == 2 || !read_only) && word(&l, kStOnGpu).load(Ordering::SeqCst) != 0 {
+                let status = gpu::surface_lock(id, read_only);
+                if status != 0 {
+                    // A failed download or outstanding writer cannot publish a CPU generation.
+                    return status as u32 as u64;
                 }
             }
             let seed = if index == 3 && !read_only {
@@ -1449,11 +1449,9 @@ pub fn pages_for_gpu(id: u32, base: u64, length: u64, at: &mut u64, pages_length
 
 /// Before this process reads the pixels of surface `id` without a lock of the client's (the
 /// panel link's scan of the front buffer): they hold what the GPU drew.
-pub fn cpu_reads(id: u32) {
+pub fn cpu_reads(id: u32) -> bool {
     let mut l = Local::default();
-    if local(id, &mut l) && word(&l, kStOnGpu).load(Ordering::Acquire) != 0 {
-        gpu::surface_lock(id, true);
-    }
+    local(id, &mut l) && (word(&l, kStOnGpu).load(Ordering::Acquire) == 0 || gpu::surface_lock(id, true) == 0)
 }
 
 #[cfg(test)]

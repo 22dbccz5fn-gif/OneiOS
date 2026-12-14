@@ -2540,6 +2540,18 @@ native test covers immediate and deferred signals for both listener classes. On 
 and stop Screen Recording repeatedly and confirm the saved video plays and BackBoard stays alive.
 See [iDroid #1326](https://github.com/tiann/iDroid/pull/1326).
 
+### Native IOSurface write and present ordering
+
+The host retains the latest outstanding writer fence per queue. Retiring a completed
+write wakes CPU locks already waiting on it. Reims preserves successful in-place writes
+when completion arrives before publication. A failed download keeps the surface dirty
+and the lock returns an error. When a late present reply arrives, releasing its old
+buffer leaves a newer frame on screen.
+
+Host tests cover fence retirement, failed downloads and late present replies. The new
+ordering still needs a phone check during app transitions and Liquid Glass animations.
+[Switch IOSurface reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/1953396)
+
 ### Native 10-bit HEVC surfaces
 
 iKernel preserves the start of each IOSurface plane's backing and the offset of its visible pixels,

@@ -878,6 +878,15 @@ struct PresentState {
 }
 
 impl PresentState {
+    // Older presents may still be waiting for their final answer after a newer copy.
+    // Releasing one of those blocks must never blank the newer frame.
+    fn release_target(&self) -> (u32, u64) {
+        match self.presents.last_key_value() {
+            Some((&seqno, &target)) if seqno > self.shown_seqno => target,
+            _ => (self.shown_surface, self.shown_block),
+        }
+    }
+
     fn note_shown(&mut self, seqno: u64, surface: u32, block: u64) {
         if seqno >= self.shown_seqno {
             self.shown_seqno = seqno;
@@ -2595,8 +2604,11 @@ impl Host {
                     }
                 }
                 let msg = struct_in.to_vec();
-                if type_ == RGFX_CMD_TEXTURE_FROM_IOSURFACE && msg.len() >= SIZEOF_RgfxTextureFromIOSurface {
-                    self.prepare_surface_texture(context, &msg);
+                if type_ == RGFX_CMD_TEXTURE_FROM_IOSURFACE
+                    && msg.len() >= SIZEOF_RgfxTextureFromIOSurface
+                    && !self.prepare_surface_texture(context, &msg)
+                {
+                    return K_IO_RETURN_TIMEOUT;
                 }
                 let mut reply = Vec::new();
                 let mut seqno = 0u64;
@@ -2873,7 +2885,13 @@ impl Host {
                     if let Some(b) = surf.surfaces.get_mut(&(p1 as u32)) {
                         if b.offset == p0 {
                             b.written = true;
-                            b.writes.push((w0, w1));
+                            // Queue retirement is cumulative. A delayed earlier notification
+                            // must neither weaken the fence nor grow the CPU lock snapshot.
+                            if let Some((_, seq)) = b.writes.iter_mut().find(|(queue, _)| *queue == w0) {
+                                *seq = (*seq).max(w1);
+                            } else {
+                                b.writes.push((w0, w1));
+                            }
                         }
                     }
                 }
@@ -2882,6 +2900,21 @@ impl Host {
             kRgfxAccelMethodSurfaceRetire => {
                 if n_in != 2 {
                     return K_IO_RETURN_BAD_ARGUMENT;
+                }
+                // Waiters already holding a snapshot cannot see a vector removal. The
+                // guest retires after taking completion, even when the shared completion
+                // ring wrapped before our observer could sample it. Advance only its own
+                // queue, under the same mutex as still_runs, before pruning snapshots.
+                {
+                    let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cl) = st.clients.get_mut(&c.id) else { return K_IO_RETURN_NOT_OPEN };
+                    let Some(q) = cl.queues.iter_mut().find(|q| q.create.obj_id == inp[0]) else {
+                        return K_IO_RETURN_BAD_ARGUMENT;
+                    };
+                    if q.completed < inp[1] {
+                        q.completed = inp[1];
+                        self.queues_changed.notify_all();
+                    }
                 }
                 let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
                 for b in surf.surfaces.values_mut() {
@@ -3024,7 +3057,7 @@ impl Host {
 
     // ---- Surfaces in place --------------------------------------------------------------------------------------
 
-    fn prepare_surface_texture(&self, context: u32, msg: &[u8]) {
+    fn prepare_surface_texture(&self, context: u32, msg: &[u8]) -> bool {
         let iosurface_id = get32(msg, RgfxTextureFromIOSurface_iosurface_id);
         let desc = bytes(msg, RgfxTextureFromIOSurface_desc);
         let usage = get32(desc, RgfxTextureDescriptor_usage);
@@ -3039,19 +3072,18 @@ impl Host {
         // alpha = 1.0 makes the level +1000 portal completely paint over the Lock Screen clock; the underlying
         // double-blending bug is fixed properly by persisting IOSurface bulk attachments (selector 27 / trap 9) in
         // ikernel/src/iosurface.rs so backboardd observes CAMetalLayer.premultiplied = NO.
-        if surface_texture_needs_cpu_writer_wait(self.started().taken, usage) {
-            self.wait_for_surface_writers(context, iosurface_id);
-        }
+        !surface_texture_needs_cpu_writer_wait(self.started().taken, usage)
+            || self.wait_for_surface_writers(context, iosurface_id)
     }
 
-    fn wait_for_surface_writers(&self, context: u32, surface: u32) {
+    fn wait_for_surface_writers(&self, context: u32, surface: u32) -> bool {
         let writes: Vec<(u64, u64)> = {
             let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(b) = surf.surfaces.get(&surface) else { return };
+            let Some(b) = surf.surfaces.get(&surface) else { return true };
             b.writes.iter().copied().filter(|w| (w.0 >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context as u64).collect()
         };
         if writes.is_empty() {
-            return;
+            return true;
         }
         let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let (_st, timeout) = self
@@ -3063,6 +3095,7 @@ impl Host {
         if timeout.timed_out() {
             self.verbose(&format!("surface {surface}: a read view still has pending writes after 500 ms"));
         }
+        !timeout.timed_out()
     }
 
     fn surface_block<G: FnMut() -> bool>(
@@ -3368,10 +3401,11 @@ impl Host {
                 if now >= deadline {
                     drop(st);
                     let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    result = K_IO_RETURN_TIMEOUT;
                     surf.waits_out += 1;
                     if surf.waits_out <= 8 {
                         self.say(&format!(
-                            "surface {surface}: a CPU lock goes on with a command buffer that writes it not complete \
+                            "surface {surface}: a CPU lock timed out waiting for a GPU writer \
                              after 5 s"
                         ));
                     }
@@ -3401,6 +3435,7 @@ impl Host {
             result = self.post_with(dl, RGFX_EVT_COMPLETE, Some(&mut reply), None, || peer_gone(fd));
             if result == K_IO_RETURN_SUCCESS && status_of(&reply) != RGFX_STATUS_OK {
                 let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                result = K_IO_RETURN_ABORTED;
                 surf.downloads_refused += 1;
                 if surf.downloads_refused <= 8 {
                     self.say(&format!(
@@ -3724,8 +3759,7 @@ impl Host {
         if p.blank_seqno.is_some() {
             return false;
         }
-        let target = p.presents.last_key_value().map(|(_, &target)| target).unwrap_or((0, 0));
-        let (surface, block) = if target.0 != 0 { target } else { (p.shown_surface, p.shown_block) };
+        let (surface, block) = p.release_target();
         if surface == 0 || !matches(surface, block) {
             return false;
         }
@@ -5402,6 +5436,71 @@ mod tests {
     }
 
     #[test]
+    fn late_answer_cannot_redirect_release_to_an_older_block() {
+        let mut p = PresentState::default();
+        p.presents.insert(7, (71, 0x4000));
+        p.note_shown(8, 72, 0x8000);
+        assert_eq!(p.release_target(), (72, 0x8000));
+        p.presents.insert(9, (73, 0xc000));
+        assert_eq!(p.release_target(), (73, 0xc000));
+        p.presents.remove(&9);
+        p.note_shown(10, 0, 0);
+        p.note_shown(7, 71, 0x4000);
+        assert_eq!(p.release_target(), (0, 0));
+    }
+
+    #[test]
+    fn retire_advances_snapshotted_writers_only_for_its_own_queue() {
+        let h = TestHarness::new(0, false);
+        let client = h.host.new_client(-1);
+        let other = h.host.new_client(-1);
+        let queue = 37u64;
+        h.host.lock.lock().unwrap().clients.get_mut(&client.id).unwrap().queues.push(Queue {
+            create: QueueInfo {
+                obj_id: queue,
+                submit_offset: 0,
+                complete_offset: 0,
+                submit_data_size: 0,
+                complete_data_size: 0,
+            },
+            last_producer: 0,
+            completed: 0,
+            posted_seen: 0,
+        });
+        h.host.surface_lock.lock().unwrap().surfaces.insert(77, SurfaceBlock { offset: 4096, ..Default::default() });
+        let method = |owner, selector, scalars: &[u64], words: &[u64]| {
+            let mut rq = gpulink::Request {
+                op: gpulink::METHOD,
+                selector,
+                scalars_in: scalars.len() as _,
+                ..Default::default()
+            };
+            rq.input[..scalars.len()].copy_from_slice(scalars);
+            let data: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            h.host.dispatch(owner, -1, &rq, &data, &mut gpulink::Reply::default(), &mut Vec::new())
+        };
+        for seq in [5, 8, 6] {
+            assert_eq!(
+                method(&client, kRgfxAccelMethodSurfaceWrites, &[], &[queue, seq, 1, 4096, 77]),
+                K_IO_RETURN_SUCCESS
+            );
+        }
+        let snapshot = h.host.surface_lock.lock().unwrap().surfaces[&77].writes.clone();
+        assert_eq!(snapshot, [(queue, 8)]);
+        let retire = |owner, seq| method(owner, kRgfxAccelMethodSurfaceRetire, &[queue, seq], &[]);
+        assert_eq!(retire(&other, 8), K_IO_RETURN_BAD_ARGUMENT);
+        assert_eq!(retire(&client, 6), K_IO_RETURN_SUCCESS);
+        assert!(h.host.lock.lock().unwrap().still_runs(queue, snapshot[0].1));
+        assert_eq!(h.host.surface_lock.lock().unwrap().surfaces[&77].writes, snapshot);
+        assert_eq!(retire(&client, 8), K_IO_RETURN_SUCCESS);
+        assert_eq!(retire(&client, 5), K_IO_RETURN_SUCCESS);
+        assert!(!h.host.lock.lock().unwrap().still_runs(queue, snapshot[0].1));
+        let surf = h.host.surface_lock.lock().unwrap();
+        assert!(surf.surfaces[&77].writes.is_empty());
+        assert!(surf.surfaces[&77].written);
+    }
+
+    #[test]
     fn a_rejected_present_resolves_only_its_waiter_and_keeps_the_previous_source() {
         let host = Host::new(HostConfig::default(), quiet);
         {
@@ -5429,6 +5528,7 @@ mod tests {
     #[test]
     fn surface_ram_block_lock_and_release_flow() {
         let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let refuse_download = AtomicBool::new(true);
         let dev_cb = Arc::clone(&h.dev);
         let host_cb = Arc::clone(&h.host);
         *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
@@ -5443,7 +5543,12 @@ mod tests {
                     let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
                     set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
                     set(&mut rep, RgfxMsgHeader_seqno, seqno);
-                    set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                    let status = if ty == RGFX_CMD_SURFACE_DOWNLOAD && refuse_download.swap(false, Ordering::Relaxed) {
+                        RGFX_STATUS_REFUSED
+                    } else {
+                        RGFX_STATUS_OK
+                    };
+                    set(&mut rep, RgfxComplete_status, status as u64);
                     dev_cb.push_control_reply(&host_cb, &rep);
                 }
             });
@@ -5513,10 +5618,17 @@ mod tests {
             gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_LOCK, scalars_in: 2, ..Default::default() };
         rq.input[0] = 77;
         rq.input[1] = 0; // read-write
+        // A rejected download must leave the GPU result dirty and CPU generation unchanged.
+        h.host.surface_lock.lock().unwrap().surfaces.get_mut(&77).unwrap().written = true;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
+        assert_eq!(rp.result, K_IO_RETURN_ABORTED);
+        assert!(h.host.surface_lock.lock().unwrap().surfaces[&77].written);
+        assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, 0);
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         let gen = unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) };
         assert_eq!(gen, 1);
+        assert!(!h.host.surface_lock.lock().unwrap().surfaces[&77].written);
 
         // SurfaceBlockRelease + SurfaceGone
         let mut rq = gpulink::Request {
@@ -6180,7 +6292,7 @@ mod tests {
         set(desc, RgfxTextureDescriptor_pixel_format, K_BGRA8 as u64);
         set(desc, RgfxTextureDescriptor_swizzle, K_RGBA as u64);
 
-        h.host.prepare_surface_texture(1, &msg);
+        assert!(h.host.prepare_surface_texture(1, &msg));
         assert_eq!(get32(bytes(&msg, RgfxTextureFromIOSurface_desc), RgfxTextureDescriptor_swizzle), K_RGBA);
     }
 }

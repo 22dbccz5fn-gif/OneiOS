@@ -2596,7 +2596,10 @@ fn front_lock(out: &mut hostlink::Picture) -> bool {
     }
     t_front_read.with(|t| t.set(id));
     // (Where the GPU works on the surface in place, its pixels are made current first.)
-    iosurface::cpu_reads(id);
+    if !iosurface::cpu_reads(id) {
+        front_unlock();
+        return false;
+    }
     true
 }
 fn front_unlock() {

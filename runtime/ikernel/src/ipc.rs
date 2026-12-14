@@ -45,6 +45,7 @@ pub const MACH_RCV_INVALID_NAME: u32 = 0x10004002;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x10004003;
 pub const MACH_RCV_TOO_LARGE: u32 = 0x10004004;
 pub const MACH_RCV_INTERRUPTED: u32 = 0x10004005;
+pub const MACH_RCV_PORT_CHANGED: u32 = 0x10004006;
 pub const MACH_RCV_PORT_DIED: u32 = 0x10004009;
 
 // Port rights (mach_port_type_t bits).
@@ -122,6 +123,7 @@ struct Msg {
     reply_right: u8,
     io_notifier: u64,         // the weak notifier reference carried by an IOKit callback
     starts_io_interest: bool, // the first descriptor owns the registration right
+    owns_dest_send: bool,     // copyin acquired a destination send right, unlike synthetic timer and IOKit messages
     ndesc: u32,
     descs: *mut Desc,
     body: *mut u8,
@@ -175,6 +177,7 @@ struct Port {
     interest_tail: *mut Msg,
     interest_queued: bool, // a callback waits unread at the wake port: it says it all
     recv_task: i32,        // task holding the receive right (-1: none, in transit or kernel)
+    receiver_epoch: u32,   // changes even if the right returns to the same task and name
     head: *mut Msg,
     tail: *mut Msg,
     count: u32,
@@ -1051,6 +1054,26 @@ fn leave_sets(id: u32) {
     }
 }
 
+// Like ipc_port_clear_receiver, detach the old receiver under the IPC lock. Launchd
+// may keep a send name when a service checks in. Requests stay on the port, but its
+// old sets, watcher and blocked receivers must no longer be able to take them.
+fn detach_receiver(id: u32) {
+    leave_sets(id);
+    let p = port_ptr(id);
+    // SAFETY: caller holds g->lock and owns the live receive right.
+    unsafe {
+        (*p).recv_task = -1;
+        (*p).receiver_epoch = (*p).receiver_epoch.wrapping_add(1);
+        (*p).hook_task = -1;
+        (*p).hook_cookie = 0;
+        (*p).hook_posted = false;
+        (*p).mscount = 0;
+        (*p).seqno = 0;
+        (*p).context = 0;
+    }
+    wake(id, true);
+}
+
 // A port set ends: its members are members of it no longer, its slot is free.
 fn destroy_set(set_id: u32, wake_self: bool) {
     let s = port_ptr(set_id);
@@ -1508,12 +1531,7 @@ fn kill_port(id: u32, wake_self: bool) {
             v
         };
         if n.port != id && notify_alive(n) {
-            leave_sets(id);
-            // SAFETY: caller holds g->lock.
-            unsafe {
-                (*p).recv_task = -1;
-                (*p).hook_task = -1;
-            }
+            detach_receiver(id);
             let m = shm::make::<Msg>(1);
             // SAFETY: m and descs are freshly allocated in the shared arena.
             unsafe {
@@ -1782,7 +1800,7 @@ fn copyin(name: u32, disposition: u32, id_out: &mut u32, right_out: &mut u8) -> 
                 (*p).recv_task
             };
             ilog!(kLoad, "ipc: receive right of port %u leaves task %d (name %#x)", id, rt, name);
-            unsafe { (*p).recv_task = -1 };
+            detach_receiver(id);
             if unsafe { (*e).send_urefs == 0 && (*e).sonce == 0 } {
                 free_name(name);
             }
@@ -2361,7 +2379,27 @@ fn ready_port(name: u32, bad: &mut bool) -> u32 {
     }
 }
 
+// Consume the destination right when a request leaves the queue, including a
+// receive that discards an oversized request. MACH_RCV_LARGE keeps both queued.
+fn dequeue(id: u32) -> *mut Msg {
+    let p = port_ptr(id);
+    // SAFETY: caller holds g->lock and has checked the queue is nonempty.
+    unsafe {
+        let m = (*p).head;
+        (*p).head = (*m).next;
+        if (*p).head.is_null() {
+            (*p).tail = ptr::null_mut();
+        }
+        (*p).count -= 1;
+        if (*m).owns_dest_send {
+            drop_send(id);
+        }
+        m
+    }
+}
+
 fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
+    let mut waited_on: Option<(*mut Port, u32, u32)> = None;
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if timeout_ms > 0 {
         // SAFETY: clock_gettime into local timespec.
@@ -2380,6 +2418,18 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
         let mut meta = CopyoutMeta::default();
         {
             let _h = IpcHold::new();
+            if let Some((p, gen, epoch)) = waited_on {
+                // SAFETY: the permanent slot is protected by g->lock. Check before
+                // resolving the name again, even if it already has a request.
+                unsafe {
+                    if !(*p).alive || (*p).gen != gen {
+                        return MACH_RCV_PORT_DIED as u64;
+                    }
+                    if (*p).receiver_epoch != epoch {
+                        return MACH_RCV_PORT_CHANGED as u64;
+                    }
+                }
+            }
             let mut bad = false;
             let id = ready_port(name, &mut bad);
             if bad {
@@ -2410,19 +2460,10 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
                             *out_size = need;
                             return MACH_RCV_TOO_LARGE as u64;
                         }
-                        (*p).head = (*m).next;
-                        if (*p).head.is_null() {
-                            (*p).tail = ptr::null_mut();
-                        }
-                        (*p).count -= 1;
-                        destroy_msg(m);
+                        destroy_msg(dequeue(id));
                         return MACH_RCV_TOO_LARGE as u64;
                     }
-                    (*p).head = (*m).next;
-                    if (*p).head.is_null() {
-                        (*p).tail = ptr::null_mut();
-                    }
-                    (*p).count -= 1;
+                    let m = dequeue(id);
                     meta = prepare_copyout_msg(m, id);
                     *out_size = meta.size;
                     got = m;
@@ -2437,6 +2478,7 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
                         return MACH_RCV_TIMED_OUT as u64;
                     }
                     waitp_ptr = waitp;
+                    waited_on = Some((waitp, (*waitp).gen, (*waitp).receiver_epoch));
                     seq = (*ptr::addr_of!((*waitp).seq)).load(Ordering::Relaxed);
                     (*ptr::addr_of!((*waitp).waiters)).fetch_add(1, Ordering::Relaxed);
                 }
@@ -4299,21 +4341,24 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
 pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_notifier: u64) -> u64 {
     let _h = IpcHold::new();
     let notifier = port_for_key(reply_notifier);
+    if msg.len() < 24 {
+        drop_send(notifier);
+        return MACH_SEND_INVALID_DATA as u64;
+    }
     let mut dest_id = 0u32;
     let mut right = R_NONE;
     if !copyin(dest_name, dest_disposition, &mut dest_id, &mut right) || dest_id == 0 || dest_id == kDead {
         drop_send(notifier);
         return MACH_SEND_INVALID_DEST as u64;
     }
-    if msg.len() < 24 {
-        drop_send(notifier);
-        return MACH_SEND_INVALID_DATA as u64;
-    }
     let bits = u32::from_ne_bytes(msg[0..4].try_into().unwrap());
     let id = u32::from_ne_bytes(msg[20..24].try_into().unwrap());
     let mut m: *mut Msg = ptr::null_mut();
     let r = copyin_msg(msg.as_ptr(), msg.len() as u32, bits & !0x1F1Fu32, 0, id, &mut m, None);
     if r != 0 {
+        if right == R_SEND {
+            drop_send(dest_id);
+        }
         drop_send(notifier);
         return r;
     }
@@ -4327,6 +4372,7 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
         (*m).sender_auid = -1;
         (*m).sender_asid = 100000;
         (*m).dest_right = right as u32;
+        (*m).owns_dest_send = right == R_SEND;
         if notifier != 0 {
             (*(*m).descs).port = notifier;
             (*m).starts_io_interest = true;
@@ -4393,8 +4439,11 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                         // SAFETY: hold g->lock; m is valid.
                         unsafe {
                             (*m).dest_right = if right == R_RECEIVE { R_SEND as u32 } else { right as u32 };
+                            (*m).owns_dest_send = right == R_SEND;
                         }
                         enqueue(dest_id, m);
+                    } else if right == R_SEND {
+                        drop_send(dest_id);
                     }
                 }
             }
@@ -4470,17 +4519,27 @@ pub fn receive_into(name: u32, options: u64, buf: u64, size: u32, out_size: &mut
     receive(name, options, buf as *mut u8, size, 0, out_size)
 }
 
+// A late kevent change from a former receiver can still find a send-only name.
+// Only the current receiver can install or remove the queue's watcher.
+fn watchable_port(name: u32) -> Option<*mut Port> {
+    let e = entry(name);
+    // SAFETY: caller holds g->lock. A receive or set right names a live port.
+    unsafe {
+        if e.is_null() || !((*e).recv || (*e).pset) {
+            return None;
+        }
+        let p = port_ptr((*e).port);
+        ((*p).recv_task == cur_task()).then_some(p)
+    }
+}
+
 pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
     let ready = {
         let _h = IpcHold::new();
-        let e = entry(name);
+        let Some(p) = watchable_port(name) else { return };
         // SAFETY: hold g->lock.
         unsafe {
-            if e.is_null() || (*e).port == kDead {
-                return;
-            }
             g_hook.store(hook as usize, Ordering::Relaxed);
-            let p = port_ptr((*e).port);
             (*p).hook_task = cur_task();
             (*p).hook_cookie = cookie;
             (*p).hook_posted = false;
@@ -4501,12 +4560,9 @@ pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
 
 pub fn clear_ready_hook(name: u32) {
     let _h = IpcHold::new();
-    let e = entry(name);
-    // SAFETY: hold g->lock.
-    unsafe {
-        if !e.is_null() && (*e).port != kDead {
-            (*port_ptr((*e).port)).hook_task = -1;
-        }
+    if let Some(p) = watchable_port(name) {
+        // SAFETY: hold g->lock, this task owns the receive or set right.
+        unsafe { (*p).hook_task = -1 };
     }
 }
 
@@ -4570,6 +4626,122 @@ pub fn mk_timer_cancel(name: u32, result_time: &mut u64) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_gets_no_senders_after_the_last_queued_request_leaves() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let mut buf = [0u32; 16];
+        let addr = buf.as_mut_ptr() as u64;
+        let service = port_allocate(1);
+        let notices = port_allocate(1);
+        assert_eq!(port_insert_right(service, service, 20), 0);
+        assert_eq!(port_request_notification(service, 70, 1, notices, 21, &mut 0), 0);
+        let request = MsgArgs { options: 1, bits: 19, remote: service, buf: addr, send_size: 24, ..Default::default() };
+        assert_eq!(mach_msg(&mut ctx, &request), 0); // COPY_SEND
+        assert_eq!(kernel_send(service, 17, &[0; 24], 0), 0); // MOVE_SEND
+        assert!(!peek(notices, &mut 0, None));
+        assert_eq!(receive_into(service, 4, addr, 8, &mut 0), MACH_RCV_TOO_LARGE as u64); // leave queued
+        assert_eq!(receive_into(service, 0, addr, 64, &mut 0), 0);
+        assert!(!peek(notices, &mut 0, None));
+        assert_eq!(receive_into(service, 0, addr, 8, &mut 0), MACH_RCV_TOO_LARGE as u64); // discard
+        assert_eq!(receive_into(notices, 0, addr, 64, &mut 0), 0);
+        assert_eq!((buf[5], buf[8]), (70, 1));
+        assert!(!peek(notices, &mut 0, None));
+    }
+
+    #[test]
+    fn port_destroyed_recovery_returns_a_clean_receiver_and_pending_requests() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let service = port_allocate(1);
+        let backup = port_allocate(1);
+        assert_eq!(port_insert_right(service, service, 20), 0);
+        assert_eq!(port_request_notification(service, 69, 0, backup, 21, &mut 0), 0);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: both names are live under the IPC lock.
+            unsafe {
+                let id = (*entry(service)).port;
+                (*port_ptr(id)).seqno = 23;
+                notify(make_notify_ref(id), 70, 42);
+            }
+        }
+        assert_eq!(port_destruct(service, 0, 0), 0);
+        let mut buf = [0u32; 16];
+        let addr = buf.as_mut_ptr() as u64;
+        assert_eq!(receive_into(backup, 0, addr, 64, &mut 0), 0);
+        assert_eq!((buf[5], buf[6], buf[7]), (69, 1, service));
+        assert_eq!(receive_into(service, 1 << 24, addr, 64, &mut 0), 0);
+        assert_eq!((buf[5], buf[8], buf[11]), (70, 42, 0)); // sequence restarts at zero
+    }
+
+    #[test]
+    fn receive_handoff_keeps_requests_but_detaches_old_sets_and_watches() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let launcher = cur_task();
+        let service = task_create_for_spawn(2, launcher);
+        assert!(service >= 0);
+        let name = port_allocate(1);
+        assert_eq!(port_insert_right(name, name, 20), 0);
+        let sets = [port_allocate(3), port_allocate(3)];
+        for set in sets {
+            assert_eq!(port_insert_member(name, set), 0);
+        }
+        let mut id = 0;
+        let mut right = R_NONE;
+        {
+            let _h = IpcHold::new();
+            // SAFETY: the launcher holds the receive right under the IPC lock.
+            unsafe {
+                let p = port_ptr((*entry(name)).port);
+                (*p).hook_task = launcher;
+                (*p).context = 123;
+                (*p).seqno = 17;
+                notify(make_notify_ref(port_id(p)), 70, 1);
+                assert!((*p).hook_posted);
+                let before = (*p).seq.load(Ordering::Relaxed);
+                assert!(copyin(name, 16, &mut id, &mut right));
+                assert_eq!(right, R_RECEIVE);
+                assert_eq!((*p).hook_task, -1);
+                assert!(!(*p).hook_posted);
+                assert_ne!((*p).seq.load(Ordering::Relaxed), before);
+                assert_eq!(((*p).mscount, (*p).seqno, (*p).context), (0, 0, 0));
+            }
+        }
+        for set in sets {
+            assert!(!peek(set, &mut 0, None), "the old set must not consume a queued request");
+        }
+        let new_name = {
+            let _h = IpcHold::new();
+            let new_name = insert_in(service, id, right);
+            // SAFETY: model the service registering its knote without starting a watcher thread.
+            unsafe { (*port_ptr(id)).hook_task = service };
+            new_name
+        };
+        // A deferred EV_DELETE from the launcher can still resolve its retained send name.
+        clear_ready_hook(name);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: the service owns the port under the IPC lock.
+            unsafe { assert_eq!((*port_ptr(id)).hook_task, service) };
+            notify(make_notify_ref(id), 70, 2);
+        }
+        become_task(service);
+        for expected in [1u32, 2] {
+            let mut buf = [0u32; 16];
+            assert_eq!(receive_into(new_name, 0, buf.as_mut_ptr() as u64, 64, &mut 0), 0);
+            assert_eq!((buf[3], buf[8]), (new_name, expected));
+        }
+        assert!(!peek(new_name, &mut 0, None));
+        become_task(launcher);
+    }
 
     #[test]
     fn wake_batch_coalesces_duplicates_preserves_counts_and_handles_overflow() {

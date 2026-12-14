@@ -4448,6 +4448,13 @@ oneios-tool kernel gen fairplay             # the kernel-side archive (liboneios
   fairplayd's `error = 3` and the lockdownd/accountsd hang. This branch defaults the kit and bridge on;
   `--no-fairplay` leaves the kit out and `oneios-fairplay=0` disables the bridge. The defaults still need the phone boot.
 
+`oneios-tool phone ikernel bench --seconds 30 --save drag.log` reports scanout for the current
+gesture. The summary omits the first and last reports and weights FPS by window duration.
+The saved log retains the whole session. A short run may lack complete windows.
+`oneios-tool phone ikernel diag` also reads controller FPS, last frame retirement and
+Samsung panel limits when available. A zero frame count means no new display frames
+in the sample. Panel self-refresh frequency cannot be inferred from that count.
+
 For native GPU stalls run `oneios-tool phone ikernel diag --stacks --save boot.log`.
 The terminal includes the last one-second thread sample from Android top.
 Match TIDs with the GPU host stacks in the saved log to identify hot workers.

@@ -963,6 +963,14 @@ endpoint during native takeover. A ready signer alone does not verify App Store 
 During native takeover, `oneios-tool phone ikernel diag --stacks --save boot.log`
 prints a one-second GPU worker CPU sample and saves the session log. Match the
 thread IDs to the stack records. Multiple Reims worker names truncate identically.
+The same diagnostic reads SDE frame retirement, measured controller FPS, Samsung VRR,
+ALPM and LFD limits where available. Use it before lock, during AOD and after wake.
+These values do not measure internal OLED refresh.
+
+For a sustained drag use `oneios-tool phone ikernel bench --seconds 30 --save drag.log`.
+The summary excludes prior session activity and both boundary windows. Compare the
+duration-weighted mean and lowest complete window with the full saved log for stalls.
+Touch injection rate and panel scanout FPS are separate measurements.
 
 For the experimental native USB transport, stage the matching runtime and both session scripts.
 See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.

@@ -1144,6 +1144,21 @@ fn update_staged(adb: &Adb, items: &[UpdateItem], original_files: &[(String, Str
 }
 
 pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
+    let panel = adb.root(
+        r#"
+for node in /sys/class/drm/sde-crtc-0/{measured_fps,retire_frame_event} /sys/class/lcd/panel/{vrr,alpm,vrr_lfd}; do
+    [ -r "$node" ] || continue
+    echo "${node##*/}:"
+    case "$node" in
+        */vrr_lfd) sed -n '/^\[result\]/,$p' "$node" ;;
+        *) cat "$node" ;;
+    esac
+done
+"#,
+    )?;
+    if !panel.out.trim().is_empty() {
+        println!("Controller sample and panel limits (physical OLED refresh unknown)\n{}", panel.out.trim());
+    }
     let sig_script = if stacks {
         "GPID=$(pidof ikernel-gpuhost 2>/dev/null | awk '{print $1}'); \
          if [ -n \"$GPID\" ]; then kill -USR1 \"$GPID\" 2>/dev/null || true; kill -USR2 \"$GPID\" 2>/dev/null || true; echo \"@@GPID $GPID\"; \
@@ -1266,6 +1281,26 @@ fn pack_evdev_octal(kind: u16, code: u16, value: i32) -> String {
     out
 }
 
+fn bench_scanout(log: &str) -> Option<(usize, f64, f64)> {
+    // Omit reports that can include idle time before touch or adb latency after release.
+    let mut windows = log.lines().filter_map(|line| {
+        let (_, sample) = line.split_once("gpu-host: the scanout: ")?;
+        let (frames, rest) = sample.split_once(" frames to the panel in ")?;
+        let seconds = rest.split_once(" s (")?.0.parse::<f64>().ok()?;
+        (seconds.is_finite() && seconds > 0.0).then_some((frames.parse::<u32>().ok()?, seconds))
+    });
+    windows.next()?;
+    windows.next_back()?;
+    let (mut count, mut frames, mut elapsed, mut low) = (0, 0u64, 0.0, f64::INFINITY);
+    for (n, seconds) in windows {
+        count += 1;
+        frames += u64::from(n);
+        elapsed += seconds;
+        low = low.min(f64::from(n) / seconds);
+    }
+    (count > 0).then_some((count, frames as f64 / elapsed, low))
+}
+
 pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -1344,6 +1379,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
         std::thread::sleep(Duration::from_millis(900));
     }
 
+    let marker = adb.root_ok("tail -n 1 /data/local/tmp/oneios/session/xnuhost.log\n", "reading benchmark boundary")?;
     let total_steps = (seconds as usize).saturating_mul(hz as usize);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
     let start = Instant::now();
@@ -1405,9 +1441,9 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
         "injected {total_steps} touch moves in {elapsed_ms} ms ({:.1} Hz)",
         (total_steps as f64) * 1000.0 / (elapsed_ms.max(1) as f64)
     );
-    println!("after:  {}", read_hw());
 
     let log_res = adb.root("cat /data/local/tmp/oneios/session/xnuhost.log 2>/dev/null || true\n")?;
+    println!("after:  {}", read_hw());
     if let Some(path) = save {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1417,9 +1453,22 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
         fs::write(path, &log_res.out).with_context(|| path.display().to_string())?;
         println!("saved {} lines to {}", log_res.out.lines().count(), path.display());
     }
-    println!("\n=== recent scanout FPS & delivery latency ===");
-    let lines: Vec<&str> = log_res
+    let marker = marker.trim_end();
+    let run = log_res
         .out
+        .lines()
+        .position(|l| l == marker)
+        .filter(|_| !marker.is_empty())
+        .ok_or_else(|| anyhow!("benchmark boundary missing from session log, cannot attribute scanout"))?;
+    let gesture = log_res.out.lines().skip(run + 1).collect::<Vec<_>>().join("\n");
+    match bench_scanout(&gesture) {
+        Some((n, mean, low)) => {
+            println!("scanout: {n} complete windows, weighted mean {mean:.2} FPS, lowest window {low:.2} FPS")
+        }
+        None => println!("scanout: insufficient complete windows"),
+    }
+    println!("\n=== gesture scanout and delivery latency ===");
+    let lines: Vec<&str> = gesture
         .lines()
         .filter(|l| {
             l.contains("the scanout: ")
@@ -1427,7 +1476,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, save: Option<&Path>, unlock: bool
                 || (l.contains("gpu-host: delivery") && l.contains("backboardd"))
         })
         .collect();
-    for l in lines.iter().rev().take(24).rev() {
+    for l in lines {
         println!("{l}");
     }
     Ok(())
@@ -2251,6 +2300,17 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bench_excludes_partial_window_and_weights_by_duration() {
+        let start = "gpu-host: the scanout: 1 frames to the panel in 45.0 s (idle)\n";
+        assert_eq!(super::bench_scanout(start), None);
+        let log = format!(
+            "{start}gpu-host: the scanout: 120 frames to the panel in 1 s (ok)\n\
+            gpu-host: the scanout: 120 frames to the panel in 2 s (slow)\n\
+            gpu-host: the scanout: 9 frames to the panel in 0 s (bad)\ngpu-host: the scanout: 1 frames to the panel in 1 s (after release)"
+        );
+        assert_eq!(super::bench_scanout(&log), Some((2, 80.0, 60.0)));
+    }
     #[cfg(unix)]
     #[test]
     fn ambient_clock_quarantine_requires_matching_crashes_and_missing_descriptors() {

@@ -2554,6 +2554,13 @@ MercuryPosterExtension. During preview, separate faults in vImage's ARGB8888
 channel writer terminated MercuryPosterExtension. Check extension survival
 and the displayed colors independently of the IOSurface creation result.
 
+The next build pairs [the iKernel snapshot writer fix](port-handoff/g4.md#concurrent-snapshot-writers)
+with [Reims image ownership and storage views](port-handoff/metal-wallpaper.md).
+Rebuild `ikernel` and `libreims_vgpu.so`. These fixes retain the active Metal path.
+Host verification covers a second worker's pending fault after restoration and
+cross-format views through successive image moves. Neither result proves the
+displayed wallpaper colors on hardware.
+
 Reims groups padded texture transfer ranges into consecutive 4 KiB synchronization runs, tracking
 reads and writes separately. Small row or image gaps no longer make a tall texture transfer
 exhaust the range table and synchronize the whole buffer. Unbounded uses and transfers with more

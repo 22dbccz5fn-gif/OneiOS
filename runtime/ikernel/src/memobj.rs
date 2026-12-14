@@ -158,8 +158,71 @@ static g_local_lock: AtomicBool = AtomicBool::new(false);
 static g_local_count: AtomicU32 = AtomicU32::new(0);
 static g_cow_count: AtomicU32 = AtomicU32::new(0);
 
+// Several image workers can fault on different bands of the same CoW snapshot before
+// the first handler restores its permissions. Keep a bounded history under LocalGuard
+// so each peer can replay that pending store once, even after the last guard is gone.
+// These records never change permissions or participate in snapshot reuse.
+const kRestored: usize = 8;
+#[derive(Clone, Copy, Default)]
+struct RestoredWrite {
+    lo: u64,
+    hi: u64,
+    generation: u64,
+}
+const EMPTY_RESTORED: RestoredWrite = RestoredWrite { lo: 0, hi: 0, generation: 0 };
+static g_restored: Global<[RestoredWrite; kRestored]> = Global::new([EMPTY_RESTORED; kRestored]);
+static g_restored_generation: AtomicU64 = AtomicU64::new(0);
+static g_has_restored: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static tls_restored: [Cell<u64>; kRestored] = const { [const { Cell::new(0) }; kRestored] };
+}
+
 struct LocalGuard;
 impl LocalGuard {
+    fn invalidate_restored(&mut self, lo: u64, hi: u64) {
+        if !g_has_restored.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut any = false;
+        // SAFETY: the same process-local lock protects mappings and their restorations.
+        for r in unsafe { &mut *g_restored.get() } {
+            if lo < r.hi && hi > r.lo {
+                *r = EMPTY_RESTORED;
+            }
+            any |= r.generation != 0;
+        }
+        g_has_restored.store(any, Ordering::Relaxed);
+    }
+
+    fn restore_writes(&mut self, i: usize, faulting: bool) -> bool {
+        let m = self.get(i);
+        if !m.cow_ro || m.orig_prot & PROT_WRITE == 0 || mprotect(m.lo, m.hi - m.lo, m.orig_prot) != 0 {
+            return false;
+        }
+        let generation = g_restored_generation.load(Ordering::Relaxed).wrapping_add(1).max(1);
+        g_restored_generation.store(generation, Ordering::Relaxed);
+        let slot = generation as usize % kRestored;
+        // SAFETY: LocalGuard serializes faults, unmaps and protection changes.
+        unsafe { (*g_restored.get())[slot] = RestoredWrite { lo: m.lo, hi: m.hi, generation } };
+        g_has_restored.store(true, Ordering::Relaxed);
+        if faulting {
+            tls_restored.with(|seen| seen[slot].set(generation));
+        }
+        self.erase_slot_locked(i);
+        true
+    }
+
+    fn retry_restored(&self, addr: u64) -> bool {
+        // SAFETY: g_local_lock held; the permission was already restored successfully.
+        let recent = unsafe { &*g_restored.get() };
+        for (slot, r) in recent.iter().enumerate() {
+            if r.lo <= addr && addr < r.hi {
+                return tls_restored.with(|seen| seen[slot].replace(r.generation) != r.generation);
+            }
+        }
+        false
+    }
+
     fn new() -> Self {
         while g_local_lock.swap(true, Ordering::Acquire) {}
         LocalGuard
@@ -236,6 +299,7 @@ impl LocalGuard {
     // allocate a slot for the surviving right tail, unprotects that tail so no writable page
     // is ever left write-protected without a LocalMap entry.
     fn remove_overlap_locked(&mut self, lo: u64, hi: u64) {
+        self.invalidate_restored(lo, hi);
         if hi <= lo || self.used() == 0 {
             return;
         }
@@ -1457,9 +1521,8 @@ fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int
     let r =
         unsafe { libc::mmap(addr as *mut c_void, len as usize, ro_prot, libc::MAP_PRIVATE | libc::MAP_FIXED, fd, 0) };
     if r == libc::MAP_FAILED {
-        lg.erase_slot_locked(slot);
-        if (orig_prot & PROT_WRITE) != 0 {
-            mprotect(addr, len, orig_prot);
+        if !lg.restore_writes(slot, false) {
+            lg.erase_slot_locked(slot);
         }
         return;
     }
@@ -1472,10 +1535,8 @@ fn commit_cow_guard(addr: u64, len: u64, idx: c_int, fd: c_int, orig_prot: c_int
 fn abort_cow_guard(addr: u64, len: u64) {
     let mut lg = LocalGuard::new();
     if let Some(i) = lg.find_guard_slot(addr, len) {
-        let orig = lg.get(i).orig_prot;
-        lg.erase_slot_locked(i);
-        if (orig & PROT_WRITE) != 0 {
-            mprotect(addr, len, orig);
+        if !lg.restore_writes(i, false) {
+            lg.erase_slot_locked(i);
         }
     }
 }
@@ -1513,22 +1574,14 @@ pub fn port_gone(index: u64) {
 /// CoW snapshot range whose logical protection includes PROT_WRITE, restores writable
 /// protection (letting Linux MAP_PRIVATE CoW duplicate only touched pages) and returns true.
 pub fn on_write_fault(addr: u64) -> bool {
-    if g_cow_count.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
     let mut lg = LocalGuard::new();
     for i in 0..lg.used() {
         let m = lg.get(i);
         if m.cow_ro && addr >= m.lo && addr < m.hi {
-            if (m.orig_prot & PROT_WRITE) == 0 {
-                return false;
-            }
-            lg.erase_slot_locked(i);
-            mprotect(m.lo, m.hi - m.lo, m.orig_prot);
-            return true;
+            return lg.restore_writes(i, true);
         }
     }
-    false
+    lg.retry_restored(addr)
 }
 
 /// Unprotects any write-protected CoW snapshot range overlapping [addr, addr + len) before
@@ -1548,9 +1601,7 @@ pub fn prepare_write(addr: u64, len: u64) -> bool {
     while i >= 0 {
         let m = lg.get(i as usize);
         if m.cow_ro && (m.orig_prot & PROT_WRITE) != 0 && m.lo < hi && m.hi > addr {
-            lg.erase_slot_locked(i as usize);
-            mprotect(m.lo, m.hi - m.lo, m.orig_prot);
-            changed = true;
+            changed |= lg.restore_writes(i as usize, false);
         }
         i -= 1;
     }
@@ -1644,7 +1695,7 @@ pub fn on_unmap(addr: u64, len: u64) {
         }
         invalidate_completed_remote(u0, u1);
     }
-    if g_local_count.load(Ordering::Relaxed) == 0 {
+    if g_local_count.load(Ordering::Relaxed) == 0 && !g_has_restored.load(Ordering::Relaxed) {
         return;
     }
     let mut lg = LocalGuard::new();
@@ -1660,7 +1711,7 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
     if (new_prot & PROT_READ) == 0 && lo < kRemoteHi && hi > kRemoteLo {
         invalidate_completed_remote(lo, hi);
     }
-    if g_local_count.load(Ordering::Relaxed) == 0 {
+    if g_local_count.load(Ordering::Relaxed) == 0 && !g_has_restored.load(Ordering::Relaxed) {
         return;
     }
     let mut lg = LocalGuard::new();
@@ -1669,6 +1720,7 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
         lg.remove_overlap_locked(lo, hi);
         return;
     }
+    lg.invalidate_restored(lo, hi);
     // Remaining read-only (PROT_READ or PROT_READ|PROT_EXEC): keep cow_ro clean, update orig_prot.
     let mut i = lg.used() as isize - 1;
     while i >= 0 {
@@ -1712,6 +1764,9 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
 }
 
 fn clear_completed() {
+    // SAFETY: single-threaded fork/exec. Keep the generation monotonic across TLS reuse.
+    unsafe { (*g_restored.get()).fill(EMPTY_RESTORED) };
+    g_has_restored.store(false, Ordering::Relaxed);
     let (c, next, gen) = completed();
     c.fill(CompletedRemote::default());
     *next = 0;
@@ -2786,6 +2841,55 @@ mod tests {
         assert_eq!(zero_refusal(0x10000, rw, true, b" /usr/lib/foo.dylib"), kKernProtectionFailure);
         assert_eq!(zero_refusal(0x10000, rw, false, b" /usr/lib/foo.dylib"), kKernNoAccess);
         assert_eq!(zero_refusal(0x10000, PROT_READ, false, b""), kKernProtectionFailure);
+    }
+
+    #[test]
+    fn simultaneous_image_writers_retry_an_already_restored_snapshot_once() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_local();
+        // vImage applies eight rows per worker on the S24 Ultra's 1440-wide wallpaper.
+        let band = 8 * 1440 * 4;
+        let len = vm::round_up(4 * band);
+        let rw = PROT_READ | PROT_WRITE;
+        // SAFETY: create and then release only this test's private scratch mapping.
+        let p =
+            unsafe { libc::mmap(ptr::null_mut(), len as usize, rw, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(p, libc::MAP_FAILED);
+        let addr = p as u64;
+        assert!(begin_cow_guard(addr, len, rw));
+        // The kernel has already delivered write faults to both workers. Run the
+        // second handler after the first has returned and removed the guard.
+        assert!(on_write_fault(addr));
+        assert!(writable_now(addr, len));
+        assert!(!on_write_fault(addr));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(on_write_fault(addr + band));
+                assert!(!on_write_fault(addr + band));
+            });
+        });
+        assert!(!on_write_fault(addr + len));
+        // A syscall can make the range writable before a waiting worker runs too.
+        assert!(begin_cow_guard(addr, len, rw));
+        assert!(prepare_write(addr, 1));
+        assert!(on_write_fault(addr + 2 * band));
+        assert!(!on_write_fault(addr + 2 * band));
+        // A fresh guest protection or unmap must invalidate the previous completion.
+        on_protect(addr, len, PROT_READ);
+        assert_eq!(mprotect(addr, len, PROT_READ), 0);
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(!on_write_fault(addr + band)));
+        });
+        assert!(!writable_now(addr, len));
+        assert_eq!(mprotect(addr, len, rw), 0);
+        assert!(begin_cow_guard(addr, len, rw));
+        assert!(on_write_fault(addr));
+        on_unmap(addr, len);
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(!on_write_fault(addr)));
+        });
+        // SAFETY: p is the private scratch mapping allocated above.
+        unsafe { libc::munmap(p, len as usize) };
     }
 
     #[test]

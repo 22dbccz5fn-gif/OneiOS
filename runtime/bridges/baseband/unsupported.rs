@@ -10,6 +10,9 @@ impl Backend {
         Self::start(simulated, send)
     }
     pub fn push(&self, _kind: u16, _bytes: &[u8]) {}
+    pub fn try_push(&self, _kind: u16, _bytes: &[u8]) -> bool {
+        false
+    }
     pub fn current(&self, _generation: u64) -> bool {
         false
     }

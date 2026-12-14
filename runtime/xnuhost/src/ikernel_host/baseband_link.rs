@@ -29,6 +29,7 @@
 //! - Multi-client event-driven `poll(2)` + `eventfd` server (zero `sleep`, zero polling loops, zero realtime threads,
 //!   never touches `/sys/power` or side keys, verifies same-UID `SO_PEERCRED` on every peer).
 //! - Opens the modem backend lazily on first guest connection (`clients: 0 -> 1`).
+//! - Power-on starts QRTR discovery on QMUX1. Only an explicit interface open assigns a guest owner.
 //! - On client disconnect (e.g. `CommCenter` restart), closes any QMUX interfaces owned by that client cleanly; when
 //!   the last client disconnects (`clients: 1 -> 0`) or on [`BasebandServer::stop`] / `Drop`, closes the backend
 //!   immediately so QRTR sockets, `rmnet` packet sockets, and Samsung call-audio routing are released for One UI.
@@ -706,8 +707,6 @@ fn read_android_getprop() -> String {
 
 struct NativeSession {
     backend: Option<NativeQmuxBackend>,
-    link: u32,
-    stage: u32,
     radio_power_on: bool,
     data_enabled: bool,
     active_data_slot: u8,
@@ -715,14 +714,7 @@ struct NativeSession {
 
 impl Default for NativeSession {
     fn default() -> Self {
-        Self {
-            backend: None,
-            link: OB_BB_LINK_DOWN,
-            stage: OB_BB_STAGE_DOWN,
-            radio_power_on: true,
-            data_enabled: true,
-            active_data_slot: 1,
-        }
+        Self { backend: None, radio_power_on: true, data_enabled: true, active_data_slot: 1 }
     }
 }
 
@@ -734,12 +726,12 @@ fn normalize_baseband_version(raw: &str) -> String {
 /// `rmnet_data*` + Samsung call-audio route).
 pub struct NativeBasebandBackend {
     cfg: BasebandConfig,
-    session: Arc<Mutex<NativeSession>>,
+    session: Mutex<NativeSession>,
 }
 
 impl NativeBasebandBackend {
     pub fn new(cfg: BasebandConfig) -> Self {
-        Self { cfg, session: Arc::new(Mutex::new(NativeSession::default())) }
+        Self { cfg, session: Mutex::new(NativeSession::default()) }
     }
 }
 
@@ -757,17 +749,11 @@ impl BasebandBackend for NativeBasebandBackend {
         if st.backend.is_some() {
             return Ok(());
         }
-        let session_cb = Arc::clone(&self.session);
         let backend = NativeQmuxBackend::start_for_native_guest(
             self.cfg.simulated,
             Box::new(move |_generation, kind, body| match kind {
                 OB_BB_STATE => {
                     if let Some(s) = ObBbState::parse(body) {
-                        {
-                            let mut guard = session_cb.lock().unwrap_or_else(PoisonError::into_inner);
-                            guard.link = s.link;
-                            guard.stage = s.stage;
-                        }
                         on_event(BackendEvent::State { link: s.link, stage: s.stage });
                     }
                 }
@@ -796,12 +782,7 @@ impl BasebandBackend for NativeBasebandBackend {
     }
 
     fn close_session(&self) {
-        let backend = {
-            let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-            st.link = OB_BB_LINK_DOWN;
-            st.stage = OB_BB_STAGE_DOWN;
-            st.backend.take()
-        };
+        let backend = self.session.lock().unwrap_or_else(PoisonError::into_inner).backend.take();
         if let Some(b) = backend {
             b.close();
             drop(b);
@@ -862,8 +843,7 @@ impl BasebandBackend for NativeBasebandBackend {
         let Some(ref backend) = st.backend else {
             return Err(-libc::ENOTCONN);
         };
-        backend.push(kind, payload);
-        Ok(())
+        backend.try_push(kind, payload).then_some(()).ok_or(-libc::EAGAIN)
     }
 
     fn query_info(&self) -> Result<ModemInfo, i32> {
@@ -974,6 +954,13 @@ impl BasebandBackend for NativeBasebandBackend {
 
     fn set_radio_power(&self, on: bool) -> Result<bool, i32> {
         let mut st = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let backend = st.backend.as_ref().ok_or(-libc::ENOTCONN)?;
+        // Boot 26 never got beyond PowerOnModem. Start the idempotent
+        // transport open on the worker without granting the platform socket
+        // ownership. Only the worker's NAS discovery can announce link-up.
+        if on && !backend.try_push(OB_BB_OPEN, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes()) {
+            return Err(-libc::EAGAIN);
+        }
         st.radio_power_on = on;
         logi!("ikernel: baseband: radio power requested -> {}", if on { "online" } else { "low-power" });
         Ok(on)
@@ -1458,6 +1445,9 @@ fn serve_loop(
         // Release modem/QRTR/celldata/call-audio handles as soon as the last guest disconnects.
         if clients.is_empty() && session_active {
             backend.close_session();
+            // The worker and readers have joined. A final asynchronous state
+            // or frame from the retired session must not reach its replacement.
+            event_queue.lock().unwrap_or_else(PoisonError::into_inner).items.clear();
             session_active = false;
             qmux_owner = [None, None];
             last_state = ObBbState { link: OB_BB_LINK_DOWN, stage: OB_BB_STAGE_DOWN };
@@ -1614,6 +1604,12 @@ fn handle_client_frame(
             let req_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
             let on = payload[4] != 0;
             let resp = match backend.set_radio_power(on) {
+                Ok(false) if qmux_owner[0].is_none() => {
+                    // Release an unclaimed startup pipe. An explicitly opened
+                    // interface remains under its owner's close protocol.
+                    let result = backend.push(OB_BB_CLOSE, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes());
+                    encode_ctrl_resp(req_id, result.err().unwrap_or(0), 0)
+                }
                 Ok(actual) => encode_ctrl_resp(req_id, 0, u32::from(actual)),
                 Err(err) => encode_ctrl_resp(req_id, err, 0),
             };
@@ -1776,6 +1772,49 @@ mod tests {
         assert!(!line.contains("89014103211118510720"));
         assert!(!line.contains("89049032005008882600012345678901"));
         assert!(!line.contains("10.42.0.5"));
+    }
+
+    #[test]
+    fn power_on_discovers_transport_before_a_guest_claims_qmux() {
+        let sock = unique_sock("power");
+        let mut server = BasebandServer::start(sock.clone(), true).unwrap();
+        let mut platform = UnixStream::connect(&sock).unwrap();
+        let mut framer = WireFramer::new();
+        let (_, body) = read_one_frame(&mut platform, &mut framer);
+        assert_eq!(ObBbState::parse(&body).unwrap().link, OB_BB_LINK_DOWN);
+        let power = |on: bool| encode_wire_frame(WIRE_BB_SET_POWER_REQ, &[7, 0, 0, 0, u8::from(on), 0, 0, 0]).unwrap();
+        for on in [true, false, true] {
+            platform.write_all(&power(on)).unwrap();
+            // The ACK and the independent worker state can share one stream read.
+            let mut buf = [0; 128];
+            let mut frames = Vec::new();
+            while frames.len() < 2 {
+                let n = platform.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                frames.extend(framer.feed(&buf[..n]));
+            }
+            assert_eq!(frames[0].0, WIRE_BB_CTRL_RESP);
+            assert_eq!(decode_ctrl_resp(&frames[0].1), Some((7, 0, u32::from(on))));
+            assert_eq!(frames[1].0, WIRE_BB_STATE);
+            let state = ObBbState::parse(&frames[1].1).unwrap();
+            assert_eq!((state.link, state.stage), if on { (OB_BB_LINK_UP, OB_BB_STAGE_AMSS) } else { (0, 0) });
+        }
+        // A different connection can claim QMUX1. Closing the power connection
+        // must leave that owner's transport alive.
+        let mut guest = UnixStream::connect(&sock).unwrap();
+        let mut guest_frames = WireFramer::new();
+        let (_, body) = read_one_frame(&mut guest, &mut guest_frames);
+        assert_eq!(ObBbState::parse(&body).unwrap().link, OB_BB_LINK_UP);
+        let iface = ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes();
+        guest.write_all(&encode_wire_frame(WIRE_BB_OPEN, &iface).unwrap()).unwrap();
+        let _ = read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_STATE);
+        drop(platform);
+        let mut data = iface;
+        data.extend(encode_qmux_frame(0, 0, 0, &[0, 1, 0x21, 0, 0, 0]).unwrap());
+        guest.write_all(&encode_wire_frame(WIRE_BB_DATA, &data).unwrap()).unwrap();
+        let reply = read_until_kind(&mut guest, &mut guest_frames, WIRE_BB_DATA);
+        assert_eq!(&parse_qmux_frame(&reply[4..]).unwrap().1[..4], &[1, 1, 0x21, 0]);
+        server.stop();
     }
 
     #[test]

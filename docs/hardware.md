@@ -5844,10 +5844,11 @@ default (`0007-a830`), `virgl_fence_table_init`, the host profile, `scripts/port
 
 ### Native iKernel baseband notifications
 
-On the S24 Ultra, [Boot #24](cellular.md#2-what-ios-27-needs-24a446--24b156-f-unless-marked)
-reached the platform power request without a PCI control or QMUX open. Cross-task modem callbacks,
-startup state for late listeners and QMUX handover are host-tested only. Cellular registration and
-calls remain unverified. [Shared eUICC discovery](cellular.md#native-ikernel-euicc-boundary-takeover)
+On the S24 Ultra, [Boot #26](cellular.md#2-what-ios-27-needs-24a446--24b156-f-unless-marked)
+queued platform callbacks but exchanged no QMUX frames before CommCenter was killed. The host-tested
+fix starts QMUX1 on power-on and waits for a QRTR Network Access Service endpoint before publishing
+transport readiness. Cellular registration and calls remain unverified.
+[Shared eUICC discovery](cellular.md#native-ikernel-euicc-boundary-takeover)
 is a host-only diagnostic. Native iOS has no independently assigned eUICC.
 
 ### S26 Ultra baseband experiment

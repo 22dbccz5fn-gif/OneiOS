@@ -451,7 +451,13 @@ static void ctrl_packet(qmux_proxy *p, const uint8_t *d, size_t n)
   if (cmd != 4 && cmd != 5) return;          // NEW_SERVER, DEL_SERVER
   qrtr_server s = { le32(d + 4), le32(d + 8) & 0xff, le32(d + 8) >> 8, le32(d + 12), le32(d + 16) };
   if (!s.service && !s.node && !s.port) return;
+  bool watch = p->cfg.nas_available && s.service == QMI_SVC_NAS;
+  bool had_nas = watch && find_server(p, QMI_SVC_NAS);
   if (cmd == 4) server_add(p, &s); else server_del(p, &s);
+  if (watch) {
+    bool has_nas = find_server(p, QMI_SVC_NAS) != NULL;
+    if (had_nas != has_nas) p->cfg.nas_available(p->ctx, has_nas);
+  }
 }
 
 // ---- a card Android has turned off ----
@@ -1539,6 +1545,7 @@ qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(voi
   if (cfg->log) fprintf(cfg->log, "%s * up: %u name service entries, subscription binding %d, cards for BSP: slot 1 %s%s%s, slot 2 %s%s%s\n", p->name, p->nservers, p->bind,
                         p->cards[0].have_iccid ? "ICCID" : "none", p->cards[0].have_imsi ? " IMSI" : "", p->card_off[0] ? " (turned off in Android: an empty slot to the guest)" : "",
                         p->cards[1].have_iccid ? "ICCID" : "none", p->cards[1].have_imsi ? " IMSI" : "", p->card_off[1] ? " (turned off in Android: an empty slot to the guest)" : "");
+  if (cfg->nas_available) cfg->nas_available(ctx, find_server(p, QMI_SVC_NAS) != NULL);
   if (pthread_create(&p->thr, NULL, reader, p)) goto fail;
   p->started = true;
   return p;

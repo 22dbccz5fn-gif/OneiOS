@@ -92,8 +92,7 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   returned null and CommCenter crashed before opening a QMUX channel. iKernel registers the service when
   its baseband bridge is available and accepts the general-interest subscription. Requests for Apple modem
   filter offload return `kIOReturnUnsupported`. The data bridge uses Qualcomm rmnet.
-  iKernel sends PCI control listeners one event per published `bootstage` change, including recovery
-  from down to AMSS. The initial down snapshot and first AMSS report leave the startup property unchanged.
+  The initial down snapshot and first AMSS report leave the startup `bootstage` property unchanged.
   The drop and recovery sequence is host-tested only. S24 Ultra Boot #23 logged a platform power request
   but no PCI control or QMUX client open, so it does not establish a modem drop or network registration.
   The old baseband dispatch sent a service descriptor with no notifier reply right. iKernel now delivers
@@ -107,24 +106,34 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   followed. A host power acknowledgement only records a session request. It proves neither a live
   QMUX link nor carrier registration. The log does not identify which clients registered for events.
 
-  **Host-tested follow-up, not booted.** The listener list used to live in each iOS process while
-  the modem stage was shared. A different task could consume the stage change without notifying
-  the subscriber. The shared Mach IPC table now owns the list and removes each entry on final
-  notifier release. The first acknowledged power-on sends the ordered powered-on, up and alive
-  events. A later platform registration while AMSS is published gets the sequence once on its
-  own notifier. A repeated power acknowledgement does not broadcast it again. A failed power
-  request cannot generate the sequence. An acknowledged low-power request clears the snapshot.
-  The host also checks which connection owns each QMUX interface so a retired CommCenter
-  connection cannot close or write to its replacement's channel.
+  **S24 Ultra Boot #26, 2026-12-14.** The [shared listener and ownership change](https://github.com/akshaynexus/OneiOS/commit/592e89c96dc86e89f049bfab81bea4515b996362)
+  reached `platform startup callbacks=6 late=0` and `callbacks=3 late=1` in both
+  `out/session-logs/2026-12-14/boot26/black.log` and `last.log` (lines 322–336). No PCI control
+  or QMUX open followed. Lines 551–556 show jetsam removing CommCenter and the host closing with
+  `qmux tx=0 rx=0`. Lines 737–804 show late callbacks for the replacement before its own power
+  request. The previous power path set a flag while the host waited for a guest interface open
+  to start the first QRTR lookup.
+
+  **Transport startup fix, host-tested only.** A power-on now queues an asynchronous QMUX1 open
+  on the native worker. A pipe can exist with no modem services. The worker tracks QRTR Network
+  Access Service (NAS) advertisements and withdrawals across both pipes. The first available
+  endpoint triggers a PCI control link event even when the discovery property already reads 3.
+  A late control listener gets the current up state privately. The platform powered-on, up and
+  alive sequence requires both a power acknowledgement and a live transport, in either order.
+  Duplicate reports do not rebroadcast it. A low-power acknowledgement clears the power snapshot,
+  and a replacement task cannot inherit its predecessor's power acknowledgement.
+  Only an explicit guest open claims a QMUX interface. The host ignores unowned traffic and
+  stale writes and closes from replaced connections. Shared eUICC access remains blocked.
 
   Run `cd runtime/ikernel && cargo test baseband::` and, from the repository root,
   `cd runtime && cargo test -p xnuhost -p onebridges --lib baseband`. These use simulated tasks,
   sockets and modem responses. To validate on a phone, stage the runtime containing both updated
-  `ikernel` and `xnuhost`. Check `platform startup callbacks=… late=0` for the initial queue count
-  and `callbacks=3 late=1` for each late subscriber. These counts show queued callbacks only.
-  Discovery still requires `open_user_client kind=1` (PCI control), `kind=2 iface=4` or `5` (QMUX),
-  `client #… opens qmux1` or `qmux2`, `host state: link 1, stage 3` and nonzero QMUX TX and RX.
-  Network registration, LTE bars and call audio each need separate device evidence.
+  `ikernel` and `xnuhost`. After `radio power requested -> online`, check for
+  `host state: link 1, stage 3` and then `platform startup callbacks=… late=0`. These establish
+  transport discovery and callback queueing only. Check separately for `open_user_client kind=1`
+  (PCI control), `kind=2 iface=4` or `5` (QMUX), `client #… opens qmux1` or `qmux2` and nonzero
+  QMUX TX and RX. Network registration, the absence of the cellular warning, LTE bars and call
+  audio each need separate device evidence.
 - The Rust iKernel modem bridge runs only in Takeover. `native-cellular=0` disables it even when the
   `ONEIOS_IKERNEL_BASEBAND=1` debug override is present. With the session setting unset, the existing debug
   override can still request the bridge for testing.

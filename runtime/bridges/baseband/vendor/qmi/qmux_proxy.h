@@ -83,6 +83,9 @@ typedef struct {
   // may come more than once). From the reader thread with the proxy's lock held: must not block or call back in. NULL: none.
   void (*calls)(void *ctx, const qmux_calls *calls);
   void *calls_ctx;
+  // Initial QRTR NAS availability and changes, using the to_guest context.
+  // This is transport discovery only. It says nothing about carrier registration.
+  void (*nas_available)(void *ctx, bool available);
 } qmux_proxy_config;
 
 void qmux_proxy_config_default(qmux_proxy_config *cfg);     // bind NONE, everything else zero

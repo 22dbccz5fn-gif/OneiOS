@@ -529,9 +529,9 @@ struct SharedState {
     host_stage: AtomicU32,
     manager_state: AtomicU64,
     baseband_state: AtomicU64,
-    // Startup AMSS is a discovery property. The platform sequence only becomes
-    // available after xnuhost acknowledges PowerOnModem.
-    power_acknowledged: AtomicBool,
+    // Guest pid and task slot of the acknowledged PowerOnModem caller. Do
+    // not replay a killed CommCenter's startup into its replacement.
+    power_owner: AtomicU64,
     data_enabled: AtomicU32,
     /// Counters mirroring `oneios_baseband_counts[6]`: calls, tx_bytes, tx_frames, rx_frames, rx_bytes, dropped.
     counts: [AtomicU64; 6],
@@ -546,7 +546,7 @@ impl SharedState {
             host_stage: AtomicU32::new(OB_BB_STAGE_DOWN),
             manager_state: AtomicU64::new(0),
             baseband_state: AtomicU64::new(0),
-            power_acknowledged: AtomicBool::new(false),
+            power_owner: AtomicU64::new(0),
             data_enabled: AtomicU32::new(1),
             counts: [
                 AtomicU64::new(0),
@@ -1322,7 +1322,39 @@ fn dispatch_interest(service: ServiceKind, message_type: u32, arg_bytes: &[u8]) 
     ipc::modem_event(service, None, kOSNotificationMessageID, |refs| interest_body(refs, message_type, arg_bytes));
 }
 
-// Under SharedState::lock. A late registration gets the same ordered snapshot
+// All startup transitions and snapshots are serialized by SharedState::lock.
+// A task slot can be reused after jetsam, so validate the guest pid too.
+fn power_acknowledged(s: &SharedState) -> bool {
+    let owner = s.power_owner.load(Ordering::Acquire);
+    owner != 0 && ipc::pid_of_task(owner as i32) == (owner >> 32) as i32
+}
+
+fn transport_ready(s: &SharedState) -> bool {
+    s.link.load(Ordering::Acquire) == OB_BB_LINK_UP && s.host_stage.load(Ordering::Acquire) == kStageAMSS
+}
+
+fn acknowledge_power(s: &SharedState) {
+    let _hold = shm::Hold::new(&s.lock);
+    let task = ipc::current_task();
+    let pid = ipc::pid_of_task(task);
+    let was_on = power_acknowledged(s);
+    s.power_owner.store((pid as u64) << 32 | task as u64, Ordering::Release);
+    if !was_on && transport_ready(s) {
+        send_power_sequence(None);
+    }
+}
+
+fn send_control_state(only: Option<u64>, stage: u32, link: u32) {
+    // libIOABP control event { u32 kind=0, u32 pad=0, u64 stage, u64 link }.
+    let mut ev = [0u8; 24];
+    ev[8..16].copy_from_slice(&u64::from(stage).to_le_bytes());
+    ev[16..24].copy_from_slice(&u64::from(link).to_le_bytes());
+    ipc::modem_event(ServiceKind::Control, only, kOSNotificationMessageID, |refs| {
+        interest_body(refs, kMessageControlEvent, &ev)
+    });
+}
+
+// A late registration gets the same ordered snapshot
 // privately, without repeating the host request or waking existing subscribers.
 fn send_power_sequence(only: Option<u64>) {
     let mut queued = 0;
@@ -1353,6 +1385,7 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 // Every host peer gets the same report. Publish it once, and
                 // order it with power acknowledgements and new registrations.
                 let _hold = shm::Hold::new(&s.lock);
+                let was_ready = transport_ready(s);
                 let prev_host_stage = s.host_stage.swap(stage, Ordering::AcqRel);
                 let prev_link = s.link.swap(link, Ordering::AcqRel);
                 // The initial down snapshot leaves the published AMSS stage intact. First bring-up
@@ -1369,14 +1402,13 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                         s.stage.load(Ordering::Acquire),
                     );
                 }
-                #[cfg(test)]
-                let _ = prev_link;
-                if stage_changed {
-                    // `OneiOSBaseband.cpp`: control event `{ u32 kind=0, u32 pad=0, u64 stage, u64 link }`.
-                    let mut ev = [0u8; 24];
-                    ev[8..16].copy_from_slice(&u64::from(stage).to_le_bytes());
-                    ev[16..24].copy_from_slice(&u64::from(link).to_le_bytes());
-                    dispatch_interest(ServiceKind::Control, kMessageControlEvent, &ev);
+                // The first real AMSS report is a link transition even though
+                // the discovery property was already 3 before power-on.
+                if stage_changed || link != prev_link {
+                    send_control_state(None, stage, link);
+                }
+                if !was_ready && transport_ready(s) && power_acknowledged(s) {
+                    send_power_sequence(None);
                 }
             }
         }
@@ -1788,12 +1820,15 @@ pub fn add_interest(service: ServiceKind, service_node: u64, wake_port: u32, ref
     let s = shared();
     let _hold = shm::Hold::new(&s.lock);
     let key = ipc::add_modem_interest(service, service_node, wake_port, *refs);
-    if key != 0
-        && service == ServiceKind::Platform
-        && s.power_acknowledged.load(Ordering::Acquire)
-        && bootstage() == kStageAMSS
-    {
-        send_power_sequence(Some(key));
+    if key != 0 && transport_ready(s) {
+        let powered = power_acknowledged(s);
+        match service {
+            ServiceKind::Platform if powered => send_power_sequence(Some(key)),
+            ServiceKind::Control if powered || s.power_owner.load(Ordering::Acquire) == 0 => {
+                send_control_state(Some(key), kStageAMSS, OB_BB_LINK_UP);
+            }
+            _ => {}
+        }
     }
     key
 }
@@ -1833,7 +1868,9 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
             logf!("ikernel: baseband: platform ResetModem (bootstage=%u)", bootstage());
             let _hold = shm::Hold::new(&s.lock);
             dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase, &[0u8; 8]);
-            dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 1, &[0u8; 8]);
+            if transport_ready(s) {
+                dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 1, &[0u8; 8]);
+            }
             kIOReturnSuccess
         }
         // 0x01 PowerOnModem: request radio online + emit powered on (3), baseband up (5), baseband alive (1).
@@ -1855,14 +1892,12 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                 Ok(_) => return kIOReturnError,
                 Err(rc) => return rc,
             };
-            let _hold = shm::Hold::new(&s.lock);
             if reply[8..12] != 1u32.to_le_bytes() {
-                s.power_acknowledged.store(false, Ordering::Release);
+                let _hold = shm::Hold::new(&s.lock);
+                s.power_owner.store(0, Ordering::Release);
                 return kIOReturnNotReady;
             }
-            if !s.power_acknowledged.swap(true, Ordering::AcqRel) {
-                send_power_sequence(None);
-            }
+            acknowledge_power(s);
             kIOReturnSuccess
         }
         // 0x03 GetReset: 0 = out of reset.
@@ -1945,7 +1980,7 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                     }
                     if actual == 0 {
                         let _hold = shm::Hold::new(&s.lock);
-                        s.power_acknowledged.store(false, Ordering::Release);
+                        s.power_owner.store(0, Ordering::Release);
                     }
                     if let Some(slot) = resp.scalars.first_mut() {
                         *slot = u64::from(actual);
@@ -2669,13 +2704,66 @@ mod tests {
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
 
+    fn init_test_session() {
+        // A new IPC namespace also needs a new modem snapshot. Fork reset
+        // intentionally preserves it between tasks of the same session.
+        let s = shared();
+        s.stage.store(kStageAMSS, Ordering::Release);
+        s.host_stage.store(OB_BB_STAGE_DOWN, Ordering::Release);
+        s.link.store(OB_BB_LINK_DOWN, Ordering::Release);
+        s.power_owner.store(0, Ordering::Release);
+        shm::init();
+        ipc::init(1);
+    }
+
+    #[test]
+    fn power_ack_waits_for_nas_and_does_not_survive_the_requesting_task() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        init_test_session();
+        let listener = ipc::current_task();
+        let producer = ipc::task_create_for_spawn(45, listener);
+        assert!(producer >= 0);
+        let wake = ipc::port_allocate(1);
+        let platform = ipc::test_register_interest(add_interest(ServiceKind::Platform, 10, wake, &[1; 8]));
+        let empty = || {
+            let mut buf = [0u8; 256];
+            assert_eq!(
+                ipc::receive_into(wake, 0, buf.as_mut_ptr() as u64, 256, &mut 0),
+                ipc::MACH_RCV_TIMED_OUT as u64
+            );
+        };
+        ipc::become_task(producer);
+        acknowledge_power(shared());
+        ipc::become_task(listener);
+        handle_host_message(WIRE_BB_STATE, &[0; 8]);
+        empty();
+        let up = [1, 0, 0, 0, 3, 0, 0, 0];
+        handle_host_message(WIRE_BB_STATE, &up);
+        handle_host_message(WIRE_BB_STATE, &up);
+        for event in [3, 5, 1] {
+            let msg = receive_interest(wake, platform);
+            assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessagePlatformEventBase + event);
+        }
+        empty();
+        ipc::task_destroy(producer, 45);
+        let replacement = ipc::task_create_for_spawn(99, listener);
+        assert!(replacement >= 0);
+        for service in [ServiceKind::Platform, ServiceKind::Control] {
+            let late = ipc::test_register_interest(add_interest(service, 10, wake, &[2; 8]));
+            empty();
+            assert_eq!(ipc::port_deallocate(late), 0);
+        }
+        assert_eq!(ipc::port_deallocate(platform), 0);
+        ipc::task_destroy(replacement, 99);
+    }
+
     #[test]
     fn ordered_modem_events_survive_registration_and_shared_wake_cancellation() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         reset_after_fork();
-        shm::init();
-        ipc::init(1);
+        init_test_session();
         let wake = ipc::port_allocate(1);
         let first = add_interest(ServiceKind::Platform, 10, wake, &[1; 8]);
         let second = add_interest(ServiceKind::Platform, 10, wake, &[2; 8]);
@@ -2702,8 +2790,7 @@ mod tests {
     fn modem_events_reach_the_registering_task_after_another_task_opens_the_link() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        shm::init();
-        ipc::init(1);
+        init_test_session();
         let listener = ipc::current_task();
         let producer = ipc::task_create_for_spawn(2, listener);
         assert!(producer >= 0);
@@ -2801,8 +2888,7 @@ mod tests {
         let plat = open_user_client(ServiceKind::Platform, 0, 10).unwrap();
         let interest_refs = [0u64, 0xaa, 0xbb, 0, 0, 0, 0, 0];
         let _ipc_guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        shm::init();
-        ipc::init(1);
+        init_test_session();
         let wake = ipc::port_allocate(1);
         let key = add_interest(ServiceKind::Platform, 10, wake, &interest_refs);
         assert_ne!(key, 0);
@@ -3113,14 +3199,9 @@ mod tests {
     fn bootstage_survives_initial_connect_down_and_tracks_real_modem_drop() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         reset_after_fork();
-        let s = shared();
-        s.stage.store(kStageAMSS, Ordering::Release);
-        s.host_stage.store(OB_BB_STAGE_DOWN, Ordering::Release);
-        s.link.store(OB_BB_LINK_DOWN, Ordering::Release);
 
         let _ipc_guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        shm::init();
-        ipc::init(1);
+        init_test_session();
         let wake = ipc::port_allocate(1);
         let key = add_interest(ServiceKind::Control, 42, wake, &[0; 8]);
         assert_ne!(key, 0);
@@ -3151,6 +3232,15 @@ mod tests {
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         assert_eq!(bootstage(), kStageAMSS);
         assert!(link_up());
+        let msg = receive_interest(wake, registration);
+        assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
+        assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), u64::from(OB_BB_STAGE_AMSS));
+        assert_eq!(u64::from_le_bytes(msg[132..140].try_into().unwrap()), u64::from(OB_BB_LINK_UP));
+        let late = ipc::test_register_interest(add_interest(ServiceKind::Control, 42, wake, &[9; 8]));
+        let snapshot = receive_interest(wake, late);
+        assert_eq!(snapshot[112..], msg[112..]);
+        assert_eq!(ipc::port_deallocate(late), 0);
+        handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         empty();
 
         // 3. Real post-up modem drop `{ link: 0, stage: 0 }` DOES drop `bootstage` and notify control.

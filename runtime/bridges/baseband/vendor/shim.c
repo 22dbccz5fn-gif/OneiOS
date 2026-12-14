@@ -21,7 +21,7 @@ static void calls(void *opaque, const qmux_calls *status)
 }
 
 void *oneios_qmux_new(unsigned interface, bool simulated, bool block_euicc_management,
-                      oneios_raw_fn out, oneios_calls_fn voice, void *ctx)
+                      oneios_raw_fn out, oneios_calls_fn voice, void (*nas_available)(void *, bool), void *ctx)
 {
     if (!out || (interface != 4 && interface != 5)) return NULL;
     struct oneios_qmux *q = calloc(1, sizeof *q);
@@ -34,6 +34,7 @@ void *oneios_qmux_new(unsigned interface, bool simulated, bool block_euicc_manag
     cfg.bind_subscription = interface == 4 ? QMUX_BIND_AUTO : QMUX_BIND_OTHER;
     cfg.calls = calls;
     cfg.calls_ctx = q;
+    cfg.nas_available = nas_available;
     cfg.block_euicc_management = block_euicc_management;
     // No diagnostic traffic dump, no guest-supplied policy, and no disabling the default policy.
     cfg.max_clients_per_service = 64;

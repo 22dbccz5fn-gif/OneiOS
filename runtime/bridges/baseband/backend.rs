@@ -35,6 +35,7 @@ unsafe extern "C" {
         block_euicc_management: bool,
         out: RawFn,
         calls: CallsFn,
+        nas_available: Option<unsafe extern "C" fn(*mut c_void, bool)>,
         ctx: *mut c_void,
     ) -> *mut c_void;
     fn oneios_qmux_push(p: *mut c_void, data: *const u8, len: usize);
@@ -56,6 +57,7 @@ struct Context {
     shared: Arc<Shared>,
     generation: u64,
     interface: u32,
+    nas_available: AtomicBool,
 }
 impl Context {
     fn live(&self) -> bool {
@@ -99,9 +101,19 @@ unsafe extern "C" fn calls(ctx: *mut c_void, sub: i32, count: u32, list: *const 
     }
 }
 
+unsafe extern "C" fn nas_available(ctx: *mut c_void, available: bool) {
+    // SAFETY: Pipe owns the context until the QRTR reader has joined. Never
+    // call back into the proxy while the reader holds its lock.
+    let ctx = unsafe { &*ctx.cast::<Context>() };
+    if ctx.live() && ctx.nas_available.swap(available, Ordering::AcqRel) != available {
+        // A full queue also wakes the worker, which reads the latest value.
+        let _ = ctx.shared.wake.try_send(Event::Wake);
+    }
+}
+
 struct Pipe {
     raw: NonNull<c_void>,
-    _context: Box<Context>,
+    context: Box<Context>,
     packets: bool,
 }
 impl Pipe {
@@ -111,18 +123,20 @@ impl Pipe {
         interface: u32,
         packets: bool,
         simulated: bool,
-        block_euicc_management: bool,
+        native_guest: bool,
     ) -> Option<Self> {
-        let ctx = Box::new(Context { shared: shared.clone(), generation, interface });
+        let ctx =
+            Box::new(Context { shared: shared.clone(), generation, interface, nas_available: AtomicBool::new(false) });
         // SAFETY: the context lives in the Pipe until after free joins the C readers.
         let ptr = unsafe {
             if packets {
                 oneios_data_new(data, ctx.pointer())
             } else {
-                oneios_qmux_new(interface, simulated, block_euicc_management, raw, calls, ctx.pointer())
+                let watch = native_guest.then_some(nas_available as unsafe extern "C" fn(*mut c_void, bool));
+                oneios_qmux_new(interface, simulated, native_guest, raw, calls, watch, ctx.pointer())
             }
         };
-        Some(Self { raw: NonNull::new(ptr)?, _context: ctx, packets })
+        Some(Self { raw: NonNull::new(ptr)?, context: ctx, packets })
     }
     fn push(&self, unit: u32, bytes: &[u8]) {
         // SAFETY: the live Pipe owns this pointer and calls its matching API on its worker.
@@ -137,7 +151,7 @@ impl Pipe {
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
-        // SAFETY: free joins its readers before _context is dropped; the owner drops once.
+        // SAFETY: free joins its readers before context is dropped; the owner drops once.
         unsafe {
             if self.packets {
                 oneios_data_free(self.raw.as_ptr());
@@ -166,11 +180,7 @@ impl Backend {
         Self::start_with_policy(simulated, true, send)
     }
 
-    fn start_with_policy(
-        simulated: bool,
-        block_euicc_management: bool,
-        send: super::Callback,
-    ) -> std::io::Result<Self> {
+    fn start_with_policy(simulated: bool, native_guest: bool, send: super::Callback) -> std::io::Result<Self> {
         let (queue, recv) = mpsc::sync_channel::<Event>(128);
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
@@ -183,6 +193,7 @@ impl Backend {
         let worker = thread::Builder::new().name("cellular-bridge".into()).spawn(move || {
             let mut generation = 0;
             let mut slots: [Option<Pipe>; 2] = [None, None];
+            let mut reported_up = false;
             let mut ip = None::<Pipe>;
             let mut route = Route::default();
             let mut connection = None;
@@ -212,30 +223,24 @@ impl Backend {
                 let current = state.generation.load(Ordering::Acquire);
                 if generation != current {
                     slots = [None, None];
+                    reported_up = false;
                     ip = None;
                     update_audio(None);
                     generation = current;
                 }
+                let mut reply = None;
                 if let Ok(Event::Packet(epoch, kind, payload)) = message {
                     if epoch != generation || state.stopping.load(Ordering::Acquire) {
                         continue;
                     }
-                    let send_state = |up| {
-                        let msg = ObBbState {
-                            link: if up { OB_BB_LINK_UP } else { OB_BB_LINK_DOWN },
-                            stage: if up { OB_BB_STAGE_AMSS } else { OB_BB_STAGE_DOWN },
-                        };
-                        (state.send)(generation, OB_BB_STATE, &msg.to_bytes());
-                    };
                     match Request::parse(kind, &payload) {
-                        Some(Request::LinkState) => send_state(slots.iter().any(Option::is_some)),
+                        Some(Request::LinkState) => reply = Some(slots.iter().any(Option::is_some)),
                         Some(Request::Open(interface)) => {
                             let slot = &mut slots[(interface - OB_BB_IF_QMUX1) as usize];
                             if slot.is_none() {
-                                *slot =
-                                    Pipe::open(&state, generation, interface, false, simulated, block_euicc_management);
+                                *slot = Pipe::open(&state, generation, interface, false, simulated, native_guest);
                             }
-                            send_state(slot.is_some());
+                            reply = Some(slot.is_some());
                         }
                         Some(Request::Close(interface)) => {
                             let index = (interface - OB_BB_IF_QMUX1) as usize;
@@ -249,7 +254,7 @@ impl Backend {
                         }
                         Some(Request::Packet { unit, ip: bytes }) if !simulated => {
                             if ip.is_none() {
-                                ip = Pipe::open(&state, generation, 0, true, false, block_euicc_management);
+                                ip = Pipe::open(&state, generation, 0, true, false, native_guest);
                             }
                             if let Some(pipe) = &ip {
                                 pipe.push(unit, bytes);
@@ -257,6 +262,23 @@ impl Backend {
                         }
                         _ => {}
                     }
+                }
+                // Native power-on can open the transport before QRTR advertises
+                // any services. Track NAS across both pipes, including removal
+                // and reannouncement. Hosted XNU keeps its per-open replies.
+                if native_guest {
+                    let up = slots.iter().flatten().any(|pipe| pipe.context.nas_available.load(Ordering::Acquire));
+                    if reply.is_some() || reported_up != up {
+                        reply = Some(up);
+                        reported_up = up;
+                    }
+                }
+                if let Some(up) = reply {
+                    let msg = ObBbState {
+                        link: if up { OB_BB_LINK_UP } else { OB_BB_LINK_DOWN },
+                        stage: if up { OB_BB_STAGE_AMSS } else { OB_BB_STAGE_DOWN },
+                    };
+                    (state.send)(generation, OB_BB_STATE, &msg.to_bytes());
                 }
                 let desired = state.calls.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().find_map(|c| *c);
                 update_audio(desired);
@@ -268,10 +290,13 @@ impl Backend {
         Ok(Self { shared, queue, worker: Mutex::new(Some(worker)) })
     }
     pub fn push(&self, kind: u16, bytes: &[u8]) {
+        let _ = self.try_push(kind, bytes);
+    }
+    pub fn try_push(&self, kind: u16, bytes: &[u8]) -> bool {
         let generation = self.shared.generation.load(Ordering::Acquire);
-        if !self.shared.stopping.load(Ordering::Acquire) && bytes.len() <= OB_MAX_PAYLOAD as usize {
-            let _ = self.queue.try_send(Event::Packet(generation, kind, bytes.to_vec()));
-        }
+        !self.shared.stopping.load(Ordering::Acquire)
+            && bytes.len() <= OB_MAX_PAYLOAD as usize
+            && self.queue.try_send(Event::Packet(generation, kind, bytes.to_vec())).is_ok()
     }
     pub fn current(&self, generation: u64) -> bool {
         !self.shared.stopping.load(Ordering::Acquire) && generation == self.shared.generation.load(Ordering::Acquire)

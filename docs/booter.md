@@ -3057,9 +3057,11 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 
 ### Native iKernel modem bridge
 
-In Takeover, `xnuhost` routes each QMUX interface to its current `baseband.sock` owner and ignores
-stale writes and closes from a replaced connection. The native bridge filters shared eUICC slot
-metadata. See [cellular validation and limits](cellular.md#native-ikernel-euicc-boundary-takeover).
+In Takeover, a guest power-on request starts QMUX1 discovery on the modem worker. The link comes
+up when QRTR advertises a Network Access Service (NAS) endpoint on an open pipe. Carrier
+registration is a separate result. Only an explicit interface open assigns a `baseband.sock`
+owner. `xnuhost` ignores writes and closes from a replaced connection. The native bridge filters
+shared eUICC slot metadata. See [cellular validation and limits](cellular.md#native-ikernel-euicc-boundary-takeover).
 
 ### S26 Ultra baseband descriptor
 

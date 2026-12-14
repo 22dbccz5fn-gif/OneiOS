@@ -1309,6 +1309,7 @@ mod tests {
                 "0002-turnip-dynamic-feedback-gmem.patch",
                 "0003-turnip-a750-sysmem-clear-coherency.patch",
                 "0004-turnip-gmem-mutable-swap.patch",
+                "0005-bound-nir-copy-alias-scans.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1316,6 +1317,7 @@ mod tests {
             "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE",
             "sysmem_blit_dirty",
             "tu_gmem_transfer_swap_fixup",
+            "util_dynarray_num_elements(copies_array, struct copy_entry) >= 128",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());

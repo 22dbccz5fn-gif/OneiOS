@@ -2615,3 +2615,24 @@ fast flip. Phone validation still needs to compare the `ikernel: gpu boost: hold
 The Xclipse/Radeon Metal add-on shares live vertex and fragment stages within one Gallium context when the lowered input NIR is identical. Pipeline state such as blending stays separate. Destroying a pipeline drops its reference; the last owner deletes the driver stage. The radeonsi ACO cache is enabled and uses a build ID derived from the Mesa pin, patches, and iOS toolchain. The plug-in prefers Metal's per-process cache container, then Darwin's cache directory, then a process directory under HOME. An existing `MESA_SHADER_CACHE_DIR` wins. `MESA_SHADER_CACHE_DISABLE=true` disables persistence and `RWA_DISABLE_STAGE_CACHE=1` disables stage sharing; neither is set by default. No Qualcomm/Turnip defaults change.
 
 Adapted from [obviouslyvoid’s shader-cache work](https://github.com/obviouslyvoid/obviouslydarwin/commit/f182d8bb9fb4026449cd43e4843bb80ba2e73d8d). The [fork’s cold/warm S25 FE comparison](https://github.com/obviouslyvoid/obviouslydarwin/commit/8ed74243d) measured 194 s vs 142 s to the first frame; that is not a OneiOS result or evidence of an FPS gain. The host regression verifies the reused fragment stage survives destroying one pipeline. For device validation, stage the rebuilt matching Radeon add-on, compare cold and warm boots at the same starting temperature, and check the cache-location line, first command buffer and first presented frame. No Samsung boot was run for this change.
+
+### Boot 24 compiler CPU on the S24 Ultra
+
+At 1440×3120, 120 Hz the GPU host consumed 359.7% CPU over four seconds.
+Three graphics workers each used 99–100% of a core. Two stack snapshots
+26 seconds apart, resolved against Turnip build ID
+`e46552755b80d9c0170f85490f58d43c04cd042c`, placed all three in
+`nir_compare_deref_paths` under NIR variable copy propagation. The case
+reached 46.2 °C when thermal pressure entered trapping. This measures
+CPU compiler work and does not measure Adreno utilization.
+
+Mesa overlay 0005 limits each linear copy-fact bucket to 128 entries.
+When inserting a new fact into a full bucket, it forgets the old facts
+after alias handling. Loads and stores stay in the shader unless the
+optimizer can still prove them redundant. The compiler pool, rendering
+backend and thermal protections are unchanged. The Android driver built
+and the overlay test passed. Check the revised driver with
+`phone ikernel diag --stacks`, `phone procs`, scanout and thermal logs
+under comparable interaction. Restore the previous Turnip library with
+`phone ikernel update --runtime-file lib/libvulkan_freedreno.so=PATH`
+with iOS stopped to roll back.

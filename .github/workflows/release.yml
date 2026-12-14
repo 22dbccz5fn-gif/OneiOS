@@ -315,8 +315,9 @@ jobs:
           set -euo pipefail
           # Reims selects this nightly in rust-toolchain.toml. Stable targets do not carry over.
           rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
+          ubuntu_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu_apt[@]}" update -qq
+          sudo apt-get "${ubuntu_apt[@]}" install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
           # The pinned Mesa requires Meson >= 1.7 and glslang >= 12.2.
           pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
           echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"

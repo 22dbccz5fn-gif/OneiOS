@@ -2578,6 +2578,10 @@ line longer than 2-3 s.
 ### 2.9a The USB gadget in the log (`src/usb.rs`, 2026-11-13)
 
 The [opt-in native USB mux](usb.md) adds a FunctionFS interface to the adb gadget during iKernel takeover.
+The [switch watcher](port-handoff/usb-watcher.md) shares one shell sample of the UDC and cable attributes
+between its state and repair checks. On an SM-S928 takeover, if the original Samsung `sec_charging,adb`
+composite remains unbound after re-arming and a rejected rebind, the second existing attempt can request
+adb alone. The saved One UI configuration remains the return target. This recovery is host-tested only.
 Outside this option xnuhost never opens, writes or binds anything of USB, the USB gadget, configfs, Type-C or power supplies but
 the battery and thermal bridges' reads of named files of `/sys/class/power_supply/battery` and of `online` of
 `usb`, `ac`, `wireless` and `pogo` there (read only; checked in the sources, 2026-11-13), and it sets no property. Keeping
@@ -2844,9 +2848,11 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   pending joins while powered off. The Bluetooth link retires tracked connections after
   a successful controller reset completion, including new connections that arrived
   while the reset was pending.
-- Audio and volume: at `ikernel: audio link on ADDR` xnuhost connects, reads `IDAU`, starts `bin/oneios-audio` (One
-  UI's audioserver through AAudio) and writes the PCM to it, 16-bit mono (doubled) or stereo; other sizes are read and
-  dropped with one line. At `ikernel: volume link on PATH` it reads `IDVL` (0..1) and scales the PCM by it.
+- At `ikernel: audio link on ADDR`, xnuhost reads the `IDAU` format and waits for a complete frame before
+  starting AAudio output. Native 48 kHz stereo S16 requests PCM passthrough in `AU_START.reserved`.
+  The audio thread can wait up to 20 ms for a whole packet on a busy helper socket. Mono is doubled.
+  Unsupported formats are drained. The separate `IDVL` volume still scales samples below unity.
+  Update `bin/oneios-audio` together with xnuhost. See [audio validation](hardware.md#6-audio).
 - Zero-copy GPU scanout link (`scanout_link.rs`, `runtime/ikernel-gpuhost/PROTOCOL.md`): bound and listening on
   `@oneios-scanout` (`AF_UNIX`, `SOCK_SEQPACKET`, 64-byte packets + `SCM_RIGHTS`) before `ikernel-gpuhost` starts.
   With `ikernel-hdr=1`, [native HDR presentation](hdr.md) negotiates AB30 and tests a disposable

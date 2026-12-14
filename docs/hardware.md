@@ -233,6 +233,11 @@ GPU memory on this phone (2026-11-11, `gpuctl` of runtime 0.1.3 as root; `docs/g
 
 ## 3. Wi-Fi and network
 
+For native iKernel, see [known-network discovery](port-handoff/wifi-autojoin.md) for guest clock
+conversion and scan cache aging. The [Bonjour and AirPlay checks](airdrop.md) cover interface indices
+and multicast after DHCP. [VideoToolbox streaming](port-handoff/airplay-codec.md) covers the separate
+encoder path. Boot 36 reached the 96×96 encoder warm-up. A receiver session is still needed.
+
 **Switches (2026-11-23, docs/switches.md):** `wifi-ring-wait=0` (a frame for iOS on a full ring is dropped at once),
 `wifi-send-wait=0` (EAGAIN fails the frame), `wifi-buffers=0` (the kernel's socket buffers), `wifi-joined-scan=low|plain`
 (no cached answer; plain: no scan flags) and the kernel's `oneios-wifi-rssi=0` (no RSSI_CHANGED) each turn one change of
@@ -2860,6 +2865,19 @@ Actuator, `server: up 1`, `chain: made 1`, no feedback asked yet).
   binder (`/dev/binder`, another parcel format than `bt/hidl_parcel.c`). Not written; evdev as root is the first.
 
 ## 6. Audio
+
+### Native iKernel PCM playback
+
+The S24 Ultra Boot 36 playback session recorded 37 underruns and 2,848 dropped frames. The native
+speaker path now waits for actual PCM before opening output and passes complete interleaved 48 kHz
+stereo S16 packets to AAudio. The helper preserves unread samples on MMAP fallback. Hosted
+virtio-snd keeps its existing drift correction. See [the bridge](../runtime/bridges/README.md) for
+buffering and volume controls.
+
+Host checks cover all 65,536 sample values at unity gain and bit-exact playback through simulated
+MMAP, mixer, burst and stalled-stream recovery. Update `ikernel`, `xnuhost`, `oneios-audio` and
+the signed `iDroidAudio.driver` together. On the phone verify `PCM passthrough`, `slips +0/-0`,
+no silence cuts or drops and listen for crackling after pauses and output switches.
 
 ### The phone [F]
 

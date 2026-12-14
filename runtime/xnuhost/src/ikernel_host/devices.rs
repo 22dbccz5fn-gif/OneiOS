@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use onebridges::audio::{AudioBackend, AudioHelper};
+use onebridges::audio::{proto::AU_MAX_FRAMES, AudioBackend, AudioHelper};
 use onebridges::battery::{self as bat, Sample};
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
@@ -236,14 +236,17 @@ pub fn scale_pcm(bytes: &[u8], gain: f32, out: &mut Vec<i16>) {
 /// or swap stereo channels), scales by `volume`, doubles mono to stereo, and calls `sink` with interleaved stereo i16.
 fn pump_pcm(mut reader: impl Read, f: AudioFormat, playable: bool, volume: &Volume, mut sink: impl FnMut(&[i16])) {
     let frame_bytes = f.frame_bytes().max(1);
-    // 10 ms a read, always a whole multiple of frame_bytes
-    let chunk = (f.rate as usize / 100).max(1) * frame_bytes;
+    // A normal CoreAudio write is 512 frames. A 10 ms read split each one into 480 + 32,
+    // doubling packet traffic and presenting tiny "periods" to the audio clock. This is a
+    // maximum, not a read_exact: forward even a short packet immediately.
+    let chunk = AU_MAX_FRAMES as usize * frame_bytes;
     let mut buf = vec![0u8; chunk];
     let mut pcm: Vec<i16> = Vec::with_capacity(chunk / 2);
     let mut stereo: Vec<i16> = Vec::with_capacity(chunk);
     let mut carry = 0usize;
     loop {
         let n = match reader.read(&mut buf[carry..]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
@@ -271,7 +274,9 @@ fn pump_pcm(mut reader: impl Read, f: AudioFormat, playable: bool, volume: &Volu
     }
 }
 
-/// The audio link's reader: the format, then the PCM to the helper. Starts the helper at the first format.
+/// Spawn the helper at format negotiation, but open AAudio only on the first complete PCM frame.
+/// IDAU can sit idle for minutes after its header. Opening on the header made the MMAP
+/// watchdog demote the stream before a single sample arrived on Boot 36.
 pub fn audio_main(
     addr: SocketAddr,
     helper_path: String,
@@ -298,19 +303,11 @@ pub fn audio_main(
         }
     };
     logi!("ikernel: audio link: {} Hz, {} channels, {} bits", f.rate, f.channels, f.bits);
-    if let Some(c) = &control {
-        c.report(|r| r.bridges.audio = BridgeState::Ready);
-    }
     let playable = f.bits == 16 && (1..=2).contains(&f.channels);
     if playable {
         let mut hp = helper.lock().unwrap_or_else(|e| e.into_inner());
         if hp.is_none() {
             *hp = AudioHelper::spawn(&helper_path);
-        }
-        if let Some(a) = hp.as_ref() {
-            if let Err(e) = a.start(true, f.rate, 2) {
-                loge!("ikernel: audio: the speaker did not start (errno {})", e);
-            }
         }
     } else {
         loge!(
@@ -319,18 +316,53 @@ pub fn audio_main(
             f.channels
         );
     }
+    let passthrough = f.rate == 48_000 && f.channels == 2 && f.bits == 16;
+    let mut started = false;
+    let mut failed_frames = 0u64;
+    let mut queued_frames = 0u64;
     pump_pcm(s, f, playable, &volume, |out| {
-        if let Some(a) = helper.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            a.write(out);
+        let hp = helper.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(a) = hp.as_ref() else { return };
+        let result = if started {
+            Ok(())
+        } else if passthrough {
+            a.start_native_stereo()
+        } else {
+            a.start(true, f.rate, 2)
+        };
+        let result = result.and_then(|()| {
+            started = true;
+            a.write_native_packet(out)
+        });
+        drop(hp);
+        let frames = (out.len() / 2) as u64;
+        match result {
+            Ok(()) => {
+                if queued_frames == 0 {
+                    logi!("ikernel: audio: first PCM, {} frames, passthrough={}", frames, passthrough);
+                    if let Some(c) = &control {
+                        c.report(|r| r.bridges.audio = BridgeState::Ready);
+                    }
+                }
+                queued_frames += frames;
+            }
+            Err(e) => {
+                if failed_frames == 0 {
+                    loge!("ikernel: audio: speaker packet rejected (errno {})", e);
+                }
+                failed_frames += frames;
+            }
         }
     });
-    if let Some(a) = helper.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let _ = a.stop(true);
+    if started {
+        if let Some(a) = helper.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = a.stop(true);
+        }
     }
     if let Some(c) = &control {
         c.report(|r| r.bridges.audio = BridgeState::Idle);
     }
-    logi!("ikernel: audio link ended");
+    logi!("ikernel: audio link ended: {} frames queued, {} rejected", queued_frames, failed_frames);
 }
 
 #[cfg(test)]
@@ -393,6 +425,30 @@ mod tests {
         assert_eq!(v.get(), 1.0);
         v.set(0.25);
         assert_eq!(v.get(), 0.25);
+    }
+
+    #[test]
+    fn native_pcm_preserves_stereo_periods_and_every_s16_value_through_interrupts() {
+        struct InterruptedPeriod<'a>(&'a [u8], bool);
+        impl Read for InterruptedPeriod<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let cap = out.len().min(512 * 4);
+                self.0.read(&mut out[..cap])
+            }
+        }
+        let format = AudioFormat { rate: 48_000, channels: 2, bits: 16 };
+        let raw: Vec<u8> = (i16::MIN..=i16::MAX).flat_map(i16::to_le_bytes).collect();
+        let mut emitted = Vec::new();
+        pump_pcm(InterruptedPeriod(&raw, false), format, true, &Volume::default(), |out| {
+            assert_eq!(out.len(), 512 * 2);
+            emitted.extend(out.iter().flat_map(|sample| sample.to_le_bytes()));
+        });
+        assert_eq!(emitted, raw);
+        pump_pcm(&raw[..3], format, true, &Volume::default(), |_| panic!("incomplete frame must not start AAudio"));
     }
 
     #[test]

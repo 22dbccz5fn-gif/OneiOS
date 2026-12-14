@@ -231,17 +231,11 @@ impl Bridge {
                             b.display_power(bright::DisplayPower::Off, Some("ikernel IDPW"));
                             b.set_output_cap(None);
                         }
-                        if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            k.on_display_power(false);
-                        }
                     }
                     super::panel::PowerMode::Aod => {
                         ssc::display(true);
                         if let Some(b) = br.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             b.display_power(bright::DisplayPower::Aod, Some("ikernel IDPW (AOD)"));
-                        }
-                        if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            k.on_display_power(true);
                         }
                     }
                     super::panel::PowerMode::On => {
@@ -250,10 +244,10 @@ impl Bridge {
                             b.display_power(bright::DisplayPower::On, Some("ikernel IDPW"));
                             b.set_output_cap(None);
                         }
-                        if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            k.on_display_power(true);
-                        }
                     }
+                }
+                if let Some(k) = kg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    k.on_display_power(mode);
                 }
             }),
         );

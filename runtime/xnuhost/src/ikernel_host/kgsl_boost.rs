@@ -4,9 +4,9 @@
 //! Mirrors hosted `gpu3d_kgsl`'s `gpu-level=hold` contract on Qualcomm Adreno GPUs:
 //! - Saves One UI's original `/sys/class/kgsl/kgsl-3d0/min_pwrlevel` at session start and always restores it when
 //!   idle, on display off (`IDPW(0)`), and at session exit (`Bridge::stop()` / `Drop`).
-//! - Raises `min_pwrlevel` to a high interactive floor (`pick_interactive_level`: `~903 MHz` / `idx 1` or `>= 850 MHz`
-//!   on Adreno 750, falling back to `idx 1` -> `idx 0`) and pokes `touch_wake` on touch input or sustained animation
-//!   flips, holding for `hold_ms` (`gpu-anim-hold-ms`, default 2500 ms when 0). Fast flips and slower flips near
+//! - Applies the thermally bounded interactive floor before scanning UI threads. Only active-display contacts,
+//!   delivered power gestures and panel wakes request `touch_wake`. AOD retains live scanout and animation boosts.
+//!   The hold lasts `hold_ms` (`gpu-anim-hold-ms`, default 2500 ms when 0). Fast flips and slower flips near
 //!   touch/wake extend the hold directly. For slower unattended scenes the watchdog reads GPU utilization off the
 //!   scanout path, so a saturated Lock Screen poster can boost while low-load 20 Hz ticks leave the floor at idle.
 //! - Zero polling: one `Condvar` watchdog thread sleeps indefinitely when idle and wakes once at `hold_until`.
@@ -25,6 +25,7 @@ use std::time::Duration;
 use xh_core::logi;
 
 use super::control_link::ControlReporter;
+use super::panel::PowerMode;
 use crate::config::GpuLevel;
 use crate::gpu3d_kgsl::policy::parse_frequencies;
 
@@ -274,6 +275,12 @@ impl Sysfs for RealSysfs {
     }
 }
 
+enum Input {
+    Contact,
+    PowerKey,
+    PanelWake,
+}
+
 struct State {
     active: bool,
     applied_idx: Option<usize>,
@@ -284,7 +291,7 @@ struct State {
     pending_touch_wake: bool,
     /// Off-hot-path check of `gpu_busy_percentage` on a slow/first frame while idle.
     pending_busy_probe: bool,
-    display_on: bool,
+    power: PowerMode,
     stop: bool,
     hold_until_ns: u64,
     last_frame_ns: u64,
@@ -322,6 +329,10 @@ struct Inner {
 }
 
 impl State {
+    fn showing(&self) -> bool {
+        self.power != PowerMode::Off
+    }
+
     fn steady(&self, now_ns: u64) -> bool {
         self.fast_since_ns != 0
             && now_ns.saturating_sub(self.fast_since_ns) >= 2_000_000_000
@@ -332,10 +343,6 @@ impl State {
 impl Inner {
     fn apply_floor_now(&self, on: bool, force_restore: bool) {
         let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // The CPU side first and whatever the KGSL write does: idempotent, rescans at most once every five seconds.
-        if let Some(ui) = &self.ui {
-            ui.set(on, xh_core::time::monotonic_ns());
-        }
         if on {
             let sample = self.sysfs.thermal_sample();
             let (prev_applied, prev_tier, new_tier, target_idx) = {
@@ -426,6 +433,11 @@ impl Inner {
                 st.needs_restore = false;
             }
         }
+        // The /proc walk and hundreds of scheduler updates can take several frame periods.
+        // Apply the thermally checked floor (or restore it) first, even if the CPU scan is slow.
+        if let Some(ui) = &self.ui {
+            ui.set(on, xh_core::time::monotonic_ns());
+        }
     }
 
     fn should_poke_touch_wake(&self, now_ns: u64, force_fresh: bool) -> bool {
@@ -440,8 +452,12 @@ impl Inner {
         ready && self.last_busy_probe_ns.compare_exchange(prev, now_ns, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     }
 
-    fn arm_at(&self, now_ns: u64, wake_touch: bool) {
-        self.arm_for(now_ns, wake_touch, self.hold_ns);
+    fn touch_at(&self, now_ns: u64, brightness_aod: bool) {
+        // brightness.sock can announce AOD before IDPW. In the opposite order the
+        // panel mode below already suppresses contact boosts. Input still reaches iOS.
+        if !brightness_aod {
+            self.arm_for(now_ns, Input::Contact, self.hold_ns);
+        }
     }
 
     fn power_key_at(&self, now_ns: u64, display_on: bool) {
@@ -450,20 +466,21 @@ impl Inner {
         // fallback overall. Never shorten a longer configured hold or double a wake gesture.
         let lock_ns = self.hold_ns.saturating_mul(2).min(DEFAULT_HOLD_MS * 1_000_000);
         let duration = if display_on { self.hold_ns.max(lock_ns) } else { self.hold_ns };
-        self.arm_for(now_ns, true, duration);
+        self.arm_for(now_ns, Input::PowerKey, duration);
     }
 
-    fn arm_for(&self, now_ns: u64, wake_touch: bool, duration_ns: u64) {
+    fn arm_for(&self, now_ns: u64, input: Input, duration_ns: u64) {
         let (do_wake_sync, do_floor_sync) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.stop || !st.display_on {
+            if st.stop || !st.showing() || (st.power == PowerMode::Aod && matches!(input, Input::Contact)) {
                 return;
             }
             let fresh = !st.want_active && !st.active;
-            let poke = wake_touch && self.should_poke_touch_wake(now_ns, fresh);
-            if wake_touch {
-                st.last_input_ns = now_ns;
-            }
+            // Boot 38's IDPW On followed the AOD wake key by 99 ms, past the 50 ms
+            // cooldown. Renew the hold without another poke when already armed.
+            let poke =
+                (!matches!(input, Input::PanelWake) || !st.want_active) && self.should_poke_touch_wake(now_ns, fresh);
+            st.last_input_ns = now_ns;
             st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(duration_ns));
             st.want_active = true;
             st.pending_busy_probe = false;
@@ -492,7 +509,7 @@ impl Inner {
     fn on_frame_at(&self, now_ns: u64) {
         let (probe_sync, do_floor_sync) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.stop || !st.display_on {
+            if st.stop || !st.showing() {
                 return;
             }
             let prev = st.last_frame_ns;
@@ -541,7 +558,7 @@ impl Inner {
             if self.busy_enough(now_ns, false) {
                 let arm_now = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.stop || !st.display_on {
+                    if st.stop || !st.showing() {
                         false
                     } else {
                         st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
@@ -562,12 +579,11 @@ impl Inner {
         }
     }
 
-    fn on_display_power(&self, on: bool) {
-        let (was_off, drop_sync) = {
+    fn display_power_at(&self, now_ns: u64, mode: PowerMode) {
+        let (wake, drop_sync) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let was_off = !st.display_on;
-            st.display_on = on;
-            if !on {
+            let previous = std::mem::replace(&mut st.power, mode);
+            if mode == PowerMode::Off {
                 st.want_active = false;
                 st.pending_touch_wake = false;
                 st.pending_busy_probe = false;
@@ -582,18 +598,19 @@ impl Inner {
                     (false, st.active)
                 }
             } else {
-                (was_off, false)
+                // AOD keeps scanout live and any existing lock animation hold intact.
+                // A guest-accepted tap may wake without a KEY_WAKEUP or side key.
+                (mode == PowerMode::On && previous != PowerMode::On, false)
             }
         };
         if drop_sync {
             self.apply_floor_now(false, false);
             self.wake.notify_one();
-        } else if on && was_off {
-            // Actual panel wake (Off -> On): arm floor + UiClamp immediately for the Lock Screen wake animation.
-            self.arm_at(xh_core::time::monotonic_ns(), true);
+        } else if wake {
+            self.arm_for(now_ns, Input::PanelWake, self.hold_ns);
         }
         if let Some(hook) = self.display_power_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            hook(on);
+            hook(mode != PowerMode::Off);
         }
     }
 
@@ -623,11 +640,11 @@ impl Inner {
         let do_busy_probe = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let probe = std::mem::take(&mut st.pending_busy_probe);
-            probe && !st.stop && st.display_on && !st.want_active
+            probe && !st.stop && st.showing() && !st.want_active
         };
         if do_busy_probe && self.busy_enough(now_ns, false) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.stop && st.display_on {
+            if !st.stop && st.showing() {
                 st.want_active = true;
                 st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
             }
@@ -636,11 +653,11 @@ impl Inner {
         // at idle, so only measured GPU use can extend an expiring hold without those events.
         let expiring = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            !st.stop && st.want_active && st.display_on && st.active && now_ns >= st.hold_until_ns
+            !st.stop && st.want_active && st.showing() && st.active && now_ns >= st.hold_until_ns
         };
         if expiring && self.busy_enough(now_ns, true) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.stop && st.display_on && st.want_active && now_ns >= st.hold_until_ns {
+            if !st.stop && st.showing() && st.want_active && now_ns >= st.hold_until_ns {
                 st.hold_until_ns = now_ns.saturating_add(self.hold_ns);
                 st.busy_extensions += 1;
             }
@@ -653,13 +670,13 @@ impl Inner {
                 st.pending_busy_probe = false;
                 (true, false, false, None)
             } else {
-                if st.want_active && (!st.display_on || now_ns >= st.hold_until_ns) {
+                if st.want_active && (!st.showing() || now_ns >= st.hold_until_ns) {
                     st.want_active = false;
                     st.hold_until_ns = 0;
                 }
                 st.ui_refresh = false; // apply_floor_now below refreshes when due
-                let do_wake = st.display_on && std::mem::take(&mut st.pending_touch_wake);
-                let target = st.want_active && st.display_on;
+                let do_wake = st.showing() && std::mem::take(&mut st.pending_touch_wake);
+                let target = st.want_active && st.showing();
                 // Recheck the thermal tier at the original hold interval even across the two lock bursts.
                 let wait =
                     target.then(|| Duration::from_nanos(st.hold_until_ns.saturating_sub(now_ns).min(self.hold_ns)));
@@ -763,7 +780,7 @@ impl KgslBoost {
                 want_active: false,
                 pending_touch_wake: false,
                 pending_busy_probe: false,
-                display_on: true,
+                power: PowerMode::On,
                 stop: false,
                 hold_until_ns: 0,
                 last_frame_ns: 0,
@@ -790,7 +807,7 @@ impl KgslBoost {
                             || st.pending_touch_wake
                             || st.pending_busy_probe
                             || st.ui_refresh
-                            || (st.want_active && st.display_on) != st.active
+                            || (st.want_active && st.showing()) != st.active
                         {
                             drop(st);
                             continue;
@@ -812,9 +829,9 @@ impl KgslBoost {
         Arc::new(Self { inner, thread: Mutex::new(thread) })
     }
 
-    /// Touch activity: wakes KGSL and holds the interactive GPU floor for `hold_ms`.
+    /// Finger and pen activity only request an interactive hold on the active display.
     pub fn on_touch(&self) {
-        self.inner.arm_at(xh_core::time::monotonic_ns(), true);
+        self.inner.touch_at(xh_core::time::monotonic_ns(), onebridges::brightness::is_aod());
     }
 
     /// Physical power-down or accepted hardware wake gesture. Full off waits for IDPW, while
@@ -830,8 +847,8 @@ impl KgslBoost {
 
     /// Display power change (`IDPW`): immediately drops the floor when the panel turns off and notifies any
     /// registered scanout listener.
-    pub fn on_display_power(&self, on: bool) {
-        self.inner.on_display_power(on);
+    pub fn on_display_power(&self, mode: PowerMode) {
+        self.inner.display_power_at(xh_core::time::monotonic_ns(), mode);
     }
 
     /// Registers a listener invoked on `IDPW` display power changes (`false` = lock/off, `true` = unlock/on).
@@ -1335,20 +1352,20 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), vec![7, 13]);
 
         // Touch pokes touch_wake (cooldown-gated) and re-arms floor; display off drops immediately.
-        boost.inner.arm_at(70_000_000_000, true);
-        boost.inner.arm_at(70_010_000_000, true);
+        boost.inner.touch_at(70_000_000_000, false);
+        boost.inner.touch_at(70_010_000_000, false);
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(*writes.lock().unwrap(), vec![7, 13, 7]);
-        boost.on_display_power(false);
+        boost.on_display_power(PowerMode::Off);
         assert_eq!(*writes.lock().unwrap(), vec![7, 13, 7, 13]);
 
         // Touch while display is off does nothing.
-        boost.inner.arm_at(71_000_000_000, true);
+        boost.inner.touch_at(71_000_000_000, false);
         assert_eq!(*writes.lock().unwrap(), vec![7, 13, 7, 13]);
 
         // Re-enable display, boost, and verify stop() restores orig idx 13.
-        boost.on_display_power(true);
-        boost.inner.arm_at(72_000_000_000, true);
+        boost.on_display_power(PowerMode::On);
+        boost.inner.touch_at(72_000_000_000, false);
         assert_eq!(*writes.lock().unwrap(), vec![7, 13, 7, 13, 7]);
         boost.stop();
         assert_eq!(*writes.lock().unwrap(), vec![7, 13, 7, 13, 7, 13]);
@@ -1382,10 +1399,91 @@ mod tests {
         boost.inner.power_key_at(key + 5_000_000_000, false);
         assert_eq!(boost.inner.watchdog_step(key + 6_200_000_000), Some(None));
         boost.inner.power_key_at(key + 7_000_000_000, true);
-        boost.on_display_power(false);
+        boost.on_display_power(PowerMode::Off);
         boost.inner.power_key_at(key + 8_000_000_000, false);
         assert_eq!(*writes.lock().unwrap(), [0, 13, 0, 13, 0, 13]);
         assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn aod_ignores_contacts_in_both_power_orders_and_preserves_the_side_key_hold() {
+        use super::super::touch::{handle_key_event, WakeGesture, KEY_WAKEUP};
+        use xh_core::evdev::{
+            codes::{EV_KEY, KEY_POWER},
+            InputEvent,
+        };
+
+        // The phone tool sends a PMIC KEY_POWER down/up pair. IDPW may be handled
+        // before the sending thread returns from panel.send, or well afterwards.
+        let mut wake = WakeGesture::new(true);
+        let event = |code, value| InputEvent { sec: 1, usec: 0, kind: EV_KEY, code, value };
+        let down = handle_key_event(&event(KEY_POWER, 1), &mut wake, true, 0);
+        assert!(down.is_power_key && down.wake_tsp && !down.wire.is_empty());
+        assert!(!handle_key_event(&event(KEY_POWER, 0), &mut wake, true, 1).wake_tsp);
+        let tap = handle_key_event(&event(KEY_WAKEUP, 1), &mut wake, false, 2);
+        assert!(tap.is_dt2w && tap.wake_tsp && !tap.wire.is_empty());
+
+        for panel_first in [true, false] {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let wakes = Arc::new(AtomicU64::new(0));
+            let (ui, _, sets) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], None);
+            let sys = MockSysfs { writes: writes.clone(), wakes: wakes.clone() };
+            let boost = KgslBoost::with_sysfs(13, 0, 1200, Box::new(sys), false, Some(ui));
+            let k = &boost.inner;
+            if panel_first {
+                k.display_power_at(900_000_000, PowerMode::Aod);
+            }
+            // Either IDPW or the brightness socket has reported AOD, but not both yet.
+            k.touch_at(950_000_000, !panel_first);
+            assert!(writes.lock().unwrap().is_empty());
+            assert!(sets.lock().unwrap().is_empty());
+            k.power_key_at(1_000_000_000, true); // display was On before sending the lock key
+            if !panel_first {
+                k.display_power_at(1_010_000_000, PowerMode::Aod);
+            }
+            k.touch_at(3_200_000_000, true);
+            assert_eq!(k.watchdog_step(3_300_000_000), Some(Some(Duration::from_millis(100))));
+            assert_eq!(k.watchdog_step(3_400_000_000), Some(None));
+            // Even a stale brightness On cannot re-arm the floor during AOD.
+            k.touch_at(5_000_000_000, false);
+            k.on_frame_at(61_000_000_000);
+            assert_eq!(*writes.lock().unwrap(), [0, 13]);
+            assert_eq!(*sets.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+            // An accepted key or double tap on AOD still gets the normal wake hold.
+            k.power_key_at(62_000_000_000, false);
+            k.display_power_at(62_099_000_000, PowerMode::On);
+            assert_eq!(k.watchdog_step(63_200_000_000), Some(Some(Duration::from_millis(99))));
+            assert_eq!(k.watchdog_step(63_299_000_000), Some(None));
+            assert_eq!(*writes.lock().unwrap(), [0, 13, 0, 13]);
+            assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn aod_keeps_scanout_animation_and_guest_accepted_wake() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let sys = MockSysfs { writes: writes.clone(), wakes: wakes.clone() };
+        let boost = KgslBoost::with_sysfs(13, 0, 1200, Box::new(sys), false, None);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        boost.set_display_power_hook(Box::new(move |on| ev.lock().unwrap().push(on)));
+        let k = &boost.inner;
+        k.display_power_at(1_000_000_000, PowerMode::Aod);
+        k.on_frame_at(2_000_000_000);
+        k.on_frame_at(2_008_333_333);
+        assert_eq!(*writes.lock().unwrap(), [0]);
+        assert_eq!(k.watchdog_step(3_300_000_000), Some(None));
+        k.touch_at(4_000_000_000, true);
+        assert_eq!(*writes.lock().unwrap(), [0, 13]);
+        k.display_power_at(4_100_000_000, PowerMode::On);
+        k.display_power_at(5_100_000_000, PowerMode::On);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(k.watchdog_step(5_300_000_000), Some(None));
+        assert_eq!(*writes.lock().unwrap(), [0, 13, 0, 13]);
+        assert_eq!(*events.lock().unwrap(), [true, true, true]);
     }
 
     #[test]
@@ -1484,18 +1582,18 @@ mod tests {
         let ev = events.clone();
         boost.set_display_power_hook(Box::new(move |on| ev.lock().unwrap().push(on)));
 
-        boost.inner.arm_at(10_000_000_000, true);
+        boost.inner.touch_at(10_000_000_000, false);
         assert_eq!(*writes.lock().unwrap(), vec![1]);
 
-        boost.on_display_power(false);
+        boost.on_display_power(PowerMode::Off);
         assert_eq!(*writes.lock().unwrap(), vec![1, 13]);
         assert_eq!(*events.lock().unwrap(), vec![false]);
 
-        boost.on_display_power(true);
+        boost.on_display_power(PowerMode::On);
         assert_eq!(*events.lock().unwrap(), vec![false, true]);
 
         boost.clear_display_power_hook();
-        boost.on_display_power(false);
+        boost.on_display_power(PowerMode::Off);
         assert_eq!(*events.lock().unwrap(), vec![false, true]);
     }
 
@@ -1612,6 +1710,24 @@ mod tests {
     }
 
     #[test]
+    fn floor_changes_do_not_wait_for_the_thread_walk_or_unclamp() {
+        struct OrderedSysfs(Arc<Mutex<Vec<ThreadSched>>>);
+        impl Sysfs for OrderedSysfs {
+            fn poke_touch_wake(&self) {}
+            fn write_min_pwrlevel(&self, idx: usize) -> bool {
+                let clamp = self.0.lock().unwrap()[0].util_min;
+                assert_eq!((idx, clamp), if idx == 0 { (0, 0) } else { (13, UI_UCLAMP) });
+                true
+            }
+        }
+        let (ui, threads, sets) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], None);
+        let boost = KgslBoost::with_sysfs(13, 0, 1200, Box::new(OrderedSysfs(threads)), false, Some(ui));
+        boost.inner.power_key_at(1_000_000_000, false);
+        assert_eq!(boost.inner.watchdog_step(2_200_000_000), Some(None));
+        assert_eq!(*sets.lock().unwrap(), [(100, UI_UCLAMP), (100, 0)]);
+    }
+
+    #[test]
     fn ui_clamp_follows_the_gpu_floor_display_power_and_stop() {
         let writes = Arc::new(Mutex::new(Vec::new()));
         let wakes = Arc::new(AtomicU64::new(0));
@@ -1619,12 +1735,12 @@ mod tests {
         let boost =
             KgslBoost::with_sysfs(13, 1, 2500, Box::new(MockSysfs { writes: writes.clone(), wakes }), false, Some(ui));
         let u = |tid: i32| threads.lock().unwrap().iter().find(|t| t.tid == tid).unwrap().util_min;
-        boost.inner.arm_at(10_000_000_000, true);
+        boost.inner.touch_at(10_000_000_000, false);
         assert_eq!((u(100), u(102)), (768, 512));
-        boost.on_display_power(false);
+        boost.on_display_power(PowerMode::Off);
         assert_eq!((u(100), u(102)), (0, 0), "display off: back to 0");
-        boost.on_display_power(true);
-        boost.inner.arm_at(20_000_000_000, true);
+        boost.on_display_power(PowerMode::On);
+        boost.inner.touch_at(20_000_000_000, false);
         assert_eq!(u(100), 768);
         boost.stop();
         assert_eq!(u(100), 0, "stop: back to 0");
@@ -1658,7 +1774,7 @@ mod tests {
             None,
         );
         // Slow flips keep the hold for a recent touch even before the GPU reports busy.
-        boost.inner.arm_at(950_000_000, true);
+        boost.inner.touch_at(950_000_000, false);
         boost.inner.on_frame_at(1_000_000_000);
         boost.inner.on_frame_at(1_150_000_000);
         assert_eq!(*writes.lock().unwrap(), vec![1]);
@@ -1688,9 +1804,9 @@ mod tests {
             fn poke_touch_wake(&self) {}
         }
         let boost = KgslBoost::with_sysfs(13, 1, 2500, Box::new(FailSysfs), false, None);
-        boost.inner.arm_at(1_000_000_000, false);
+        boost.inner.touch_at(1_000_000_000, false);
         let st = boost.inner.state.lock().unwrap();
-        assert_eq!((st.want_active && st.display_on), st.active, "the watchdog's wake condition settles");
+        assert_eq!((st.want_active && st.showing()), st.active, "the watchdog's wake condition settles");
     }
 
     #[test]
@@ -1827,7 +1943,7 @@ mod tests {
         busy.store(45, Ordering::Relaxed);
         boost.inner.on_frame_at(7_036_000_000);
         assert_eq!(writes.lock().unwrap().len(), 4);
-        boost.inner.arm_at(7_037_000_000, true);
+        boost.inner.touch_at(7_037_000_000, false);
         assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1, 13, 1]);
     }
 
@@ -1886,7 +2002,7 @@ mod tests {
         );
 
         // Cool: full peak floor idx 0 (1000 MHz).
-        boost.inner.arm_at(1_000_000_000, false);
+        boost.inner.touch_at(1_000_000_000, false);
         assert_eq!(*writes.lock().unwrap(), vec![0]);
 
         // Case warms to 43.5 C: hold extends (busy 40%) and steps smoothly to warm idx 3 (770 MHz).
@@ -1955,13 +2071,13 @@ mod tests {
                 assert_eq!(*w, vec![1]);
             }
             // Display off restores idx 13; display wake (Off -> On) pre-boosts idx 1 immediately.
-            boost.on_display_power(false);
+            boost.on_display_power(PowerMode::Off);
             {
                 let w = writes.0.lock().unwrap();
                 let (w, _) = writes.1.wait_timeout_while(w, Duration::from_secs(2), |v| v.len() < 2).unwrap();
                 assert_eq!(*w, vec![1, 13]);
             }
-            boost.on_display_power(true);
+            boost.on_display_power(PowerMode::On);
             {
                 let w = writes.0.lock().unwrap();
                 let (w, _) = writes.1.wait_timeout_while(w, Duration::from_secs(2), |v| v.len() < 3).unwrap();

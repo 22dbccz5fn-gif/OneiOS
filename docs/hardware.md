@@ -3763,14 +3763,26 @@ guest still gets 0 periods, the capture line's `reads from the helper` and `no f
 ## 7. Camera (fable-camera, 2026-11-11; camera, 2026-11-12)
 
 **iKernel V54 rear selection (2026-12-14, host-tested only).** Boot 21 repeatedly reached
-`mode 5 -> starting role 1`. Boot 23 enumerated five lenses but opened only mode 7 (front) twice.
-The guest provider now builds separate dual, dual-wide and triple groups from each V54 port and
-zoom map. Only the wide master starts active by default. Master changes use the physical lens
-identity even after zoom has switched the HAL role. They cannot redirect a front session.
-Control callbacks retain the stream before waiting for its mutex and recheck the active stream
-after locking. This avoids a lock inversion with stop/start. Phone confirmation still requires
-a visible rear preview, `role 1 streaming 1920x1080 NV12`, front and back switches, zoom through
-0.5x/1x/3x/5x, focus, exposure and a saved still.
+`mode 5 -> starting role 1`. Boots 23 and 24 enumerated five lenses but opened only mode 7
+(front). The previous provider advertised master property names that differ from the strings
+CMCapture uses on 24B156. The dual, dual-wide and triple groups now expose
+`SynchronizationPrimaryStream` and `PrimaryStreamConfiguration` with their access descriptors.
+The provider remembers a primary lens selected before the wide stream opens. A live switch
+requires a member of the same rear group. Separate autofocus, exposure and white balance
+stream updates leave the selected physical lens alone.
+
+**Exposure and autofocus.** Boot 24 logged 23 copies of the same continuous AF request and
+23 pairs of `AeBiasMilliEv(0)` and `AeBiasMilliEv(8000)`. On 24B156, Fig encodes
+`ExposureBias` as a linear gain, `round(256 × 2^EV)`. The provider now treats 256 as neutral,
+returns the gain on reads and converts it to milli-EV for the HAL. The BW setter and Fig echo
+share that gain so repeated values produce one update. Repeated continuous focus at the same
+point also produces one update. Each single-focus tap still triggers autofocus.
+
+The host test `camera_provider_translates_fig_gain_and_coalesces_continuous_controls` runs the
+generated control code against the boot 24 sequence and checks rear zoom routing. Stage the
+signed `ISP.mediacapture` with `phone ikernel sync-v54 --camera-provider FILE`. Phone verification
+needs a visible rear preview, `role 1 streaming 1920x1080 NV12`, front and back switches,
+0.5x/1x/3x/5x zoom, a saved still and neutral exposure without repeated +8000 mEV requests.
 
 **iKernel manual focus.** The camera provider sends the iOS position in the range 0 (near) to 1 (far)
 and returns the last valid manual position on property reads. The HAL and NDK scale it using the

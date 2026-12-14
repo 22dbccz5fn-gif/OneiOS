@@ -7,6 +7,7 @@
 //! The wait is one blocking poll on a signalfd (SIGCHLD and the stop signals) and a timerfd (the graceful deadline):
 //! nothing polls on a timer. The end:
 //! - launchd ends on its own: the session ends (exit 0 when it exited 0, else 4, the panic code: the switch returns);
+//! - the GPU host ends while accelerated iOS is still running: tear down the session and return with exit 4;
 //! - the first stop signal: SIGTERM to launchd, `return-graceful-ms` for iOS to end; the second, or the deadline:
 //!   SIGKILL to every descendant;
 //! - always, at the end: SIGKILL to every descendant still there (the GPU host, the audio helper, orphans), each
@@ -217,6 +218,8 @@ pub fn become_subreaper() -> io::Result<()> {
 pub enum End {
     /// launchd (the first child) ended: its wait status.
     Exited(i32),
+    /// The GPU host ended while launchd still needed it.
+    GpuHostExited { pid: libc::pid_t, status: i32 },
     /// The stop signals and the deadline ended it.
     Stopped,
 }
@@ -226,7 +229,7 @@ pub fn exit_code(end: End) -> i32 {
     match end {
         End::Stopped => 0,
         End::Exited(status) if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 => 0,
-        End::Exited(_) => crate::session::EXIT_PANIC,
+        End::Exited(_) | End::GpuHostExited { .. } => crate::session::EXIT_PANIC,
     }
 }
 
@@ -264,6 +267,26 @@ impl StopState {
             StopAction::KillNow
         }
     }
+
+    /// SIGCHLD can cover several children. Drain the whole batch so launchd's own exit wins in either
+    /// order. During a requested stop, losing the GPU must not cut short the graceful shutdown.
+    fn after_reap(
+        &self,
+        first: libc::pid_t,
+        gpu_pid: Option<libc::pid_t>,
+        exits: impl IntoIterator<Item = (libc::pid_t, i32)>,
+    ) -> Option<End> {
+        let mut launchd = None;
+        let mut gpu = None;
+        for (pid, status) in exits {
+            if pid == first {
+                launchd = Some(if self.asked > 0 { End::Stopped } else { End::Exited(status) });
+            } else if Some(pid) == gpu_pid && self.asked == 0 {
+                gpu = Some(End::GpuHostExited { pid, status });
+            }
+        }
+        launchd.or(gpu)
+    }
 }
 
 fn timer_fd() -> io::Result<OwnedFd> {
@@ -285,33 +308,27 @@ fn arm(timer: RawFd, ms: u32) {
     unsafe { libc::timerfd_settime(timer, 0, &spec, std::ptr::null_mut()) };
 }
 
-/// Reaps every child that ended; Some(status) when `first` is one of them. Also logs if a watched auxiliary
-/// child (such as `gpu-host`) exits unexpectedly so crashes or signals are never swallowed silently.
-fn reap(first: libc::pid_t, watched: Option<(&str, libc::pid_t)>) -> Option<i32> {
-    let mut found = None;
+/// Take the next waitable child without blocking.
+fn reap_one() -> Option<(libc::pid_t, i32)> {
     loop {
         let mut status = 0;
         // SAFETY: waitpid for any child, without waiting.
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-        if pid <= 0 {
-            return found;
+        if pid > 0 {
+            return Some((pid, status));
         }
-        if pid == first {
-            found = Some(status);
-        } else if let Some((name, wpid)) = watched {
-            if pid == wpid {
-                xh_core::loge!("ikernel: {name} (pid {pid}) ended ({})", status_text(status));
-            }
+        if pid == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
         }
     }
 }
 
-/// Blocks until launchd ends or the stop signals and the deadline end the session. `on_stop` runs at the first stop
-/// signal (the adapters' graceful part).
+/// Blocks until launchd ends, the required GPU host exits, or the stop signals and deadline end the session.
+/// `on_stop` runs at the first stop signal (the adapters' graceful part).
 pub fn wait(
     signals: &OwnedFd,
     first: libc::pid_t,
-    watched: Option<(&str, libc::pid_t)>,
+    gpu_pid: Option<libc::pid_t>,
     graceful_ms: u32,
     on_stop: &dyn Fn(),
 ) -> io::Result<End> {
@@ -364,8 +381,8 @@ pub fn wait(
                 }
             }
         }
-        if let Some(status) = reap(first, watched) {
-            return Ok(if state.asked > 0 { End::Stopped } else { End::Exited(status) });
+        if let Some(end) = state.after_reap(first, gpu_pid, std::iter::from_fn(reap_one)) {
+            return Ok(end);
         }
     }
 }
@@ -450,6 +467,31 @@ mod tests {
         assert_eq!(exit_code(End::Exited(libc::SIGSEGV)), crate::session::EXIT_PANIC);
         assert_eq!(status_text(3 << 8), "exit 3");
         assert_eq!(status_text(libc::SIGKILL), "signal 9");
+    }
+
+    #[test]
+    fn losing_the_required_gpu_host_ends_the_session_even_on_exit_zero() {
+        let running = StopState::default();
+        for status in [libc::SIGKILL, 1 << 8, 0] {
+            let end = running.after_reap(10, Some(11), [(12, 0), (11, status), (13, 0)]).unwrap();
+            assert_eq!(end, End::GpuHostExited { pid: 11, status });
+            assert_eq!(exit_code(end), crate::session::EXIT_PANIC);
+        }
+        assert_eq!(running.after_reap(10, None, [(11, libc::SIGKILL)]), None);
+        assert_eq!(running.after_reap(10, Some(11), [(12, libc::SIGKILL)]), None);
+    }
+
+    #[test]
+    fn normal_shutdown_takes_precedence_over_gpu_exit() {
+        let mut state = StopState::default();
+        let gpu = (11, libc::SIGKILL);
+        let launchd = (10, 0);
+        for exits in [[gpu, launchd], [launchd, gpu]] {
+            assert_eq!(state.after_reap(10, Some(11), exits), Some(End::Exited(0)));
+        }
+        assert_eq!(state.on_signal(3000), StopAction::Graceful);
+        assert_eq!(state.after_reap(10, Some(11), [gpu]), None);
+        assert_eq!(state.after_reap(10, Some(11), [(10, libc::SIGTERM)]), Some(End::Stopped));
     }
 
     #[test]

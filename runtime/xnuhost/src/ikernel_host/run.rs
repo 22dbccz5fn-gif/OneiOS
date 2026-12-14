@@ -535,8 +535,7 @@ fn run_children(
             Err(e) => loge!("ikernel: return guard stays CFS (errno {})", e),
         }
     }
-    let watched = gpu_pid.map(|pid| ("gpu-host", pid));
-    let end = supervisor::wait(signals, ik.pid, watched, config.return_graceful_ms, &|| bridge.stop());
+    let end = supervisor::wait(signals, ik.pid, gpu_pid, config.return_graceful_ms, &|| bridge.stop());
     // 6. the end
     let end = match end {
         Ok(end) => end,
@@ -545,8 +544,14 @@ fn run_children(
             End::Stopped
         }
     };
-    if let End::Exited(status) = end {
-        logi!("ikernel: launchd ended ({})", supervisor::status_text(status));
+    match end {
+        End::Exited(status) => logi!("ikernel: launchd ended ({})", supervisor::status_text(status)),
+        End::GpuHostExited { pid, status } => {
+            // The panel's software frames cannot restore the guest's Metal connections.
+            loge!("ikernel: gpu-host (pid {pid}) ended ({}): returning to One UI", supervisor::status_text(status));
+            bridge.stop();
+        }
+        End::Stopped => {}
     }
     let n = supervisor::kill_all();
     let code = supervisor::exit_code(end);

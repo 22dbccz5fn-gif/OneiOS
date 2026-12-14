@@ -2778,17 +2778,25 @@ machine runs):
    not older than Adreno 6xx); elsewhere (Exynos Xclipse, Mali; issue #279) it logs `gpu-host: --driver DIR not used:
    ...; Vulkan through the device's own driver`, and a shim that fails to load falls back the same way (`--driver DIR
    failed to load`) instead of ending the GPU host (since 2026-12-13; host-tested only). xnuhost reads its
-   output until `gpu-host: listening on ...` (at most 15 s, a blocking poll with a deadline; then iOS starts without
-   it). Then ikernel with the command line above. Each child: stdin `/dev/null`, stdout and stderr to a pipe that a
-   thread copies into `xnuhost.log` (`ikernel: started, pid N`, then the child's lines), `PR_SET_PDEATHSIG` SIGKILL,
+   output until `gpu-host: listening on @oneios-ikernel-gpu` (at most 15 s) and checks that the child is still
+   running. Failure ends setup with exit 2 before ikernel starts. Each child reads stdin from `/dev/null` and
+   writes stdout and stderr to a pipe that a thread copies into `xnuhost.log` (`ikernel: started, pid N`, then
+   the child's lines). Each child gets `PR_SET_PDEATHSIG` SIGKILL and
    the realtime limits (`RLIMIT_RTPRIO` 40 or 0, `RLIMIT_RTTIME` 200 ms / 1 s, `RLIMIT_NICE` -8, `CAP_SYS_NICE`
    dropped). Same namespace, cgroup, OOM score as xnuhost.
 5. The main thread is the return guard: SCHED_FIFO 50 (`SCHED_RESET_ON_FORK`) when the band is granted, else CFS, and
    blocks in one poll on the signalfd and a timerfd.
-6. The end: launchd ending on its own ends the session (`ikernel: launchd ended (exit N|signal N)`; exit 0 when it
-   exited 0, else 4). The first stop signal sends SIGTERM to launchd and arms `return-graceful-ms`; the second signal or
-   the deadline stops at once. Then, always: every descendant of xnuhost (from `/proc`) gets SIGKILL and is reaped,
-   until none is left, the panel is given back, and `ikernel: end: N process(es) killed, exit C`.
+6. When launchd exits, xnuhost returns 0 for a clean exit and 4 otherwise. The first stop signal sends SIGTERM
+   to launchd and arms `return-graceful-ms` if configured. A second signal or the deadline stops iOS immediately.
+   In an accelerated session, losing the GPU host while launchd is running also ends the session, even if the host
+   exits with status 0. Software frames cannot restore the guest's Metal connections. The supervisor logs
+   `ikernel: gpu-host (pid N) ended (signal 9): returning to One UI` for a SIGKILL, stops the bridges and returns
+   exit 4 through the normal One UI recovery path. A requested stop or launchd exit in the same batch takes
+   precedence. Sessions started without a GPU host are unaffected. After the wait, xnuhost kills and reaps remaining
+   descendants, logs `ikernel: end: N process(es) killed, exit C` and releases the panel.
+
+   On the S24 Ultra on 2026-12-14 (boot26), the old supervisor logged GPU host signal 9 and kept running.
+   The guest then logged 3,130 failed GPU reconnects in `black.log`. The recovery change is host-tested only.
 
 The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped first at the end):
 

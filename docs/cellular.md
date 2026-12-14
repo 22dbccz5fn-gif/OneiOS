@@ -402,13 +402,13 @@ requires a single power direction. A low-power acknowledgement clears the guest'
 acknowledgement. Even a retained NAS endpoint cannot produce a new startup or reset-alive event
 without an acknowledged power-on. These changes leave the SIM, eUICC and emergency paths alone.
 
-**Host-tested only, not booted.** `cd runtime/ikernel && cargo test` passed 245 tests.
+`cd runtime/ikernel && cargo test` passed 245 tests.
 From the repository root, `cd runtime && cargo test -p xnuhost -p onebridges --lib baseband`
 passed 18 tests. `oneios-tool build ikernel rust --out out/bb31/arm64` built the Android binary.
-Stage the updated `bin/ikernel` with the existing native runtime. Look for `manager state 3 -> 0`
-and `manager state 0 -> 1` to track manager startup. Check independently for
-`platform PowerOnModem on=1`, NAS link-up, the PCI and QMUX evidence above and a real network
-registration result. An `on=0` request must never start discovery.
+S24 Ultra Boot 33 recorded `manager state 3 -> 0` followed by `manager state 0 -> 1`
+90.061 seconds later. No `PowerOnModem on=1`, guest PCI interface open or QMUX traffic
+followed in the first four minutes. The absence of an active subscription limits carrier
+testing but does not establish why the manager stopped here. Registration remains unresolved.
 
 [One UI after Boot 31](hardware.md#identifying-the-mobile-data-slot) reported zero active
 subscriptions and disabled satellite support and satellite messaging on both slots.

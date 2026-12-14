@@ -5917,3 +5917,15 @@ The independent recovery watchers measured 63.5 percent of one core on Boot 31 a
 13.7 percent in a Boot 32 sample. The sample windows differ. The native key reader was
 active on both volume devices on Boot 32. Recovery to One UI and the physical chord
 should be checked separately.
+
+Boot 32 returned to One UI in 72 seconds with SELinux enforcing. The physical chord
+remains unverified. On the S24 Ultra, one-second simpleperf samples of bluetoothd
+went from 808.84 ms of CPU time and 20,607 context switches on Boot 32 to 0.621 ms
+and six switches on Boot 33. A two-second repeat used 1.125 ms. LE reports continued.
+Pairing was not exercised. Short AOD samples of the guest and runtime helpers from
+`oneios-tool phone procs` fell from 126.3% to 20.5% of one core across those boots.
+The windows differ and exclude recovery watchers.
+
+Boot 33 sampled SoC temperatures of 59.4, 52.1 and 49.8 °C before lock. After
+75 seconds in AOD the reported SoC was 39.3 °C (cpuss-0) and case 35.6 °C.
+Sensors and workload varied. These readings do not predict sustained gaming or UI load.

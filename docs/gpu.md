@@ -2618,8 +2618,12 @@ Touch and panel wake still boost immediately. KGSL remains free to use peak cloc
 are unchanged. Active thread scans are spaced at least five seconds apart.
 
 The host regression replays the 50 ms idle flips and checks GPU and CPU boost release, then restores the boost with a
-fast flip. Phone validation still needs to compare the `ikernel: gpu boost: hold released`, `ikernel: scanout:` and
-`thermal:` lines through a quiet screen and a scroll on the S24 Ultra.
+fast flip. On S24 Ultra Boot 33 the boost released at idle, with KGSL reaching 231 MHz
+and returning to 1 GHz under touch. `oneios-tool phone ikernel bench --seconds 6` delivered
+720 moves in 6016 ms. Six full scanout windows recorded 719 frames in 6.06 seconds,
+roughly 112–121 frames/s per window, with zero reported drops or release waits.
+A separate present exceeded 50 ms just before lock. This short run does not rule out
+visible stalls or establish sustained performance.
 
 ### Radeon AIR shader reuse and persistent cache
 

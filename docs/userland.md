@@ -1180,9 +1180,10 @@ For existing V54 roots, [sync with iOS stopped](building.md#6-on-the-phone).
 Host checks passed with `cd tools/oneios-tool && cargo test -p oneios-fwprep -p oneios-phone`.
 Offline migration of the saved Boot 26 cache with the stock 24B156 backup restored
 only these two jobs, matching fresh preparation. A second run left the cache
-byte-identical. **Not booted.** Verify that the extension runs, the stock services
-can answer and neither watchdog kill recurs during the first minute. Check for
-repeated daemon restarts or NFC retries as well.
+byte-identical. S24 Ultra Boot 33 installed that cache. The Passbook widget, passd and
+financed retained their process IDs across an 84.7 second AOD cycle. Neither Boot 32
+watchdog kill recurred in the first four minutes. The log showed no NFC retry loop.
+This does not establish payment or account functionality.
 
 ## Ambient clock recovery
 

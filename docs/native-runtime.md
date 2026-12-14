@@ -240,6 +240,9 @@ and `cargo test -p xnuhost --lib ikernel_host:: -- --test-threads=1` passed 218.
 On S24 Ultra Boot 32, the 1 Hz request remained active from 318062.265 to 318087.714,
 when a power-key wake restored the 120 Hz request. GPU scanout recorded three frames in
 22.29 seconds and KGSL returned to 231 MHz. Physical panel refresh remains unmeasured.
+Boot 33 held the dimmed request for 84.736 seconds (318484.187 to 318568.923) until
+power-key wake restored 120 Hz. Samsung reported a 1–120 Hz allowed range,
+`vrr` of `120 1` and `alpm` of zero. The request alone cannot establish physical 1 Hz.
 Verify that Always On Display in Settings > Display & Brightness retains both choices
 after reopening, then lock with each choice. With AOD enabled and eligible, check for
 sustained `panel power aod (dimmed), refresh 1 Hz` and the OLED dim cap until wake.

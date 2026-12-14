@@ -956,6 +956,10 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 
 ## 6. On the phone
 
+During native takeover, `oneios-tool phone ikernel diag --stacks --save boot.log`
+prints a one-second GPU worker CPU sample and saves the session log. Match the
+thread IDs to the stack records. Multiple Reims worker names truncate identically.
+
 For the experimental native USB transport, stage the matching runtime and both session scripts.
 See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.
 

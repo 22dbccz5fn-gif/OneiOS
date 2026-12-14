@@ -4433,3 +4433,7 @@ oneios-tool kernel gen fairplay             # the kernel-side archive (liboneios
   software surface's selectors 6-10 fairplayd reaches, and what else it asks), and `corefp boot LOG` free of
   fairplayd's `error = 3` and the lockdownd/accountsd hang. This branch defaults the kit and bridge on;
   `--no-fairplay` leaves the kit out and `oneios-fairplay=0` disables the bridge. The defaults still need the phone boot.
+
+For native GPU stalls run `oneios-tool phone ikernel diag --stacks --save boot.log`.
+The terminal includes the last one-second thread sample from Android top.
+Match TIDs with the GPU host stacks in the saved log to identify hot workers.

@@ -1063,6 +1063,29 @@ pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
     let sig = adb.root(sig_script)?;
     let gpid = sig.out.lines().find_map(|l| l.strip_prefix("@@GPID ")).unwrap_or("unknown");
     println!("ikernel-gpuhost pid: {gpid}");
+    if stacks {
+        // Linux truncates multiple distinct Reims worker names to reims-vgpu.grap.
+        // Match the second (interval) top sample to the stack dump by TID. Sampling
+        // also gives the asynchronous SIGUSR2 handler time to publish its records.
+        if let Ok(pid) = gpid.trim().parse::<std::num::NonZeroU32>() {
+            let sample = adb.root(&format!("top -b -H -p {pid} -m 24 -d 1 -n 2\n"))?;
+            if sample.out.contains("TID") {
+                println!("\n=== GPU host threads (last interval) ===");
+                if let Some(header) = sample
+                    .out
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| line.trim_start().starts_with("TID "))
+                    .map(|(i, _)| i)
+                    .last()
+                {
+                    for line in sample.out.lines().skip(header) {
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+    }
 
     let log_res = adb.root("cat /data/local/tmp/oneios/session/xnuhost.log 2>/dev/null || true\n")?;
     let text = &log_res.out;

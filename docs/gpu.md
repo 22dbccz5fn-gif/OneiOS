@@ -2655,3 +2655,13 @@ and the overlay test passed. Check the revised driver with
 under comparable interaction. Restore the previous Turnip library with
 `phone ikernel update --runtime-file lib/libvulkan_freedreno.so=PATH`
 with iOS stopped to roll back.
+
+Boot 25 used the first copy-propagation change alone. The S24 Ultra
+recorded 1,197, 1,201 and 1,199 flips in consecutive ten-second windows.
+These are panel flips, not application FPS. SoC samples still reached
+95 °C. Three compiler workers spent over 90 CPU seconds each, now in
+`nir_opt_dead_write_vars`, confirmed with Turnip build ID
+`b7dcf0d3a15bfe1f4a5ec3d7c819081af766988a`. Overlay 0005 now also
+forgets older dead-store candidates after checking a store against 128
+candidates. Forgotten stores remain in the shader. The second change
+built for Android arm64 and still needs phone validation.

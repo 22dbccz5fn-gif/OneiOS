@@ -19,6 +19,10 @@ use crate::{bsd_if, kevent, lock, path, shm, vm};
 const INTERFACE_INDEX: u32 = bsd_if::IFINDEX_WIFI;
 const CELL_INTERFACE_INDEX: u32 = bsd_if::IFINDEX_CELL;
 const IP_OUT_IF: c_int = 0x25e0;
+const DARWIN_SO_LINGER: c_int = 0x0080;
+const DARWIN_SO_OOBINLINE: c_int = 0x0100;
+const DARWIN_SO_LINGER_SEC: c_int = 0x1080;
+const DARWIN_LINGER_TICKS_PER_SECOND: c_int = 100;
 // Darwin arm64 <netinet/in.h> & <netinet6/in6.h> multicast / pktinfo option and cmsg types.
 const DARWIN_IP_RECVDSTADDR: c_int = 7;
 const DARWIN_IP_MULTICAST_IF: c_int = 9;
@@ -2740,6 +2744,52 @@ unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
     Sys::ok(0)
 }
 
+fn socket_linger(fd: c_int, a: &[u64], get: bool, ticks: bool) -> Sys {
+    let size = size_of::<linger>() as u64;
+    // SAFETY: the option and length follow the same validated guest-pointer ABI as socket_option.
+    unsafe {
+        if !get {
+            if a[4] != size {
+                return Sys::fail(d::EINVAL_);
+            }
+            if !vm::range_in_guest(a[3], size) {
+                return Sys::fail(d::EFAULT_);
+            }
+            let mut value = gp::<linger>(a[3]).read_unaligned();
+            if value.l_onoff == 0 {
+                value.l_linger = 0;
+            } else if value.l_linger < 0 {
+                return Sys::fail(d::EINVAL_);
+            } else if ticks {
+                let scale = DARWIN_LINGER_TICKS_PER_SECOND;
+                value.l_linger = value.l_linger / scale + c_int::from(value.l_linger % scale != 0);
+            }
+            return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::from_ref(&value).cast(), size as socklen_t));
+        }
+        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let len = gp::<socklen_t>(a[4]);
+        if u64::from(len.read_unaligned()) < size {
+            return Sys::fail(d::EINVAL_);
+        }
+        if !vm::range_in_guest(a[3], size) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let mut value: linger = zeroed();
+        let mut written = size as socklen_t;
+        if getsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::from_mut(&mut value).cast(), &mut written) < 0 {
+            return Sys::fail(d::err(errno()));
+        }
+        if ticks {
+            value.l_linger = value.l_linger.saturating_mul(DARWIN_LINGER_TICKS_PER_SECOND);
+        }
+        gp::<linger>(a[3]).write_unaligned(value);
+        len.write_unaligned(written);
+        Sys::ok(0)
+    }
+}
+
 fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
     let mut level = a[1] as c_int;
     let mut opt = a[2] as c_int;
@@ -2771,7 +2821,10 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 4 => opt = SO_REUSEADDR,
                 8 => opt = SO_KEEPALIVE,
                 0x20 => opt = SO_BROADCAST,
-                0x80 => opt = SO_LINGER,
+                DARWIN_SO_LINGER | DARWIN_SO_LINGER_SEC => {
+                    return socket_linger(fd, a, get, opt == DARWIN_SO_LINGER);
+                }
+                DARWIN_SO_OOBINLINE => opt = SO_OOBINLINE,
                 0x200 => opt = SO_REUSEPORT,
                 0x1001 => opt = SO_SNDBUF,
                 0x1002 => opt = SO_RCVBUF,
@@ -3610,6 +3663,58 @@ fn necp_action(a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_linger_translates_ticks_and_preserves_seconds() {
+        // SAFETY: a private test mapping inside the guest address range and an owned TCP socket.
+        unsafe {
+            let mapping = mmap(
+                vm::kGuestLo as *mut c_void,
+                vm::kPage as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(mapping, MAP_FAILED);
+            let addr = mapping as u64;
+            assert!(vm::range_in_guest(addr, vm::kPage));
+            let value = mapping.cast::<linger>();
+            let len = value.add(1).cast::<socklen_t>();
+            let size = size_of::<linger>() as socklen_t;
+            let fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            assert!(fd >= 0);
+
+            value.write(linger { l_onoff: 1, l_linger: 101 });
+            let mut args = [fd as u64, 0xffff, DARWIN_SO_LINGER as u64, addr, u64::from(size)];
+            assert_eq!(socket_option(fd, &args, false), Sys::ok(0));
+            args[2] = DARWIN_SO_LINGER_SEC as u64;
+            args[4] = len as u64;
+            len.write(size);
+            assert_eq!(socket_option(fd, &args, true), Sys::ok(0));
+            assert_eq!(value.read().l_linger, 2);
+            assert_eq!(len.read(), size);
+
+            args[2] = DARWIN_SO_LINGER as u64;
+            len.write(size - 1);
+            assert_eq!(socket_option(fd, &args, true), Sys::fail(d::EINVAL_));
+            len.write(size);
+            assert_eq!(socket_option(fd, &args, true), Sys::ok(0));
+            assert_eq!(value.read().l_linger, 200);
+
+            args[4] = u64::from(size);
+            value.write(linger { l_onoff: 1, l_linger: -1 });
+            assert_eq!(socket_option(fd, &args, false), Sys::fail(d::EINVAL_));
+
+            args[2] = DARWIN_SO_OOBINLINE as u64;
+            args[4] = size_of::<c_int>() as u64;
+            mapping.cast::<c_int>().write(1);
+            assert_eq!(socket_option(fd, &args, false), Sys::ok(0));
+            assert_eq!(get_socket_int(fd, SO_OOBINLINE), Some(1));
+            close(fd);
+            munmap(mapping, vm::kPage as usize);
+        }
+    }
 
     #[test]
     fn bonjour_and_link_local_addresses_translate_interface_scope() {

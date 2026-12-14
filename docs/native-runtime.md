@@ -196,6 +196,13 @@ With AOD disabled, check for panel off. Confirm lock and wake preserve both proc
 
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
 
+After Reims acknowledges a context close and drops its surface holds, the GPU host makes the
+context slots and resource IDs available to other clients before clearing the detached pages.
+Blocks only return to the shared allocator after clearing, and failed closes still quarantine
+their resources. The host regression pauses page reclamation and opens another GPU client with
+the released slots and IDs. The change has not been measured against app-open frame times on a
+phone. [iDroid context reclamation fix](https://github.com/tiann/iDroid/pull/1188)
+
 The GPU host's frames bypass the CPU completely via the protocol in
 [runtime/ikernel-gpuhost/PROTOCOL.md](../runtime/ikernel-gpuhost/PROTOCOL.md):
 

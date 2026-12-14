@@ -7,6 +7,7 @@
 
 use core::ffi::{c_int, c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::OnceLock;
 
 use crate::bsd_if::net_mib;
 use crate::bsd_net::resolve4;
@@ -37,17 +38,19 @@ struct Entry {
     get: Getter,
 }
 
-fn ncpu() -> c_int {
+pub(crate) fn ncpu() -> c_int {
+    static CPUS: OnceLock<c_int> = OnceLock::new();
     // SAFETY: sysconf has no precondition.
-    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int }
+    *CPUS.get_or_init(|| unsafe { (libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int).max(1) })
 }
-fn memsize() -> i64 {
+pub(crate) fn memsize() -> i64 {
+    static RAM_BYTES: OnceLock<i64> = OnceLock::new();
     // SAFETY: fills si.
-    unsafe {
+    *RAM_BYTES.get_or_init(|| unsafe {
         let mut si: libc::sysinfo = core::mem::zeroed();
         libc::sysinfo(&mut si);
         si.totalram as i64 * si.mem_unit as i64
-    }
+    })
 }
 
 fn str(s: &'static CStr) -> Value {

@@ -7,6 +7,7 @@
 use core::ffi::{c_int, c_void, CStr};
 use core::ptr;
 
+use crate::bsd_sysctl::{memsize, ncpu};
 use crate::gen::*;
 use crate::global::cbuf;
 use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port};
@@ -301,19 +302,6 @@ impl<'a> Reply<'a> {
     }
 }
 
-fn ncpu() -> c_int {
-    // SAFETY: sysconf has no precondition.
-    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int }
-}
-fn memsize() -> u64 {
-    // SAFETY: sysinfo fills the zeroed struct.
-    unsafe {
-        let mut si: libc::sysinfo = core::mem::zeroed();
-        libc::sysinfo(&mut si);
-        si.totalram as u64 * si.mem_unit as u64
-    }
-}
-
 /// host_info / host_statistics flavors, as integer_t arrays.
 fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
     match flavor {
@@ -322,7 +310,7 @@ fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
             let mut v: [i32; 12] = [
                 ncpu(),
                 ncpu(),
-                (if memsize() > 0x80000000 { 0x80000000u64 } else { memsize() }) as u32 as i32,
+                memsize().min(0x80000000) as u32 as i32,
                 0x0100000C,
                 2,
                 0,
@@ -333,7 +321,7 @@ fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
                 0,
                 0,
             ];
-            let mm = memsize();
+            let mm = memsize() as u64;
             v[10] = mm as u32 as i32;
             v[11] = (mm >> 32) as u32 as i32;
             let n = if cap < 12 { cap } else { 12 };
@@ -399,7 +387,7 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
         }
         20 => {
             // MACH_TASK_BASIC_INFO
-            let v: [u64; 5] = [memsize(), 64u64 << 20, 64u64 << 20, 0, 0];
+            let v: [u64; 5] = [memsize() as u64, 64u64 << 20, 64u64 << 20, 0, 0];
             for (i, w) in v.iter().enumerate() {
                 out[2 * i] = *w as u32 as i32;
                 out[2 * i + 1] = (*w >> 32) as u32 as i32;

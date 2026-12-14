@@ -171,6 +171,12 @@ Host tests cover fresh and migrated caches. Boot23 recorded PosterBoard exits du
 but its host log did not capture the gallery lookup. Verify on the phone by opening Add New Wallpaper
 and checking for a FaceSuggestions peer connection followed by `Pushing … descriptors to gallery controller`.
 
+On existing native V54 roots, `oneios-tool phone ikernel sync-v54 --oneios-app DIR` installs the
+guest companion. SpringBoard layout updates append one page if the app is absent from a saved
+layout. A second sync leaves an existing icon in place, including in the Dock or a folder. The
+command preserves the plist format and file permissions and skips a layout that changed after
+it was read. SpringBoard handles first-boot placement if no layout exists.
+
 27 labels are disabled by default since the evening of 2026-11-23 (the replace 5, aned, the loops 3, the telemetry 18; 9 that morning, 143 before: the owner asked for every job but the crash loops, then for analytics and crash-report submission off. A Data store from an older seed gets the other 118 enabled by the kernel, hosted 0092 through 0044's list, and the loops and telemetry disabled, hosted 0053 and 0093. Before that: axassetsd added on 2026-11-12, aonsensed and prngseedd on 2026-11-22, group `loops`; navd moved to keep on 2026-11-22: without it GeneralMapsWidget reconnected ~28000 times in one session, 54-103% CPU with geod and launchd beside it, and a store from an older seed gets it enabled by the kernel, hosted 0083 through 0044). analyticsd moved from base to keep on 2026-11-12: without it CoreAnalytics'
 clients retry each synchronous send with a new connection (backboardd at 217% after a brightness change, on the
 phone); a Data store made from an older seed gets it enabled by the kernel (hosted 0044). One open disagreement: droidvm disables **CommCenter** on the (Wi-Fi) iPad,

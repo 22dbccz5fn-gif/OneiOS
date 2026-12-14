@@ -741,6 +741,8 @@ struct TraceState {
 #[derive(Default)]
 struct FreeBlocks {
     free: BTreeMap<u64, u64>,
+    #[cfg(test)]
+    before_reclaim: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl FreeBlocks {
@@ -768,6 +770,10 @@ impl FreeBlocks {
     /// The device has let go and the block is neither a client's nor free. Keep it that way until it reads as zero,
     /// without holding up other clients' queue completions on `lock`.
     fn give_block(&mut self, region: *mut u8, offset: u64, mut bytes: u64) {
+        #[cfg(test)]
+        if let Some(before_reclaim) = self.before_reclaim.take() {
+            before_reclaim();
+        }
         unsafe {
             let at = region.add(offset as usize);
             if libc::madvise(at as *mut c_void, bytes as usize, libc::MADV_REMOVE) != 0 {
@@ -2060,24 +2066,26 @@ impl Host {
             return;
         }
         self.surface_let_go_all(c.id, context);
-        let s = self.started();
-        let block_count = blocks.len();
-        if !blocks.is_empty() {
-            let mut reclaim = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
-            for (offset, bytes) in blocks {
-                reclaim.give_block(s.region(), offset, bytes);
+
+        // Reims has closed the context and its surfaces. New clients can take its slots and IDs
+        // while the detached blocks are still being cleared under the separate block lock.
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            rgfx_id_chunks_hand(&mut st.id_owners, c.id, 0);
+            if let Some(cl) = st.clients.get_mut(&c.id) {
+                cl.has_context = false;
+                let (first_unit, units) = (cl.first_unit, cl.units);
+                rgfx_context_slots_give(&mut st.slots, first_unit, units);
             }
         }
-        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        rgfx_id_chunks_hand(&mut st.id_owners, c.id, 0);
-        let (first_unit, units) = match st.clients.get_mut(&c.id) {
-            Some(cl) => {
-                cl.has_context = false;
-                (cl.first_unit, cl.units)
+        let block_count = blocks.len();
+        if !blocks.is_empty() {
+            let region = self.started().region();
+            let mut reclaim = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for (offset, bytes) in blocks {
+                reclaim.give_block(region, offset, bytes);
             }
-            None => return,
-        };
-        rgfx_context_slots_give(&mut st.slots, first_unit, units);
+        }
         self.verbose(&format!("context {context} closed ({} queues, {block_count} blocks)", queues.len()));
     }
 
@@ -5269,6 +5277,91 @@ mod tests {
         host.close_context(&second);
         assert_eq!(host.surface_gone(-1, 77), K_IO_RETURN_SUCCESS);
         assert_eq!(host.surface_gone(-1, 78), K_IO_RETURN_ABORTED);
+    }
+
+    #[test]
+    fn another_client_can_open_during_context_block_reclamation() {
+        let h = TestHarness::new(0, false);
+        let host = &h.host;
+        let dev_cb = Arc::clone(&h.dev);
+        let host_cb = Arc::clone(host);
+        let close_status = Arc::new(AtomicU32::new(RGFX_STATUS_OK));
+        let status = Arc::clone(&close_status);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            dev_cb.drain_control(|ty, seqno, _| {
+                if ty == RGFX_CMD_CONTEXT_CLOSE {
+                    let mut reply = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                    set(&mut reply, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                    set(&mut reply, RgfxMsgHeader_seqno, seqno);
+                    set(&mut reply, RgfxComplete_status, u64::from(status.load(Ordering::Relaxed)));
+                    dev_cb.push_control_reply(&host_cb, &reply);
+                }
+            });
+        }));
+
+        let opened = gpulink::Request {
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodOpenContext,
+            scalars_out: 6,
+            ..Default::default()
+        };
+        let ids = gpulink::Request {
+            op: gpulink::METHOD,
+            selector: kRgfxAccelMethodResourceIds,
+            scalars_out: 2,
+            ..Default::default()
+        };
+        let call = |client: &Arc<ClientShared>, request: &gpulink::Request| {
+            let mut reply = gpulink::Reply::default();
+            let status = host.dispatch(client, -1, request, &[], &mut reply, &mut Vec::new());
+            (status, reply)
+        };
+        let old = host.new_client(-1);
+        let new = host.new_client(-1);
+        let (status, old_context) = call(&old, &opened);
+        assert_eq!(status, K_IO_RETURN_SUCCESS);
+        let (status, old_ids) = call(&old, &ids);
+        assert_eq!(status, K_IO_RETURN_SUCCESS);
+        let bytes = K_PAGE;
+        {
+            let block = host.blocks_lock.lock().unwrap().take_block(bytes, K_PAGE).unwrap();
+            let mut state = host.lock.lock().unwrap();
+            state.clients.get_mut(&old.id).unwrap().blocks.insert(block, bytes);
+            // Leave no free slots or ID chunks except those that the old context will release.
+            state.slots.held.fill(u64::MAX);
+            state.slots.free_units = 0;
+            for owner in &mut state.id_owners {
+                if *owner == 0 {
+                    *owner = u64::MAX;
+                }
+            }
+        }
+
+        let (enter, in_reclaim) = std::sync::mpsc::channel();
+        let (leave, resume) = std::sync::mpsc::channel();
+        host.blocks_lock.lock().unwrap().before_reclaim = Some(Box::new(move || {
+            enter.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let closer = Arc::clone(host);
+        let closing = std::thread::spawn(move || closer.close_context(&old));
+        in_reclaim.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (open_status, new_context) = call(&new, &opened);
+        let (ids_status, new_ids) = call(&new, &ids);
+        leave.send(()).unwrap();
+        closing.join().unwrap();
+        assert_eq!(open_status, K_IO_RETURN_SUCCESS);
+        assert_eq!(new_context.out[2], old_context.out[2]);
+        assert_ne!(new_context.out[0], old_context.out[0]);
+        assert_eq!(ids_status, K_IO_RETURN_SUCCESS);
+        assert_eq!(new_ids.out[0], old_ids.out[0]);
+
+        close_status.store(RGFX_STATUS_REFUSED, Ordering::Relaxed);
+        host.close_context(&new);
+        let state = host.lock.lock().unwrap();
+        assert!(state.clients[&new.id].has_context);
+        assert_eq!(state.slots.free_units, 0);
+        assert!(state.id_owners.contains(&new.id));
     }
 
     #[test]

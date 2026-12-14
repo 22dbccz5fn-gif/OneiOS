@@ -955,6 +955,18 @@ PosterBoard’s FaceSuggestions service and its MobileAsset dependency. This cle
 restores missing `duetexpertd` and `mobileassetd` jobs from `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup are
 missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
 
+To install the OneiOS companion on an existing native V54 root, build the guest app and sync it
+while iOS is stopped:
+
+```sh
+oneios-tool build ikernel guest --guest-parts oneios-app
+oneios-tool phone ikernel sync-v54 --oneios-app out/ikernel/guest/Applications/OneiOS.app
+```
+
+SpringBoard keeps any existing OneiOS placement. If the app is missing from a saved layout,
+the sync adds it on a new last Home Screen page so the prior pages and widgets keep their
+positions. If SpringBoard has yet to save a layout, it handles placement on first boot.
+
 **A release to a booted session, step by step:** [phone-staging-flow.md](phone-staging-flow.md) has the commands
 that ran end to end for v0.1.49 (download and check, `phone stage runtime`, the on-phone 24B156 prelink and `finish
 kernel`, the `kernel.kc.hashes` manifest sync, the checks, the switch, the logs, the return and `restore kernel`).

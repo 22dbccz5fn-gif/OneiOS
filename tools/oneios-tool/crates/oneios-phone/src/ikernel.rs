@@ -208,7 +208,7 @@ pub enum Command {
         #[arg(long)]
         ultra_island: Option<PathBuf>,
         /// Optional local OneiOS.app bundle directory (e.g. out/ikernel/guest/Applications/OneiOS.app)
-        /// to stage into ikernel-root/Applications/OneiOS.app and pin on SpringBoard Page 2
+        /// to stage into ikernel-root/Applications/OneiOS.app and add to the saved Home Screen layout
         #[arg(long)]
         oneios_app: Option<PathBuf>,
     },
@@ -969,7 +969,7 @@ pub fn collect_update_items(
     Ok(items)
 }
 
-pub fn update_script(items: &[UpdateItem]) -> String {
+fn update_script(items: &[UpdateItem], original_layouts: &[(String, String)]) -> String {
     let mut s = format!("set -e\nS=/data/local/tmp/oneios\nP={PUSH}-upd\ncd \"$S\"\n");
     s += "if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n";
     if items.iter().any(|i| !i.in_root) {
@@ -981,11 +981,29 @@ pub fn update_script(items: &[UpdateItem]) -> String {
             if item.in_root { format!("$S/ikernel-root/{}", item.rel) } else { format!("$S/runtime/{}", item.rel) };
         s += &format!(
             "got=$(sha256sum \"{src}\" | cut -d' ' -f1)\n\
-             [ \"$got\" = \"{sha}\" ] || {{ echo \"@@MISMATCH {rel}: $got != {sha}\"; exit 1; }}\n\
-             mkdir -p \"$(dirname \"{dst}\")\"\n\
-             cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\"\n",
+             [ \"$got\" = \"{sha}\" ] || {{ echo \"@@MISMATCH {rel}: $got != {sha}\"; exit 1; }}\n",
             sha = item.sha256,
             rel = item.rel,
+        );
+        if let Some((_, original_sha)) = original_layouts.iter().find(|(rel, _)| item.in_root && *rel == item.rel) {
+            s += &format!(
+                "if [ -f \"{dst}\" ] && [ \"$(sha256sum \"{dst}\" | cut -d' ' -f1)\" = \"{original_sha}\" ]; then\n\
+                   rm -f \"{dst}.part\"\n\
+                   cp -p \"{dst}\" \"{dst}.part\"\n\
+                   cat \"{src}\" > \"{dst}.part\"\n\
+                   mv -f \"{dst}.part\" \"{dst}\"\n\
+                   echo \"@@UPDATED ikernel-root/{rel} {sha}\"\n\
+                 else\n\
+                   echo \"@@SKIPPED {rel} changed after reading; run sync-v54 again to add the icon\"\n\
+                 fi\n",
+                rel = item.rel,
+                sha = item.sha256,
+            );
+            continue;
+        }
+        s += &format!(
+            "mkdir -p \"$(dirname \"{dst}\")\"\n\
+             cp \"{src}\" \"{dst}.part\" && chown root:root \"{dst}.part\" && chmod {mode} \"{dst}.part\" && mv -f \"{dst}.part\" \"{dst}\"\n",
             mode = item.mode,
         );
         if !item.in_root {
@@ -1008,7 +1026,7 @@ pub fn update_script(items: &[UpdateItem]) -> String {
     s
 }
 
-pub fn update_staged(adb: &Adb, items: &[UpdateItem]) -> Result<()> {
+fn update_staged(adb: &Adb, items: &[UpdateItem], original_layouts: &[(String, String)]) -> Result<()> {
     let push_dir = format!("{PUSH}-upd");
     adb.shell(&format!("rm -rf {push_dir} && mkdir -p {push_dir}"))?;
     for (idx, item) in items.iter().enumerate() {
@@ -1016,7 +1034,7 @@ pub fn update_staged(adb: &Adb, items: &[UpdateItem]) -> Result<()> {
         adb.push(&item.local.display().to_string(), &dest)
             .with_context(|| format!("push {} -> {dest}", item.local.display()))?;
     }
-    let script = update_script(items);
+    let script = update_script(items, original_layouts);
     let r = adb.root(&script)?;
     if !r.ok() {
         let _ = adb.shell(&format!("rm -rf {push_dir}"));
@@ -1025,6 +1043,8 @@ pub fn update_staged(adb: &Adb, items: &[UpdateItem]) -> Result<()> {
     for line in r.out.lines() {
         if let Some(rest) = line.strip_prefix("@@UPDATED ") {
             println!("updated {rest}");
+        } else if let Some(rest) = line.strip_prefix("@@SKIPPED ") {
+            eprintln!("left unchanged: {rest}");
         }
     }
     Ok(())
@@ -1336,7 +1356,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             log::log(&adb, &log::Options { file: name.to_string(), tail, follow, save, analyze: false }, filter)
                 .map(|_| 0)
         }
-        Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap()).map(|_| 0),
+        Command::Update { .. } => update_staged(&adb, update_items.as_deref().unwrap(), &[]).map(|_| 0),
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Bench { seconds, hz, save, unlock } => bench(&adb, seconds, hz, save.as_deref(), unlock).map(|_| 0),
         Command::SyncV54 { devicetree, audio_driver, camera_provider, gpsd, ultra_island, oneios_app } => sync_v54(
@@ -1558,6 +1578,7 @@ pub fn collect_oneios_app_items(bundle_dir: &Path) -> Result<Vec<UpdateItem>> {
 pub fn sync_v54_oneios_app_pre_script() -> &'static str {
     "set -e\n\
      R=/data/local/tmp/oneios/ikernel-root\n\
+     if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: stop it before updating'; exit 1; fi\n\
      rm -rf \"$R/Applications/OneiOS.app\"\n"
 }
 
@@ -1573,95 +1594,34 @@ pub fn sync_v54_oneios_app_post_script() -> &'static str {
      echo '@@ONEIOS_APP_STAGED'\n"
 }
 
-/// Places `bundle_id` on SpringBoard Page 2 (`iconLists[1][0]`) in `IconState.plist` / `DesiredIconState.plist`.
-/// - If `bundle_id` is in `buttonBar` or inside any nested folder, leaves the plist unchanged.
-/// - If `bundle_id` is a top-level icon on Page 1 (`iconLists[0]`), removes it from Page 1 and moves it to Page 2
-///   (creating Page 2 if `iconLists.len() < 2`), unless it is already present on Page 2 or a later page.
-/// - If `bundle_id` is already on Page 2 or any later page (`iconLists[1..]`) and not on Page 1, returns unchanged.
-/// Idempotent and preserves binary vs XML plist encoding.
+/// Adds `bundle_id` on a new last Home Screen page, so existing icons and widgets keep their slots.
+/// If the app is already placed (including the Dock or a folder) or no pages have been saved, returns the original
+/// bytes. Preserves the binary or XML encoding.
 pub fn pin_bundle_in_icon_state(bytes: &[u8], bundle_id: &str) -> Result<Vec<u8>> {
-    use oneios_fwprep::plistx::{marshal_binary, marshal_xml_indent, s, strs, unmarshal};
+    use oneios_fwprep::plistx::{marshal_binary, marshal_xml_indent, strs, unmarshal};
 
     let mut plist = unmarshal(bytes).map_err(|e| anyhow!("reading IconState.plist: {e}"))?;
-    let (in_page0_top, in_page2_or_later) = {
-        let root = plist.as_dictionary().context("IconState.plist root must be a dictionary")?;
-        macro_rules! contains_bundle {
-            ($start:expr) => {{
-                let mut stack = vec![$start];
-                let mut found = false;
-                while let Some(node) = stack.pop() {
-                    if node.as_string() == Some(bundle_id) {
-                        found = true;
-                        break;
-                    }
-                    if let Some(arr) = node.as_array() {
-                        stack.extend(arr.iter());
-                    } else if let Some(dict) = node.as_dictionary() {
-                        if let Some(nested) = dict.get("iconLists") {
-                            stack.push(nested);
-                        }
-                        if let Some(nested) = dict.get("buttonBar") {
-                            stack.push(nested);
-                        }
-                    }
-                }
-                found
-            }};
-        }
-        if root.get("buttonBar").is_some_and(|bb| contains_bundle!(bb)) {
+    let root = plist.as_dictionary_mut().context("IconState.plist root must be a dictionary")?;
+    let mut stack: Vec<_> = [root.get("buttonBar"), root.get("iconLists")].into_iter().flatten().collect();
+    while let Some(node) = stack.pop() {
+        if node.as_string() == Some(bundle_id) {
             return Ok(bytes.to_vec());
         }
-        let mut in_page0_top = false;
-        let mut in_page0_folder = false;
-        let mut in_page2_or_later = false;
-        if let Some(lists) = root.get("iconLists") {
-            let pages = lists.as_array().context("IconState.plist iconLists must be an array")?;
-            if let Some(page0) = pages.first() {
-                let page0_items = page0.as_array().context("IconState.plist iconLists[0] must be an array")?;
-                for item in page0_items {
-                    if item.as_string() == Some(bundle_id) {
-                        in_page0_top = true;
-                    } else if contains_bundle!(item) {
-                        in_page0_folder = true;
-                    }
-                }
-            }
-            for page in pages.iter().skip(1) {
-                if contains_bundle!(page) {
-                    in_page2_or_later = true;
-                    break;
-                }
-            }
-        }
-        if in_page0_folder && !in_page0_top {
-            return Ok(bytes.to_vec());
-        }
-        if in_page2_or_later && !in_page0_top {
-            return Ok(bytes.to_vec());
-        }
-        (in_page0_top, in_page2_or_later)
-    };
-
-    let root_mut = plist.as_dictionary_mut().context("IconState.plist root must be a dictionary")?;
-    if !root_mut.contains_key("iconLists") {
-        root_mut.insert("iconLists".into(), strs(&[]));
-    }
-    let icon_lists = root_mut
-        .get_mut("iconLists")
-        .and_then(|v| v.as_array_mut())
-        .context("IconState.plist iconLists must be an array")?;
-    if in_page0_top {
-        if let Some(page0) = icon_lists.first_mut().and_then(|v| v.as_array_mut()) {
-            page0.retain(|item| item.as_string() != Some(bundle_id));
+        if let Some(arr) = node.as_array() {
+            stack.extend(arr);
+        } else if let Some(dict) = node.as_dictionary() {
+            stack.extend([dict.get("buttonBar"), dict.get("iconLists")].into_iter().flatten());
         }
     }
-    if !in_page2_or_later {
-        while icon_lists.len() < 2 {
-            icon_lists.push(strs(&[]));
-        }
-        let page1 = icon_lists[1].as_array_mut().context("IconState.plist iconLists[1] must be an array")?;
-        page1.insert(0, s(bundle_id));
+    let Some(icon_lists) = root.get_mut("iconLists") else { return Ok(bytes.to_vec()) };
+    let pages = icon_lists.as_array_mut().context("IconState.plist iconLists must be an array")?;
+    if pages.is_empty() {
+        return Ok(bytes.to_vec());
     }
+    if pages.iter().any(|page| page.as_array().is_none()) {
+        bail!("IconState.plist pages must be arrays");
+    }
+    pages.push(strs(&[bundle_id]));
 
     if bytes.starts_with(b"bplist") {
         marshal_binary(&plist).map_err(|e| anyhow!("encoding IconState.plist: {e}"))
@@ -1797,7 +1757,7 @@ pub fn sync_v54(
 
     let mut pull_script = format!(
         "set -e\nR=/data/local/tmp/oneios/ikernel-root\nP={pull_dir}\n\
-         if pidof xnuhost >/dev/null 2>&1; then echo '@@REFUSED xnuhost session is open: return to One UI first'; exit 1; fi\n\
+         if pidof xnuhost ikernel >/dev/null 2>&1; then echo '@@REFUSED iOS session is open: return to One UI first'; exit 1; fi\n\
          [ -d \"$R/System/Library/Caches/idroid\" ] || {{ echo '@@REFUSED no ikernel-root on phone'; exit 1; }}\n\
          rm -rf \"$P\" && mkdir -p \"$P\"\n\
          CONF=/data/local/tmp/oneios/config/xnuhost.conf\n\
@@ -2058,21 +2018,24 @@ pub fn sync_v54(
             in_root: true,
         });
     }
+    items.extend(oneios_app_items);
+    let mut original_layouts = Vec::new();
     for (name, local) in pulled_sb_icons {
         let raw = fs::read(&local).with_context(|| local.display().to_string())?;
-        let updated = pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID)?;
+        let updated = match pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID) {
+            Ok(updated) => updated,
+            Err(e) => {
+                eprintln!("left {name} unchanged: {e}");
+                continue;
+            }
+        };
         if updated != raw {
             fs::write(&local, &updated).with_context(|| local.display().to_string())?;
-            items.push(UpdateItem {
-                local,
-                rel: format!("private/var/mobile/Library/SpringBoard/{name}"),
-                sha256: String::new(),
-                mode: "0644",
-                in_root: true,
-            });
+            let rel = format!("private/var/mobile/Library/SpringBoard/{name}");
+            original_layouts.push((rel.clone(), hex(&Sha256::digest(&raw))));
+            items.push(UpdateItem { local, rel, sha256: String::new(), mode: "0644", in_root: true });
         }
     }
-    items.extend(oneios_app_items);
     items.extend(extra_items);
     for item in &mut items {
         item.sha256 = sha256_file_local(&item.local)?;
@@ -2084,7 +2047,7 @@ pub fn sync_v54(
             bail!("sync-v54 OneiOS.app clean failed:\n{}{}", pre.out, pre.err);
         }
     }
-    update_staged(adb, &items)?;
+    update_staged(adb, &items, &original_layouts)?;
     let _ = fs::remove_dir_all(&work);
     if oneios_app.is_some() {
         let post = adb.root(sync_v54_oneios_app_post_script())?;
@@ -2348,10 +2311,10 @@ mod tests {
         assert!(!items[0].in_root);
         assert_eq!(items[1].rel, "System/Library/Caches/idroid/registry.bin");
         assert!(items[1].in_root);
-        let script = update_script(&items);
+        let script = update_script(&items, &[]);
         assert!(script.contains("runtime.sha256") && script.contains("runtime.ids"));
         assert!(script.contains("ikernel-root/System/Library/Caches/idroid/registry.bin"));
-        let root_only = update_script(&items[1..]);
+        let root_only = update_script(&items[1..], &[]);
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
         assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None).is_err());
@@ -2520,92 +2483,76 @@ identity-udid-version=2
     }
 
     #[test]
-    fn pin_bundle_in_icon_state_places_on_page2_migrates_from_page1_and_is_idempotent() {
-        use oneios_fwprep::plistx::{dict, marshal_binary, marshal_xml_indent, s, strs, unmarshal};
+    fn pin_bundle_appends_a_page_without_reordering_widgets_or_icons() {
+        use oneios_fwprep::plistx::{dict, int, marshal_binary, marshal_xml_indent, s, strs, unmarshal};
 
-        // 1. Fresh install on 2-page IconState (binary): prepends org.oneios.ControlCenter to iconLists[1][0].
+        let widget = dict([("listType", s("widget")), ("widgetIdentifier", s("today")), ("slot", int(4))]);
+        let mut folder_pages = strs(&[]);
+        folder_pages.as_array_mut().unwrap().push(strs(&["com.apple.calculator"]));
+        let folder = dict([("displayName", s("Tools")), ("iconLists", folder_pages)]);
+        let mut first_page = strs(&["com.apple.MobileSMS"]);
+        first_page.as_array_mut().unwrap().extend([widget.clone(), folder]);
+        let mut second_page = strs(&["com.apple.Preferences"]);
+        second_page.as_array_mut().unwrap().push(widget);
         let mut pages = strs(&[]);
-        pages.as_array_mut().unwrap().push(strs(&["com.apple.MobileSMS", "com.apple.camera"]));
-        pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
-        let root = dict([("buttonBar", strs(&["com.apple.mobilephone"])), ("iconLists", pages)]);
-        let bin = marshal_binary(&root).unwrap();
+        pages.as_array_mut().unwrap().extend([first_page, second_page]);
+        let root = dict([
+            ("buttonBar", strs(&["com.apple.mobilephone"])),
+            ("iconLists", pages),
+            ("hiddenPages", strs(&["existing-page-id"])),
+        ]);
+        for raw in [marshal_binary(&root).unwrap(), marshal_xml_indent(&root).unwrap()] {
+            let pinned = pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID).unwrap();
+            assert_eq!(pinned.starts_with(b"bplist"), raw.starts_with(b"bplist"));
+            let mut parsed = unmarshal(&pinned).unwrap();
+            let pages = parsed.as_dictionary_mut().unwrap().get_mut("iconLists").unwrap().as_array_mut().unwrap();
+            assert_eq!(pages.pop().unwrap(), strs(&[ONEIOS_APP_BUNDLE_ID]));
+            assert_eq!(parsed, root, "every existing page and widget keeps its position and metadata");
+            assert_eq!(pin_bundle_in_icon_state(&pinned, ONEIOS_APP_BUNDLE_ID).unwrap(), pinned);
+        }
+    }
 
-        let pinned = pin_bundle_in_icon_state(&bin, ONEIOS_APP_BUNDLE_ID).unwrap();
-        assert!(pinned.starts_with(b"bplist"), "binary format should be preserved");
-        let parsed = unmarshal(&pinned).unwrap();
-        let lists = parsed.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
-        let page0 = lists[0].as_array().unwrap();
-        let page1 = lists[1].as_array().unwrap();
-        assert_eq!(page0.len(), 2);
-        assert_eq!(page0[0].as_string(), Some("com.apple.MobileSMS"));
-        assert_eq!(page0[1].as_string(), Some("com.apple.camera"));
-        assert_eq!(page1[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
-        assert_eq!(page1[1].as_string(), Some("com.apple.Preferences"));
+    #[test]
+    fn pin_bundle_preserves_existing_placement_and_defers_unsaved_layouts() {
+        use oneios_fwprep::plistx::{dict, marshal_binary, s, strs};
 
-        // 2. Idempotent on Page 2: calling again returns identical bytes without duplicating.
-        assert_eq!(pin_bundle_in_icon_state(&pinned, ONEIOS_APP_BUNDLE_ID).unwrap(), pinned);
-
-        // 3. Migrates from Page 1 -> Page 2 (existing Page 2).
-        let mut p1_pages = strs(&[]);
-        p1_pages.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID, "com.apple.MobileSMS", "com.apple.camera"]));
-        p1_pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
-        let p1_bin = marshal_binary(&dict([("iconLists", p1_pages)])).unwrap();
-        let migrated = pin_bundle_in_icon_state(&p1_bin, ONEIOS_APP_BUNDLE_ID).unwrap();
-        let parsed_mig = unmarshal(&migrated).unwrap();
-        let mig_lists = parsed_mig.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
-        let mig_p0 = mig_lists[0].as_array().unwrap();
-        let mig_p1 = mig_lists[1].as_array().unwrap();
-        assert_eq!(mig_p0.len(), 2);
-        assert!(!mig_p0.iter().any(|v| v.as_string() == Some(ONEIOS_APP_BUNDLE_ID)));
-        assert_eq!(mig_p1[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
-        assert_eq!(mig_p1[1].as_string(), Some("com.apple.Preferences"));
-        assert_eq!(pin_bundle_in_icon_state(&migrated, ONEIOS_APP_BUNDLE_ID).unwrap(), migrated);
-
-        // 4. Migrates from Page 1 -> newly created Page 2 when only Page 1 existed.
-        let mut single_page = strs(&[]);
-        single_page.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID, "com.apple.MobileSMS"]));
-        let single_xml = marshal_xml_indent(&dict([("iconLists", single_page)])).unwrap();
-        let moved_new_p2 = pin_bundle_in_icon_state(&single_xml, ONEIOS_APP_BUNDLE_ID).unwrap();
-        assert!(!moved_new_p2.starts_with(b"bplist"), "XML format should be preserved");
-        let parsed_new_p2 = unmarshal(&moved_new_p2).unwrap();
-        let new_lists = parsed_new_p2.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
-        assert_eq!(new_lists.len(), 2);
-        assert_eq!(new_lists[0].as_array().unwrap().len(), 1);
-        assert_eq!(new_lists[0].as_array().unwrap()[0].as_string(), Some("com.apple.MobileSMS"));
-        assert_eq!(new_lists[1].as_array().unwrap().len(), 1);
-        assert_eq!(new_lists[1].as_array().unwrap()[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
-
-        // 5. Already on Page 3 (iconLists[2]) -> idempotent/unchanged.
-        let mut three_pages = strs(&[]);
-        three_pages.as_array_mut().unwrap().push(strs(&["com.apple.MobileSMS"]));
-        three_pages.as_array_mut().unwrap().push(strs(&["com.apple.Preferences"]));
-        three_pages.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID]));
-        let p3_bin = marshal_binary(&dict([("iconLists", three_pages)])).unwrap();
-        assert_eq!(pin_bundle_in_icon_state(&p3_bin, ONEIOS_APP_BUNDLE_ID).unwrap(), p3_bin);
-
-        // 6. Already present inside a nested folder -> unchanged.
+        let mut pages = strs(&[]);
+        pages.as_array_mut().unwrap().push(strs(&["com.apple.MobileSMS", ONEIOS_APP_BUNDLE_ID]));
         let mut folder_pages = strs(&[]);
         folder_pages.as_array_mut().unwrap().push(strs(&[ONEIOS_APP_BUNDLE_ID, "com.apple.calculator"]));
         let folder = dict([("displayName", s("Tools")), ("iconLists", folder_pages)]);
-        let mut page0_with_folder = strs(&["com.apple.MobileSMS"]);
-        page0_with_folder.as_array_mut().unwrap().push(folder);
-        let mut lists_with_folder = strs(&[]);
-        lists_with_folder.as_array_mut().unwrap().push(page0_with_folder);
-        let xml_folder = marshal_xml_indent(&dict([("iconLists", lists_with_folder)])).unwrap();
-        assert_eq!(pin_bundle_in_icon_state(&xml_folder, ONEIOS_APP_BUNDLE_ID).unwrap(), xml_folder);
+        let mut folder_page = strs(&["com.apple.MobileSMS"]);
+        folder_page.as_array_mut().unwrap().push(folder);
+        let mut with_folder = strs(&[]);
+        with_folder.as_array_mut().unwrap().push(folder_page);
+        for root in [
+            dict([("iconLists", pages)]),
+            dict([("iconLists", with_folder)]),
+            dict([("buttonBar", strs(&[ONEIOS_APP_BUNDLE_ID]))]),
+            dict([("buttonBar", strs(&["com.apple.mobilephone"]))]),
+            dict([("iconLists", strs(&[]))]),
+        ] {
+            let raw = marshal_binary(&root).unwrap();
+            assert_eq!(pin_bundle_in_icon_state(&raw, ONEIOS_APP_BUNDLE_ID).unwrap(), raw);
+        }
+        let invalid = marshal_binary(&dict([("iconLists", strs(&["not a page"]))])).unwrap();
+        assert!(pin_bundle_in_icon_state(&invalid, ONEIOS_APP_BUNDLE_ID).is_err());
+    }
 
-        // 7. Already present in buttonBar -> unchanged.
-        let bb_only = marshal_binary(&dict([("buttonBar", strs(&[ONEIOS_APP_BUNDLE_ID]))])).unwrap();
-        assert_eq!(pin_bundle_in_icon_state(&bb_only, ONEIOS_APP_BUNDLE_ID).unwrap(), bb_only);
-
-        // 8. Missing iconLists key -> creates iconLists = [[], [org.oneios.ControlCenter]] (XML preserved).
-        let xml_empty = marshal_xml_indent(&dict([("buttonBar", strs(&["com.apple.mobilephone"]))])).unwrap();
-        let created = pin_bundle_in_icon_state(&xml_empty, ONEIOS_APP_BUNDLE_ID).unwrap();
-        assert!(!created.starts_with(b"bplist"), "XML format should be preserved");
-        let parsed_created = unmarshal(&created).unwrap();
-        let created_lists = parsed_created.as_dictionary().unwrap()["iconLists"].as_array().unwrap();
-        assert_eq!(created_lists.len(), 2);
-        assert!(created_lists[0].as_array().unwrap().is_empty());
-        assert_eq!(created_lists[1].as_array().unwrap()[0].as_string(), Some(ONEIOS_APP_BUNDLE_ID));
+    #[test]
+    fn icon_state_update_preserves_metadata_and_rejects_stale_snapshots() {
+        let rel = "private/var/mobile/Library/SpringBoard/IconState.plist";
+        let item = UpdateItem {
+            local: rel.into(),
+            rel: rel.into(),
+            sha256: "patched-sha".into(),
+            mode: "0644",
+            in_root: true,
+        };
+        let script = update_script(&[item], &[(rel.into(), "original-sha".into())]);
+        assert!(script.contains("original-sha"));
+        assert!(script.contains(&format!("cp -p \"$S/ikernel-root/{rel}\" \"$S/ikernel-root/{rel}.part\"")));
+        assert!(script.contains(&format!("@@SKIPPED {rel} changed after reading")));
+        assert!(!script.contains("chown root:root"));
     }
 }

@@ -46,8 +46,47 @@ unsafe extern "C" {
     fn oneios_data_free(p: *mut c_void);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PipeKind {
+    Discovery,
+    Guest(u32),
+    Packets,
+}
+
+#[derive(Default)]
+struct Nas {
+    watcher: Option<bool>,
+    guest: [bool; 2],
+    registration: Option<(u64, std::time::Instant, u8)>,
+}
+
+impl Nas {
+    fn up(&self) -> bool {
+        // While powered, only the private QRTR lookup reports modem loss.
+        // Guest sockets may observe the same removal a little later.
+        self.watcher.unwrap_or(self.guest[0] || self.guest[1])
+    }
+
+    fn update(&mut self, kind: PipeKind, available: Option<bool>) {
+        let owns_sample = match kind {
+            PipeKind::Discovery => {
+                self.watcher = available;
+                true
+            }
+            PipeKind::Guest(iface) => {
+                self.guest[(iface - OB_BB_IF_QMUX1) as usize] = available == Some(true);
+                self.watcher.is_none() && iface == OB_BB_IF_QMUX1
+            }
+            PipeKind::Packets => return,
+        };
+        if owns_sample && available != Some(true) {
+            self.registration = None;
+        }
+    }
+}
+
 struct Shared {
-    registration: Mutex<Option<(u64, std::time::Instant, u8)>>,
+    nas: Mutex<Nas>,
     generation: AtomicU64,
     stopping: AtomicBool,
     send: super::Callback,
@@ -55,12 +94,19 @@ struct Shared {
     wake: SyncSender<Event>,
 }
 
+impl Shared {
+    fn report_nas(&self, kind: PipeKind, available: bool) {
+        self.nas.lock().unwrap_or_else(|e| e.into_inner()).update(kind, Some(available));
+        // A full queue also wakes the worker, which reads the latest value.
+        let _ = self.wake.try_send(Event::Wake);
+    }
+}
+
 struct Context {
     startup: Mutex<Option<SyncSender<Vec<u8>>>>,
     shared: Arc<Shared>,
     generation: u64,
-    interface: u32,
-    nas_available: AtomicBool,
+    kind: PipeKind,
 }
 impl Context {
     fn live(&self) -> bool {
@@ -82,10 +128,16 @@ impl Context {
 unsafe extern "C" fn raw(ctx: *mut c_void, bytes: *const u8, len: usize) {
     // SAFETY: the allocated Context and native frame outlive this callback; the native reader is joined before drop.
     let (ctx, bytes) = unsafe { (&*ctx.cast::<Context>(), std::slice::from_raw_parts(bytes, len)) };
-    if ctx.interface == OB_BB_IF_QMUX1 && ctx.receive_serving(bytes) {
-        return;
+    match ctx.kind {
+        PipeKind::Discovery => ctx.receive_startup(bytes),
+        PipeKind::Guest(interface) => {
+            if interface == OB_BB_IF_QMUX1 {
+                ctx.observe_serving(bytes);
+            }
+            ctx.frame(OB_BB_DATA, interface, bytes);
+        }
+        PipeKind::Packets => {}
     }
-    ctx.frame(OB_BB_DATA, ctx.interface, bytes);
 }
 unsafe extern "C" fn data(ctx: *mut c_void, unit: u32, bytes: *const u8, len: usize) {
     // SAFETY: the allocated Context and native packet outlive this callback; the native reader is joined before drop.
@@ -99,9 +151,10 @@ unsafe extern "C" fn calls(ctx: *mut c_void, sub: i32, count: u32, list: *const 
     }
     // SAFETY: the shim passes a live Context and its fixed eight-entry call array.
     let (ctx, list) = unsafe { (&*ctx.cast::<Context>(), std::slice::from_raw_parts(list, count as usize)) };
+    let PipeKind::Guest(interface) = ctx.kind else { return };
     if ctx.live() {
         let mut states = ctx.shared.calls.lock().unwrap_or_else(|e| e.into_inner());
-        states[(ctx.interface - OB_BB_IF_QMUX1) as usize][sub] =
+        states[(interface - OB_BB_IF_QMUX1) as usize][sub] =
             list.iter().find_map(|c| Call::from_modem(sub as u8, c.state, c.mode));
         let _ = ctx.shared.wake.try_send(Event::Wake);
     }
@@ -111,51 +164,45 @@ unsafe extern "C" fn nas_available(ctx: *mut c_void, available: bool) {
     // SAFETY: Pipe owns the context until the QRTR reader has joined. Never
     // call back into the proxy while the reader holds its lock.
     let ctx = unsafe { &*ctx.cast::<Context>() };
-    if ctx.live() && ctx.nas_available.swap(available, Ordering::AcqRel) != available {
-        if !available && ctx.interface == OB_BB_IF_QMUX1 {
-            ctx.shared.registration.lock().unwrap_or_else(|e| e.into_inner()).take();
-        }
-        // A full queue also wakes the worker, which reads the latest value.
-        let _ = ctx.shared.wake.try_send(Event::Wake);
+    if ctx.live() {
+        ctx.shared.report_nas(ctx.kind, available);
     }
 }
 
 struct Pipe {
     raw: NonNull<c_void>,
     context: Box<Context>,
-    packets: bool,
 }
 impl Pipe {
     fn open(
         shared: &Arc<Shared>,
         generation: u64,
-        interface: u32,
-        packets: bool,
+        kind: PipeKind,
         simulated: bool,
         native_guest: bool,
     ) -> Option<Self> {
-        let ctx = Box::new(Context {
-            startup: Mutex::new(None),
-            shared: shared.clone(),
-            generation,
-            interface,
-            nas_available: AtomicBool::new(false),
-        });
+        let ctx = Box::new(Context { startup: Mutex::new(None), shared: shared.clone(), generation, kind });
         // SAFETY: the context lives in the Pipe until after free joins the C readers.
         let ptr = unsafe {
-            if packets {
+            if kind == PipeKind::Packets {
                 oneios_data_new(data, ctx.pointer())
             } else {
+                let interface = if let PipeKind::Guest(iface) = kind { iface } else { OB_BB_IF_QMUX1 };
                 let watch = native_guest.then_some(nas_available as unsafe extern "C" fn(*mut c_void, bool));
                 oneios_qmux_new(interface, simulated, native_guest, raw, calls, watch, ctx.pointer())
             }
         };
-        Some(Self { raw: NonNull::new(ptr)?, context: ctx, packets })
+        // The initial discovery callback can run before native reader creation fails.
+        let Some(raw) = NonNull::new(ptr) else {
+            shared.nas.lock().unwrap_or_else(|e| e.into_inner()).update(kind, None);
+            return None;
+        };
+        Some(Self { raw, context: ctx })
     }
     fn push(&self, unit: u32, bytes: &[u8]) {
         // SAFETY: the live Pipe owns this pointer and calls its matching API on its worker.
         unsafe {
-            if self.packets {
+            if self.context.kind == PipeKind::Packets {
                 oneios_data_push(self.raw.as_ptr(), unit, bytes.as_ptr(), bytes.len());
             } else {
                 oneios_qmux_push(self.raw.as_ptr(), bytes.as_ptr(), bytes.len());
@@ -167,20 +214,24 @@ impl Drop for Pipe {
     fn drop(&mut self) {
         // SAFETY: free joins its readers before context is dropped; the owner drops once.
         unsafe {
-            if self.packets {
+            if self.context.kind == PipeKind::Packets {
                 oneios_data_free(self.raw.as_ptr());
             } else {
                 oneios_qmux_free(self.raw.as_ptr());
             }
         }
+        // Clear availability only after the last callback from this pipe.
+        self.context.shared.nas.lock().unwrap_or_else(|e| e.into_inner()).update(self.context.kind, None);
     }
 }
 
 enum Event {
     Packet(u64, u16, Vec<u8>),
+    NativePower(u64, bool),
     Wake,
 }
 pub struct Backend {
+    native_guest: bool,
     shared: Arc<Shared>,
     queue: SyncSender<Event>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -197,7 +248,7 @@ impl Backend {
     fn start_with_policy(simulated: bool, native_guest: bool, send: super::Callback) -> std::io::Result<Self> {
         let (queue, recv) = mpsc::sync_channel::<Event>(128);
         let shared = Arc::new(Shared {
-            registration: Mutex::new(None),
+            nas: Mutex::new(Nas::default()),
             generation: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             send,
@@ -208,6 +259,7 @@ impl Backend {
         let worker = thread::Builder::new().name("cellular-bridge".into()).spawn(move || {
             let mut generation = 0;
             let mut slots: [Option<Pipe>; 2] = [None, None];
+            let mut watcher = None;
             let mut bootstrap_due = false;
             let mut reported_up = false;
             let mut ip = None::<Pipe>;
@@ -239,6 +291,7 @@ impl Backend {
                 let current = state.generation.load(Ordering::Acquire);
                 if generation != current {
                     slots = [None, None];
+                    watcher = None;
                     bootstrap_due = false;
                     reported_up = false;
                     ip = None;
@@ -246,7 +299,19 @@ impl Backend {
                     generation = current;
                 }
                 let mut reply = None;
-                if let Ok(Event::Packet(epoch, kind, payload)) = message {
+                if let Ok(Event::NativePower(epoch, on)) = message {
+                    if epoch != generation {
+                        continue;
+                    }
+                    if on && watcher.is_none() {
+                        watcher = Pipe::open(&state, generation, PipeKind::Discovery, simulated, true);
+                        bootstrap_due = watcher.is_some();
+                    } else if !on {
+                        watcher = None;
+                        bootstrap_due = false;
+                    }
+                    reply = Some(watcher.is_some());
+                } else if let Ok(Event::Packet(epoch, kind, payload)) = message {
                     if epoch != generation || state.stopping.load(Ordering::Acquire) {
                         continue;
                     }
@@ -255,34 +320,24 @@ impl Backend {
                         Some(Request::Open(interface)) => {
                             let slot = &mut slots[(interface - OB_BB_IF_QMUX1) as usize];
                             if slot.is_none() {
-                                *slot = Pipe::open(&state, generation, interface, false, simulated, native_guest);
-                                if interface == OB_BB_IF_QMUX1 {
-                                    bootstrap_due = native_guest && slot.is_some();
-                                }
+                                *slot =
+                                    Pipe::open(&state, generation, PipeKind::Guest(interface), simulated, native_guest);
                             }
                             reply = Some(slot.is_some());
                         }
                         Some(Request::Close(interface)) => {
                             let index = (interface - OB_BB_IF_QMUX1) as usize;
                             slots[index] = None;
-                            if index == 0 {
-                                bootstrap_due = false;
-                                state.registration.lock().unwrap_or_else(|e| e.into_inner()).take();
-                            }
                             state.calls.lock().unwrap_or_else(|e| e.into_inner())[index] = [None; 2];
                         }
                         Some(Request::Qmux { interface, bytes }) => {
-                            // Never borrow a channel already in use by the guest.
-                            if interface == OB_BB_IF_QMUX1 {
-                                bootstrap_due = false;
-                            }
                             if let Some(slot) = &slots[(interface - OB_BB_IF_QMUX1) as usize] {
                                 slot.push(0, bytes);
                             }
                         }
                         Some(Request::Packet { unit, ip: bytes }) if !simulated => {
                             if ip.is_none() {
-                                ip = Pipe::open(&state, generation, 0, true, false, native_guest);
+                                ip = Pipe::open(&state, generation, PipeKind::Packets, false, native_guest);
                             }
                             if let Some(pipe) = &ip {
                                 pipe.push(unit, bytes);
@@ -292,24 +347,20 @@ impl Backend {
                     }
                 }
                 // Native power-on can open the transport before QRTR advertises
-                // any services. Track NAS across both pipes, including removal
-                // and reannouncement. Hosted XNU keeps its per-open replies.
+                // any services. Hosted XNU keeps its per-open replies.
                 if native_guest {
-                    // NAS may arrive after OPEN. Handle that event before
-                    // publishing link-up, without a timer or a polling thread.
-                    if bootstrap_due
-                        && slots[0].as_ref().is_some_and(|p| p.context.nas_available.load(Ordering::Acquire))
-                    {
+                    // Never hold the NAS lock while waiting for reader callbacks.
+                    if bootstrap_due && state.nas.lock().unwrap_or_else(|e| e.into_inner()).watcher == Some(true) {
                         bootstrap_due = false;
-                        if slots[0].as_ref().is_some_and(|p| p.bootstrap().is_err()) {
-                            // A late private reply may still be in flight. Never hand
-                            // this pipe to the guest, even if the client ID is reused.
-                            xh_core::loge!("baseband: QMUX startup incomplete, reopening a clean guest channel");
-                            slots[0] = None;
-                            slots[0] = Pipe::open(&state, generation, OB_BB_IF_QMUX1, false, simulated, true);
+                        if watcher.as_ref().is_some_and(|p| p.bootstrap().is_err()) {
+                            // Drop any unreleased private client. Keep watching
+                            // discovery without retrying a failed request in a loop.
+                            xh_core::loge!("baseband: QMUX startup incomplete, restarting NAS discovery only");
+                            drop(watcher.take());
+                            watcher = Pipe::open(&state, generation, PipeKind::Discovery, simulated, true);
                         }
                     }
-                    let up = slots.iter().flatten().any(|pipe| pipe.context.nas_available.load(Ordering::Acquire));
+                    let up = state.nas.lock().unwrap_or_else(|e| e.into_inner()).up();
                     if reply.is_some() || reported_up != up {
                         reply = Some(up);
                         reported_up = up;
@@ -329,7 +380,15 @@ impl Backend {
             drop(ip);
             update_audio(None);
         })?;
-        Ok(Self { shared, queue, worker: Mutex::new(Some(worker)) })
+        Ok(Self { native_guest, shared, queue, worker: Mutex::new(Some(worker)) })
+    }
+    /// Request or release the native session's private NAS watcher. Queue
+    /// acceptance does not establish link state or change modem power.
+    pub fn try_set_native_power(&self, on: bool) -> bool {
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        self.native_guest
+            && !self.shared.stopping.load(Ordering::Acquire)
+            && self.queue.try_send(Event::NativePower(generation, on)).is_ok()
     }
     pub fn push(&self, kind: u16, bytes: &[u8]) {
         let _ = self.try_push(kind, bytes);
@@ -342,7 +401,7 @@ impl Backend {
     }
     /// Read-only NAS serving status. Stale observations are unknown.
     pub fn registration(&self) -> Option<u8> {
-        let (generation, time, reg) = (*self.shared.registration.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let (generation, time, reg) = self.shared.nas.lock().unwrap_or_else(|e| e.into_inner()).registration?;
         (self.current(generation) && time.elapsed() < std::time::Duration::from_secs(30)).then_some(reg)
     }
     pub fn current(&self, generation: u64) -> bool {
@@ -381,6 +440,7 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(!backend.try_set_native_power(true));
         backend.push(OB_BB_OPEN, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes());
         let (generation, kind, bytes) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(kind, OB_BB_STATE);
@@ -447,13 +507,96 @@ mod tests {
     }
 
     #[test]
+    fn powered_native_link_survives_guest_closes_but_releases_both_client_tables() {
+        let (tx, rx) = mpsc::channel();
+        let backend = Backend::start_for_native_guest(
+            true,
+            Box::new(move |_, kind, payload| {
+                let _ = tx.send((kind, payload.to_vec()));
+            }),
+        )
+        .unwrap();
+        let recv = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let up =
+            || assert_eq!(recv(), (OB_BB_STATE, ObBbState { link: OB_BB_LINK_UP, stage: OB_BB_STAGE_AMSS }.to_bytes()));
+        let down = || {
+            assert_eq!(recv(), (OB_BB_STATE, ObBbState { link: OB_BB_LINK_DOWN, stage: OB_BB_STAGE_DOWN }.to_bytes()))
+        };
+        let sample = || backend.shared.nas.lock().unwrap().registration;
+        assert!(backend.try_set_native_power(true));
+        up();
+        let original = sample().unwrap();
+        assert!(backend.try_set_native_power(true));
+        up();
+        // Boot 37 opened both channels, sent the first frame on interface 5,
+        // then closed both without requesting power-off. Repeat in reverse.
+        for order in [[OB_BB_IF_QMUX2, OB_BB_IF_QMUX1], [OB_BB_IF_QMUX1, OB_BB_IF_QMUX2]] {
+            for iface in order {
+                let prefix = ObBbIf { iface }.to_bytes();
+                assert!(backend.try_push(OB_BB_OPEN, &prefix));
+                up();
+                // Same transaction and service in each independent client table.
+                let mut alloc = qmux_ctl_get_cid(1, 3);
+                alloc[..4].copy_from_slice(&prefix);
+                assert!(backend.try_push(OB_BB_DATA, &alloc));
+                let (kind, body) = recv();
+                assert_eq!(kind, OB_BB_DATA);
+                assert_eq!(&body[..4], &prefix);
+                assert_eq!(&body[10..14], &[1, 1, 0x22, 0]);
+                assert_eq!(&body[23..], &[1, 2, 0, 3, 1]);
+            }
+            for iface in order {
+                assert!(backend.try_push(OB_BB_CLOSE, &ObBbIf { iface }.to_bytes()));
+            }
+            assert!(backend.try_push(OB_BB_QUERY, &[]));
+            up();
+            assert_eq!(sample(), Some(original), "guest churn must not refresh the private sample");
+        }
+        assert!(backend.try_set_native_power(false));
+        down();
+        assert_eq!(sample(), None);
+        backend.close();
+        assert!(!backend.try_set_native_power(true));
+    }
+
+    #[test]
+    fn private_nas_removal_wins_over_stale_guest_discovery() {
+        let (tx, rx) = mpsc::channel();
+        let backend = Backend::start_for_native_guest(
+            true,
+            Box::new(move |_, kind, payload| {
+                assert_eq!(kind, OB_BB_STATE);
+                let _ = tx.send(ObBbState::parse(payload).unwrap().link);
+            }),
+        )
+        .unwrap();
+        let link = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(backend.try_set_native_power(true));
+        assert_eq!(link(), OB_BB_LINK_UP);
+        assert!(backend.try_push(OB_BB_OPEN, &ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes()));
+        assert_eq!(link(), OB_BB_LINK_UP);
+        assert_eq!(backend.registration(), Some(1));
+        // Inject the same notification as the QRTR name service callback.
+        backend.shared.report_nas(PipeKind::Discovery, false);
+        assert_eq!(link(), OB_BB_LINK_DOWN);
+        assert_eq!(backend.registration(), None);
+        backend.shared.report_nas(PipeKind::Discovery, true);
+        assert_eq!(link(), OB_BB_LINK_UP);
+        assert_eq!(backend.registration(), None, "discovery alone cannot restore a serving sample");
+        backend.reset();
+        assert!(backend.try_push(OB_BB_QUERY, &[]));
+        assert_eq!(link(), OB_BB_LINK_DOWN);
+    }
+
+    #[test]
     fn simulated_dms_uim_nas_wds_and_es10_readonly_policy_with_channel_cleanup() {
         unsafe extern "C" {
             fn br_bb_sim_uim_open_count() -> u32;
             fn br_bb_sim_uim_close_count() -> u32;
         }
-        let open_before = unsafe { br_bb_sim_uim_open_count() };
-        let close_before = unsafe { br_bb_sim_uim_close_count() };
+        // SAFETY: these simulator accessors only load process-wide atomic counters.
+        let counts = || unsafe { (br_bb_sim_uim_open_count(), br_bb_sim_uim_close_count()) };
+        let (open_before, close_before) = counts();
 
         let (tx, rx) = mpsc::channel();
         let backend = Backend::start(
@@ -563,8 +706,7 @@ mod tests {
         // 9. Closing backend without guest explicitly closing the ISD-R channel MUST auto-close it
         // on the modem so One UI never inherits a leaked eUICC logical channel.
         backend.close();
-        let open_after = unsafe { br_bb_sim_uim_open_count() };
-        let close_after = unsafe { br_bb_sim_uim_close_count() };
+        let (open_after, close_after) = counts();
         assert!(open_after > open_before, "expected simulated UIM open channel");
         assert!(close_after > close_before, "expected qmux_proxy_destroy to auto-close leaked UIM channel");
     }

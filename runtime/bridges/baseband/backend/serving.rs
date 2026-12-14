@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! One read-only NAS exchange before the native worker hands QMUX1 to any guest.
+//! One read-only NAS exchange on a private QMUX1 pipe at native power-on.
 //! A missing subscription is a valid result. Never issue a registration request.
 use super::*;
 use std::time::{Duration, Instant};
@@ -62,26 +62,27 @@ fn observation(frame: &[u8]) -> Option<u8> {
 
 impl Context {
     fn record(&self, value: u8) {
-        let mut reg = self.shared.registration.lock().unwrap_or_else(|e| e.into_inner());
-        if self.live() && self.nas_available.load(Ordering::Acquire) {
-            *reg = Some((self.generation, Instant::now(), value));
+        let mut nas = self.shared.nas.lock().unwrap_or_else(|e| e.into_inner());
+        if self.live() && nas.up() && (self.kind == PipeKind::Discovery || nas.guest[0]) {
+            nas.registration = Some((self.generation, Instant::now(), value));
         }
     }
 
-    pub(super) fn receive_serving(&self, bytes: &[u8]) -> bool {
+    pub(super) fn receive_startup(&self, bytes: &[u8]) {
         if !matches!(bytes.get(4), Some(0 | 3)) {
-            return false;
+            return;
         }
         if let Some(tx) = self.startup.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             if bytes.get(6) != Some(&4) && bytes.len() <= OB_MAX_PAYLOAD as usize {
                 let _ = tx.try_send(bytes.to_vec());
             }
-            return true;
         }
+    }
+
+    pub(super) fn observe_serving(&self, bytes: &[u8]) {
         if let Some(value) = observation(bytes) {
             self.record(value);
         }
-        false
     }
 }
 
@@ -151,10 +152,12 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(b.try_set_native_power(true));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), OB_BB_STATE);
+        assert_eq!(b.registration(), Some(1));
         let iface = ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes();
         assert!(b.try_push(OB_BB_OPEN, &iface));
         assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), OB_BB_STATE);
-        assert_eq!(b.registration(), Some(1));
         assert!(b.try_push(OB_BB_DATA, &super::super::tests::qmux_ctl_get_cid(1, 3)));
         assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), OB_BB_DATA);
         b.reset();

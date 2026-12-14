@@ -11,7 +11,7 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 pub enum Kind {
     /// helper -> xnuhost, with the ring's descriptor (SCM_RIGHTS); a = protocol version
     Hello = 1,
-    /// helper -> xnuhost: a = count, then `OcCamera[count]`
+    /// helper -> xnuhost: a = count, b = rear torch steps (0 for legacy helpers), then `OcCamera[count]`
     Cameras = 2,
     /// xnuhost -> helper: a = role, b = width, c = height, d = fps; status = optional still `(w << 16) | h` (0 = none)
     Start = 3,
@@ -22,7 +22,8 @@ pub enum Kind {
     State = 5,
     /// helper -> xnuhost: a frame is in the ring; seq = its sequence
     Frame = 6,
-    /// xnuhost -> helper: torch / flashlight control; a = role (0 = default rear wide), b = level (0..=1000, 0 = off)
+    /// xnuhost -> helper: a = role (0 = default rear wide), b = level (0..=1000, 0 = off).
+    /// A nonzero seq requests a Torch reply with the same seq and status = errno (0 on success).
     Torch = 7,
     /// xnuhost -> helper: live capture control override; status = ControlOp, a/b/c/d/seq = typed arguments
     Control = 8,

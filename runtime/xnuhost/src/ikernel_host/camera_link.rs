@@ -18,7 +18,7 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -864,6 +864,48 @@ pub fn pack_nv12_packet(
 
 type HelperFactory = Box<dyn Fn() -> Option<Camera> + Send + 'static>;
 
+/// The flashlight and camera have separate guest sockets but must use one HAL client.
+/// Only creation is serialized. No lock spans a Binder call, frame delivery or torch reply.
+#[derive(Clone)]
+pub(super) struct SharedCamera(Arc<Mutex<HelperSlot>>);
+
+struct HelperSlot {
+    factory: HelperFactory,
+    camera: Option<Arc<Camera>>,
+}
+
+impl SharedCamera {
+    pub(super) fn new(factory: HelperFactory) -> Self {
+        Self(Arc::new(Mutex::new(HelperSlot { factory, camera: None })))
+    }
+
+    pub(super) fn from_path(path: String) -> Self {
+        Self::new(Box::new(move || {
+            std::path::Path::new(&path).is_file().then(|| Camera::helper(&path, None)).flatten()
+        }))
+    }
+
+    pub(super) fn acquire(&self) -> Option<Arc<Camera>> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.camera.as_ref().is_some_and(|cam| cam.is_gone()) {
+            if let Some(old) = slot.camera.take() {
+                old.close();
+            }
+        }
+        if slot.camera.is_none() {
+            slot.camera = (slot.factory)().map(Arc::new);
+        }
+        slot.camera.clone()
+    }
+
+    fn close(&self) {
+        let camera = self.0.lock().unwrap_or_else(|e| e.into_inner()).camera.take();
+        if let Some(camera) = camera {
+            camera.close();
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ServerTimeouts {
     start_ack_ms: i32,
@@ -883,6 +925,7 @@ impl Default for ServerTimeouts {
 
 /// Active `camera.sock` listener backed by `bin/oneios-camera`.
 pub struct CameraServer {
+    pub(super) helper: SharedCamera,
     path: String,
     stop: OwnedFd,
     stopped: Arc<AtomicBool>,
@@ -915,11 +958,13 @@ impl CameraServer {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_t = stopped.clone();
         let path_t = path.clone();
+        let helper = SharedCamera::new(factory);
+        let source = helper.clone();
         let thread = std::thread::Builder::new()
             .name("xh-ik-camera".into())
-            .spawn(move || serve_loop(listener, stop_rx, stopped_t, factory, timeouts, &path_t))
+            .spawn(move || serve_loop(listener, stop_rx, stopped_t, source, timeouts, &path_t))
             .ok()?;
-        Some(Self { path, stop, stopped, thread: Some(thread) })
+        Some(Self { helper, path, stop, stopped, thread: Some(thread) })
     }
 
     pub fn stop(&mut self) {
@@ -928,6 +973,8 @@ impl CameraServer {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // The torch may have warmed the helper without ever starting a capture stream.
+        self.helper.close();
         if let Ok(cpath) = CString::new(self.path.as_str()) {
             // SAFETY: unlinks our socket path on shutdown.
             unsafe { libc::unlink(cpath.as_ptr()) };
@@ -942,7 +989,7 @@ impl Drop for CameraServer {
 }
 
 struct HelperSession {
-    camera: Camera,
+    camera: Arc<Camera>,
     cameras: Vec<OcCamera>,
 }
 
@@ -950,7 +997,7 @@ fn serve_loop(
     listener: OwnedFd,
     stop: OwnedFd,
     stopped: Arc<AtomicBool>,
-    factory: HelperFactory,
+    source: SharedCamera,
     timeouts: ServerTimeouts,
     path: &str,
 ) {
@@ -983,7 +1030,7 @@ fn serve_loop(
         if !same_uid(peer.as_raw_fd()) {
             continue;
         }
-        stream_peer(peer, &listener, &stop, &stopped, &*factory, timeouts, &mut helper);
+        stream_peer(peer, &listener, &stop, &stopped, &source, timeouts, &mut helper);
     }
     if let Some(h) = helper.take() {
         let _ = h.camera.stop();
@@ -1102,7 +1149,7 @@ fn stream_peer(
     listener: &OwnedFd,
     stop: &OwnedFd,
     stopped: &AtomicBool,
-    factory: &(dyn Fn() -> Option<Camera> + Send),
+    source: &SharedCamera,
     timeouts: ServerTimeouts,
     helper: &mut Option<HelperSession>,
 ) {
@@ -1117,7 +1164,7 @@ fn stream_peer(
         close_helper(helper);
     }
     if helper.is_none() {
-        let Some(camera) = factory() else {
+        let Some(camera) = source.acquire() else {
             loge!("ikernel: camera: failed to start helper");
             return;
         };
@@ -1203,9 +1250,6 @@ fn stream_peer(
         active_controls.apply(ctrl);
         let _ = session.camera.set_control(orient_control(ctrl, active_rotation));
     }
-    if let Some(lvl) = initial_torch {
-        let _ = session.camera.set_torch(role, lvl);
-    }
     let still_req = select_still_size_for_role(role, &session.cameras);
     logi!(
         "ikernel: camera: mode {} -> starting role {} {}x{}@{} still={:?} (helper pid {})",
@@ -1221,6 +1265,11 @@ fn stream_peer(
         loge!("ikernel: camera: start role {} failed (errno {}); recycling helper", role, e);
         close_helper(helper);
         return;
+    }
+    // Send after Start on the ordered helper socket so the HAL patches the active
+    // capture request instead of engaging an idle torch lock before opening the lens.
+    if let Some(lvl) = initial_torch {
+        let _ = session.camera.set_torch(role, lvl);
     }
 
     let mut frame = OcFrame::default();
@@ -1418,7 +1467,6 @@ fn stream_peer(
                                 expected_start_seq = notify.state_seq.load(Ordering::Acquire).saturating_add(1);
                                 start_deadline =
                                     Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
-                                replay_controls_for_role(&session.camera, &active_controls, active_rotation);
                                 if let Err(e) =
                                     session.camera.start_with_still(role, req_w, req_h, DEFAULT_FPS, target_still)
                                 {
@@ -1431,6 +1479,8 @@ fn stream_peer(
                                     peer_closed = true;
                                     break;
                                 }
+                                // Start stops the old lens and resets its controls before opening the new one.
+                                replay_controls_for_role(&session.camera, &active_controls, active_rotation);
                             }
                         }
                     }
@@ -1845,13 +1895,16 @@ mod tests {
         spawn_inproc_helper_opts(hang_on_start, true, spawns, live, joins, None, None)
     }
 
+    type ControlLog = Arc<Mutex<Vec<(u32, CameraControl)>>>;
+    type TorchLog = Arc<Mutex<Vec<(u32, u32)>>>;
+
     fn spawn_inproc_helper_with_log(
         hang_on_start: bool,
         spawns: Arc<AtomicU64>,
         live: Arc<AtomicU64>,
         joins: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
-        controls_log: Option<Arc<std::sync::Mutex<Vec<onecamera::msg::CameraControl>>>>,
-        torch_log: Option<Arc<std::sync::Mutex<Vec<(u32, u32)>>>>,
+        controls_log: Option<ControlLog>,
+        torch_log: Option<TorchLog>,
     ) -> Option<Camera> {
         spawn_inproc_helper_opts(hang_on_start, true, spawns, live, joins, controls_log, torch_log)
     }
@@ -1862,8 +1915,8 @@ mod tests {
         spawns: Arc<AtomicU64>,
         live: Arc<AtomicU64>,
         joins: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
-        controls_log: Option<Arc<std::sync::Mutex<Vec<onecamera::msg::CameraControl>>>>,
-        torch_log: Option<Arc<std::sync::Mutex<Vec<(u32, u32)>>>>,
+        controls_log: Option<ControlLog>,
+        torch_log: Option<TorchLog>,
     ) -> Option<Camera> {
         use onecamera::core::Core;
         use onecamera::msg::{self, Kind, Msg};
@@ -1969,7 +2022,7 @@ mod tests {
                         if let Some(ctrl) = onecamera::msg::CameraControl::from_msg(&m) {
                             let _ = core.set_control(ctrl);
                             if let Some(ref log) = controls_log {
-                                log.lock().unwrap().push(ctrl);
+                                log.lock().unwrap().push((core.camera().map_or(0, |c| c.role as u32), ctrl));
                             }
                         }
                     }
@@ -2392,6 +2445,13 @@ mod tests {
         .expect("start CameraServer");
 
         let mut client = connect_unix_client(&sock_path);
+        // Warming the flashlight enumerates cameras without opening a lens. Camera must
+        // reuse this helper and its capture listener must receive only stream events.
+        let flashlight = server.helper.acquire().unwrap();
+        assert!(!flashlight.list(8, Duration::from_secs(2)).is_empty());
+        assert!(!flashlight.is_running());
+        flashlight.set_torch(0, 750).unwrap();
+        flashlight.set_torch(0, 0).unwrap();
         // Send MODE_BACK followed immediately by OP_SELECT_ROLE(ULTRAWIDE) + initial controls + torch.
         let mut init = vec![MODE_BACK];
         push_ext(&mut init, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
@@ -2444,14 +2504,14 @@ mod tests {
         }
         assert_eq!(live.load(Ordering::Acquire), 0);
 
-        let got_controls = controls_log.lock().unwrap();
+        let got_controls: Vec<_> = controls_log.lock().unwrap().iter().map(|&(_, ctrl)| ctrl).collect();
         assert!(got_controls.contains(&CameraControl::ZoomRatio(2.0)));
         assert!(got_controls.contains(&CameraControl::AfMode(1)));
         assert!(got_controls.contains(&CameraControl::Iso(400)));
         assert!(got_controls.contains(&CameraControl::FlashMode(2)));
         assert!(got_controls.contains(&CameraControl::Reset));
         let got_torch = torch_log.lock().unwrap();
-        assert!(got_torch.iter().any(|&(_, lvl)| lvl == 500));
+        assert_eq!(&*got_torch, &[(0, 750), (0, 0), (OC_ROLE_ULTRAWIDE, 500)]);
     }
 
     #[test]
@@ -2567,7 +2627,7 @@ mod tests {
         push_ext(&mut ctrl, OP_ZOOM, &2500u32.to_le_bytes());
         client.write_all(&ctrl).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !controls_log.lock().unwrap().contains(&CameraControl::ZoomRatio(2.5)) {
+        while !controls_log.lock().unwrap().contains(&(OC_ROLE_WIDE, CameraControl::ZoomRatio(2.5))) {
             assert!(Instant::now() < deadline, "controls must stay responsive while frame writes are backpressured");
             std::thread::yield_now();
         }
@@ -2751,16 +2811,12 @@ mod tests {
         assert_eq!(live.load(Ordering::Acquire), 0);
 
         let replayed = controls_log.lock().unwrap();
-        assert!(
-            replayed.iter().filter(|&&c| c == CameraControl::AeBiasMilliEv(1500)).count() >= 2,
-            "EV bias must replay on every live lens switch: {:?}",
-            *replayed
-        );
-        assert!(
-            replayed.iter().filter(|&&c| c == CameraControl::AeLock(true)).count() >= 2,
-            "AE lock must replay on every live lens switch: {:?}",
-            *replayed
-        );
-        assert_eq!(replayed.iter().filter(|&&c| c == CameraControl::FocusPosition(0.6)).count(), 2);
+        for role in [OC_ROLE_ULTRAWIDE, OC_ROLE_TELE5] {
+            for ctrl in
+                [CameraControl::AeBiasMilliEv(1500), CameraControl::AeLock(true), CameraControl::FocusPosition(0.6)]
+            {
+                assert!(replayed.contains(&(role, ctrl)), "{ctrl:?} missing on lens {role}: {replayed:?}");
+            }
+        }
     }
 }

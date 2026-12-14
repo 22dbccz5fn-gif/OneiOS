@@ -190,7 +190,8 @@ pub fn main() -> i32 {
         .map(|c| c.to_wire())
         .collect();
     let payload: Vec<u8> = list.iter().flat_map(|c| c.as_bytes().to_vec()).collect();
-    let _ = msg::send(channel, &Msg { a: list.len() as u32, ..Msg::new(Kind::Cameras) }, &payload, None);
+    let steps = core.default_torch_camera().map_or(0, |i| core.cameras()[i].flash_max_level.max(1) as u32);
+    let _ = msg::send(channel, &Msg { a: list.len() as u32, b: steps, ..Msg::new(Kind::Cameras) }, &payload, None);
 
     while !QUIT.load(Ordering::Relaxed) {
         let mut wait = [
@@ -237,8 +238,13 @@ pub fn main() -> i32 {
                 send_state(channel, &core, 0);
             }
             Some(Kind::Torch) => {
-                if let Err(e) = core.set_torch(message.a, message.b) {
+                let result = core.set_torch(message.a, message.b);
+                if let Err(e) = result {
                     cam_log!("torch role {} level {}: {}", message.a, message.b, strerror(e));
+                }
+                if message.seq != 0 {
+                    let reply = Msg { status: result.err().unwrap_or(0) as u32, ..message };
+                    let _ = msg::send(channel, &reply, &[], None);
                 }
             }
             Some(Kind::Control) => {

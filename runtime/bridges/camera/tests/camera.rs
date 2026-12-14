@@ -100,6 +100,16 @@ fn helper_process() {
     let events = Events::listen(&camera);
     let list = camera.list(OC_MAX_CAMERAS as usize, Duration::from_secs(5));
     assert_eq!(list.len(), 5);
+    assert_eq!(camera.torch_steps(), 5);
+    let wait = Duration::from_secs(2);
+    assert_eq!(camera.set_rear_torch(996, wait), Ok(true));
+    assert_eq!(camera.set_rear_torch(1000, wait), Ok(false));
+    assert_eq!(camera.set_rear_torch(0, wait), Ok(true));
+    assert_eq!(camera.set_rear_torch(500, wait), Ok(true));
+    camera.set_torch(OC_ROLE_WIDE, 0).unwrap();
+    assert_eq!(camera.set_rear_torch(500, wait), Ok(true));
+    assert_eq!(camera.set_rear_torch(0, wait), Ok(true));
+    assert_eq!(events.states(), 0);
     assert!(list[0].role == OC_ROLE_WIDE && list[1].role == OC_ROLE_FRONT && list[1].facing == OC_FACING_FRONT as u32);
     assert!(list[2].role == OC_ROLE_ULTRAWIDE && list[3].role == OC_ROLE_TELE3 && list[4].role == OC_ROLE_TELE5);
     assert!(list[0].max_width == 1920 && list[0].max_height == 1080 && list[0].max_fps == 60);

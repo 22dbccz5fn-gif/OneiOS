@@ -1,19 +1,44 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
-For iKernel, the guest `ISP.mediacapture` maps each V54 synchronized group to its configured
-rear ports. The selected HAL role can change with zoom while the port identity stays fixed.
-See [the Boot 23 validation notes](../../../docs/hardware.md#7-camera-fable-camera-2026-11-11-camera-2026-11-12).
+**iKernel on the Galaxy S24 Ultra (2026-12-14).** Boot 24 enumerated five camera roles and
+streamed only the front camera. The [guest provider fix](https://github.com/akshaynexus/OneiOS/commit/553ec9f996a4781549b52d14af4257d17d3e4737)
+uses the V54 rear groups' primary stream properties, converts Fig exposure gain to milli-EV
+and suppresses redundant continuous autofocus. The host queues control replay after a lens
+switch starts the new stream, since stopping the old lens resets focus and exposure. Initial
+camera torch commands also follow the start command so they can use capture metadata.
+These changes are host-tested only. See the [camera validation notes](../../../docs/hardware.md#7-camera-fable-camera-2026-11-11-camera-2026-11-12).
+
+**iKernel flashlight.** Boot 24 logged 75 `torch On` requests through `sysfs-qcom-switch`
+and no visible light. The direct path picked the first writable current and switch nodes.
+Successful writes could not establish which channels drive the rear LED. On SM-S928 models,
+the flashlight now shares the camera server's persistent `oneios-camera` process. It enumerates
+the cameras without starting capture. Role 0 lets the helper select the rear flash and use
+Samsung's HAL when idle or capture metadata while that camera streams. Other models keep
+direct sysfs first. `ONEIOS_TORCH_BACKEND=sysfs` restores direct-first selection and
+`ONEIOS_TORCH_BACKEND=helper` forces the helper. The helper retains its own sysfs fallback.
+
+Stage `bin/xnuhost` and `bin/oneios-camera` together. The helper reports rear strength steps
+in `Cameras.b` and echoes tagged `Torch` requests with their result. The flashlight worker
+waits up to 450 ms for a matching result and queues OFF after a timeout. Consecutive levels
+within one acknowledged step skip the hardware call. Stream changes invalidate that step.
+Untagged capture commands stay asynchronous. Older helpers send zero steps and retain
+the previous unacknowledged behavior.
+
+Host checks from `runtime/` are `cargo test -p onecamera` and
+`cargo test -p xnuhost --lib ikernel_host::`. **Not booted.** On the next phone run, look for
+`torch link: connected (backend camera-helper, max_strength ...)`,
+`hal: camera 0 torch ... (strength ...)` and `hal: camera 0 torch off`. Check visible light,
+brightness steps, OFF, camera use before and after the toggle and the One UI flashlight
+after return. A helper acknowledgement confirms backend acceptance only.
 
 Owner: fable-camera. The whole path: `docs/hardware.md` section 7. Kernel side: `drivers/camera`. iOS user space:
 `userland/camera`.
 
-**State (2026-11-11): built, host-tested; one phone run, which listed the cameras and opened one but got no frame**
-("The first phone run" below: the cause found in the sources, fixed, the fix not yet run on the phone). The HAL back
-end has never run. Facts from sources are marked [F], inference [I], what must be tried [U].
+**First run (2026-11-11).** That build listed the cameras and opened one but got no frame.
+The HAL had yet to run at that point. Facts from sources are marked [F], inference [I], what must be tried [U].
 
 The crate `onecamera` (Rust, in the runtime's workspace; `runtime/RUST.md`): a port of the C camera bridge, one module
-per C file, log lines byte for byte (2026-11-23). The phone runs below were of the C build; **the Rust camera has not
-run on a phone yet**.
+per C file, log lines byte for byte (2026-11-23). The original phone runs below used the C build.
 
 ```sh
 cd runtime

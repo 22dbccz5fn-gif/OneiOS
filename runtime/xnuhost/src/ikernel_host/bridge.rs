@@ -27,7 +27,7 @@ use crate::config::GpuLevel;
 use super::baseband_link::BasebandServer;
 use super::brightness_link::BrightnessServer;
 use super::bt_link::BtServer;
-use super::camera_link::CameraServer;
+use super::camera_link::{CameraServer, SharedCamera};
 use super::carplay_link::{CarPlayConfig, CarPlayServer};
 use super::cell_link::CellLink;
 use super::childlog::Event;
@@ -58,6 +58,8 @@ pub struct Paths {
     pub root_parent: String,
     pub battery_socket: String,
     pub torch_socket: String,
+    /// The SM-S928 rear flash has multiple current channels behind the Qualcomm switch.
+    pub torch_s24_ultra: bool,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
@@ -117,6 +119,7 @@ impl Default for Paths {
             root_parent: String::new(),
             battery_socket: String::new(),
             torch_socket: String::new(),
+            torch_s24_ultra: false,
             haptic_socket: String::new(),
             camera_socket: String::new(),
             bt_socket: String::new(),
@@ -531,6 +534,13 @@ impl Bridge {
         *self.watch_stop.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
         let (paths, battery, torch, stopped) =
             (self.paths.clone(), self.battery.clone(), self.torch.clone(), self.stopped.clone());
+        let camera = self
+            .camera
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|server| server.helper.clone())
+            .unwrap_or_else(|| SharedCamera::from_path(format!("{}/oneios-camera", paths.bin)));
         let spawned = std::thread::Builder::new().name("xh-ik-links".into()).spawn(move || {
             let names = [base(&paths.battery_socket).to_owned(), base(&paths.torch_socket).to_owned()];
             let names: [&str; 2] = [&names[0], &names[1]];
@@ -552,8 +562,7 @@ impl Bridge {
                     if let Some(mut prev) = torch.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         prev.stop();
                     }
-                    let helper = format!("{}/oneios-camera", paths.bin);
-                    let handle = TorchHandle::start(sock, helper, "");
+                    let handle = TorchHandle::start(sock, camera.clone(), paths.torch_s24_ultra);
                     if stopped.load(Ordering::Acquire) {
                         if let Some(mut h) = handle {
                             h.stop();
@@ -673,7 +682,7 @@ impl Bridge {
     }
 }
 
-// ---- fast torch controller (direct sysfs LED + pre-warmed helper fallback) ------------------------------------------
+// ---- flashlight (shared camera HAL and direct sysfs) ----------------------------------------------------------------
 
 /// Maximum torch strength advertised to iOS (`ikernel/src/torch.rs::kMaxStrengthBound`).
 const TORCH_MAX_STRENGTH_BOUND: u32 = 1024;
@@ -803,11 +812,12 @@ impl SysfsTorch {
             } => {
                 if level_milli > 0 {
                     let val = sysfs_torch_brightness(level_milli, *max_brightness);
-                    if *last_written_current != Some(val) {
-                        std::fs::write(&*torch_path, format!("{val}\n"))?;
-                        *last_written_current = Some(val);
-                        *modified_current = true;
+                    if *active && *last_written_current == Some(val) {
+                        return Ok(());
                     }
+                    std::fs::write(&*torch_path, format!("{val}\n"))?;
+                    *last_written_current = Some(val);
+                    *modified_current = true;
                     std::fs::write(&*switch_path, "1\n")?;
                     *active = true;
                 } else {
@@ -882,24 +892,57 @@ impl Drop for SysfsTorch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TorchMode {
+    SysfsFirst,
+    HelperFirst,
+    HelperOnly,
+}
+
+impl TorchMode {
+    fn select(s24: bool, backend: &str) -> Self {
+        if backend.eq_ignore_ascii_case("helper") {
+            Self::HelperOnly
+        } else if s24 && !backend.eq_ignore_ascii_case("sysfs") {
+            Self::HelperFirst
+        } else {
+            Self::SysfsFirst
+        }
+    }
+}
+
 struct TorchController {
     sysfs: Option<SysfsTorch>,
-    helper: Option<Camera>,
-    helper_path: String,
+    helper: Option<Arc<Camera>>,
+    source: SharedCamera,
     on: bool,
     level: f32,
 }
 
 impl TorchController {
-    fn open(helper_path: String, sysfs_root: &str, force_helper: bool) -> Self {
-        let sysfs = if force_helper { None } else { SysfsTorch::probe(sysfs_root) };
-        let helper = if sysfs.is_none() && Path::new(&helper_path).is_file() {
-            // Pre-warm the helper on connect so the first flashlight tap pays zero cold-spawn latency.
-            Camera::helper(&helper_path, None)
-        } else {
-            None
+    fn open(source: SharedCamera, sysfs_root: &str, mode: TorchMode) -> Self {
+        let (sysfs, helper) = match mode {
+            TorchMode::SysfsFirst => match SysfsTorch::probe(sysfs_root) {
+                Some(led) => (Some(led), None),
+                None => (None, Self::warm(&source)),
+            },
+            TorchMode::HelperFirst => match Self::warm(&source) {
+                Some(cam) => (None, Some(cam)),
+                None => (SysfsTorch::probe(sysfs_root), None),
+            },
+            TorchMode::HelperOnly => (None, Self::warm(&source)),
         };
-        Self { sysfs, helper, helper_path, on: false, level: 0.0 }
+        Self { sysfs, helper, source, on: false, level: 0.0 }
+    }
+
+    fn warm(source: &SharedCamera) -> Option<Arc<Camera>> {
+        // Enumeration does not open a sensor. Pre-warm once, outside the tap/animation path.
+        let cam = source.acquire()?;
+        let cameras = cam.list(onecamera::proto::OC_MAX_CAMERAS as usize, std::time::Duration::from_secs(3));
+        if !cameras.iter().any(|c| c.facing == onecamera::proto::OC_FACING_BACK as u32) {
+            return None;
+        }
+        Some(cam)
     }
 
     fn backend_name(&self) -> &'static str {
@@ -919,8 +962,8 @@ impl TorchController {
     fn max_strength(&self) -> u32 {
         if let Some(s) = &self.sysfs {
             s.max_strength()
-        } else if self.helper.is_some() {
-            1
+        } else if let Some(cam) = &self.helper {
+            cam.torch_steps().clamp(1, TORCH_MAX_STRENGTH_BOUND)
         } else {
             0
         }
@@ -939,44 +982,53 @@ impl TorchController {
         TorchStatus { flags, max_strength: self.max_strength(), level: if on { self.level } else { 0.0 } }
     }
 
-    fn apply(&mut self, req: TorchRequest) {
-        if matches!(req, TorchRequest::Release) && !self.on {
-            return;
-        }
+    fn apply(&mut self, req: TorchRequest) -> bool {
         let milli = devices::torch_level(req);
-        let want_on = milli > 0;
-        let max_s = self.max_strength();
-        let target_level = if want_on {
-            if max_s > 1 {
-                (milli as f32 / 1000.0).clamp(0.001, 1.0)
-            } else {
-                1.0
-            }
-        } else {
-            0.0
-        };
+        if milli == 0 && !self.on {
+            // A release from an idle flashlight must not turn off Camera's own torch.
+            return false;
+        }
         if let Some(sysfs) = self.sysfs.as_mut() {
             match sysfs.set(milli) {
                 Ok(()) => {
-                    self.on = want_on;
-                    self.level = target_level;
-                    return;
+                    self.on = milli > 0;
+                    self.level = if self.max_strength() == 1 && self.on { 1.0 } else { milli as f32 / 1000.0 };
+                    return true;
                 }
                 Err(e) => {
                     loge!("ikernel: torch: {} write failed ({}); trying camera helper", sysfs.backend_name(), e);
-                    if self.helper.is_none() && Path::new(&self.helper_path).is_file() {
-                        self.helper = Camera::helper(&self.helper_path, None);
-                    }
+                    let Some(cam) = Self::warm(&self.source) else { return false };
+                    // Once the helper owns the torch, OFF must go to the same helper.
+                    self.sysfs.take();
+                    self.helper = Some(cam);
                 }
             }
         }
-        if let Some(cam) = &self.helper {
-            match cam.set_torch(0, milli) {
-                Ok(()) => {
-                    self.on = want_on;
-                    self.level = if want_on { 1.0 } else { 0.0 };
+        if self.helper.as_ref().is_none_or(|cam| cam.is_gone()) {
+            self.on = false;
+            self.level = 0.0;
+            self.helper = Self::warm(&self.source);
+        }
+        let Some(cam) = &self.helper else { return false };
+        // Bound the wait below the guest's 500 ms confirmation deadline. The helper socket
+        // orders any compensating OFF after a late ON even if the HAL is still busy.
+        match cam.set_rear_torch(milli, std::time::Duration::from_millis(450)) {
+            Ok(changed) => {
+                let max = self.max_strength();
+                self.on = milli > 0;
+                self.level = onecamera::meta::torch_strength_level(milli, max as i32) as f32 / max as f32;
+                changed
+            }
+            Err(e) => {
+                loge!("ikernel: torch: helper rejected level {} (errno {})", milli, e);
+                if e == libc::ETIMEDOUT || milli == 0 {
+                    let _ = cam.set_torch(0, 0);
                 }
-                Err(e) => loge!("ikernel: torch: the LED did not change (errno {})", e),
+                if e == libc::ETIMEDOUT || cam.is_gone() {
+                    self.on = false;
+                    self.level = 0.0;
+                }
+                false
             }
         }
     }
@@ -989,7 +1041,7 @@ impl TorchController {
             if self.on {
                 let _ = cam.set_torch(0, 0);
             }
-            cam.close();
+            // The camera server keeps the helper across flashlight reconnects.
         }
         self.on = false;
         self.level = 0.0;
@@ -1009,19 +1061,19 @@ struct TorchHandle {
 }
 
 impl TorchHandle {
-    fn start(sock: UnixStream, helper_path: String, sysfs_root: &str) -> Option<Self> {
-        let force_helper = std::env::var("ONEIOS_TORCH_BACKEND").ok().is_some_and(|v| v.eq_ignore_ascii_case("helper"));
-        Self::start_with_mode(sock, helper_path, sysfs_root, force_helper)
+    fn start(sock: UnixStream, source: SharedCamera, s24: bool) -> Option<Self> {
+        let backend = std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default();
+        Self::start_with_mode(sock, source, "", TorchMode::select(s24, &backend))
     }
 
-    fn start_with_mode(sock: UnixStream, helper_path: String, sysfs_root: &str, force_helper: bool) -> Option<Self> {
+    fn start_with_mode(sock: UnixStream, source: SharedCamera, sysfs_root: &str, mode: TorchMode) -> Option<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = stop.clone();
         let sock_wake = sock.try_clone().ok();
         let root = sysfs_root.to_owned();
         match std::thread::Builder::new()
             .name("xh-ik-torch".into())
-            .spawn(move || torch_link_main(sock, helper_path, &root, force_helper, &stop_t))
+            .spawn(move || torch_link_main(sock, source, &root, mode, &stop_t))
         {
             Ok(thread) => Some(Self { stop, sock: sock_wake, thread: Some(thread) }),
             Err(e) => {
@@ -1106,10 +1158,10 @@ fn drain_coalesced_requests(
     (coalesced, eof_after, proto_err)
 }
 
-/// Serves `torch.sock` with direct kernel sysfs (< 1 ms toggle) or a pre-warmed `oneios-camera` fallback.
+/// Serves `torch.sock` with the shared camera HAL on SM-S928 or direct sysfs on other phones.
 /// Coalesces rapid bursts and guarantees LED OFF + One UI current restoration on EOF or `Bridge::stop()`.
-fn torch_link_main(mut sock: UnixStream, helper_path: String, sysfs_root: &str, force_helper: bool, stop: &AtomicBool) {
-    let mut controller = TorchController::open(helper_path, sysfs_root, force_helper);
+fn torch_link_main(mut sock: UnixStream, source: SharedCamera, sysfs_root: &str, mode: TorchMode, stop: &AtomicBool) {
+    let mut controller = TorchController::open(source, sysfs_root, mode);
     let _ = sock.write_all(&controller.status().encode());
     logi!(
         "ikernel: torch link: connected (backend {}, max_strength {})",
@@ -1157,10 +1209,10 @@ fn torch_link_main(mut sock: UnixStream, helper_path: String, sysfs_root: &str, 
         }
 
         let t0 = xh_core::time::monotonic_ns();
-        controller.apply(req);
+        let changed = controller.apply(req);
         let elapsed_us = xh_core::time::monotonic_ns().saturating_sub(t0) / 1000;
         let status = controller.status();
-        if coalesced > 0 {
+        if changed {
             logi!(
                 "ikernel: torch {:?}: {} (level {:.2}, backend {}, {} us, coalesced {})",
                 req,
@@ -1169,15 +1221,6 @@ fn torch_link_main(mut sock: UnixStream, helper_path: String, sysfs_root: &str, 
                 controller.backend_name(),
                 elapsed_us,
                 coalesced
-            );
-        } else {
-            logi!(
-                "ikernel: torch {:?}: {} (level {:.2}, backend {}, {} us)",
-                req,
-                if controller.on { "on" } else { "off" },
-                status.level,
-                controller.backend_name(),
-                elapsed_us
             );
         }
         if eof_after {
@@ -1285,6 +1328,61 @@ mod tests {
     }
 
     #[test]
+    fn torch_hal_uses_acknowledged_steps_instead_of_writable_qcom_nodes() {
+        use onecamera::msg::{self, Kind, Msg};
+        use onecamera::pod::Pod;
+        use onecamera::proto::{OcCamera, OC_ROLE_WIDE};
+        use std::os::fd::AsFd;
+        let dir = std::env::temp_dir().join(format!("oneios-torch-hal-{}", std::process::id()));
+        let root = dir.to_str().unwrap();
+        for name in ["led:torch_0", "led:switch_0"] {
+            let node = dir.join("sys/class/leds").join(name);
+            std::fs::create_dir_all(&node).unwrap();
+            std::fs::write(node.join("brightness"), "0\n").unwrap();
+        }
+        let (ours, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let camera = Mutex::new(Camera::from_socket(ours, 0));
+        let source = SharedCamera::new(Box::new(move || camera.lock().unwrap().take()));
+        let worker = std::thread::spawn(move || {
+            let fd = peer.as_fd();
+            let wide =
+                OcCamera { role: OC_ROLE_WIDE, facing: onecamera::proto::OC_FACING_BACK as u32, ..Default::default() };
+            msg::send(fd, &Msg { a: 1, b: 5, ..Msg::new(Kind::Cameras) }, wide.as_bytes(), None).unwrap();
+            // Retry a failed step. After success 0.999 -> 1.0 needs no further HAL work.
+            // Shutdown owes an OFF to this helper.
+            for (level, error) in [(996, libc::EBUSY), (999, 0), (557, 0), (0, 0)] {
+                let mut m = Msg::default();
+                let (n, _) = msg::recv(fd, m.as_bytes_mut()).unwrap();
+                assert_eq!(n, std::mem::size_of::<Msg>());
+                assert_eq!((m.kind, m.a, m.b), (Kind::Torch as u32, 0, level));
+                if level != 0 {
+                    assert_ne!(m.seq, 0);
+                    // A stale reply must not confirm the currently pending step.
+                    msg::send(fd, &Msg { seq: m.seq.wrapping_sub(1), ..m }, &[], None).unwrap();
+                    msg::send(fd, &Msg { status: error as u32, ..m }, &[], None).unwrap();
+                }
+            }
+        });
+        assert_eq!(TorchMode::select(false, ""), TorchMode::SysfsFirst);
+        assert_eq!(TorchMode::select(true, "sysfs"), TorchMode::SysfsFirst);
+        assert_eq!(TorchMode::select(false, "helper"), TorchMode::HelperOnly);
+        let mut torch = TorchController::open(source, root, TorchMode::select(true, ""));
+        assert_eq!(torch.backend_name(), "camera-helper");
+        assert_eq!(torch.status().max_strength, 5);
+        assert!(!torch.apply(TorchRequest::On(0.99592274)));
+        assert_eq!(torch.status().flags & wire::TORCH_ON, 0);
+        assert!(torch.apply(TorchRequest::On(0.99945045)));
+        assert!(!torch.apply(TorchRequest::On(1.0)));
+        assert!(torch.apply(TorchRequest::On(0.55676264)));
+        assert_eq!(torch.status().level, 0.6);
+        drop(torch);
+        worker.join().unwrap();
+        assert_eq!(read_sysfs_u32(&join_sysfs(root, "/sys/class/leds/led:torch_0/brightness")), Some(0));
+        assert_eq!(read_sysfs_u32(&join_sysfs(root, "/sys/class/leds/led:switch_0/brightness")), Some(0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn torch_link_coalesces_queued_requests_and_turns_off_on_stop() {
         let dir = std::env::temp_dir().join(format!("oneios-torch-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1298,7 +1396,13 @@ mod tests {
 
         let (mut peer, host) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut handle = TorchHandle::start_with_mode(host, String::new(), dir.to_str().unwrap(), false).unwrap();
+        let mut handle = TorchHandle::start_with_mode(
+            host,
+            SharedCamera::from_path(String::new()),
+            dir.to_str().unwrap(),
+            TorchMode::SysfsFirst,
+        )
+        .unwrap();
 
         let mut init_buf = [0u8; 16];
         peer.read_exact(&mut init_buf).unwrap();

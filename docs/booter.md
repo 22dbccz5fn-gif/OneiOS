@@ -2816,8 +2816,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   with no line. xnuhost watches the folder with inotify from before ikernel starts; when a socket appears it takes a
   shared `flock` on `PATH.lock` (the listener holds it exclusive from its bind to its `listen()`), then connects: no
   retry, no timer. Battery: onebridges::battery (nodes or health HAL; it wakes on change) as `IDBT`, the first report
-  at once (ikernel waits up to 2 s for it before launchd). Torch: `IDTR` drives the rear LED through `bin/oneios-camera`
-  (started at the first on), answered by `IDTS` (on/off only, max strength 1); off when the link ends.
+  at once (ikernel waits up to 2 s for it before launchd). On SM-S928, `IDTR` uses the camera server's shared
+  `bin/oneios-camera` helper and `IDTS` reports the rear flash strength steps. Other models try direct sysfs first.
+  Disconnect releases the flashlight. See [backend selection and verification](../runtime/bridges/camera/README.md).
 - Wi-Fi and Bluetooth: the Wi-Fi worker cancels delayed scan completions and rejects
   pending joins while powered off. The Bluetooth link retires tracked connections after
   a successful controller reset completion, including new connections that arrived

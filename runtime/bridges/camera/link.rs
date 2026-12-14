@@ -40,6 +40,12 @@ struct State {
     still_width: u32,
     still_height: u32,
     cameras: Vec<OcCamera>,
+    torch_steps: u32,
+    torch_seq: u64,
+    torch_reply: Option<i32>,
+    torch_pending: bool,
+    // Invalidate even an in-flight level when capture takes over the LED.
+    torch_strength: Option<u32>,
     /// the newest frame read
     last: u64,
     /// the newest still frame read
@@ -84,6 +90,15 @@ impl Shared {
         }
     }
 
+    /// Serialize invalidation with the actual socket write. The flashlight worker can
+    /// otherwise cache a new step between clearing the previous step and sending Start.
+    fn send_capture_change(&self, message: &Msg) -> Result<(), i32> {
+        let mut state = self.lock();
+        self.send(message)?;
+        state.torch_strength = None;
+        Ok(())
+    }
+
     /// The receive loop: the ring, the list, the states and frame notes, until the helper ends or the socket is shut.
     fn receive(&self) {
         let mut packet = [0u8; std::mem::size_of::<Msg>() + OC_MAX_CAMERAS as usize * std::mem::size_of::<OcCamera>()];
@@ -116,6 +131,7 @@ impl Shared {
                     let mut state = self.lock();
                     state.cameras = (0..count).map(|i| OcCamera::read_from(&list[i * 32..i * 32 + 32])).collect();
                     state.listed = true;
+                    state.torch_steps = message.b;
                     self.changed.notify_all();
                     drop(state);
                     logi!("camera: the helper has {count} cameras");
@@ -143,6 +159,13 @@ impl Shared {
                         }
                     }
                     self.event(Event::State(message.status as i32));
+                }
+                Some(Kind::Torch) => {
+                    let mut state = self.lock();
+                    if state.torch_pending && message.seq == state.torch_seq {
+                        state.torch_reply = Some(message.status as i32);
+                        self.changed.notify_all();
+                    }
                 }
                 Some(Kind::Frame) => self.event(Event::Frame),
                 Some(Kind::StillFrame) => self.event(Event::StillFrame(message.a)),
@@ -210,6 +233,11 @@ impl Camera {
             still_width: 0,
             still_height: 0,
             cameras: Vec::new(),
+            torch_steps: 0,
+            torch_seq: 0,
+            torch_reply: None,
+            torch_pending: false,
+            torch_strength: None,
             last: 0,
             last_still: 0,
             listener: None,
@@ -307,7 +335,14 @@ impl Camera {
             return Err(libc::EPIPE);
         }
         let still_packed = still.map_or(0, |(w, h)| msg::pack_dims(w, h));
-        self.shared.send(&Msg { status: still_packed, a: role, b: width, c: height, d: fps, ..Msg::new(Kind::Start) })
+        self.shared.send_capture_change(&Msg {
+            status: still_packed,
+            a: role,
+            b: width,
+            c: height,
+            d: fps,
+            ..Msg::new(Kind::Start)
+        })
     }
 
     /// Requests a still capture on the active stream's dedicated still output (`tag` identifies completion).
@@ -317,12 +352,55 @@ impl Camera {
 
     /// Asks the helper to close the camera (`br_camera_stop`); the result is an [`Event::State`].
     pub fn stop(&self) -> Result<(), i32> {
-        self.shared.send(&Msg::new(Kind::Stop))
+        self.shared.send_capture_change(&Msg::new(Kind::Stop))
     }
 
     /// Asks the helper to set the rear camera torch / flashlight level (`0` = off, `1..=1000` = on).
     pub fn set_torch(&self, role: u32, level_milli: u32) -> Result<(), i32> {
-        self.shared.send(&Msg { a: role, b: level_milli.min(1000), ..Msg::new(Kind::Torch) })
+        self.shared.send_capture_change(&Msg { a: role, b: level_milli.min(1000), ..Msg::new(Kind::Torch) })
+    }
+
+    /// Reported by the helper with the camera list. Zero means no rear role or an old helper.
+    pub fn torch_steps(&self) -> u32 {
+        self.shared.lock().torch_steps
+    }
+
+    /// For the dedicated flashlight worker only. Capture and virtio callers keep using the
+    /// nonblocking set_torch. Return false when iOS animated within the same hardware step.
+    pub fn set_rear_torch(&self, milli: u32, wait: Duration) -> Result<bool, i32> {
+        let mut st = self.shared.lock();
+        if st.gone {
+            return Err(libc::EPIPE);
+        }
+        if st.torch_pending {
+            return Err(libc::EBUSY);
+        }
+        let strength = crate::meta::torch_strength_level(milli, st.torch_steps as i32) as u32;
+        if st.torch_steps != 0 && strength != 0 && st.torch_strength == Some(strength) {
+            return Ok(false);
+        }
+        st.torch_seq = st.torch_seq.wrapping_add(1).max(1);
+        let seq = if st.torch_steps == 0 { 0 } else { st.torch_seq };
+        self.shared.send(&Msg { seq, b: milli.min(1000), ..Msg::new(Kind::Torch) })?;
+        if seq == 0 {
+            // Older helpers have no acknowledgement. Preserve their original transport.
+            return Ok(true);
+        }
+        st.torch_pending = true;
+        st.torch_reply = None;
+        st.torch_strength = Some(strength);
+        let (mut st, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(st, wait, |s| !s.gone && s.torch_reply.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        st.torch_pending = false;
+        let error = if st.gone { libc::EPIPE } else { st.torch_reply.take().unwrap_or(libc::ETIMEDOUT) };
+        if error != 0 {
+            st.torch_strength = None;
+            return Err(error);
+        }
+        Ok(true)
     }
 
     /// Sends a live capture control override (AF, AE, exposure bias, ISO, duration, zoom, flash) to the helper.

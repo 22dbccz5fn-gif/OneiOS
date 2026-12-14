@@ -696,7 +696,7 @@ impl Core {
         Ok(())
     }
 
-    fn default_torch_camera(&self) -> Option<usize> {
+    pub(crate) fn default_torch_camera(&self) -> Option<usize> {
         self.cameras
             .iter()
             .position(|c| c.role == Role::Wide && c.flash_available)

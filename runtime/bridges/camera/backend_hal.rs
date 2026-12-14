@@ -247,6 +247,9 @@ pub fn set_sysfs_torch_at(root: &str, level_milli: u32, active_path: Option<&str
                 if std::fs::write(&switch, "1\n").is_ok() {
                     return Some(switch);
                 }
+                // Setting a current alone did not light the LED. Never report that node as
+                // the active switch or a later OFF would zero One UI's current (#121).
+                break;
             }
             return Some(brightness);
         }

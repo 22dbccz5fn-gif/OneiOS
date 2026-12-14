@@ -1217,3 +1217,9 @@ The disabled policy applies again after syncing with cellular off. The migration
 test covers both settings, a repeat sync and listener preservation. The updated
 cache was staged for Boot 34. Listener availability alone proves neither modem
 startup nor a working call.
+
+On Boot 36 the restored daemon aborted while discovering displays. Both the
+stock and prepared 24B156 launchd caches retain BackBoard's
+`com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
+is in ikernel. It leaves CallKit listeners and cellular policy intact and
+requires no further launchd migration on an already synced root.

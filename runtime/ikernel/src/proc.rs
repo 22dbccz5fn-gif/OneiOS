@@ -155,7 +155,7 @@ struct Proc {
 #[repr(C)]
 struct Table {
     lock: shm::Lock,
-    chrono_start: ChronoStart,
+    display_starts: [DisplayStart; DISPLAY_CLIENTS.len()],
     events: AtomicU32,       // bumped on every exec, fork and exit (EVFILT_PROC)
     slots: [*mut c_void; 8], // shared kernel objects other modules keep (by name below)
     next_pid: i32,
@@ -941,14 +941,39 @@ fn apply_ui_sched_tier(path: &[u8]) {
     }
 }
 
-// On 24B156 ChronoKit instantiates SwiftUI before servicing requests. QuartzCore
-// aborts if CASGetDisplays cannot reach the render server within five seconds.
-// Give only the first chronod child a head start for BackBoard, never launchd.
+// On 24B156 ChronoKit's SwiftUI setup and CopresenceCore's display clone observer
+// both query CADisplay during startup. QuartzCore can abort after five seconds
+// without a render server. Give each stock child one independent wait for BackBoard.
+struct DisplayClient {
+    path: &'static CStr,
+    name: &'static CStr,
+    timeout_ns: i64,
+}
+
+const DISPLAY_CLIENTS: &[DisplayClient] = &[
+    DisplayClient {
+        path: c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
+        name: c"chronod",
+        // Boot 34 took 16 s from Chrono launch to the first swap.
+        timeout_ns: 18_000_000_000,
+    },
+    DisplayClient {
+        path: c"/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd",
+        name: c"callservicesd",
+        // Boot 36 took 11.54 s from BackBoard's early exit to its replacement's first swap.
+        timeout_ns: 12_000_000_000,
+    },
+];
+
+fn display_client_index(path: &CStr) -> Option<usize> {
+    DISPLAY_CLIENTS.iter().position(|client| client.path == path)
+}
+
 // The shared process table starts zeroed. A timeout also consumes this one chance.
 #[derive(Default)]
-struct ChronoStart(AtomicU32);
+struct DisplayStart(AtomicU32);
 
-impl ChronoStart {
+impl DisplayStart {
     const CLAIMED: u32 = 1;
     const READY: u32 = 2;
 
@@ -969,11 +994,30 @@ impl ChronoStart {
 
 pub(crate) fn backboard_swaps_started() {
     // SAFETY: the swap worker runs after init_first. The table is shared across fork.
-    unsafe { (*table_ptr()).chrono_start.ready() };
+    for start in unsafe { &(*table_ptr()).display_starts } {
+        start.ready();
+    }
 }
 
-fn chrono_display_client(path: &CStr) -> bool {
-    path == c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"
+fn wait_for_backboard(path: &CStr) {
+    let Some(index) = display_client_index(path) else { return };
+    if g_self.load(Ordering::Relaxed) == 0
+        || !identity::phone()
+        || identity::get().os_build() != c"24B156"
+        || !gpu::present()
+    {
+        return;
+    }
+    // SAFETY: init_first allocated the process table before this child forked.
+    let start = unsafe { &(*table_ptr()).display_starts[index] };
+    let client = &DISPLAY_CLIENTS[index];
+    if let Some(ready) = start.wait_once(client.timeout_ns) {
+        logf!(
+            "ikernel: %s startup: %s",
+            client.name.as_ptr(),
+            if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
+        );
+    }
 }
 
 /// Replaces this process's guest image with `path` and enters it (dyld). The strings are
@@ -1106,23 +1150,7 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
     }
 
     loader::radio::prepare(path_cstr);
-    if chrono_display_client(path_cstr)
-        && g_self.load(Ordering::Relaxed) != 0
-        && identity::phone()
-        && identity::get().os_build() == c"24B156"
-        && gpu::present()
-    {
-        // SAFETY: init_first allocated the process table before this child forked.
-        let start = unsafe { &(*table_ptr()).chrono_start };
-        // Boot 34 needed 16 s from Chrono launch to the first BackBoard swap.
-        // Keep the first child asleep until actual readiness even during a cold start.
-        if let Some(ready) = start.wait_once(18_000_000_000) {
-            logf!(
-                "ikernel: chronod startup: %s",
-                if ready { c"BackBoard swaps ready" } else { c"bounded fallback" }.as_ptr()
-            );
-        }
-    }
+    wait_for_backboard(path_cstr);
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     enter_guest(&r);
@@ -3147,19 +3175,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chrono_start_only_for_stock_daemon() {
-        assert!(chrono_display_client(c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"));
-        assert!(!chrono_display_client(c"/usr/libexec/backboardd"));
-        assert!(!chrono_display_client(c"/sbin/launchd"));
-        assert!(!chrono_display_client(c"/Applications/Other.app/chronod"));
+    fn display_start_only_for_stock_clients_with_independent_first_launches() {
+        let chrono =
+            display_client_index(c"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod").unwrap();
+        let calls =
+            display_client_index(c"/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd")
+                .unwrap();
+        assert_eq!(DISPLAY_CLIENTS[chrono].timeout_ns, 18_000_000_000);
+        assert_eq!(DISPLAY_CLIENTS[calls].timeout_ns, 12_000_000_000);
+        let starts: [DisplayStart; DISPLAY_CLIENTS.len()] = Default::default();
+        assert_eq!(starts[chrono].wait_once(0), Some(false));
+        assert_eq!(starts[calls].wait_once(0), Some(false));
+        assert_eq!(starts[chrono].wait_once(0), None);
+        assert_eq!(starts[calls].wait_once(0), None);
+        for other in [
+            c"/usr/libexec/backboardd",
+            c"/sbin/launchd",
+            c"/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+            c"/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenterMobileHelper",
+            c"/Applications/Other.app/chronod",
+            c"/Applications/Other.app/callservicesd",
+        ] {
+            assert_eq!(display_client_index(other), None);
+        }
     }
 
     #[test]
-    fn chrono_start_skips_ready_display_and_never_retries_a_timeout() {
-        let ready = ChronoStart::default();
+    fn display_start_skips_ready_display_and_never_retries_a_timeout() {
+        let ready = DisplayStart::default();
         ready.ready();
         assert_eq!(ready.wait_once(0), None);
-        let headless = ChronoStart::default();
+        let headless = DisplayStart::default();
         assert_eq!(headless.wait_once(0), Some(false));
         assert_eq!(headless.wait_once(0), None);
         headless.ready();
@@ -3167,8 +3213,8 @@ mod tests {
     }
 
     #[test]
-    fn chrono_start_handles_worker_racing_the_first_client() {
-        let start = ChronoStart::default();
+    fn display_start_handles_worker_racing_the_first_client() {
+        let start = DisplayStart::default();
         std::thread::scope(|scope| {
             let client = scope.spawn(|| start.wait_once(1_000_000_000));
             start.ready();

@@ -204,6 +204,30 @@ ClockPoster identifiers persisted. The panel returned from AOD to ON in 8 ms
 and 2 ms respectively, so these cycles do not establish sustained AOD.
 PassbookWidgetsExtension-iPhone still ended twice by host signal 9.
 
+### Call services and BackBoard startup
+
+On S24 Ultra Boot 36 (24B156), the first BackBoard process exited with host signal 6
+at 322362.431. Its replacement started at 322372.469. At 322373.611, `callservicesd`
+PID 67 aborted in QuartzCore's `query_displays`. CopresenceCore's
+`CPSystemStateObserver` created a `CPDisplayCloneStateObserver` that asked for
+`+[CADisplay mainDisplay]`. The swap worker released Chrono at 322373.971 and
+Vulkan queued its first frame at 322373.978. The cause of BackBoard's exit is
+separate from the client startup race.
+
+On GPU-backed 24B156 iPhones, the first stock `callservicesd` child waits before
+dyld entry for the same BackBoard worker as Chrono. Its independent 12-second
+limit covers the observed 11.54 seconds from BackBoard exit to worker startup.
+Each child wakes as soon as the worker starts. An earlier swap, an interruption
+or a timeout lets the child proceed. Neither daemon waits on relaunch.
+Launchd, BackBoard, CommCenter and its mobile helper start independently.
+
+Host-tested with `cd runtime/ikernel && cargo test -- --test-threads=1` (252 passed)
+and built with `oneios-tool build ikernel rust`. Not booted. Update only
+`bin/ikernel`. On an early launch check for `callservicesd startup: BackBoard swaps ready`
+alongside the Chrono wake, then verify the same call services process survives
+first scanout. A timeout or interruption logs `callservicesd startup: bounded fallback`.
+A launch after worker startup skips the wait and logs neither line.
+
 ### Always-On Display on existing V54 and V68 registries
 
 On runtime updates, iKernel fills missing OLED, burn-in mitigation and always-on-time

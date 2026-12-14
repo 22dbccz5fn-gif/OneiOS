@@ -5618,6 +5618,7 @@ mod tests {
             gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_LOCK, scalars_in: 2, ..Default::default() };
         rq.input[0] = 77;
         rq.input[1] = 0; // read-write
+
         // A rejected download must leave the GPU result dirty and CPU generation unchanged.
         h.host.surface_lock.lock().unwrap().surfaces.get_mut(&77).unwrap().written = true;
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);

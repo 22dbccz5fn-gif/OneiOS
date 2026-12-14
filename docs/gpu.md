@@ -2552,6 +2552,15 @@ Host tests cover fence retirement, failed downloads and late present replies. Th
 ordering still needs a phone check during app transitions and Liquid Glass animations.
 [Switch IOSurface reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/1953396)
 
+### Native shader reflection and compute cache
+
+Metal variants with the same stage specialization share ordered reflection. The translator
+drops evicted AIR graphs after releasing the cache lock. The compute cache classifies
+lowerings, refusals, and partition markers from a single lookup and carries the original
+request digest through a miss. Host tests cover the cache behavior. Shader compile time
+and frame pacing still need a phone comparison.
+[Switch shader cache reference](https://github.com/brunostjohn/ios-on-switch-lmao/commit/f3ff871)
+
 ### Native 10-bit HEVC surfaces
 
 iKernel preserves the start of each IOSurface plane's backing and the offset of its visible pixels,

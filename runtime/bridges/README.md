@@ -249,6 +249,18 @@ end `... put back to index N of M (status S)`. `ONEIOS_AUDIO_HOST_VOLUME=keep`: 
 the path before). Beside One UI (system_server runs: `bridgectl audio`) it is not touched either (`... kept:
 system_server runs`): there the volume is AudioService's.
 
+Native iKernel playback starts on the first complete IDAU frame. For 48 kHz interleaved stereo S16,
+`AU_START_PASSTHROUGH` in `AU_START.reserved` tells the helper to copy the volume-adjusted PCM to AAudio
+unchanged, including quiet samples and partial chunks. Hosted virtio-snd keeps its clock correction and fades.
+Native playback targets 32 ms by default (`ONEIOS_AUDIO_TARGET_MS` overrides it), preserves bursts up to the
+500 ms ring capacity, and supplies silence while priming or after the queue runs dry. MMAP starts with silence
+until the first server read. A stalled MMAP stream reopens on the mixer with the same mode and requeues
+guest frames the server has yet to read. A route change can still leave a gap. Host-tested with
+`cd runtime && cargo test --locked -p onebridges --lib native_passthrough` against fake MMAP and mixer
+reads, including stalled streams. Not booted on the phone. Stage matching `xnuhost` and `oneios-audio`,
+check for `PCM passthrough`, `slips +0/-0`, `0 frames of silence cut`, and `0 frames dropped` during
+playback, and listen for distortion on steady playback and after pauses.
+
 The cell bridge distinguishes a modem route from a confirmed data slot.
 See [Identifying the mobile data slot](../../docs/hardware.md#identifying-the-mobile-data-slot)
 for the fallback when Android's telephony registry is unavailable.

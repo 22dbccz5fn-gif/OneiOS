@@ -22,12 +22,15 @@
 
 use super::aaudio_helper::*;
 use super::proto::{
-    au_message, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_STOP, AU_TOLD,
+    au_message, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_START_PASSTHROUGH,
+    AU_STOP, AU_TOLD,
 };
 use crate::hw::testdir::env_lock;
 use crate::proto::Wire;
+use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use xh_core::time;
@@ -81,6 +84,10 @@ struct Knobs {
     dead_mmap: bool,
     /// Causes the next `FakeStream::write` to return `AAUDIO_ERROR_DISCONNECTED` once (audio route / server switch).
     disconnect_once: bool,
+    /// Stop the DSP after its first pull containing media, leaving both read and unread guest frames.
+    stall_on_pcm: bool,
+    /// PCM actually read by the server (including idle silence) across speaker streams and reopens.
+    capture: Option<mpsc::Sender<(bool, Vec<i16>)>>,
     /// The audio policy's media index on the speaker (fix-audio-volume).
     media_index: i32,
     media_sets: u32,
@@ -119,6 +126,8 @@ impl Knobs {
             mmap_below: 240,
             dead_mmap: false,
             disconnect_once: false,
+            stall_on_pcm: false,
+            capture: None,
             media_index: 7,
             media_sets: 0,
             media_bad: 0,
@@ -179,6 +188,7 @@ impl Fake {
 
 #[derive(Default)]
 struct StreamState {
+    capture_queue: VecDeque<i16>,
     buffer: i32,
     /// the microphone's start; the speaker's first write
     t0: f64,
@@ -199,6 +209,8 @@ struct StreamState {
 
 struct FakeStream {
     fake: Arc<Fake>,
+    capture: Option<mpsc::Sender<(bool, Vec<i16>)>>,
+    stall_on_pcm: bool,
     rate: i32,
     channels: i32,
     burst: i32,
@@ -253,6 +265,7 @@ impl FakeStream {
             let now = time::monotonic_s();
             self.fake.late(now - due);
             let pull = i64::from(self.pull);
+            let before = s.read;
             let took = if self.mmap && self.fake.k().dead_mmap {
                 false // the DSP never started (or stopped): the stream takes nothing
             } else if self.mmap {
@@ -274,6 +287,15 @@ impl FakeStream {
                 false
             };
             if took {
+                if let Some(tx) = &self.capture {
+                    let samples = (s.read - before) as usize * self.channels as usize;
+                    let pulled: Vec<i16> = s.capture_queue.drain(..samples).collect();
+                    let stall = self.mmap && self.stall_on_pcm && pulled.iter().any(|&v| v != 0);
+                    let _ = tx.send((self.mmap, pulled));
+                    if stall {
+                        self.fake.k().dead_mmap = true;
+                    }
+                }
                 s.pulls_done += 1;
                 s.last_pull = now;
                 for k in 0..s.next_mark {
@@ -328,6 +350,9 @@ impl AStream for FakeStream {
             let n = (frames - done).min(room as i32);
             let now = time::monotonic_s();
             let (from, to) = (done as usize * channels, (done + n) as usize * channels);
+            if self.capture.is_some() {
+                s.capture_queue.extend(&pcm[from..to]);
+            }
             for (i, &v) in pcm.iter().enumerate().take(to).skip(from) {
                 if v != 0 {
                     s.nonzero += 1;
@@ -481,7 +506,8 @@ impl AAudio for FakeAAudio {
         let buffer = if mmap { 2 * burst } else { 3 * burst };
         let s = Arc::new(FakeStream {
             fake: Arc::clone(&self.0),
-
+            capture: k.capture.clone(),
+            stall_on_pcm: k.stall_on_pcm,
             rate: r.rate as i32,
             channels: r.channels as i32,
             burst,
@@ -1406,6 +1432,100 @@ fn audio_helper() {
     run.header(AU_STOP, true, 0, 0);
     run.down();
 
+    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
+    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
+}
+
+/// Exercise the socket, ring and blocking writer. Pace the producer by server reads. Compare across
+/// write and pull boundaries, including full scale, independent L/R, quiet samples, silence and ring wrap.
+#[test]
+fn native_passthrough() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    for (hal, dead, stall) in [
+        (Hal::MmapExclusive, false, false),
+        (Hal::NoMmap, false, false),
+        (Hal::MmapExclusive, true, false),
+        (Hal::MmapExclusive, false, true),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        let knobs = Knobs {
+            hal,
+            dead_mmap: dead,
+            stall_on_pcm: stall,
+            mmap_burst: 96,
+            // Even a sound shorter than a chunk must play with less than 32 ms of MMAP capacity.
+            mmap_capacity: if dead || stall { 3072 } else { 960 },
+            dac_pull: if dead || stall { 960 } else { 1600 },
+            capture: Some(tx),
+            ..Knobs::base()
+        };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up(&fake, "60");
+        let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+        send(run.guest.as_raw_fd(), &start.to_bytes());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let next = || {
+            rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("speaker writer stopped")
+        };
+        let mut expected = Vec::new();
+        for frame in 0..(128 * 512 + 1) {
+            expected.extend_from_slice(&match frame % 8192 {
+                0 => [i16::MIN, i16::MAX],
+                1024..2048 => [0, 0],
+                2048..3072 => [-1, 1],
+                _ => [(frame * 101) as i16, (frame * 313 + 1) as i16],
+            });
+        }
+        let play = |samples: &[i16], batch: usize| {
+            let mut sent = 0;
+            let mut received = 0;
+            let mut playing = None;
+            while received < samples.len() {
+                if sent < samples.len() && sent - received < 4096 {
+                    let end = (sent + batch).min(samples.len());
+                    for packet in samples[sent..end].chunks(1024) {
+                        let h = AuHeader { kind: AU_PCM, value: (packet.len() / 2) as u32, reserved: 0, ..start };
+                        send(run.guest.as_raw_fd(), &au_message(h, packet));
+                    }
+                    sent = end;
+                }
+                let (mmap, pulled) = next();
+                for &pair in pulled.as_chunks::<2>().0 {
+                    // Only a new stream can prime with silence. Compare all in-stream silence too.
+                    if playing != Some(mmap) && pair == [0, 0] {
+                        continue;
+                    }
+                    playing = Some(mmap);
+                    if received == samples.len() {
+                        assert_eq!(pair, [0, 0]);
+                        continue;
+                    }
+                    assert_eq!(
+                        pair,
+                        samples[received..received + 2],
+                        "{hal:?}, dead={dead}, stall={stall}, sample {received}"
+                    );
+                    received += 2;
+                }
+            }
+            assert!(next().1.iter().all(|&s| s == 0));
+        };
+        play(&expected, 8 * 1024);
+        assert_eq!(run.stats().underruns, 1);
+        // A 170 ms burst after priming exceeds the hosted drift controller's soft backlog limit.
+        play(&expected[..8192 * 2], 8192 * 2);
+        play(&[i16::MAX, i16::MIN], 2);
+        let stats = run.stats();
+        assert_eq!((stats.slips_up, stats.slips_down, stats.silence, stats.dropped), (0, 0, 0, 0));
+        assert_eq!(stats.underruns, 3);
+        assert_eq!(stats.played as usize * 2, expected.len() + 8192 * 2 + 2);
+        assert_eq!(stats.played, stats.r#in);
+        assert_eq!(fake.last_out().mmap, hal == Hal::MmapExclusive && !dead && !stall);
+        assert_eq!(fake.k().out_opens, if dead || stall { 2 } else { 1 });
+        run.down();
+    }
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }

@@ -67,7 +67,21 @@ fn owner_phone_no_sim_no_wifi() {
         "RTNETLINK answers: Network is unreachable\n",
     );
     assert_eq!(s.uplink, None);
-    assert_eq!(s.cell_uplink(), CellUplink::None { reason: "no SIM (no card and no enabled eSIM profile)".into() });
+    assert_eq!(s.cell_uplink(), CellUplink::None { reason: "no SIM reported present".into() });
+}
+
+#[test]
+fn euicc_state_alone_cannot_establish_profile_counts() {
+    for text in ["Active modem count=2\nEuicc enabled=true", "Active subscriptions:\n", "All subscriptions:\n"] {
+        let s = Snapshot::parse("", "", text, "");
+        assert!(!s.subs.known());
+        assert!(!s.summary().contains("subscriptions 0 active"));
+        assert!(s.subs.esim_counts().contains("counts unknown"));
+    }
+    let empty = Snapshot::parse("", "", "Euicc enabled=unknown\nActive subscriptions:\nAll subscriptions:\n", "");
+    assert_eq!(empty.subs.euicc_enabled, None);
+    assert!(empty.subs.known());
+    assert!(empty.subs.esim_counts().contains("0 active eSIM / 0 stored"));
 }
 
 #[test]

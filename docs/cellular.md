@@ -5,7 +5,8 @@ phone and iOS 27 have, what of it is feasible on the hosted design, in what orde
 read on the phone or in a file with the command given; **[I]** inference; **[U]** unknown until a phone session;
 **[E]** an effort estimate (a guess, in working days of one agent with phone access).
 
-**Status (2026-12-06).** iOS still has no Apple baseband node in the device tree, so CommCenter runs as
+**Hosted status (2026-12-06).** For native Takeover see [the eUICC boundary](#native-ikernel-euicc-boundary-takeover).
+In the original hosted configuration iOS has no Apple baseband node in the device tree, so CommCenter runs as
 `CommCenter-noncellular` ([userland.md](userland.md) section 4). What is now built and host-tested for the S24 Ultra:
 1. **Stage 1 (`phone sim` + `xnuhost` `cell:` line):** `onecell-parse` (`runtime/bridges/cell/parse/`) is wired into
    `oneios-tool phone sim [status|esim|probe]` (privacy-safe SIM1/SIM2 + active/stored eSIM counts + `wifi=cell`
@@ -28,8 +29,8 @@ read on the phone or in a file with the command given; **[I]** inference; **[U]*
 session) [F]:**
 1. **No line to carry data.** `oneios-tool phone sim` in the session: `SIM1 absent; SIM2 absent (dsds)` from
    `gsm.sim.state`, the same as beside One UI on 2026-12-05 (section 1: 6 eSIM profiles stored, **none enabled**).
-   With no SIM and no enabled eSIM profile the modem has nothing to register, so no path (ours or Android's) has mobile
-   data. Fix on the phone, not in code: enable a SIM or an eSIM profile and Mobile data in One UI before the switch.
+   No mobile data line was available. Hosted `wifi=cell` can share an existing One UI uplink.
+   Changing One UI profiles cannot provide an independent iOS eUICC.
 2. **The S24 Ultra never took the mobile-data uplink.** The session runs `wifi=auto` (the Wi-Fi chip). The fallback to
    `wifi=cell` when One UI has mobile data and no Wi-Fi existed only behind `ONEIOS_WIFI_CELL_IF_NO_WIFI=1`, an
    environment variable set by the S25 Ultra's host row: no `xnuhost.conf` key, so on this phone a switch made on mobile
@@ -41,8 +42,7 @@ session) [F]:**
    dual-SIM phone the active line (an eSIM, `persist.radio.esim.slotswitch=tsds2`) can be slot 2. **Fixed:** xnuhost
    opens the slot whose SIM is READY in `gsm.sim.state` (`Snapshot::data_slot`), `ONEIOS_CELL_SLOT` over it.
 4. **`phone sim` claimed `0 active eSIM / 0 stored` in a session**, where `dumpsys isub` is gone with zygote and the
-   counts are unknown. **Fixed:** it says `eSIM profile counts unknown (no dumpsys isub ...)` (`Subs::known`), and its
-   hint names `wifi-cell-if-no-wifi=1`.
+   counts are unknown. **Fixed:** it says `eSIM profile counts unknown` when either subscription list is unavailable.
 5. **SIM/eSIM state in iOS: by design not yet.** iOS's log (`out/boot15f/ioslog.txt`, 24B156) shows the
    `CommCenter-noncellular` of section 2 as expected: `Could not find SubscriberSimInterface for getSIMStatus`,
    `Baseband not booted in correct state for kOnline; waiting`, `ddb.mgr no active personality!`. Without an Apple
@@ -50,7 +50,8 @@ session) [F]:**
    not feasible (section 6); a status-bar SIM/operator/bars display is stage 4 (not built).
 
 **Phone vs host status:** Samsung `rild`'s live AIDL v2 versions and interface hashes were read-only verified on the
-owner's SM-S928B (2026-12-06); `wifi=cell`, `phone sim`, `cellctl`, and the `IRadio*` client are host-tested only
+owner's SM-S928B (2026-12-06). Section 6 records a later One UI inventory. The revised CLI output,
+`wifi=cell`, `cellctl`, and the `IRadio*` client are host-tested only
 (**not booted** in a cellular `wifi=cell` session yet).
 
 ## 1. The phone's telephony (SM-S928B, S928BXXS6EZJ1, Android 17 / SDK 37, vendor SDK 34) [F, 2026-12-05]
@@ -116,10 +117,11 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
 
   **Transport startup fix, host-tested only.** A power-on now queues an asynchronous QMUX1 open
   on the native worker. A pipe can exist with no modem services. The worker tracks QRTR Network
-  Access Service (NAS) advertisements and withdrawals across both pipes. The first available
-  endpoint triggers a PCI control link event even when the discovery property already reads 3.
-  A late control listener gets the current up state privately. The platform powered-on, up and
-  alive sequence requires both a power acknowledgement and a live transport, in either order.
+  Access Service (NAS) advertisements and withdrawals across both pipes. PCI control clients
+  query `bootstage` for the current stage. Message `0xe3ff8100` signals an ABP error.
+  Normal NAS link changes and late listener registration do not generate that error.
+  The platform powered-on, up and alive sequence requires both a power acknowledgement and a
+  live transport, in either order.
   Duplicate reports do not rebroadcast it. A low-power acknowledgement clears the power snapshot,
   and a replacement task cannot inherit its predecessor's power acknowledgement.
   Only an explicit guest open claims a QMUX interface. The host ignores unowned traffic and
@@ -217,9 +219,18 @@ What (b) needs on the Android side, in order of risk:
 - iOS: eSIM plans live in the cellular CommCenter (`CellularPlanDaemon.xpc`) and Apple's carrier/entitlement
   servers (activation, carrier bundles). **Not feasible**: no baseband path to the eUICC, and Apple's activation and
   entitlements are Apple's and the carrier's.
-- **Realistic:** manage eSIM profiles in One UI before the switch (enable the profile; it becomes `READY` in a
-  slot), and let iOS see the active line through the status of section 5. `onecell` counts stored and active eSIM
-  profiles (never their ICCIDs) so `phone sim` can say "6 eSIM profiles stored, none active" before a switch.
+- **Read-only inventory.** `oneios-tool phone sim esim` reports One UI's eUICC state and subscription
+  records. The S24 Ultra capture before Boot 38 (`out/session-logs/2026-12-14/boot38/pre-sim.txt`,
+  lines 1–4) shows both slots absent, eUICC enabled, zero active subscriptions, six stored eSIM
+  records out of 16 total and a Wi-Fi route. Neither the two Android SIM interfaces nor the six
+  records establish independent iOS ownership. Leave One UI profiles unchanged.
+- **Native service.** The updated `phone sim` and `phone sim esim` report `eSIM provisioning unavailable
+  (no isolated iOS eUICC)`. An active host profile cannot prove iOS carrier registration. The
+  separate hosted `wifi=cell` verdict uses the default route and slot state. An active profile can
+  coexist with a Wi-Fi route or no route. See [native Takeover](#native-ikernel-euicc-boundary-takeover).
+- **Validation.** The capture predates the updated output. Host tests cover active and inactive profiles,
+  missing subscription lists, redaction and hosted Wi-Fi and modem routes. The changes are **not booted**.
+  Rebuild the host CLI to check the new lines beside One UI. No runtime or image staging is needed for that check.
 
 ## 7. Item 4: the IMEI in iOS
 
@@ -257,7 +268,7 @@ Split cleanly into two workspace members in `runtime/Cargo.toml`:
 | `onecell::iradio` | Frozen AOSP v2 AIDL codecs for `IRadio{Modem,Sim,Network,Data}` | Verified S24U v2 hashes, exact method codes, `CardStatus` (strips ICCID/EID to `has_iccid`/`has_eid`), `RegStateResult` (skips `CellIdentity` union), `SignalStrength` (`best_dbm()`/`bars()`), `DataProfileInfo`, `SetupDataCallResult`, `setupDataCall`, `deactivateDataCall` |
 | `onecell::client` | Static `/dev/binder` client (`probe_slot`, `probe_config`, `RadioClient`) | Read-only probe safe beside One UI; active session client with 8 callback objects, `Condvar` reply waiting (no polling), automatic `*_ACK_EXP` `responseAcknowledgement()`, and clean shutdown (`deactivateDataCall` for owned CIDs + `setResponseFunctions(null, null)`) |
 | `cellctl` | `cellctl probe \| snapshot \| status` | `probe` is read-only beside One UI; `status` refuses while `com.android.phone` is running unless `--force` |
-| `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` gracefully during an open session), privacy-safe summary + eSIM readiness + `cellctl` probe wrapper |
+| `oneios-tool phone sim` | `phone sim [status\|esim\|probe]` | Batched read-only root collection over adb (skips `dumpsys` during an open session), One UI inventory, native provisioning limit, hosted uplink verdict and `cellctl` probe wrapper |
 
 Host tests (2026-12-06):
 - (2026-12-06, the cellular fixes) `cargo test --manifest-path runtime/Cargo.toml -p onecell -p onecell-parse -p oneios-switches -p xnuhost`
@@ -270,8 +281,9 @@ Host tests (2026-12-06):
 
 Phone proof commands (when ready for a cellular session on SM-S928B):
 - Beside One UI (read-only): `oneios-tool phone sim` / `oneios-tool phone sim esim` / `oneios-tool phone sim probe --binary <path-to-cellctl>`
-- The first mobile-data session (not booted yet): in One UI enable a SIM or eSIM profile and Mobile data, turn Wi-Fi
-  off, `oneios-tool phone conf set wifi-cell-if-no-wifi=1` (and `cell-iradio=1` for the IRadio lines), then switch.
+- The first hosted mobile-data session (not booted yet) requires an existing test mobile-data uplink with
+  no Wi-Fi connection. For that test use `oneios-tool phone conf set wifi-cell-if-no-wifi=1`
+  (and `cell-iradio=1` for the IRadio lines), then switch.
   Proof lines in `xnuhost.log`: `net: the phone's IPv4 interfaces at the start: ... rmnet_dataN ...`, `wifi: One UI had
   no Wi-Fi connection and mobile data on rmnet_dataN: iOS gets the made-up network over it (wifi=cell;
   wifi-cell-if-no-wifi=1)`, `cell: SIMn ready, ... wifi=cell: over mobile data (rmnet_dataN, SIMn ...)`, `oneios-net: up:
@@ -346,6 +358,8 @@ reply and never reaches the modem. The hosted XNU policy is unchanged.
 Regular SIM status and network registration still use the physical modem and its ready subscriptions.
 An active line's ordinary subscriber identity can therefore still be visible to cellular services.
 There is no independently assigned iOS eUICC or isolated provisioning endpoint on the tested setup.
+The `supports_esim=1` value in a stock V54 identity from `oneios-fwprep` describes the iPhone
+model. It cannot establish that a Samsung eUICC is available to the guest.
 No iOS profile inventory, download, install, enable, disable, transfer or deletion is implemented.
 An iOS-only profile requires an independently owned endpoint and a provisioning client bound to it.
 The bridge never treats a free logical slot or a missing Android subscription as proof of ownership.
@@ -554,7 +568,8 @@ reset-detected event, followed by an alive event when the prior power request
 and NAS link were still valid. OBB1 has no modem reset, reset-line query or
 power-cycle operation. Platform selectors `0x00`, `0x03` and `0x06` now return
 `kIOReturnUnsupported`. A request generates no modem events. Acknowledged power
-and host link transitions still drive startup and PCI control notifications.
+and host link transitions still drive platform startup. PCI control clients read
+`bootstage` independently of ABP error notifications.
 
 Within a guest process, only the open handle can read, write, start, abort or
 close its PCI channel. Closing it drops queued frames and completes pending

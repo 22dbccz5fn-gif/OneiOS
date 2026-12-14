@@ -148,7 +148,7 @@ impl Snapshot {
         }
         let present: Vec<usize> = (0..self.props.sim.len()).filter(|&i| self.props.sim[i].present()).collect();
         if present.is_empty() {
-            return "no SIM (no card and no enabled eSIM profile)".into();
+            return "no SIM reported present".into();
         }
         if let Some(&i) = present.iter().find(|&&i| matches!(self.props.sim[i], props::SimState::Locked(_))) {
             return format!("SIM{} is {}", i + 1, self.props.sim[i].word());
@@ -209,11 +209,7 @@ impl Snapshot {
         if self.props.airplane {
             out += "; airplane mode";
         }
-        if self.subs.modems.is_some()
-            || !self.subs.active.is_empty()
-            || self.subs.stored > 0
-            || self.subs.euicc_enabled.is_some()
-        {
+        if self.subs.known() {
             out += &format!(
                 "; subscriptions {} active ({} eSIM), {} stored ({} eSIM profiles)",
                 self.subs.active.len(),

@@ -1098,8 +1098,10 @@ T=tools/oneios-tool/target/release/oneios-tool        # cargo build --release --
 $T phone status                    # root, the host phone (host: NAME ... defaults: ...), the installed app, Treble standalone mode/slot/live xnuhost pid, the session, the boot screen, and oneios_root.sh status (or Treble log summary when oneios_root.sh is not staged); a retained PID file alone is not live
 $T phone stage runtime DIR         # an unpacked runtime package        (scripts/phone/stage.sh runtime DIR)
 $T phone stage image DIR           # kernel.kc, kernel.kc.hashes, manifest.json, overlay/... at their paths; with no image staged, a whole set (its manifest.json) is imported: oneios_root.sh begin/receive/finish image
-$T phone sim profiles --slot 1       # or --slot 2; supported S24/S25 Ultra already in exclusive Takeover
-                                    # read-only profile counts, no identifiers or writes; host-tested, not phone-validated
+$T phone sim status --detail       # One UI SIM state and hosted wifi=cell uplink verdict
+$T phone sim esim                  # One UI inventory only. Native iOS has no isolated eUICC for provisioning
+$T phone sim profiles --slot 1     # or --slot 2; supported S24/S25 Ultra already in exclusive Takeover
+                                   # shared host eUICC counts only, no identifiers or writes; host-tested only
 $T phone sums                      # the staged files' sha256
 $T phone image-check               # the staged manifest.json lists the staged files (switch checks it first; xnuhost.conf skipped)
 $T phone manifest DIR --stage      # DIR's files (a new kernel.kc, kernel.kc.hashes) with the phone's manifest, their entries new
@@ -1908,6 +1910,13 @@ When `oneios-tool build image --patch-sapd` is used, the sapd service and payloa
 and overlay. The builder uses a read-only OS mount and leaves its launchd cache unchanged.
 
 ## 10. Rust tools (`oneios-tool`)
+
+Rebuild the host CLI for the [SIM diagnostics](cellular.md#6-item-3-esim) with
+`cargo build --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool`.
+Run `tools/oneios-tool/target/debug/oneios-tool phone sim esim` beside One UI.
+The revised report separates host subscriptions, native iOS service and hosted uplink sharing.
+No runtime staging, image changes or subscription changes are required. Test the formatter offline with
+`cargo test --locked --offline --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib sim`.
 
 For fresh native iPhone roots, `oneios-tool build ikernel fwprep` builds the host and Android tools
 with the v17 on-demand Passbook jobs. Existing V54 roots use [the phone sync step](#6-on-the-phone).

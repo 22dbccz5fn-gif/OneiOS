@@ -444,9 +444,9 @@ pub enum SimCommand {
         #[arg(long, value_name = "FILE")]
         save: Option<String>,
     },
-    /// Pre-switch eSIM & eUICC readiness check (eUICC state, slot-switch mode, active/stored counts, LPA services)
+    /// Show One UI eUICC state and profile counts. Native iOS eSIM provisioning is unavailable
     Esim,
-    /// Read eSIM profile counts in a running iOS Takeover session (no changes)
+    /// Read shared host eUICC profile counts during Takeover (no changes)
     Profiles {
         /// Physical modem slot to query; this does not select or change the active SIM
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]

@@ -16,7 +16,7 @@
 //! - Each user client connects over `<scratch>/codec.sock` (`OCDC` v1, same-UID `SO_PEERCRED` verified) to
 //!   `xnuhost`'s `codec_link::CodecServer`, which drives OneiOS's existing `bin/oneios-encoder` NDK MediaCodec
 //!   hardware helper lazily for both decode (`H.264`, `HEVC`, `VP9`, `AV1` -> `NV12`) and encode (`H.264`,
-//!   `HEVC` from `NV12`/`P010` frames and iOS 27 HEIC tiles).
+//!   `HEVC` from `NV12`/`P010` frames, packed BGRA streaming frames, and iOS 27 HEIC tiles).
 //! - Decoded frames arrive in the client's isolated `O_RDONLY` shared memfd pool and are transferred into guest
 //!   `420v` `IOSurface`s using a persistent multi-threaded `StripPool` (never single-threaded), wrapped with
 //!   `iosurface::hold` + `iosurface::trap(2)` + `iosurface::trap(3)` + `iosurface::unhold` so `ikernel-gpuhost`
@@ -116,6 +116,7 @@ pub const MSG_ENC_ERROR: u16 = 0x0093;
 
 const MEDIA_PIXFMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const MEDIA_PIXFMT_P010: u32 = u32::from_le_bytes(*b"P010");
+const PIXEL_FORMAT_BGRA: u32 = cc(b"BGRA");
 
 // ---- `ikernel` IOKit Method Request / Response (matches `baseband.rs` idiom) -------------------------------
 
@@ -153,6 +154,7 @@ struct SurfaceLayout {
     alloc_size: u64,
     pixel_format: u32,
     plane_count: u32,
+    /// Plane zero carries the visible layout for a packed BGRA surface.
     planes: [SurfacePlane; 2],
 }
 
@@ -294,6 +296,23 @@ mod host_bridge {
         }
     }
 
+    // Dispatch only needs the format. Leave GPU writeback and the CPU lock to the encoder worker.
+    #[cfg(not(test))]
+    pub fn surface_format(id: u32) -> u32 {
+        let mut props = crate::iosurface::Props::default();
+        let mut base = ptr::null_mut();
+        if !crate::iosurface::hold(id, &mut props, &mut base) {
+            return 0;
+        }
+        crate::iosurface::unhold(id);
+        props.pixel_format
+    }
+
+    #[cfg(test)]
+    pub fn surface_format(id: u32) -> u32 {
+        test_surfaces().lock().unwrap_or_else(PoisonError::into_inner).get(&id).map_or(0, |s| s.layout.pixel_format)
+    }
+
     /// Holds a guest `IOSurface` by ID, locks it for CPU write or read, runs `f(layout, ptr)`,
     /// unlocks it (bumping `kStSeed` and notifying `ikernel-gpuhost` on writable unlock), and unholds it.
     #[cfg(not(test))]
@@ -310,17 +329,34 @@ mod host_bridge {
         let flags = if read_only { 1u64 } else { 0u64 };
         let lock_rc = crate::iosurface::trap(2, &[u64::from(id), flags, 0]);
         let res = if lock_rc == 0 {
+            let plane_zero = if props.plane_count == 0
+                && props.pixel_format == PIXEL_FORMAT_BGRA
+                && props.bytes_per_element == 4
+                && props.element_width == 1
+                && props.element_height == 1
+            {
+                SurfacePlane {
+                    width: props.width,
+                    height: props.height,
+                    offset: props.offset,
+                    bytes_per_row: props.bytes_per_row,
+                }
+            } else if props.plane_count != 0 {
+                SurfacePlane {
+                    width: props.planes[0].width,
+                    height: props.planes[0].height,
+                    offset: props.planes[0].offset,
+                    bytes_per_row: props.planes[0].bytes_per_row,
+                }
+            } else {
+                SurfacePlane::default()
+            };
             let layout = SurfaceLayout {
                 alloc_size: props.alloc_size,
                 pixel_format: props.pixel_format,
                 plane_count: props.plane_count,
                 planes: [
-                    SurfacePlane {
-                        width: props.planes[0].width,
-                        height: props.planes[0].height,
-                        offset: props.planes[0].offset,
-                        bytes_per_row: props.planes[0].bytes_per_row,
-                    },
+                    plane_zero,
                     SurfacePlane {
                         width: props.planes[1].width,
                         height: props.planes[1].height,
@@ -511,7 +547,7 @@ fn with_strip_pool_rows(total_rows: usize, ctx: usize, func: fn(usize, usize, us
     strip_pool().run_rows(total_rows, ctx, func);
 }
 
-// ---- Parallel NV12 / P010 Frame Copy Helpers ---------------------------------------------------------------
+// ---- Parallel Frame Copy and Conversion Helpers ------------------------------------------------------------
 
 struct PlaneCopyCtx {
     src: *const u8,
@@ -679,9 +715,115 @@ fn pack_encoder_rows(ctx: usize, start: usize, end: usize) {
     }
 }
 
+struct BgraPackCtx {
+    src: *const u8,
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_y: *mut u8,
+    dst_uv: *mut u8,
+    coded_width: usize,
+    coefficients: [[i32; 3]; 3],
+}
+
+fn pack_bgra_row_pairs(ctx: usize, start: usize, end: usize) {
+    // SAFETY: the source crop is checked and immutable. Workers own disjoint luma and chroma rows.
+    let ctx = unsafe { &*(ctx as *const BgraPackCtx) };
+    let [y_coeff, cb_coeff, cr_coeff] = ctx.coefficients;
+    let weight = |rgb: [i32; 3], c: [i32; 3]| rgb[0] * c[0] + rgb[1] * c[1] + rgb[2] * c[2];
+    for pair in start..end {
+        let rows = [pair * 2, pair * 2 + 1];
+        let input = rows.map(|y| unsafe {
+            let row = ctx.src.add(y.min(ctx.height - 1) * ctx.src_stride);
+            core::slice::from_raw_parts(row, ctx.width * 4)
+        });
+        let mut luma = rows
+            .map(|y| unsafe { core::slice::from_raw_parts_mut(ctx.dst_y.add(y * ctx.coded_width), ctx.coded_width) });
+        let chroma =
+            unsafe { core::slice::from_raw_parts_mut(ctx.dst_uv.add(pair * ctx.coded_width), ctx.coded_width) };
+        for x in (0..ctx.coded_width).step_by(2) {
+            let columns = [x, x + 1].map(|x| x.min(ctx.width - 1) * 4);
+            let mut rgb_sum = [0; 3];
+            for (src, dst) in input.iter().zip(luma.iter_mut()) {
+                for (i, offset) in columns.into_iter().enumerate() {
+                    let rgb = [i32::from(src[offset + 2]), i32::from(src[offset + 1]), i32::from(src[offset])];
+                    dst[x + i] = (16 + ((weight(rgb, y_coeff) + 128) >> 8)) as u8;
+                    for (sum, sample) in rgb_sum.iter_mut().zip(rgb) {
+                        *sum += sample;
+                    }
+                }
+            }
+            chroma[x] = (128 + ((weight(rgb_sum, cb_coeff) + 512) >> 10)).clamp(16, 240) as u8;
+            chroma[x + 1] = (128 + ((weight(rgb_sum, cr_coeff) + 512) >> 10)).clamp(16, 240) as u8;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_bgra_to_encoder(
+    dst: &mut [u8],
+    coded_w: u32,
+    coded_h: u32,
+    surface: &SurfaceLayout,
+    surface_base: *const u8,
+    origin_x: u32,
+    origin_y: u32,
+    area_w: u32,
+    area_h: u32,
+) -> bool {
+    if surface.plane_count != 0 || coded_w & 1 != 0 || coded_h & 1 != 0 {
+        return false;
+    }
+    let cw = coded_w as usize;
+    let ch = coded_h as usize;
+    let Some(y_bytes) = cw.checked_mul(ch) else { return false };
+    if y_bytes == 0 || y_bytes > dst.len() || y_bytes / 2 > dst.len() - y_bytes {
+        return false;
+    }
+
+    let src = surface.planes[0];
+    let ox = u64::from(origin_x);
+    let oy = u64::from(origin_y);
+    let width = src.width.saturating_sub(ox).min(u64::from(area_w.min(coded_w)));
+    let height = src.height.saturating_sub(oy).min(u64::from(area_h.min(coded_h)));
+    if width == 0 || height == 0 || src.width.checked_mul(4).is_none_or(|row| row > src.bytes_per_row) {
+        return false;
+    }
+    let Some(end) = (oy + height - 1)
+        .checked_mul(src.bytes_per_row)
+        .and_then(|row| row.checked_add(src.offset))
+        .and_then(|row| row.checked_add((ox + width) * 4))
+    else {
+        return false;
+    };
+    if end > surface.alloc_size {
+        return false;
+    }
+    let src_offset = (src.offset + oy * src.bytes_per_row + ox * 4) as usize;
+    // Convert to limited-range NV12. Use BT.709 for HD mirroring and BT.601 for SD.
+    let coefficients = if cw.max(ch) > 720 || cw.min(ch) > 576 {
+        [[47, 157, 16], [-26, -87, 113], [113, -102, -11]]
+    } else {
+        [[66, 129, 25], [-38, -74, 112], [112, -94, -18]]
+    };
+    let (dst_y, dst_uv) = dst.split_at_mut(y_bytes);
+    let ctx = BgraPackCtx {
+        src: unsafe { surface_base.add(src_offset) },
+        src_stride: src.bytes_per_row as usize,
+        width: width as usize,
+        height: height as usize,
+        dst_y: dst_y.as_mut_ptr(),
+        dst_uv: dst_uv.as_mut_ptr(),
+        coded_width: cw,
+        coefficients,
+    };
+    with_strip_pool_rows(ch / 2, (&ctx as *const BgraPackCtx) as usize, pack_bgra_row_pairs);
+    true
+}
+
 /// Packs an area `(origin_x, origin_y, area_w, area_h)` of a guest 2-plane 4:2:0 `IOSurface` into tightly
 /// packed NV12 (`dst_sample_bytes = 1`) or P010 (`dst_sample_bytes = 2`) of size `coded_w x coded_h` using
-/// parallel row strips, repeating edge pixels when `coded_w > area_w` or `coded_h > area_h`.
+/// parallel row strips. Packed BGRA can also be converted to NV12. Any padding repeats edge pixels.
 #[allow(clippy::too_many_arguments)]
 fn copy_surface_to_encoder(
     dst: &mut [u8],
@@ -695,6 +837,10 @@ fn copy_surface_to_encoder(
     area_w: u32,
     area_h: u32,
 ) -> bool {
+    if surface.pixel_format == PIXEL_FORMAT_BGRA {
+        return dst_sample_bytes == 1
+            && copy_bgra_to_encoder(dst, coded_w, coded_h, surface, surface_base, origin_x, origin_y, area_w, area_h);
+    }
     let src_sample_bytes = surface_sample_bytes(surface.pixel_format);
     if src_sample_bytes == 0 || (dst_sample_bytes != 1 && dst_sample_bytes != 2) || surface.plane_count < 2 {
         return false;
@@ -3559,12 +3705,12 @@ impl Client {
             if !s.encoder || s.host_session == 0 {
                 return VT_PARAMETER_ERR;
             }
-            let fmt = host_bridge::with_surface(surfaces[0], true, |l, _| l.pixel_format).unwrap_or(0);
-            if surface_sample_bytes(fmt) == 0 {
+            let fmt = host_bridge::surface_format(surfaces[0]);
+            let sample_bytes = surface_sample_bytes(fmt);
+            if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
                 return VT_PARAMETER_ERR;
             }
-            let is_10bit = surface_sample_bytes(fmt) == 2;
-            (s.width, s.height, is_10bit && !s.ten_bit)
+            (s.width, s.height, sample_bytes == 2 && !s.ten_bit)
         };
         if need_reopen_10bit {
             let err = self.open_encoder_session(uuid, w, h, false, true, false);
@@ -3631,7 +3777,7 @@ impl Client {
         if prev_err != 0 {
             return prev_err;
         }
-        let fmt = host_bridge::with_surface(surfaces[0], true, |l, _| l.pixel_format).unwrap_or(0);
+        let fmt = host_bridge::surface_format(surfaces[0]);
         let sample_bytes = surface_sample_bytes(fmt);
         if sample_bytes == 0 {
             return VT_PARAMETER_ERR;
@@ -4027,6 +4173,8 @@ mod tests {
         d
     }
 
+    const TEST_BGRA_FRAME_ID: i64 = 501;
+
     /// Starts a mock `codec_link` server answering HELLO (4 decoders + 2 encoders), OPEN, FEED -> FRAME,
     /// DRAIN -> EOS, ENC_OPEN, ENC_FEED -> ENC_CODED, ENC_DRAIN -> ENC_EOS.
     fn spawn_mock_host(path: &str) -> std::thread::JoinHandle<()> {
@@ -4115,6 +4263,12 @@ mod tests {
                     }
                     MSG_ENC_FEED => {
                         let pts = i64::from_le_bytes(p[0..8].try_into().unwrap());
+                        if pts == TEST_BGRA_FRAME_ID {
+                            let (luma, chroma) = p[12..].split_at(128 * 128);
+                            assert!(luma.iter().all(|&v| v == 82));
+                            assert_eq!(chroma.len(), 128 * 64);
+                            assert!(chroma.chunks_exact(2).all(|pair| pair == [90, 240]));
+                        }
                         // Emit Annex-B H.264 SPS + PPS + IDR slice.
                         let mut coded = Vec::new();
                         coded.extend_from_slice(&pts.to_le_bytes());
@@ -4464,11 +4618,54 @@ mod tests {
         r_eemt.s32(cc(b",err"), 0);
         send_guest_msg(handle, send_addr, &r_eemt.into_bytes(), &[]);
 
-        // Read-only encode lock must NOT bump kStSeed.
-        assert_eq!(host_bridge::test_surfaces().lock().unwrap().get(&surf_id).unwrap().seed, 7);
+        // Submit a packed compositor frame on the same streaming session.
+        let bgra_surface = 9004;
+        let pixels = [0, 0, 255, 255].repeat(128 * 128);
+        host_bridge::test_surfaces().lock().unwrap().insert(
+            bgra_surface,
+            host_bridge::TestSurface {
+                layout: SurfaceLayout {
+                    alloc_size: pixels.len() as u64,
+                    pixel_format: PIXEL_FORMAT_BGRA,
+                    plane_count: 0,
+                    planes: [
+                        SurfacePlane { width: 128, height: 128, offset: 0, bytes_per_row: 512 },
+                        SurfacePlane::default(),
+                    ],
+                },
+                pixels,
+                seed: 7,
+                locks: 0,
+                unlocks: 0,
+            },
+        );
+        let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 6);
+        frame.s64(cc(b",frm"), TEST_BGRA_FRAME_ID);
+        frame.para(cc(b",pts"), cc(b"=tim"), &[0; 24]);
+        frame.uuid(cc(b",uui"), &[0x55; 16]);
+        send_guest_msg(handle, send_addr, &frame.into_bytes(), &[bgra_surface]);
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
+        let eemt = dequeue_guest(queue_addr);
+        let header = parse_vt_header(&eemt).unwrap();
+        assert_eq!(header.msg_type, cc(b"Eemt"));
+        assert_eq!(param_s64(&eemt, cc(b",frm")), Some(TEST_BGRA_FRAME_ID));
+        assert_eq!(param_s32(&eemt, cc(b",err")), Some(0));
+        assert!(find_param(&eemt, cc(b",sbf")).is_some());
+        let mut reply = VtWriter::new(cc(b"Eemt"), FLAG_GUEST_REPLY, &uuid, header.request);
+        reply.s32(cc(b",err"), 0);
+        send_guest_msg(handle, send_addr, &reply.into_bytes(), &[]);
+
+        // Only the worker locks pixels. Reading either surface keeps the IOSurface seed.
+        {
+            let surfaces = host_bridge::test_surfaces().lock().unwrap();
+            for id in [surf_id, bgra_surface] {
+                let surface = &surfaces[&id];
+                assert_eq!((surface.seed, surface.locks, surface.unlocks), (7, 1, 1));
+            }
+        }
 
         // `ecfr` drains cleanly.
-        send_guest_msg(handle, send_addr, &VtWriter::new(cc(b"ecfr"), FLAG_REQUEST, &uuid, 6).into_bytes(), &[]);
+        send_guest_msg(handle, send_addr, &VtWriter::new(cc(b"ecfr"), FLAG_REQUEST, &uuid, 7).into_bytes(), &[]);
         let r_ecfr = dequeue_guest(queue_addr);
         assert_eq!(parse_vt_header(&r_ecfr).unwrap().msg_type, cc(b"ecfr"));
         assert_eq!(param_s32(&r_ecfr, cc(b",err")), Some(0));
@@ -4582,6 +4779,40 @@ mod tests {
 
         assert_eq!(close_user_client(handle), kIOReturnSuccess);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn bgra_encoder_crop_respects_visible_offset_and_stride() {
+        let mut src = vec![0xfb; 8 + 4 * 20];
+        let red = [0, 0, 255, 1];
+        let blue = [255, 0, 0, 2];
+        let white = [255, 255, 255, 3];
+        let black = [0, 0, 0, 4];
+        let green = [0, 255, 0, 5];
+        for (y, row) in [[red, red, blue], [red, red, blue], [white, black, green]].iter().enumerate() {
+            for (x, pixel) in row.iter().enumerate() {
+                let at = 8 + (y + 1) * 20 + (x + 1) * 4;
+                src[at..at + 4].copy_from_slice(pixel);
+            }
+        }
+        let mut layout = SurfaceLayout {
+            alloc_size: src.len() as u64,
+            pixel_format: PIXEL_FORMAT_BGRA,
+            plane_count: 0,
+            planes: [SurfacePlane { width: 4, height: 4, offset: 8, bytes_per_row: 20 }, SurfacePlane::default()],
+        };
+        let mut dst = [0; 24];
+        assert!(copy_surface_to_encoder(&mut dst, 1, 4, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
+        assert_eq!(&dst[..16], &[82, 82, 41, 41, 82, 82, 41, 41, 235, 16, 144, 144, 235, 16, 144, 144]);
+        assert_eq!(&dst[16..], &[90, 240, 240, 110, 128, 128, 54, 34]);
+
+        assert!(!copy_surface_to_encoder(&mut dst[..23], 1, 4, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
+        assert!(!copy_surface_to_encoder(&mut dst, 1, 3, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
+        assert!(!copy_surface_to_encoder(&mut dst, 2, 4, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
+        layout.planes[0].offset = u64::MAX;
+        assert!(!copy_surface_to_encoder(&mut dst, 1, 4, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
+        layout.planes[0] = SurfacePlane { width: 4, height: 4, offset: 8, bytes_per_row: 15 };
+        assert!(!copy_surface_to_encoder(&mut dst, 1, 4, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
     }
 
     #[test]

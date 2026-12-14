@@ -303,6 +303,11 @@ event ring and a separate IPv6 link-local packet path over Wonder. See [native A
 iKernel translates terminal settings through Linux's `termios2` ioctls so Darwin applications
 can retain separate input and output baud rates across supported libc versions.
 
+The native VideoToolbox bridge accepts packed BGRA compositor frames for 8-bit streaming encode.
+It converts the visible area to video-range NV12 on the existing parallel workers and locks the
+surface only when the worker needs pixels. A host H.264 round trip verifies the NV12 input and
+guest reply. AirPlay mirroring still needs a compatible receiver test.
+
 ### iDroid backports
 
 The native runtime carries selected changes from

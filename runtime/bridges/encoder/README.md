@@ -6,6 +6,10 @@ Owner: the encoder agent. The iOS/guest side: `kernel/patches/oneios-hosted/code
 `docs/hardware.md` section 7g ("Video encoder"). This is the host end of iOS's paravirtualized VideoToolbox
 encoder, so CMPhoto writes HEIC: chronod's widget snapshots, screenshots, the photo library (then video later).
 
+The native iKernel VideoToolbox bridge converts packed BGRA compositor frames to NV12 before
+submitting 8-bit streaming input to this helper. The conversion respects the IOSurface's crop,
+stride, and visible offset and uses parallel strips. See [native runtime](../../../docs/native-runtime.md).
+
 **State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
 (the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).
 The Android build (`encctl`, the helper, the device library) builds on the Linux PC with NDK r28c and is in the

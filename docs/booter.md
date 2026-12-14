@@ -2015,8 +2015,8 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   finished reading the buffer into DDIC GRAM — tear-free buffer release without `RETIRE_FENCE`'s premature `wr_ptr_irq`
   wakeup, with `RETIRE_FENCE` as fallback; `max_inflight = 2`, NO `OUT_FENCE_PTR` and NO `PAGE_FLIP_EVENT`), Commit N+1
   enters hardware ahead of TE while Commit N transfers so scanout sustains `120 Hz` (`8.33 ms`). Using
-  `ATOMIC_ALLOW_MODESET` (instead of legacy `SETCRTC`) forces Qualcomm `msm_drm` / Samsung `mcd_panel` LTPO panels to
-  switch out of idle One UI's 30 Hz/60 Hz VRR rate into 120 Hz; if `/sys/class/lcd/panel/vrr` still reports a lower rate
+  `ATOMIC_ALLOW_MODESET` on Qualcomm `msm_drm` requests the 120 Hz mode when One UI left the panel in a 30 Hz or
+  60 Hz mode. If `/sys/class/lcd/panel/vrr` still reports a lower configured rate
   after the first modeset (for example if DRM's cached CRTC mode already matched via `drm_mode_equal`), `drm_init`
   performs a same-resolution alternate-rate bounce (`bounce -> target`) so `dsi_display_set_mode` reprograms the DDIC to
   the target refresh rate. On non-Qualcomm atomic drivers without connector `RETIRE_FENCE`, `Present::Atomic` falls back
@@ -2070,10 +2070,14 @@ The `blk.rs` flush counts and times count every `fdatasync`, whichever side (vCP
   late but keeps both the previous front buffer and the target pinned. If there is still no completion at 1 s,
   or the event source fails, the runtime returns to Android without reusing either. An EBUSY (a commit of the driver's own, which sends no event) leaves the frame ready and retries after 4 ms (or sooner
   if a prior flip event arrives), and `drm_show` wakes `xh-drm-flip` whenever a flip is queued so its deadline is
-  always armed. On Samsung LTPO panels (`/sys/class/lcd/panel/{vrr,vrr_lfd}`), `drm_init` logs the panel's VRR mode
-  and hardware LFD range (`display: panel VRR: ...`, silent no-op on non-Samsung panels) and, unless
-  `ONEIOS_DISPLAY_VRR=off` or `display-vrr=off` is set, clears any stuck `client=disp` LFD cap and restores the
-  original state on `display::close` (strictly read-only on unknown formats; never touches `/sys/power`). On
+  always armed. On Samsung LTPO panels, `drm_init` reads `/sys/class/lcd/panel/{vrr,vrr_lfd}` once for the
+  initial mode and normal LFD policy (`display: panel VRR:`). The control link's `display.vrr` is true for a
+  variable normal range, false for a fixed one and unknown without a valid mode and range. Neither field
+  measures physical refresh. The [SM-S928 block format](hardware.md#s24-ultra-panel-policy-boot-35)
+  stays read-only, including during AOD and wake. Only a single legacy inline `client=disp, scope=normal`
+  divider row with zero scalability and valid mode and range is eligible for automatic cap clearing.
+  After a successful write the cached range is invalid and `display::close` restores the saved request.
+  `ONEIOS_DISPLAY_VRR=off` or `display-vrr=off` disables those legacy writes. On
   `display::close`, `Drm.closed` is set before `DROP_MASTER` and `xh-drm-flip` is woken to exit cleanly so neither the
   flip nor copy thread issues KMS ioctls after master hand-back. Only a flip
   the driver refuses for good steps down, once and logged: to a `SETCRTC` a frame (a whole commit, which a

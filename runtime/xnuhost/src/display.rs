@@ -818,13 +818,13 @@ pub fn is_headless() -> bool {
     DISPLAY.get().is_some_and(|d| d.backend == DisplayBackend::Shm && d.headless.load(Ordering::Acquire))
 }
 
-/// Whether the DRM display backend established hardware Samsung LTPO VRR / LFD (`Some(true)`), or `None` when
-/// unavailable or not using DRM.
+/// Whether the normal LFD policy at DRM initialization allows a variable range.
+/// Unknown without a valid result. This is not a measurement of physical refresh.
 pub fn panel_vrr_active() -> Option<bool> {
     DISPLAY
         .get()
         .and_then(|d| d.drm.as_ref())
-        .and_then(|drm| drm.lock().unwrap_or_else(|e| e.into_inner()).panel_vrr.as_ref().map(|_| true))
+        .and_then(|drm| drm.lock().unwrap_or_else(|e| e.into_inner()).panel_vrr.as_ref()?.variable)
 }
 
 impl Client {
@@ -3268,15 +3268,8 @@ fn panel_native(treble: bool) -> Option<PanelMode> {
     None
 }
 
-/// Samsung LTPO panel VRR / LFD integration (`/sys/class/lcd/panel/{vrr,vrr_lfd}`).
-///
-/// On Samsung Galaxy S24 Ultra (`display=drm` in `1440x3120x120xcmdHS` command mode), the DDIC runs hardware LTPO LFD
-/// (`1.0hz ~ 120.0hz`) automatically whenever the host stops submitting frames while iOS runs fixed 120 Hz
-/// (`sheng-vsync-fixed=1`, instant ~8 ms touch-to-frame response). On DRM init this reads and logs `vrr` and `vrr_lfd`
-/// (silent no-op on non-Samsung devices). In `auto` mode (`ONEIOS_DISPLAY_VRR=auto`, the default; `off` disables
-/// writes), if `client=disp` in `vrr_lfd` was left stuck capped by One UI (`fix`, `min_div`, or `max_div` non-zero),
-/// it clears that cap so DDIC hardware LFD scales 1..120 Hz freely and restores the exact prior state on exit.
-/// Strictly read-only on unknown formats or non-Samsung panels; never touches `/sys/power`.
+/// Samsung LTPO policy. On SM-S928, vrr_show reports the mode and vrr_lfd_show calls
+/// ss_get_lfd_div for each scope. Neither measures the panel's internal refresh cadence.
 mod panel_vrr {
     use std::path::{Path, PathBuf};
     use xh_core::{loge, logi};
@@ -3285,17 +3278,16 @@ mod panel_vrr {
 
     const DEFAULT_DIR: &str = "/sys/class/lcd/panel";
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(super) struct LfdClient {
-        pub scope: String,
-        pub fix: u32,
-        pub min_div: u32,
-        pub max_div: u32,
+    struct LfdClient {
+        fix: u32,
+        min_div: u32,
+        max_div: u32,
     }
 
     pub(super) struct PanelVrr {
         lfd_path: PathBuf,
         restore: Option<String>,
+        pub(super) variable: Option<bool>,
     }
 
     /// Whether host-side Samsung LTPO LFD uncap is enabled (`ONEIOS_DISPLAY_VRR=auto|off`, default `auto`; also
@@ -3323,11 +3315,14 @@ mod panel_vrr {
     pub(super) fn parse_vrr(text: &str) -> Option<(u32, u32)> {
         let mut it = text.split_whitespace();
         let hz = it.next()?.parse::<u32>().ok()?;
-        let mode = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        (hz > 0).then_some((hz, mode))
+        let mode = match it.next() {
+            Some(s) => s.parse::<u32>().ok()?,
+            None => 0,
+        };
+        (hz > 0 && it.next().is_none()).then_some((hz, mode))
     }
 
-    /// Reads the panel's current VRR refresh rate in Hz from `/sys/class/lcd/panel/vrr`, or `None` on non-Samsung
+    /// Reads the configured panel mode in Hz from `/sys/class/lcd/panel/vrr`, or `None` on non-Samsung
     /// panels / unreadable sysfs.
     pub(super) fn read_vrr_hz() -> Option<u32> {
         read_vrr_hz_at(Path::new(DEFAULT_DIR))
@@ -3338,56 +3333,44 @@ mod panel_vrr {
         parse_vrr(&raw).map(|(hz, _)| hz)
     }
 
-    /// Whether `current_vrr_hz` (from `/sys/class/lcd/panel/vrr`) is strictly below `target_hz`, indicating the panel
-    /// DDIC stayed at a lower VRR rate after an initial modeset and needs an alternate-rate bounce commit.
+    /// Retry a modeset if the configured VRR mode is still below the target.
     pub(super) fn needs_modeset_bounce(current_vrr_hz: Option<u32>, target_hz: u32) -> bool {
         matches!(current_vrr_hz, Some(hz) if hz > 0 && target_hz > 0 && hz < target_hz)
     }
 
-    /// Extracts the summary line (e.g. `scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2`) from `vrr_lfd`.
+    /// AOD dimming keeps the normal mode. LPM and HMD limits belong to separate scopes.
     pub(super) fn parse_lfd_summary(text: &str) -> Option<String> {
-        let line = text
-            .lines()
-            .map(str::trim)
-            .find(|l| l.contains("LFD freq:"))
-            .or_else(|| text.lines().map(str::trim).find(|l| l.starts_with("scope=normal")))
-            .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))?;
-        Some(line.to_owned())
+        let results = text.split_once("[result]").map_or(text, |(_, rows)| rows);
+        let mut normal = results.lines().map(str::trim).filter(|l| l.starts_with("scope=normal: LFD freq: "));
+        let line = normal.next()?;
+        normal.next().is_none().then(|| line.to_owned())
     }
 
-    /// Parses the `client=disp` row in Samsung `mcd_panel` `vrr_lfd` output, if present and well-formed.
-    pub(super) fn parse_lfd_disp_client(text: &str) -> Option<LfdClient> {
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let tokens: Vec<&str> =
-                line.split(|c: char| c.is_whitespace() || c == ',' || c == ':').filter(|t| !t.is_empty()).collect();
-            let is_disp = tokens.contains(&"client=disp") || tokens.first() == Some(&"disp");
-            if !is_disp {
-                continue;
-            }
-            let mut scope = "normal";
-            let mut fix = None;
-            let mut min_div = None;
-            let mut max_div = None;
-            for tok in tokens {
-                if let Some((k, v)) = tok.split_once('=') {
-                    match k {
-                        "scope" if v == "normal" || v == "all" => scope = v,
-                        "fix" => fix = v.parse::<u32>().ok(),
-                        "min_div" => min_div = v.parse::<u32>().ok(),
-                        "max_div" => max_div = v.parse::<u32>().ok(),
-                        _ => {}
-                    }
-                }
-            }
-            if let (Some(fix), Some(min_div), Some(max_div)) = (fix, min_div, max_div) {
-                return Some(LfdClient { scope: scope.to_owned(), fix, min_div, max_div });
-            }
+    fn variable_range(line: &str) -> Option<bool> {
+        let (freq, div) = line.strip_prefix("scope=normal: LFD freq: ")?.split_once(", div: ")?;
+        let (low, high) = freq.strip_suffix("hz")?.split_once("hz ~ ")?;
+        let (low, high) = (low.parse::<f32>().ok()?, high.parse::<f32>().ok()?);
+        let (slow, fast) = div.split_once(" ~ ")?;
+        let (slow, fast) = (slow.parse::<u32>().ok()?, fast.parse::<u32>().ok()?);
+        (low > 0.0 && low <= high && high.is_finite() && fast > 0 && fast <= slow && (low < high) == (fast < slow))
+            .then_some(low < high)
+    }
+
+    /// Only the legacy inline, normal-scope divider ABI can be restored by our command.
+    /// Samsung's S928 block format uses min=/max= instead. Never reinterpret it or
+    /// fall back to normal for an unknown, missing, LPM, HMD or all-scope request.
+    fn parse_lfd_disp_client(text: &str) -> Option<LfdClient> {
+        if text.contains("[result]") || text.contains("- client:") {
+            return None;
         }
-        None
+        let mut rows = text.lines().map(str::trim).filter(|line| line.starts_with("client=disp"));
+        let row = rows.next()?.strip_prefix("client=disp, scope=normal: fix=")?;
+        if rows.next().is_some() {
+            return None;
+        }
+        let (fix, div) = row.split_once(", scalability=0, min_div=")?;
+        let (min_div, max_div) = div.split_once(", max_div=")?;
+        Some(LfdClient { fix: fix.parse().ok()?, min_div: min_div.parse().ok()?, max_div: max_div.parse().ok()? })
     }
 
     impl PanelVrr {
@@ -3402,25 +3385,28 @@ mod panel_vrr {
             if vrr_raw.is_none() && lfd_raw.is_none() {
                 return None; // non-Samsung panel: silent no-op
             }
-            let vrr_desc = match vrr_raw.as_deref().and_then(parse_vrr) {
+            let mode = vrr_raw.as_deref().and_then(parse_vrr);
+            let vrr_desc = match mode {
                 Some((hz, mode)) => format!("{} Hz (mode {})", hz, mode),
                 None => vrr_raw.as_deref().map_or_else(|| "none".into(), |s| s.trim().to_owned()),
             };
-            let lfd_desc = lfd_raw.as_deref().and_then(parse_lfd_summary).unwrap_or_else(|| "none".into());
+            let lfd_desc =
+                lfd_raw.as_deref().and_then(parse_lfd_summary).unwrap_or_else(|| "normal LFD unknown".into());
+            let variable = mode.and_then(|_| variable_range(&lfd_desc));
             let mode_str = if auto { "auto" } else { "off" };
             let mut restore = None;
-            if auto {
+            if auto && variable.is_some() {
                 if let Some(disp) = lfd_raw.as_deref().and_then(parse_lfd_disp_client) {
                     if disp.fix != 0 || disp.min_div != 0 || disp.max_div != 0 {
-                        let unlock = format!("client=disp scope={} fix=0 min_div=0 max_div=0\n", disp.scope);
+                        let unlock = "client=disp scope=normal fix=0 min_div=0 max_div=0\n";
                         let orig = format!(
-                            "client=disp scope={} fix={} min_div={} max_div={}\n",
-                            disp.scope, disp.fix, disp.min_div, disp.max_div
+                            "client=disp scope=normal fix={} min_div={} max_div={}\n",
+                            disp.fix, disp.min_div, disp.max_div
                         );
                         match std::fs::write(&lfd_path, unlock.as_bytes()) {
                             Ok(()) => {
                                 logi!(
-                                    "display: panel VRR: {}; {}; display-vrr=auto (cleared client=disp cap fix={} min_div={} max_div={}; will restore on exit)",
+                                    "display: panel VRR: {}; {}; display-vrr=auto (requested client=disp uncap fix={} min_div={} max_div={}; will restore on exit)",
                                     vrr_desc,
                                     lfd_desc,
                                     disp.fix,
@@ -3438,17 +3424,19 @@ mod panel_vrr {
                                 );
                             }
                         }
-                        return Some(PanelVrr { lfd_path, restore });
+                        // A successful store invalidates the original range.
+                        let variable = if restore.is_some() { None } else { variable };
+                        return Some(PanelVrr { lfd_path, restore, variable });
                     }
                 }
             }
             logi!(
-                "display: panel VRR: {}; {} (display-vrr={}, hardware LTPO LFD active)",
+                "display: panel VRR: {}; {} (display-vrr={}, policy only, physical refresh unknown)",
                 vrr_desc,
                 lfd_desc,
                 mode_str
             );
-            Some(PanelVrr { lfd_path, restore })
+            Some(PanelVrr { lfd_path, restore, variable })
         }
 
         pub(super) fn restore(&mut self) {
@@ -3461,6 +3449,43 @@ mod panel_vrr {
             }
         }
     }
+}
+
+#[test]
+fn samsung_normal_lfd_policy_is_distinct_from_other_scopes_and_scan_rate() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("xnuhost-lfd-policy-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("vrr"), "120 1\n").unwrap();
+    let path = dir.join("vrr_lfd");
+    let normal = "scope=normal: LFD freq: 1.0hz ~ 120.0hz, div: 240 ~ 2";
+    let other = "scope=lpm: LFD freq: 1.0hz ~ 30.0hz, div: 30 ~ 1\nscope=hmd: LFD freq: 10.0hz ~ 120.0hz, div: 24 ~ 2";
+    let clients = "- client: disp\nscope=normal: \n- client: aod\nscope=normal: scalability=6 \n[result]";
+    let check = |text: &str, expected| {
+        fs::write(&path, text).unwrap();
+        let mut panel = panel_vrr::PanelVrr::init_at(&dir, true).unwrap();
+        assert_eq!(panel.variable, expected, "{text}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        panel.restore();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    };
+    check(&format!("{clients}\n{normal}\n{other}"), Some(true));
+    check(&format!("{clients}\n{other}\n{normal}"), Some(true));
+    check(&format!("{clients}\n{other}"), None);
+    check(&format!("{normal}\n{normal}"), None);
+    check("scope=normal: LFD freq: 120.0hz ~ 120.0hz, div: 2 ~ 2", Some(false));
+    check("scope=normal: LFD freq: 120.0hz ~ 1.0hz, div: 2 ~ 240", None);
+    let cap = "client=disp, scope=normal: fix=3, scalability=0, min_div=2, max_div=4";
+    for scope in ["lpm", "hmd", "all", "unknown"] {
+        check(&format!("{normal}\n{}", cap.replace("normal", scope)), Some(true));
+    }
+    check(&format!("{normal}\n{cap}\n{cap}"), Some(true));
+    check(&format!("{clients}\n{normal}\n{cap}"), Some(true));
+    check(&format!("{normal}\n{}", cap.replace("scalability=0", "scalability=6")), Some(true));
+    fs::write(dir.join("vrr"), "30 malformed").unwrap();
+    check(&format!("{normal}\n{cap}"), None);
+    assert_eq!(panel_vrr::read_vrr_hz_at(&dir), None);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// The optional SDE crop is centered on the same pixels as the normal copy path, so a

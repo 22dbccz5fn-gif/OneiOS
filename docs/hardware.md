@@ -5950,3 +5950,40 @@ apart. The native brightness worker now coalesces instantaneous nonzero linear
 levels on an active AOD-capable panel for up to 8 ms. The regression replays
 that pair and checks for a single panel write. Power and thermal caps remain
 immediate. Sixteen bridge and four native brightness tests passed.
+
+### S24 Ultra panel policy, Boot 35
+
+On 2026-12-14 the SM-S928B requested dimmed AOD at 319946.659 and woke at
+319985.657. The SDE one-second samples showed zero new frames while locked,
+119.8 FPS after wake and zero again during the second lock. The GPU log
+recorded one present in 48.03 seconds at 320184.455. All three snapshots
+showed `vrr=120 1`, `alpm=0` and normal LFD limits of 1–120 Hz. **Physical
+1 Hz remains unverified.**
+
+The loaded Samsung `msm_drm.ko` matched the local firmware module by GNU
+build ID `cb7b050b2ffb62f3adbe083ca58312ef9f0fab44`. Its `vrr_show` reports
+the configured mode. `vrr_lfd_show` calls `ss_get_lfd_div` to calculate limits
+for normal, LPM and HMD separately. The full client dump showed an empty
+`disp` block and `aod` requesting `scalability=6` in normal scope. There was
+no display-client cap to clear. The store parses `min=` and `max=` and has
+no parser for the legacy divider keys. The runtime leaves this interface and ALPM
+alone. `te_check` samples a GPIO and exposes no panel data-refresh counter.
+
+For physical confirmation, use a documented panel counter that counts pixel
+data refreshes during self-refresh, or a calibrated external measurement.
+For an optical test, record a static lit patch with a fast photodiode and
+oscilloscope across active display, settled AOD and wake. First validate a
+refresh-specific signal against known rates on the same panel, separating
+it from PWM and skip-frame emission. Require repeated approximately one-second
+intervals during a stretch with no host presents. If the signal cannot
+distinguish refresh from emission, the result is inconclusive. See the
+[LTPO refresh and skip-frame measurements](https://www.nature.com/articles/s41598-025-96847-1).
+
+Boot 35 delivered the same AOD transition through IDPW and `brightness.sock`
+at 319946.659 and in reverse order at 320031.441. The bridge now wakes its
+worker once per AOD entry and compares linear brightness and the squared
+slider cap in panel units on wake. Repeated On requests still wake touch.
+Host tests passed for 66 display, 17 bridge and four native brightness cases.
+These changes were not booted on the phone. On the next runtime boot, check
+for one `brightness: iOS's display aod` per lock, a 120 Hz request on wake,
+restored brightness and touch, and unchanged Samsung client requests.

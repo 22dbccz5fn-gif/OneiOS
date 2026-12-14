@@ -793,6 +793,50 @@ fn temporary_output_cap_preserves_latest_linear_brightness_on_wake() {
 }
 
 #[test]
+fn paired_aod_edges_preserve_linear_wake_target_and_output_cap() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("paired-aod");
+    let panel = tmp.path("panel0-backlight");
+    mkdir(&panel);
+    put(&panel, "max_brightness", "12750\n");
+    put(&panel, "brightness", "9000\n");
+    let (sent, received) = std::sync::mpsc::channel();
+    let b = Bright::open(&Options {
+        backend: Backend::Samsung,
+        device_model: Some("SM-S928B".into()),
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("no-touch")),
+        lcd_dir: Some(tmp.path("no-lcd")),
+        no_als: true,
+        trace: Some(Arc::new(move |event, value| {
+            if event == "panel" {
+                sent.send(value.parse::<u32>().unwrap()).unwrap();
+            }
+        })),
+        ..Options::default()
+    })
+    .unwrap();
+    let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+    let log = crate::log::Capture::start();
+    for (first, second) in [("IDPW", "brightness.sock"), ("brightness.sock", "IDPW")] {
+        b.set_native(9303, true, 0);
+        assert_eq!(next(), map(9303, true, 1, 12750));
+        b.display_aod(Some(first));
+        b.display_aod(Some(second));
+        assert_eq!(next(), map(AOD_DIM_LEVEL_DEFAULT, false, 1, 12750));
+        b.set_output_cap(Some(6000));
+        b.set_native(1499, true, 0);
+        b.display(true, Some("wake"));
+        assert_eq!(next(), map(6000, false, 1, 12750));
+        b.set_output_cap(None);
+        assert_eq!(next(), map(1499, true, 1, 12750));
+    }
+    assert_eq!(log.texts().iter().filter(|line| line.contains("display aod (")).count(), 2);
+    b.close();
+    assert_eq!(next(), 9000);
+}
+
+#[test]
 fn oled_aod_gating_and_three_state_power_transitions() {
     let _hw = crate::hw::settings_lock();
     let tmp = Tmp::new("oled-aod");

@@ -224,3 +224,12 @@ While an AOD-capable panel is on, nonzero instantaneous linear targets share
 an 8 ms deadline from the first request. Later requests replace the target
 without extending that deadline. Zero, fades, power transitions and output
 cap changes bypass batching. Hosted callers still use `Bright::set`.
+
+IDPW and the native brightness socket can deliver the same OLED AOD entry
+in either order. The first request schedules dimming. Repeats leave the
+pending work intact. On wake the bridge compares the latest target and
+the squared AOD slider ceiling in panel units. A new linear target above
+that ceiling survives wake, even if its numeric level is below 4096.
+The separate output cap remains in force until cleared. Repeated On requests
+still wake the touch controller. This bridge controls brightness only and
+does not select a physical panel refresh rate.

@@ -881,11 +881,17 @@ impl Bright {
     pub fn display_power(&self, mode: DisplayPower, why: Option<&str>) {
         let requested_aod_blocked = mode == DisplayPower::Aod && !self.info.aod_supported;
         let effective = if requested_aod_blocked { DisplayPower::Off } else { mode };
-        DISPLAY_POWER.store(effective as u8, Ordering::Relaxed);
-        DISPLAY_ON.store(effective != DisplayPower::Off, Ordering::Relaxed);
         {
             let mut s = lock(&self.panel.state);
             let prev = s.power;
+            // IDPW and brightness.sock can deliver the same AOD edge in either order. Serialize
+            // publication with the worker state and leave the first edge's pending work intact.
+            // Repeated On requests still need to wake the touch IC.
+            if effective == DisplayPower::Aod && prev == DisplayPower::Aod {
+                return;
+            }
+            DISPLAY_POWER.store(effective as u8, Ordering::Relaxed);
+            DISPLAY_ON.store(effective != DisplayPower::Off, Ordering::Relaxed);
             s.batch_until = None;
             s.power = effective;
             s.display_on = effective != DisplayPower::Off;
@@ -918,9 +924,8 @@ impl Bright {
                         s.target = s.lit_level;
                         s.linear = s.lit_linear;
                     }
-                    let cap_changed = s.aod_cap != Some(self.panel.aod_dim_level);
                     s.aod_cap = Some(self.panel.aod_dim_level);
-                    if self.info.panel && (cap_changed || prev == DisplayPower::Off) {
+                    if self.info.panel {
                         s.from = s.level;
                         s.fade_ms = 0;
                         s.started = Instant::now();
@@ -943,7 +948,11 @@ impl Bright {
                     } else if prev == DisplayPower::Aod && self.info.panel {
                         // Restore pre-AOD active brightness if iOS dimmed down to AOD level and hasn't sent a
                         // fresh active brightness yet; always clear the AOD cap immediately.
-                        if s.lit_level != 0 && s.target <= self.panel.aod_dim_level {
+                        // The cap uses the squared slider curve. A linear target can be well
+                        // above that ceiling even when its raw number is smaller than the cap.
+                        let target = map(s.target, s.linear, self.panel.floor, self.panel.ceiling);
+                        let cap = map(self.panel.aod_dim_level, false, self.panel.floor, self.panel.ceiling);
+                        if s.lit_level != 0 && target <= cap {
                             s.target = s.lit_level;
                             s.linear = s.lit_linear;
                         }

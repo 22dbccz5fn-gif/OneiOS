@@ -2643,8 +2643,18 @@ display-off. Boot 34 still recorded a late present at 319578.119 with the boost 
 The 30-second unlocked gesture averaged 114.54 FPS over 28 complete windows. The lowest
 window was 100.99 FPS. Two earlier drags without unlocking did not sustain animation.
 Boots 33 and 34 both received two linear brightness targets 1 ms apart at the delayed
-present. The native panel worker now coalesces that pair within 8 ms. Whether this
-changes the delay requires repeated lock measurements.
+present. The native panel worker now coalesces that pair within 8 ms.
+
+On the S24 Ultra, Boot 35 ran `oneios-tool phone ikernel bench --unlock --seconds 30` twice.
+The first drag averaged 105.18 FPS over 27 complete windows (lowest 77.23), and the
+repeat averaged 97.62 over 28 (lowest 87.00). Neither reported scanout drops or
+release waits. The first lock produced no 50 ms warning. During the repeat, the SoC
+reached 96.9 °C and thermal pressure became heavy. Six presents exceeded 50 ms
+between 320029.334 and 320030.088 during the second lock. The two changes
+[covering power-key transitions](https://github.com/akshaynexus/OneiOS/commit/27c2f8cf) and
+[combining brightness writes](https://github.com/akshaynexus/OneiOS/commit/ad836718)
+do not eliminate the stall. These runs had different thermal conditions and do
+not isolate the performance effect of either change.
 
 ### Radeon AIR shader reuse and persistent cache
 

@@ -450,3 +450,11 @@ normal stop and an engine failure.
 The final matched run measures sustained native-resolution KMS presentations,
 touch-to-frame latency, app launch and close timing, swap, CPU and GPU time,
 Wi-Fi throughput and thermal behavior before requesting a default change.
+
+### Boot 35 display startup verification
+
+On the S24 Ultra the first Chrono child logged `chronod startup: BackBoard swaps ready`
+at 319894.127. No Chrono abort followed during the first lock and wake. The AOD
+request lasted 38.998 seconds and the active display controller then measured 119.8 FPS.
+The two locked samples had an unchanged frame retirement timestamp and zero new
+frames. Physical self-refresh remains unmeasured.

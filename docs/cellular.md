@@ -475,8 +475,16 @@ On the next boot, compare `PowerOnModem on=1` with `radio power requested -> onl
 The latter should occur once per uninterrupted startup by that task. Guest interface opens
 and QMUX traffic remain separate checks.
 
-The retry change is host-tested only. `cd runtime/ikernel && cargo test --locked` passed
+The retry change ran on the S24 Ultra in Boot 35. `cd runtime/ikernel && cargo test --locked` passed
 248 tests, including the socket test counting requests across new platform handles,
 a second task, NAS loss and recovery, and power-off. From the root,
 `oneios-tool build ikernel rust --out out/bb33/retry` built the Android binary.
 Only `bin/ikernel` needs to change on the synced Boot 34 root.
+
+Boot 35 confirmed [request coalescing](https://github.com/akshaynexus/OneiOS/commit/2e49271e).
+Fifteen guest power requests reached the bridge as one host online request. NAS was
+available at 319889.238. The manager changed from 0 to 1 at 319978.242, 90.067 seconds
+after entering 0. No guest PCI interface opened for QMUX1 or QMUX2. The working
+host transport therefore remains insufficient for iOS registration. The device had
+no active subscription. This limits carrier testing but does not establish the cause
+of the missing interface open. No firmware download or simulated registration was used.

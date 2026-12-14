@@ -2183,9 +2183,6 @@ mod tests {
                     peer.write_all(&st).unwrap();
                 } else if req[4] == MSG_POWER {
                     power_modes.push(req[8]);
-                    if power_modes.len() == 5 {
-                        break;
-                    }
                 }
             }
             power_modes
@@ -2240,6 +2237,18 @@ mod tests {
         assert!(!current_snapshot().display_on);
         assert!(!current_snapshot().aot_enabled);
 
+        // While off, AOT only arms the next wake. No transient ON frame may reach the panel.
+        assert!(on_set_properties(&aot_on));
+        assert_eq!(display_power_mode(), DISPLAY_POWER_OFF);
+        assert!(current_snapshot().aot_enabled);
+        on_display_power(true);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+        on_display_power(false);
+        on_display_power(true);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
+
+        // Read through EOF so missing or extra frames fail the assertion instead of hanging or being ignored.
+        close_conn();
         let wire_modes = server.join().unwrap();
         assert_eq!(
             wire_modes,
@@ -2249,10 +2258,12 @@ mod tests {
                 DISPLAY_POWER_ON,  // AOTEnable=false
                 DISPLAY_POWER_AOD, // AOTEnable=true
                 DISPLAY_POWER_OFF, // RequestPowerChange(0)
+                DISPLAY_POWER_AOD, // wake with AOT armed while off
+                DISPLAY_POWER_OFF, // clear AOT again
+                DISPLAY_POWER_ON,  // ordinary wake
             ]
         );
 
-        close_conn();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

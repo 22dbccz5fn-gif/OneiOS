@@ -3644,6 +3644,18 @@ fn vsync_panel_changed() {
     vsync_changed().notify_all();
 }
 
+/// RequestPowerChange takes exactly one scalar. Keep the legacy nonzero wake
+/// convention, with 2 reserved for the native always-on mode.
+fn iomfb_power_request(scalars: &[u64]) -> Option<u8> {
+    use crate::brightness::{DISPLAY_POWER_AOD, DISPLAY_POWER_OFF, DISPLAY_POWER_ON};
+    match scalars {
+        [0] => Some(DISPLAY_POWER_OFF),
+        [2] => Some(DISPLAY_POWER_AOD),
+        [_] => Some(DISPLAY_POWER_ON),
+        _ => None,
+    }
+}
+
 // What the render server asks of the framebuffer, once per (selector, sync or async) and once per
 // notification-port type, per process: lasting and cheap (a few lines a boot; the swap selectors
 // 4..6 come every frame and say nothing after their first). Boot #17 had no way to tell whether
@@ -6554,15 +6566,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     let mm1 = kPanelHeight() as f32 * 25.4f32 / kPanelPpi() as f32;
                     obytes[0..4].copy_from_slice(&mm0.to_le_bytes());
                     obytes[4..8].copy_from_slice(&mm1.to_le_bytes());
-                } else if selector == 12 && !scalars.is_empty() {
-                    // RequestPowerChange(state): 0 = off, 1 = on, 2 = AOD (always-on dimmed)
-                    let raw = scalars[0];
-                    let on = raw != 0;
-                    let mode: u8 = match raw {
-                        0 => 0,
-                        2 => 2,
-                        _ => 1,
+                } else if selector == 12 {
+                    let Some(mode) = iomfb_power_request(&scalars) else {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
                     };
+                    let on = mode != crate::brightness::DISPLAY_POWER_OFF;
                     // SAFETY: g_panel_on is allocated in shared memory by init_panel_power().
                     unsafe { &**g_panel_on.get() }.store(on, Ordering::Release);
                     crate::brightness::on_display_power_mode(mode);
@@ -6861,6 +6870,17 @@ mod tests {
     use super::*;
 
     static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn iomfb_power_requires_one_scalar_before_changing_the_panel() {
+        use crate::brightness::{DISPLAY_POWER_AOD, DISPLAY_POWER_OFF, DISPLAY_POWER_ON};
+        assert_eq!(iomfb_power_request(&[]), None);
+        assert_eq!(iomfb_power_request(&[0, 1]), None);
+        assert_eq!(iomfb_power_request(&[0]), Some(DISPLAY_POWER_OFF));
+        assert_eq!(iomfb_power_request(&[1]), Some(DISPLAY_POWER_ON));
+        assert_eq!(iomfb_power_request(&[2]), Some(DISPLAY_POWER_AOD));
+        assert_eq!(iomfb_power_request(&[u64::MAX]), Some(DISPLAY_POWER_ON));
+    }
 
     #[test]
     fn iomfb_calls_are_said_once_per_selector_kind_and_notify_type() {

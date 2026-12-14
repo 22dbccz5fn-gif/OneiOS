@@ -185,6 +185,9 @@ limits and thermal protection unchanged.
 When QuartzCore requests normal panel power during active AOD, the iKernel bridge resolves
 the effective mode before notifying the panel and brightness drivers. Both receive dimmed AOD
 directly, avoiding an intervening 120 Hz request from the IOMFB handler.
+IOMFB selector 12 accepts one scalar and rejects other scalar counts before changing panel
+state. Host tests also cover waking directly from off into armed AOD, then waking normally
+after a full power-off clears AOD.
 
 Boot 23 reported a guest request for 1 Hz at 305908.671 and returned to 120 Hz at 305908.673, before
 the lock crash. All seven `AOTEnable` entries in the pre-return log were followed by

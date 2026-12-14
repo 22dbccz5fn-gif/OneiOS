@@ -96,6 +96,14 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   from down to AMSS. The initial down snapshot and first AMSS report leave the startup property unchanged.
   The drop and recovery sequence is host-tested only. S24 Ultra Boot #23 logged a platform power request
   but no PCI control or QMUX client open, so it does not establish a modem drop or network registration.
+  The old baseband dispatch sent a service descriptor with no notifier reply right. iKernel now delivers
+  general-interest callbacks through the registration's retained wake and provider ports. Each callback
+  carries the notifier send right on receipt. Modem transitions queue in order even before registration
+  reply copyout, while battery updates still coalesce. Releasing a registration removes only its events.
+  Host-tested with `cd runtime/ikernel && cargo test baseband::`. Not booted. Stage the updated iKernel
+  executable and check for `open_user_client kind=1` (PCI control), `kind=2 iface=4` or `5` (QMUX),
+  `client #… opens qmux1` or `qmux2`, and bidirectional QMUX traffic. Network registration, LTE bars
+  and call audio each need separate device evidence.
 - **24B156 SpringBoard & CoreTelephony symbol audit [F, 2026-12-06]:** concise selector summary from `24B156`:
   - `STTelephonyStateProvider` (SystemStatusServer / SpringBoard status bar): **still present and intact** in `24B156`
     with `subscriptionInfoForSlot:`, `isSIMPresentForSlot:`, `isDualSIMEnabled`, `isCellularRadioCapabilityActive`,
@@ -293,6 +301,12 @@ ordinary calls/texts on a consenting test line. Verify the same functions after 
 experiment for emergency or critical calls. To revert, set `s26-cellular=0` and start a new session.
 
 ### Read-only native eUICC discovery (Takeover)
+
+On iKernel, the OneiOS-specific AppleBaseband selector `0x41` requests profile counts for slot 1 or 2.
+The host accepts only `EUICC_OP_GET_PROFILES` on that wire request. The separate QMUX UIM path allows
+selected read-only ES10 queries on a tracked ISD-R logical channel. Neither interface binds iOS Settings
+or CellularPlanDaemon to a profile manager for carrier-authorized download, installation, enable, disable
+or removal. Counts alone cannot identify a profile for deletion.
 
 With this runtime staged and iOS already running in exclusive Takeover on a supported S24/S25 Ultra, run
 `oneios-tool phone sim profiles --slot 1` (or `--slot 2` to query that physical modem slot).

@@ -6852,6 +6852,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
 mod tests {
     use super::*;
 
+    static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn iomfb_calls_are_said_once_per_selector_kind_and_notify_type() {
         // Distinct bits for sync/async, selectors, and notification types; each fires exactly once.
@@ -7069,6 +7071,7 @@ mod tests {
 
     #[test]
     fn serve_version_and_user_clients() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         reg().g_loaded = true;
         // Build a synthetic registry + connections for deterministic host testing.
         let base = g_nodes().len() as c_int;
@@ -7287,6 +7290,7 @@ mod tests {
 
     #[test]
     fn iomfb_selector_72_vsync_register_unregister_and_relbuf_unsupported() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         reg().g_loaded = true;
         let idx = g_nodes().len() as c_int;
         let mut disp = Node::default();
@@ -7497,6 +7501,7 @@ mod tests {
 
     #[test]
     fn prunes_unbacked_ext_display_subsystem_keeping_backed_disp0() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved_nodes = reg().g_nodes.clone();
         let saved_dt_root = reg().g_dt_root;
         let saved_loaded = reg().g_loaded;
@@ -7571,6 +7576,7 @@ mod tests {
 
     #[test]
     fn aod_runtime_update_restores_missing_product_and_power_defaults_only_on_supported_phones() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved_root = reg().g_dt_root;
         let node = |name: &[u8], parent, children| Node {
             name: name.to_vec(),
@@ -7615,6 +7621,7 @@ mod tests {
 
     #[test]
     fn sanitize_display_services_strips_stale_primary_and_keeps_main_display_backed() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved_nodes = reg().g_nodes.clone();
         let saved_dt_root = reg().g_dt_root;
         let saved_loaded = reg().g_loaded;
@@ -7685,6 +7692,7 @@ mod tests {
 
     #[test]
     fn wifi_io80211_interface_matches_by_iointerfacename_and_serves_userclient_bind() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let saved_nodes = reg().g_nodes.clone();
         let saved_loaded = reg().g_loaded;
 

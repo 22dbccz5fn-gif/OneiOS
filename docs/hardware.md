@@ -5730,6 +5730,13 @@ read-only phone probe (`tools/probe/s25-probe.sh`), and — for the S25 Ultra (S
 default (`0007-a830`), `virgl_fence_table_init`, the host profile, `scripts/port/verify-host.sh`,
 `scripts/phone/ssh-forward.sh` and the guest shell builders ([s25.md](s25.md), "Galaxy S25 Ultra"). The S24 Ultra sections above stay as they were.
 
+### Native iKernel baseband notifications
+
+On the S24 Ultra, [Boot #23 and the host-tested dispatch fix](cellular.md#2-what-ios-27-needs-24a446--24b156-f-unless-marked)
+cover the path from platform power events to PCI control discovery. The iKernel bridge now delivers ordered
+modem events with the IOKit registration right. Cellular registration and calls remain unverified.
+[Native eUICC discovery](cellular.md#read-only-native-euicc-discovery-takeover) is read-only.
+
 ### S26 Ultra baseband experiment
 
 The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.

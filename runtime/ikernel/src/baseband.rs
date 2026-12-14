@@ -31,13 +31,14 @@ use std::time::{Duration, Instant};
 
 use crate::darwin as d;
 use crate::global::{cbuf, copy_cstr, Global};
+use crate::ipc;
 use crate::lock::{Hold, Lock};
 use crate::path;
 use crate::shm;
 use crate::sys::errno;
 use crate::trap::Sys;
 #[cfg(not(test))]
-use crate::{ipc, mig::Kobj, signals, vm};
+use crate::{signals, vm};
 
 // ---- Wire protocol constants (must stay identical to `runtime/xnuhost/src/ikernel_host/baseband_link.rs`) ----------
 
@@ -126,7 +127,6 @@ pub const kIOServiceMessageNotificationType: u32 = 160;
 pub const kIOUCAsync64Flag: u64 = 1;
 const kMachMsgTypeCopySend: u32 = 19;
 const kMachMsgTypeMakeSend: u32 = 20;
-const kMachMsghBitsComplex: u32 = 0x8000_0000;
 
 /// Matches `OneiOSBaseband.cpp`: 512 queued frames (avoids overflow during initial NAS/CTL bursts) and 8 pending reads.
 pub const kMaxQueue: usize = 512;
@@ -450,35 +450,12 @@ pub fn build_async_result64_msg(
     m
 }
 
-/// Builds an `IOService::messageClients` general-interest complex Mach message (`msgh_id = 53`,
-/// `kIOServiceMessageNotificationType = 160`, 1 port descriptor for `service_port`, `OSNotificationHeader64`,
-/// and `IOServiceInterestContent64 { u32 message_type; arg_bytes... }`).
-pub fn build_interest_msg(
-    wake_port: u32,
-    disposition: u32,
-    service_port: u32,
-    refs: &[u64; 8],
-    message_type: u32,
-    arg_bytes: &[u8],
-) -> Vec<u8> {
+// IPC supplies the notifier send right and the retained provider descriptor on copyout.
+fn interest_body(refs: &[u64; 8], message_type: u32, arg_bytes: &[u8]) -> Vec<u8> {
     let payload_arg = if arg_bytes.is_empty() { &[0u8; 8][..] } else { arg_bytes };
     let content_size = (4 + payload_arg.len()) as u32;
-    let total = 24 + 4 + 12 + 4 + 4 + 64 + 4 + payload_arg.len();
+    let total = 72 + content_size as usize;
     let mut m = Vec::with_capacity(total);
-    let bits = kMachMsghBitsComplex | (disposition & 0x1f);
-    m.extend_from_slice(&bits.to_ne_bytes());
-    m.extend_from_slice(&(total as u32).to_ne_bytes());
-    m.extend_from_slice(&wake_port.to_ne_bytes());
-    m.extend_from_slice(&0u32.to_ne_bytes());
-    m.extend_from_slice(&0u32.to_ne_bytes());
-    m.extend_from_slice(&kOSNotificationMessageID.to_ne_bytes()); // msgh_id = 53
-    m.extend_from_slice(&1u32.to_ne_bytes()); // msgh_descriptor_count = 1
-                                              // mach_msg_port_descriptor_t (12 bytes): name[0..4], pad[4..10], disposition[10], type[11]=0
-    m.extend_from_slice(&service_port.to_ne_bytes());
-    m.extend_from_slice(&[0u8; 6]);
-    m.push(kMachMsgTypeCopySend as u8);
-    m.push(0u8); // MACH_MSG_PORT_DESCRIPTOR
-                 // OSNotificationHeader64 + IOServiceInterestContent64
     m.extend_from_slice(&content_size.to_ne_bytes());
     m.extend_from_slice(&kIOServiceMessageNotificationType.to_ne_bytes());
     for &r in refs {
@@ -1123,8 +1100,6 @@ struct ClientRecord {
 #[derive(Clone, Copy)]
 struct InterestClient {
     service: ServiceKind,
-    service_port: u32,
-    wake_port: u32,
     notifier: u64,
     refs: [u64; 8],
 }
@@ -1357,18 +1332,11 @@ fn dispatch_interest(service: ServiceKind, message_type: u32, arg_bytes: &[u8]) 
         let st = state_lock();
         st.interests.iter().copied().filter(|c| c.service == service).collect()
     };
-    let mut dead_ports: Vec<u32> = Vec::new();
     for c in targets {
-        let ok = send_mach_to_port(c.wake_port, |disp| {
-            build_interest_msg(c.wake_port, disp, c.service_port, &c.refs, message_type, arg_bytes)
-        });
-        if !ok {
-            dead_ports.push(c.wake_port);
+        let body = interest_body(&c.refs, message_type, arg_bytes);
+        if !ipc::io_interest_event(c.notifier, kOSNotificationMessageID, &body) {
+            state_lock().interests.retain(|other| other.notifier != c.notifier);
         }
-    }
-    if !dead_ports.is_empty() {
-        let mut st = state_lock();
-        st.interests.retain(|c| !dead_ports.contains(&c.wake_port));
     }
 }
 
@@ -1817,20 +1785,10 @@ pub fn add_interest(service: ServiceKind, service_node: u64, wake_port: u32, ref
     if wake_port == 0 {
         return 0;
     }
-    #[cfg(not(test))]
-    let (notifier, service_port) = {
-        let n = ipc::io_interest_create(wake_port, service_node);
-        if n == 0 {
-            return 0;
-        }
-        let sp = ipc::kobject_port(Kobj::kIoObject, service_node);
-        (n, sp)
-    };
-    #[cfg(test)]
-    let (notifier, service_port) = (service_node.max(1), (service_node as u32).max(1));
-
-    let mut st = state_lock();
-    st.interests.push(InterestClient { service, service_port, wake_port, notifier, refs: *refs });
+    let notifier = ipc::io_interest_create(wake_port, service_node);
+    if notifier != 0 {
+        state_lock().interests.push(InterestClient { service, notifier, refs: *refs });
+    }
     notifier
 }
 
@@ -2698,22 +2656,60 @@ mod tests {
         let mut ctrl_arg = [0u8; 24];
         ctrl_arg[8..16].copy_from_slice(&3u64.to_le_bytes());
         ctrl_arg[16..24].copy_from_slice(&1u64.to_le_bytes());
-        let imsg = build_interest_msg(0x5678, kMachMsgTypeMakeSend, 0x99, &refs, kMessageControlEvent, &ctrl_arg);
-        let iu32 = |o: usize| u32::from_ne_bytes(imsg[o..o + 4].try_into().unwrap());
-        assert_eq!(iu32(0), kMachMsghBitsComplex | kMachMsgTypeMakeSend);
-        assert_eq!(iu32(20), kOSNotificationMessageID); // 53
-        assert_eq!(iu32(24), 1); // 1 port descriptor
-        assert_eq!(iu32(28), 0x99); // service port
-        assert_eq!(imsg[38], kMachMsgTypeCopySend as u8);
-        assert_eq!(imsg[39], 0); // MACH_MSG_PORT_DESCRIPTOR
-        assert_eq!(iu32(40), 28); // 4 + 24 bytes
-        assert_eq!(iu32(44), kIOServiceMessageNotificationType); // 160
-        assert_eq!(iu32(112), kMessageControlEvent); // 0xe3ff8100
-        assert_eq!(&imsg[116..140], &ctrl_arg);
+        let body = interest_body(&refs, kMessageControlEvent, &ctrl_arg);
+        assert_eq!(&body[76..], &ctrl_arg);
+    }
+
+    fn receive_interest(wake: u32, registration: u32) -> Vec<u8> {
+        let mut msg = vec![0u8; 256];
+        let mut size = 0;
+        assert_eq!(ipc::receive_into(wake, 0, msg.as_mut_ptr() as u64, 256, &mut size), 0);
+        msg.truncate(size as usize);
+        let word = |o: usize| u32::from_ne_bytes(msg[o..o + 4].try_into().unwrap());
+        assert_eq!(word(8), registration);
+        assert_eq!(word(12), wake);
+        assert_eq!(word(20), kOSNotificationMessageID);
+        assert_eq!(word(24), 1);
+        assert_ne!(word(28), 0);
+        assert_eq!(word(40), size - 112);
+        assert_eq!(word(44), kIOServiceMessageNotificationType);
+        assert_eq!(ipc::port_deallocate(word(28)), 0);
+        assert_eq!(ipc::port_deallocate(registration), 0);
+        msg
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn ordered_modem_events_survive_registration_and_shared_wake_cancellation() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_after_fork();
+        shm::init();
+        ipc::init(1);
+        let wake = ipc::port_allocate(1);
+        let first = add_interest(ServiceKind::Platform, 10, wake, &[1; 8]);
+        let second = add_interest(ServiceKind::Platform, 10, wake, &[2; 8]);
+        let cancelled = ipc::test_register_interest(first);
+        for event in [3, 5, 1] {
+            dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + event, &[]);
+        }
+        // The first registration has unread events. The second still awaits reply copyout.
+        assert_eq!(ipc::port_deallocate(cancelled), 0);
+        let mut buf = [0u8; 256];
+        assert_eq!(ipc::receive_into(wake, 0, buf.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
+        let active = ipc::test_register_interest(second);
+        dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase, &[]);
+        assert_eq!(state_lock().interests.len(), 1);
+        for event in [3, 5, 1, 0] {
+            let msg = receive_interest(wake, active);
+            assert_eq!(u64::from_ne_bytes(msg[48..56].try_into().unwrap()), 2);
+            assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessagePlatformEventBase + event);
+        }
+        assert_eq!(ipc::port_deallocate(active), 0);
+        reset_after_fork();
+    }
 
     #[test]
     fn user_client_lifecycle_qmux1_qmux2_roundtrip_and_async_reads() {
@@ -2799,7 +2795,13 @@ mod tests {
         // 1. Platform AppleBaseband user client + interest notifications.
         let plat = open_user_client(ServiceKind::Platform, 0, 10).unwrap();
         let interest_refs = [0u64, 0xaa, 0xbb, 0, 0, 0, 0, 0];
-        assert_ne!(add_interest(ServiceKind::Platform, 10, 0x7001, &interest_refs), 0);
+        let _ipc_guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        shm::init();
+        ipc::init(1);
+        let wake = ipc::port_allocate(1);
+        let key = add_interest(ServiceKind::Platform, 10, wake, &interest_refs);
+        assert_ne!(key, 0);
+        let registration = ipc::test_register_interest(key);
 
         let mut resp = MethodResponse::default();
         assert_eq!(
@@ -2834,8 +2836,7 @@ mod tests {
         );
         let mut seen_events = Vec::new();
         for _ in 0..3 {
-            let (port, msg) = mach_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert_eq!(port, 0x7001);
+            let msg = receive_interest(wake, registration);
             let mtype = u32::from_ne_bytes(msg[112..116].try_into().unwrap());
             seen_events.push(mtype - kMessagePlatformEventBase);
         }
@@ -3084,12 +3085,20 @@ mod tests {
         s.host_stage.store(OB_BB_STAGE_DOWN, Ordering::Release);
         s.link.store(OB_BB_LINK_DOWN, Ordering::Release);
 
-        let (mach_tx, mach_rx) = mpsc::channel::<(u32, Vec<u8>)>();
-        *TEST_MACH_SINK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(move |port, msg| {
-            let _ = mach_tx.send((port, msg.to_vec()));
-        }));
-        let refs = [0u64, 1, 2, 0, 0, 0, 0, 0];
-        assert_ne!(add_interest(ServiceKind::Control, 42, 0x8801, &refs), 0);
+        let _ipc_guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        shm::init();
+        ipc::init(1);
+        let wake = ipc::port_allocate(1);
+        let key = add_interest(ServiceKind::Control, 42, wake, &[0; 8]);
+        assert_ne!(key, 0);
+        let registration = ipc::test_register_interest(key);
+        let empty = || {
+            let mut buf = [0u8; 256];
+            assert_eq!(
+                ipc::receive_into(wake, 0, buf.as_mut_ptr() as u64, 256, &mut 0),
+                ipc::MACH_RCV_TIMED_OUT as u64
+            );
+        };
 
         let wire_state = |link: u32, stage: u32| -> [u8; 8] {
             let mut b = [0u8; 8];
@@ -3103,39 +3112,37 @@ mod tests {
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
         assert_eq!(bootstage(), kStageAMSS);
         assert!(!link_up());
-        assert!(mach_rx.try_recv().is_err());
+        empty();
 
         // 2. Host opens `qmux1` and reports `{ link: 1, stage: 3 }` (AMSS mission mode).
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         assert_eq!(bootstage(), kStageAMSS);
         assert!(link_up());
-        assert!(mach_rx.try_recv().is_err());
+        empty();
 
         // 3. Real post-up modem drop `{ link: 0, stage: 0 }` DOES drop `bootstage` and notify control.
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
         assert_eq!(bootstage(), OB_BB_STAGE_DOWN);
         assert!(!link_up());
-        let (port, msg) = mach_rx.try_recv().expect("expected kMessageControlEvent on post-up drop");
-        assert_eq!(port, 0x8801);
+        let msg = receive_interest(wake, registration);
         assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
         assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), 0);
 
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
-        assert!(mach_rx.try_recv().is_err());
+        empty();
 
         // 4. Modem comes back `{ link: 1, stage: 3 }` -> restores `bootstage`.
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         assert_eq!(bootstage(), kStageAMSS);
         assert!(link_up());
-        let (port, msg) = mach_rx.try_recv().expect("expected kMessageControlEvent on recovery");
-        assert_eq!(port, 0x8801);
+        let msg = receive_interest(wake, registration);
         assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
         assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), u64::from(OB_BB_STAGE_AMSS));
         assert_eq!(u64::from_le_bytes(msg[132..140].try_into().unwrap()), u64::from(OB_BB_LINK_UP));
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
-        assert!(mach_rx.try_recv().is_err());
+        empty();
 
-        *TEST_MACH_SINK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        assert_eq!(ipc::port_deallocate(registration), 0);
     }
 
     #[test]

@@ -171,9 +171,10 @@ struct Port {
     kobj_data: u64,
     interest_service: u32,      // retained provider port for kIoInterest
     interest_active: bool,      // the registration reply has been received
-    interest_pending: *mut Msg, // latest change waiting for that reply
-    interest_queued: bool,      // a callback waits unread at the wake port: it says it all
-    recv_task: i32,             // task holding the receive right (-1: none, in transit or kernel)
+    interest_pending: *mut Msg, // callbacks held until registration reply copyout
+    interest_tail: *mut Msg,
+    interest_queued: bool, // a callback waits unread at the wake port: it says it all
+    recv_task: i32,        // task holding the receive right (-1: none, in transit or kernel)
     head: *mut Msg,
     tail: *mut Msg,
     count: u32,
@@ -1200,7 +1201,7 @@ fn drop_send(id: u32) {
                     gpu::event_port_gone((*p).kobj_data & !gpu::kEventPortTag);
                 }
                 if (*p).kobj == Kobj::kIoInterest && (*p).alive {
-                    destroy_msg((*p).interest_pending);
+                    drain_interest_pending(p, 0);
                     let wake_id = port_for_key((*p).kobj_data);
                     drop_io_callbacks(wake_id, port_key(id));
                     drop_send(wake_id);
@@ -2101,21 +2102,38 @@ fn activate_io_interest(key: u64) {
     }
     let notifier = port_ptr(id);
     // SAFETY: caller holds g->lock.
-    let pending = unsafe {
+    unsafe {
         (*notifier).interest_active = true;
-        let p = (*notifier).interest_pending;
+        drain_interest_pending(notifier, port_for_key((*notifier).kobj_data));
+    }
+}
+
+// Caller holds the IPC lock. A dead wake port or cancelled registration discards the entire FIFO.
+unsafe fn drain_interest_pending(notifier: *mut Port, wake_id: u32) {
+    unsafe {
+        let mut m = (*notifier).interest_pending;
         (*notifier).interest_pending = ptr::null_mut();
-        p
-    };
-    if !pending.is_null() {
-        let wake_id = port_for_key(unsafe { (*notifier).kobj_data });
-        if wake_id != 0 {
-            unsafe { (*notifier).interest_queued = true };
-            enqueue(wake_id, pending);
-        } else {
-            destroy_msg(pending);
+        (*notifier).interest_tail = ptr::null_mut();
+        while !m.is_null() {
+            let next = (*m).next;
+            (*m).next = ptr::null_mut();
+            if wake_id != 0 {
+                (*notifier).interest_queued = true;
+                enqueue(wake_id, m);
+            } else {
+                destroy_msg(m);
+            }
+            m = next;
         }
     }
+}
+
+#[cfg(test)]
+pub fn test_register_interest(key: u64) -> u32 {
+    let _h = IpcHold::new();
+    let name = insert(port_for_key(key), R_SEND);
+    activate_io_interest(key);
+    name
 }
 
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
@@ -4141,6 +4159,15 @@ pub fn io_interest_cancel(key: u64) {
 }
 
 pub fn io_interest_notify(key: u64, msg_id: u32, body: *const c_void, size: u32) -> bool {
+    notify_interest(key, msg_id, body, size, true)
+}
+
+/// Unlike a battery refresh, each modem state transition carries distinct information.
+pub fn io_interest_event(key: u64, msg_id: u32, body: &[u8]) -> bool {
+    notify_interest(key, msg_id, body.as_ptr().cast(), body.len() as u32, false)
+}
+
+fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coalesce: bool) -> bool {
     let _h = IpcHold::new();
     let id = port_for_key(key);
     if id == 0 {
@@ -4155,7 +4182,7 @@ pub fn io_interest_notify(key: u64, msg_id: u32, body: *const c_void, size: u32)
         }
         // Every callback says the same (the gauge changed: read it), so one unread is enough,
         // even while its receiver is suspended.
-        if (*notifier).interest_queued {
+        if coalesce && (*notifier).interest_queued {
             return true;
         }
         let service = (*notifier).interest_service;
@@ -4179,8 +4206,16 @@ pub fn io_interest_notify(key: u64, msg_id: u32, body: *const c_void, size: u32)
             (*notifier).interest_queued = true;
             enqueue(dest, m);
         } else {
-            destroy_msg((*notifier).interest_pending);
-            (*notifier).interest_pending = m;
+            if coalesce {
+                drain_interest_pending(notifier, 0);
+            }
+            let tail = (*notifier).interest_tail;
+            if tail.is_null() {
+                (*notifier).interest_pending = m;
+            } else {
+                (*tail).next = m;
+            }
+            (*notifier).interest_tail = m;
         }
     }
     true

@@ -1180,6 +1180,9 @@ struct ProcessState {
     proxy_started: bool,
     proxy_stop: bool,
     proxy_power: ProxyPower,
+    // Process-local. Other peers' shared bootstage, a cached state or a
+    // successful SET_POWER response alone cannot establish QMI readiness.
+    host_qmi: bool,
     proxy_wake_fd: c_int,
     tx_queue: VecDeque<Vec<u8>>,
     sync_replies: BTreeMap<u32, SyncWait>,
@@ -1196,6 +1199,7 @@ impl ProcessState {
             proxy_started: false,
             proxy_stop: false,
             proxy_power: ProxyPower::Unknown,
+            host_qmi: false,
             proxy_wake_fd: -1,
             tx_queue: VecDeque::new(),
             sync_replies: BTreeMap::new(),
@@ -1473,6 +1477,13 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 let was_ready = transport_ready(s);
                 let prev_host_stage = s.host_stage.swap(stage, Ordering::AcqRel);
                 let prev_link = s.link.swap(link, Ordering::AcqRel);
+                {
+                    let mut st = state_lock();
+                    st.host_qmi = transport_ready(s) && &payload[8..] == b"QMI1";
+                    if st.host_qmi {
+                        sync_cond().notify_all();
+                    }
+                }
                 // The initial down snapshot leaves the published AMSS stage intact. First bring-up
                 // and recovery both have host_stage 0 -> 3, but only recovery changes bootstage.
                 let stage_changed = (stage != OB_BB_STAGE_DOWN || prev_host_stage != OB_BB_STAGE_DOWN)
@@ -1591,6 +1602,7 @@ fn host_proxy_loop(host_fd: c_int, wake_fd: c_int) {
     st.proxy_started = false;
     st.proxy_stop = false;
     st.proxy_power = ProxyPower::Unknown;
+    st.host_qmi = false;
     st.proxy_wake_fd = -1;
     // Wake any blocked sync callers so they never hang if the host disconnects.
     for w in st.sync_replies.values_mut() {
@@ -1717,6 +1729,7 @@ fn host_rpc(kind: u16, build_payload: impl FnOnce(u32) -> Vec<u8>, timeout: Dura
         if kind == WIRE_BB_SET_POWER_REQ {
             // An error, timeout or newer request invalidates any previous confirmation.
             st.proxy_power = ProxyPower::Pending(id);
+            st.host_qmi = false;
         }
         st.sync_replies.insert(id, SyncWait { done: false, payload: Vec::new() });
         st.tx_queue.push_back(frame);
@@ -1975,6 +1988,29 @@ fn request_radio_power(on: bool, timeout: Duration) -> Result<bool, i32> {
         }
         _ => Err(kIOReturnError),
     }
+}
+
+/// Called only while preparing the native CommCenter child. The host opens
+/// the transport without claiming the operating channel for any guest task.
+pub(crate) fn prepare_managed_radio() -> bool {
+    if request_radio_power(true, Duration::from_millis(500)) != Ok(true) {
+        return false;
+    }
+    let (st, _) = sync_cond()
+        .wait_timeout_while(state_lock(), Duration::from_millis(1000), |st| {
+            st.proxy_started && !st.proxy_stop && !st.host_qmi
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    if !st.proxy_started || st.proxy_stop || st.proxy_power != ProxyPower::Online || !st.host_qmi {
+        return false;
+    }
+    drop(st);
+    let s = shared();
+    if !transport_ready(s) {
+        return false;
+    }
+    acknowledge_power(s);
+    power_already_on(s)
 }
 
 fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) -> i32 {
@@ -2835,6 +2871,77 @@ mod tests {
         reset_after_fork();
         assert_eq!(platform_external_method(&get_manager, &mut resp), kIOReturnSuccess);
         assert_eq!(resp.scalars, vec![0]);
+    }
+
+    #[test]
+    fn host_managed_evidence_requires_exact_live_report_and_dies_with_proxy() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        init_test_session();
+        reset_after_fork();
+        let mut up = vec![1, 0, 0, 0, 3, 0, 0, 0];
+        handle_host_message(WIRE_BB_STATE, &up);
+        assert!(!state_lock().host_qmi);
+        up.extend_from_slice(b"QMI1");
+        handle_host_message(WIRE_BB_STATE, &up);
+        assert!(state_lock().host_qmi);
+        assert!(!power_acknowledged(shared()));
+        handle_host_message(WIRE_BB_STATE, &[0; 8]);
+        assert!(!state_lock().host_qmi);
+        up.push(0);
+        handle_host_message(WIRE_BB_STATE, &up);
+        assert!(!state_lock().host_qmi);
+        up.pop();
+        handle_host_message(WIRE_BB_STATE, &up);
+        assert!(state_lock().host_qmi);
+        reset_after_fork();
+        assert!(!state_lock().host_qmi);
+    }
+
+    #[test]
+    fn startup_handshake_uses_a_real_reply_without_claiming_the_interface() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_after_fork();
+        init_test_session();
+        let name = unique_sock("managed");
+        let listener = UnixListener::bind(&name).unwrap();
+        set_socket(&CString::new(name.as_str()).unwrap());
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut framer = WireFramer::new();
+            let mut packet = [0u8; 256];
+            let mut requests = Vec::new();
+            while let Ok(n) = stream.read(&mut packet) {
+                if n == 0 {
+                    break;
+                }
+                for (kind, body) in framer.feed(&packet[..n]) {
+                    requests.push(kind);
+                    if kind == WIRE_BB_SET_POWER_REQ {
+                        assert_eq!(body[4], 1);
+                        let mut response = [0u8; 12];
+                        response[..4].copy_from_slice(&body[..4]);
+                        response[8] = 1;
+                        stream.write_all(&encode_wire_frame(WIRE_BB_CTRL_RESP, &response).unwrap()).unwrap();
+                        let state = [1, 0, 0, 0, 3, 0, 0, 0, b'Q', b'M', b'I', b'1'];
+                        stream.write_all(&encode_wire_frame(WIRE_BB_STATE, &state).unwrap()).unwrap();
+                    }
+                }
+            }
+            requests
+        });
+        let ready = prepare_managed_radio();
+        let powered = power_already_on(shared());
+        stop_test_proxy();
+        let requests = peer.join().unwrap();
+        let (st, _) =
+            sync_cond().wait_timeout_while(state_lock(), Duration::from_secs(2), |s| s.proxy_started).unwrap();
+        assert!(!st.proxy_started && !st.host_qmi);
+        drop(st);
+        let _ = std::fs::remove_file(&name);
+        assert_eq!(requests, [WIRE_BB_QUERY, WIRE_BB_SET_POWER_REQ]);
+        assert!(ready && powered);
     }
 
     #[test]

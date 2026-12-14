@@ -3072,6 +3072,11 @@ registration is a separate result. Only an explicit interface open assigns a `ba
 owner. `xnuhost` ignores writes and closes from a replaced connection. The native bridge filters
 shared eUICC slot metadata. See [cellular validation and limits](cellular.md#native-ikernel-euicc-boundary-takeover).
 
+On a native V54AP 24B156 root with a host firmware manifest, the CommCenter child
+can request this discovery before entering dyld. The host must complete an actual
+NAS request on the operating transport to select [host-managed modem startup](cellular.md#host-managed-modem-startup).
+This does not assign the QMUX channel to the platform connection.
+
 ### S26 Ultra baseband descriptor
 
 The SM-S948B experiment publishes the guest baseband descriptor only after the native cellular worker starts and the existing eligibility checks pass. It uses the scalar descriptor variant, without importing device-tree links or opaque firmware configuration. See [cellular.md](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).

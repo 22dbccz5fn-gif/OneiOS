@@ -1105,6 +1105,7 @@ pub fn exec_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const
         unsafe { shm::wait(&(*self_ptr()).suspend_seq, seq, -1, None) };
     }
 
+    loader::radio::prepare(path_cstr);
     if chrono_display_client(path_cstr)
         && g_self.load(Ordering::Relaxed) != 0
         && identity::phone()

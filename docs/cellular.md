@@ -434,7 +434,7 @@ from `sync-v54` now gets a local `oneios-boot.manifest` in that Mav25 directory 
 launchd starts. It records Android firmware ownership, the transport, the staged firmware
 version and SHA-384 of the staged registry. The directory key and the 48-byte DeviceTree
 property are SHA-384 of that manifest. Existing nonzero boot hashes and local policy data
-take precedence. Missing firmware versions, the sync fallback `1.50.01`, conflicting
+take precedence. Missing firmware versions, the old sync placeholder `1.50.01`, conflicting
 manifest contents and symlinks in the directory path prevent publication of the new digest.
 The manifest contains no Apple firmware or signatures. Verified boot, modem power, NAS
 discovery, interface ownership and SIM policy are unchanged.
@@ -488,3 +488,54 @@ after entering 0. No guest PCI interface opened for QMUX1 or QMUX2. The working
 host transport therefore remains insufficient for iOS registration. The device had
 no active subscription. This limits carrier testing but does not establish the cause
 of the missing interface open. No firmware download or simulated registration was used.
+
+### Host-managed modem startup
+
+The legacy 24B156 controller follows power-on with BBUpdater's firmware boot.
+The Mav25 validator expects Apple boot assets even when the Qualcomm radio already
+runs Android's firmware. The [ASoftware hosted runtime](https://github.com/alpersamur3/asoft-hosted/blob/1fdda34971a6e85e234e20c5048365165d9d9fed/engine/runtime/xnuhost/src/config.c#L739-L743)
+identifies the firmware ownership decision on 24A446. OneiOS checks it separately
+against the owner's 24B156 cache and requires a reply from the modem.
+
+1. The native worker borrows a NAS client on QMUX1 before guest traffic. It reads
+   Get Serving System, validates the transaction, result and network status and
+   releases that client. The exchange has a 300 ms budget. On failure the bridge
+   discards the pipe to keep late private replies out of guest queues. A missing
+   subscription can still yield a valid reply.
+2. A fresh Android worker report can append `QMI1` to the eight-byte OBB1 state.
+   Cached link state, simulator replies, and an acknowledged power request alone
+   leave the standard guest behavior in place. The reply establishes transport
+   independently of registration. A status sample expires after 30 seconds.
+   Incoming NAS reports can refresh it. Bit 7 of ModemInfo flags means a known
+   registration sample for a single ready line. Unknown or ambiguous SIM state
+   cannot select a default data line or show an old carrier name.
+3. Only the 24B156 iPhone18,2 CommCenter child with a native manifest, matching
+   cache UUID, verified policy digest, and pristine private data can select
+   host-managed firmware. Before dyld entry the loader initializes the process-local
+   `capabilities::abs::shouldBoot()` cache to false for that radio. No instructions
+   or files on disk are modified. The bridge waits up to 500 ms for its power
+   reply and up to one second for the modem. The guest still owns PCI discovery,
+   protocol negotiation, SIM status, and registration. Restoring the prior
+   `bin/ikernel` and `bin/xnuhost` reverts the change.
+
+Verify `native QMUX1 startup NAS serving` and `CommCenter using Android-managed
+firmware (live QMI)` first. Require separate `opens qmux1` or `opens qmux2` plus
+nonzero `guest QMUX` counts in both directions. The startup exchange does not
+count toward these totals. A working subscribed line is required to verify
+ordinary carrier registration, calls and mobile data. Firmware-download
+interfaces stay blocked and shared Android eSIM profiles remain isolated.
+
+Host validation used `cargo test --locked -- --test-threads=1` in `runtime/ikernel`
+(252 tests), and `cargo test --locked -p onebridges -p xnuhost --lib` in `runtime`
+(872 passed, six ignored). Android arm64 builds passed. Stage both binaries and
+use [the updated sync-v54](https://github.com/akshaynexus/OneiOS/commit/94ce435a)
+on an existing root with stale identity data.
+
+On the S24 Ultra in Boot 36, the worker received NAS registration code 2
+(searching) and released its client at 322361.809. CommCenter selected the
+host-managed radio at 322361.814 and matched the PCI control and operating
+interface. Its first QMUX1 open reached the host at 322364.676, 70 ms after
+manager startup. It read bootstage 3 and requested a reset at 322372.836.
+The capture through 322377.643 has no guest QMUX TX or RX record and shows a
+`callservicesd` abort at 322373.611. Both SIM slots were absent in One UI.
+This establishes firmware handoff and interface discovery only.

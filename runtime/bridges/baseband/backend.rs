@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The native modem adapter is owned by one worker. Neither guest transmit nor virtio reset
 //! waits for QRTR, sends binder calls, or joins a native reader while holding a virtio lock.
+mod serving;
 use super::call_audio::{self, Call, Route};
 use super::Request;
 use crate::hal::aidl::Connection;
@@ -46,6 +47,7 @@ unsafe extern "C" {
 }
 
 struct Shared {
+    registration: Mutex<Option<(u64, std::time::Instant, u8)>>,
     generation: AtomicU64,
     stopping: AtomicBool,
     send: super::Callback,
@@ -54,6 +56,7 @@ struct Shared {
 }
 
 struct Context {
+    startup: Mutex<Option<SyncSender<Vec<u8>>>>,
     shared: Arc<Shared>,
     generation: u64,
     interface: u32,
@@ -79,6 +82,9 @@ impl Context {
 unsafe extern "C" fn raw(ctx: *mut c_void, bytes: *const u8, len: usize) {
     // SAFETY: the allocated Context and native frame outlive this callback; the native reader is joined before drop.
     let (ctx, bytes) = unsafe { (&*ctx.cast::<Context>(), std::slice::from_raw_parts(bytes, len)) };
+    if ctx.interface == OB_BB_IF_QMUX1 && ctx.receive_serving(bytes) {
+        return;
+    }
     ctx.frame(OB_BB_DATA, ctx.interface, bytes);
 }
 unsafe extern "C" fn data(ctx: *mut c_void, unit: u32, bytes: *const u8, len: usize) {
@@ -106,6 +112,9 @@ unsafe extern "C" fn nas_available(ctx: *mut c_void, available: bool) {
     // call back into the proxy while the reader holds its lock.
     let ctx = unsafe { &*ctx.cast::<Context>() };
     if ctx.live() && ctx.nas_available.swap(available, Ordering::AcqRel) != available {
+        if !available && ctx.interface == OB_BB_IF_QMUX1 {
+            ctx.shared.registration.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
         // A full queue also wakes the worker, which reads the latest value.
         let _ = ctx.shared.wake.try_send(Event::Wake);
     }
@@ -125,8 +134,13 @@ impl Pipe {
         simulated: bool,
         native_guest: bool,
     ) -> Option<Self> {
-        let ctx =
-            Box::new(Context { shared: shared.clone(), generation, interface, nas_available: AtomicBool::new(false) });
+        let ctx = Box::new(Context {
+            startup: Mutex::new(None),
+            shared: shared.clone(),
+            generation,
+            interface,
+            nas_available: AtomicBool::new(false),
+        });
         // SAFETY: the context lives in the Pipe until after free joins the C readers.
         let ptr = unsafe {
             if packets {
@@ -183,6 +197,7 @@ impl Backend {
     fn start_with_policy(simulated: bool, native_guest: bool, send: super::Callback) -> std::io::Result<Self> {
         let (queue, recv) = mpsc::sync_channel::<Event>(128);
         let shared = Arc::new(Shared {
+            registration: Mutex::new(None),
             generation: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             send,
@@ -193,6 +208,7 @@ impl Backend {
         let worker = thread::Builder::new().name("cellular-bridge".into()).spawn(move || {
             let mut generation = 0;
             let mut slots: [Option<Pipe>; 2] = [None, None];
+            let mut bootstrap_due = false;
             let mut reported_up = false;
             let mut ip = None::<Pipe>;
             let mut route = Route::default();
@@ -223,6 +239,7 @@ impl Backend {
                 let current = state.generation.load(Ordering::Acquire);
                 if generation != current {
                     slots = [None, None];
+                    bootstrap_due = false;
                     reported_up = false;
                     ip = None;
                     update_audio(None);
@@ -239,15 +256,26 @@ impl Backend {
                             let slot = &mut slots[(interface - OB_BB_IF_QMUX1) as usize];
                             if slot.is_none() {
                                 *slot = Pipe::open(&state, generation, interface, false, simulated, native_guest);
+                                if interface == OB_BB_IF_QMUX1 {
+                                    bootstrap_due = native_guest && slot.is_some();
+                                }
                             }
                             reply = Some(slot.is_some());
                         }
                         Some(Request::Close(interface)) => {
                             let index = (interface - OB_BB_IF_QMUX1) as usize;
                             slots[index] = None;
+                            if index == 0 {
+                                bootstrap_due = false;
+                                state.registration.lock().unwrap_or_else(|e| e.into_inner()).take();
+                            }
                             state.calls.lock().unwrap_or_else(|e| e.into_inner())[index] = [None; 2];
                         }
                         Some(Request::Qmux { interface, bytes }) => {
+                            // Never borrow a channel already in use by the guest.
+                            if interface == OB_BB_IF_QMUX1 {
+                                bootstrap_due = false;
+                            }
                             if let Some(slot) = &slots[(interface - OB_BB_IF_QMUX1) as usize] {
                                 slot.push(0, bytes);
                             }
@@ -267,6 +295,20 @@ impl Backend {
                 // any services. Track NAS across both pipes, including removal
                 // and reannouncement. Hosted XNU keeps its per-open replies.
                 if native_guest {
+                    // NAS may arrive after OPEN. Handle that event before
+                    // publishing link-up, without a timer or a polling thread.
+                    if bootstrap_due
+                        && slots[0].as_ref().is_some_and(|p| p.context.nas_available.load(Ordering::Acquire))
+                    {
+                        bootstrap_due = false;
+                        if slots[0].as_ref().is_some_and(|p| p.bootstrap().is_err()) {
+                            // A late private reply may still be in flight. Never hand
+                            // this pipe to the guest, even if the client ID is reused.
+                            xh_core::loge!("baseband: QMUX startup incomplete, reopening a clean guest channel");
+                            slots[0] = None;
+                            slots[0] = Pipe::open(&state, generation, OB_BB_IF_QMUX1, false, simulated, true);
+                        }
+                    }
                     let up = slots.iter().flatten().any(|pipe| pipe.context.nas_available.load(Ordering::Acquire));
                     if reply.is_some() || reported_up != up {
                         reply = Some(up);
@@ -297,6 +339,11 @@ impl Backend {
         !self.shared.stopping.load(Ordering::Acquire)
             && bytes.len() <= OB_MAX_PAYLOAD as usize
             && self.queue.try_send(Event::Packet(generation, kind, bytes.to_vec())).is_ok()
+    }
+    /// Read-only NAS serving status. Stale observations are unknown.
+    pub fn registration(&self) -> Option<u8> {
+        let (generation, time, reg) = (*self.shared.registration.lock().unwrap_or_else(|e| e.into_inner()))?;
+        (self.current(generation) && time.elapsed() < std::time::Duration::from_secs(30)).then_some(reg)
     }
     pub fn current(&self, generation: u64) -> bool {
         !self.shared.stopping.load(Ordering::Acquire) && generation == self.shared.generation.load(Ordering::Acquire)
@@ -356,7 +403,7 @@ mod tests {
         assert!(!backend.current(epoch));
     }
 
-    fn qmux_ctl_get_cid(txn: u8, service: u8) -> Vec<u8> {
+    pub(super) fn qmux_ctl_get_cid(txn: u8, service: u8) -> Vec<u8> {
         let mut f = ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes();
         // QMUX header (6 bytes: 0x01, len=15, flags=0, svc=0, cid=0) + CTL SDU (6) + TLV 0x01 (4)
         f.extend_from_slice(&[1, 15, 0, 0, 0, 0, 0, txn, 0x22, 0, 4, 0, 0x01, 1, 0, service]);

@@ -5851,6 +5851,11 @@ transport readiness. Cellular registration and calls remain unverified.
 [Shared eUICC discovery](cellular.md#native-ikernel-euicc-boundary-takeover)
 is a host-only diagnostic. Native iOS has no independently assigned eUICC.
 
+The [native firmware handoff](cellular.md#host-managed-modem-startup) requires a
+live serving-system reply before using Android firmware. The bootstrap client
+is released before guest traffic. Missing or ambiguous SIMs leave the data slot
+unassigned. Guest QMUX traffic and carrier registration require independent proof.
+
 ### S26 Ultra baseband experiment
 
 The SM-S948B can explicitly request the existing native modem bridge under the [cellular experiment](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). The bridge and earlier sound, calls, and data limitations on untested hardware are unchanged.

@@ -13,6 +13,8 @@ use crate::signals::ThreadHost;
 use crate::sys::{errno, mcontext_t, ucontext_t};
 use crate::{commpage, darwin, gpu, identity, macho, path, trap, vm};
 
+pub(crate) mod radio;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct SharedCache {

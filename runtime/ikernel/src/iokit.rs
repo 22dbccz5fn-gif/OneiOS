@@ -181,6 +181,10 @@ pub fn init() {
 
 static NATIVE_BOOT_HASH: std::sync::OnceLock<[u8; 48]> = std::sync::OnceLock::new();
 
+pub(crate) fn has_native_modem_manifest() -> bool {
+    NATIVE_BOOT_HASH.get().is_some()
+}
+
 /// Read the staged registry once before launchd and share the native boot digest across forks.
 fn prepare_registry() {
     let mut reg_hp = [0u8; path::kMax];

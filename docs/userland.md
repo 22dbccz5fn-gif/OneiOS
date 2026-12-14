@@ -171,6 +171,12 @@ Host tests cover fresh and migrated caches. Boot23 recorded PosterBoard exits du
 but its host log did not capture the gallery lookup. Verify on the phone by opening Add New Wallpaper
 and checking for a FaceSuggestions peer connection followed by `Pushing … descriptors to gallery controller`.
 
+The v15 native iPhone launchd policy keeps `wifip2pd` on demand for AirDrop. It preserves the stock Mach service
+definitions and removes the old disabled override. Firmware preparation and `oneios-tool phone ikernel sync-v54`
+restore the job from the stock launchd cache on existing V54/V68 roots. Upgrading the v14 cache preserves local
+job edits. The Wi-Fi driver advertises AWDL when the Wonder backend is available. The watch policy continues
+to disable the job.
+
 On existing native V54 roots, `oneios-tool phone ikernel sync-v54 --oneios-app DIR` installs the
 guest companion. SpringBoard layout updates append one page if the app is absent from a saved
 layout. A second sync leaves an existing icon in place, including in the Dock or a folder. The

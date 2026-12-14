@@ -11,10 +11,12 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v14\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v15\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v14\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
-const WALLPAPER_SERVICES: &[&str] = &[DUETEXPERTD, MOBILEASSETD];
+const WIFIP2PD: &str = "com.apple.wifip2pd";
+const NATIVE_ON_DEMAND_SERVICES: &[&str] = &[DUETEXPERTD, MOBILEASSETD, WIFIP2PD];
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER];
@@ -192,7 +194,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.coreservices.useractivityd",
     "com.apple.carkitd",
     "com.apple.deviceaccessd",
-    "com.apple.wifip2pd",
     "com.apple.MobileInternetSharing",
     "com.apple.analyticsd",
     "com.apple.privacyaccountingd",
@@ -231,6 +232,8 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     DUETEXPERTD,
     // DuetExpertCenterAsset requests its data vault through MobileAsset before serving suggestions.
     MOBILEASSETD,
+    // Native AirDrop needs the stock AWDL client. The radio capability is decided by the runtime.
+    WIFIP2PD,
     "com.apple.bluetoothuserd",
     "com.apple.videocodecd",
     "com.apple.nanoregistryd",
@@ -306,7 +309,8 @@ const WATCH_OWN_LABELS: &[&str] = &[
     "com.apple.watchpresenced",
 ];
 
-const WATCH_DISABLED_LABELS: &[&str] = &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD, MOBILEASSETD];
+const WATCH_DISABLED_LABELS: &[&str] =
+    &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD, MOBILEASSETD, WIFIP2PD];
 
 pub(crate) const LAUNCHD_DISABLED_APP_EXTENSIONS: &[&str] = &[];
 
@@ -320,8 +324,17 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
     }
     match fs::metadata(&orig_path) {
         Ok(_) => {
-            if read_file(&stamp_path).is_ok_and(|raw| raw == LAUNCHD_PRUNE_VERSION) {
-                return Ok(());
+            if let Ok(stamp) = read_file(&stamp_path) {
+                if stamp == LAUNCHD_PRUNE_VERSION {
+                    return Ok(());
+                }
+                if stamp == LAUNCHD_PREVIOUS_VERSION {
+                    // The only v15 cache change is wifip2pd. Keep local job edits made after preparation.
+                    if !is_watch(root) {
+                        restore_pruned_jobs(&cache_path, &orig_path, &[WIFIP2PD], false)?;
+                    }
+                    return write_file_atomic(stamp_path, LAUNCHD_PRUNE_VERSION);
+                }
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -383,11 +396,28 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
 
     // A root prepared by fwprep may have had these job definitions pruned from its cache.
     let xpc = root.join("System/Library/xpc");
-    let cache = xpc.join("launchd.plist");
-    let original = xpc.join("launchd.plist.orig");
+    restore_pruned_jobs(
+        &xpc.join("launchd.plist"),
+        &xpc.join("launchd.plist.orig"),
+        NATIVE_ON_DEMAND_SERVICES,
+        native_cellular,
+    )?;
+    if !native_cellular {
+        return Ok(());
+    }
+    let path = db.join("disabled.plist");
+    let mut disabled =
+        unmarshal(&read_file(&path)?)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
+    for label in CELLULAR_DISABLED_LABELS {
+        disabled.remove(label);
+    }
+    write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
+}
+
+fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native_cellular: bool) -> Result<()> {
     if cache.is_file() && original.is_file() {
-        let mut current = parse_launchd_doc(&read_file(&cache)?)?;
-        let mut stock = parse_launchd_doc(&read_file(&original)?)?;
+        let mut current = parse_launchd_doc(&read_file(cache)?)?;
+        let mut stock = parse_launchd_doc(&read_file(original)?)?;
         let jobs = current
             .get_mut("LaunchDaemons")
             .and_then(Value::as_dictionary_mut)
@@ -400,7 +430,7 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
         for (key, mut job) in stock_jobs {
             let Some(spec) = job.as_dictionary_mut() else { continue };
             let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
-            if WALLPAPER_SERVICES.contains(&label) {
+            if on_demand.contains(&label) {
                 make_on_demand(spec);
             } else if !native_cellular || !CELLULAR_DISABLED_LABELS.contains(&label) {
                 continue;
@@ -411,20 +441,10 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
             }
         }
         if changed {
-            write_launchd_doc(&cache, current)?;
+            write_launchd_doc(cache, current)?;
         }
     }
-
-    if !native_cellular {
-        return Ok(());
-    }
-    let path = db.join("disabled.plist");
-    let mut disabled =
-        unmarshal(&read_file(&path)?)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
-    for label in CELLULAR_DISABLED_LABELS {
-        disabled.remove(label);
-    }
-    write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
+    Ok(())
 }
 
 fn make_on_demand(job: &mut Dictionary) {
@@ -619,10 +639,73 @@ mod tests {
         for cellular in [false, true, false] {
             sync_ikernel_daemons(root, cellular).unwrap();
             let disabled = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
-            assert!(WALLPAPER_SERVICES.iter().all(|label| !disabled.contains_key(*label)));
+            assert!([DUETEXPERTD, MOBILEASSETD].iter().all(|label| !disabled.contains_key(*label)));
             assert_eq!(parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(), fresh);
         }
-        assert!(WALLPAPER_SERVICES.iter().all(|label| disabled_labels(true).contains(label)));
+        assert!([DUETEXPERTD, MOBILEASSETD].iter().all(|label| disabled_labels(true).contains(label)));
+    }
+
+    #[test]
+    fn wifip2pd_is_on_demand_on_fresh_and_migrated_iphone_roots() {
+        const JOB: &str = "/System/Library/LaunchDaemons/com.apple.wifip2pd.plist";
+        let services = dict([("com.apple.wifip2pd", b(true))]);
+        let stock = dict([(
+            "LaunchDaemons",
+            dict([(
+                JOB,
+                dict([
+                    ("Label", s(WIFIP2PD)),
+                    ("MachServices", services.clone()),
+                    ("RunAtLoad", b(true)),
+                    ("KeepAlive", b(true)),
+                    ("LaunchEvents", dict([])),
+                ]),
+            )]),
+        )]);
+        let expected = dict([("Label", s(WIFIP2PD)), ("MachServices", services)]);
+        const LOCAL_JOB: &str = "/System/Library/LaunchDaemons/com.example.modified.plist";
+        let local = dict([("Label", s("com.example.modified")), ("RunAtLoad", b(true))]);
+
+        let mut fresh = stock.as_dictionary().unwrap().clone();
+        prune_launchd_doc(&mut fresh);
+        assert_eq!(fresh["LaunchDaemons"].as_dictionary().unwrap().get(JOB), Some(&expected));
+
+        let mut watch = stock.as_dictionary().unwrap().clone();
+        prune_launchd_doc_for(&mut watch, true);
+        assert!(!watch["LaunchDaemons"].as_dictionary().unwrap().contains_key(JOB));
+        assert!(disabled_labels(true).contains(&WIFIP2PD));
+
+        for sync in [true, false] {
+            let dir = TempDir::new();
+            let root = dir.path();
+            let xpc = root.join("System/Library/xpc");
+            let db = root.join("private/var/db/com.apple.xpc.launchd");
+            fs::create_dir_all(&xpc).unwrap();
+            fs::create_dir_all(&db).unwrap();
+            let cache = xpc.join("launchd.plist");
+            let stamp = xpc.join(".launchd.pruned");
+            let disabled = db.join("disabled.plist");
+            write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
+            write_plist(&cache, &dict([("LaunchDaemons", dict([(LOCAL_JOB, local.clone())]))])).unwrap();
+            fs::write(&stamp, LAUNCHD_PREVIOUS_VERSION).unwrap();
+            write_plist(&disabled, &dict([(WIFIP2PD, b(true)), ("com.example.user-disabled", b(true))])).unwrap();
+
+            if sync {
+                sync_ikernel_daemons(root, false).unwrap();
+                sync_ikernel_daemons(root, false).unwrap();
+            } else {
+                job_cmd(&["-root".into(), root.to_string_lossy().into_owned()]).unwrap();
+                assert_eq!(fs::read(stamp).unwrap(), LAUNCHD_PRUNE_VERSION);
+            }
+            let doc = parse_launchd_doc(&fs::read(cache).unwrap()).unwrap();
+            let jobs = doc["LaunchDaemons"].as_dictionary().unwrap();
+            assert_eq!(jobs.get(JOB), Some(&expected));
+            assert_eq!(jobs.get(LOCAL_JOB), Some(&local));
+            let flags = unmarshal(&fs::read(disabled).unwrap()).unwrap().into_dictionary().unwrap();
+            assert!(!flags.contains_key(WIFIP2PD));
+            assert_eq!(flags.get("com.example.user-disabled"), Some(&b(true)));
+            assert_eq!(flags.get(COMMCENTER), Some(&b(true)));
+        }
     }
 
     #[test]

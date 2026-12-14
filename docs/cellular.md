@@ -87,6 +87,11 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   (Apple's PCIe IPC to the modem), `AppleIPAppender` (the data path), `libQMIParserDynamic.dylib` (QMI),
   `libARI.dylib` (Apple's ARI protocol), `libBBUpdaterDynamic.dylib` (boots and personalises the baseband firmware),
   and makes `pdp_ip0..pdp_ip9` itself.
+- **Rust iKernel on 24B156.** CommCenter selects link-layer filters for the iPhone18,2 device profile. Its
+  PDP helper looks for `AppleIPAppender` and opens a type-0 user client. Without that service, the singleton
+  returned null and CommCenter crashed before opening a QMUX channel. iKernel registers the service when
+  its baseband bridge is available and accepts the general-interest subscription. Requests for Apple modem
+  filter offload return `kIOReturnUnsupported`. The data bridge uses Qualcomm rmnet.
 - **24B156 SpringBoard & CoreTelephony symbol audit [F, 2026-12-06]:** concise selector summary from `24B156`:
   - `STTelephonyStateProvider` (SystemStatusServer / SpringBoard status bar): **still present and intact** in `24B156`
     with `subscriptionInfoForSlot:`, `isSIMPresentForSlot:`, `isDualSIMEnabled`, `isCellularRadioCapabilityActive`,

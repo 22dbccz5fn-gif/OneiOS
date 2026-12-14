@@ -912,7 +912,7 @@ pub fn is_available() -> bool {
 
 // ---- IOKit Service Descriptors & Matching ----
 
-/// Identifies which of the three baseband IOKit service families a registry node or user client belongs to.
+/// Identifies the baseband IOKit service family a registry node or user client belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ServiceKind {
     /// `AppleBaseband` (power, reset, state, device ID, platform interest events `0xe3ff8000+n`).
@@ -921,6 +921,8 @@ pub enum ServiceKind {
     Control,
     /// `AppleBasebandPCIInterface` for one operating interface (`qmux1`=4, `qmux2`=5, ...).
     Interface(u32),
+    /// `AppleIPAppender` discovery and connection for CoreTelephony's PDP helper.
+    IpAppender,
 }
 
 /// Declarative IOKit registry node specification returned by [`register_services`] for `iokit.rs` to publish.
@@ -941,12 +943,11 @@ const CHAIN_BASE: &[&str] = &["IOService", "IORegistryEntry", "OSObject"];
 const CHAIN_PLATFORM: &[&str] = &["AppleBaseband", "IOService", "IORegistryEntry", "OSObject"];
 const CHAIN_CONTROL: &[&str] = &["AppleBasebandPCIControl", "IOService", "IORegistryEntry", "OSObject"];
 const CHAIN_INTERFACE: &[&str] = &["AppleBasebandPCIInterface", "IOService", "IORegistryEntry", "OSObject"];
+const CHAIN_IP_APPENDER: &[&str] = &["AppleIPAppender", "IOService", "IORegistryEntry", "OSObject"];
 
-/// Full set of baseband IOKit + DeviceTree service specs (1 `/baseband` DT node + `AppleBasebandPCIControl` +
-/// 14 operating `AppleBasebandPCIInterface` nodes + `AppleBaseband`, published in `OneiOSBaseband.cpp`'s exact order
-/// so `AppleBaseband` appears last after control and interfaces are ready).
+/// Baseband IOKit and DeviceTree services. Publish the platform service after its control and data interfaces.
 pub fn service_specs() -> Vec<ServiceSpec> {
-    let mut specs = Vec::with_capacity(3 + OPERATING_INTERFACES.len());
+    let mut specs = Vec::with_capacity(4 + OPERATING_INTERFACES.len());
     specs.push(ServiceSpec {
         name: "baseband",
         class: "IOService",
@@ -983,6 +984,17 @@ pub fn service_specs() -> Vec<ServiceSpec> {
         });
     }
     specs.push(ServiceSpec {
+        name: "AppleIPAppender",
+        class: "AppleIPAppender",
+        chain: CHAIN_IP_APPENDER,
+        planes: 1,
+        user_client_class: Some("AppleIPAppenderUserClient"),
+        service_kind: Some(ServiceKind::IpAppender),
+        protocol: None,
+        unit: None,
+        is_devicetree_baseband: false,
+    });
+    specs.push(ServiceSpec {
         name: "AppleBaseband",
         class: "AppleBaseband",
         chain: CHAIN_PLATFORM,
@@ -1005,9 +1017,12 @@ pub fn register_services() -> Vec<ServiceSpec> {
     service_specs()
 }
 
-/// True if `class_name` is one of our three baseband IOKit service classes.
+/// True if `class_name` is one of our baseband IOKit service classes.
 pub fn is_baseband_class(class_name: &[u8]) -> bool {
-    matches!(class_name, b"AppleBaseband" | b"AppleBasebandPCIControl" | b"AppleBasebandPCIInterface")
+    matches!(
+        class_name,
+        b"AppleBaseband" | b"AppleBasebandPCIControl" | b"AppleBasebandPCIInterface" | b"AppleIPAppender"
+    )
 }
 
 /// Matches an IOKit service class and optional `ABPInterfaceProtocol` / `ABPInterfaceUnit` properties
@@ -1016,6 +1031,7 @@ pub fn match_service(class_name: &[u8], protocol: Option<&[u8]>, unit: Option<u3
     match class_name {
         b"AppleBaseband" => Some(ServiceKind::Platform),
         b"AppleBasebandPCIControl" => Some(ServiceKind::Control),
+        b"AppleIPAppender" => Some(ServiceKind::IpAppender),
         b"AppleBasebandPCIInterface" => {
             if let Some(u) = unit {
                 if u != 0 {
@@ -1644,9 +1660,11 @@ fn host_rpc(kind: u16, build_payload: impl FnOnce(u32) -> Vec<u8>, timeout: Dura
 
 // ---- Public IOKit User-Client Hooks (`open_user_client`, `external_method`, `map_memory`, ...) ----
 
-/// Opens a new baseband user client (`AppleBasebandUserClient`, `AppleBasebandPCIControlUserClient`,
-/// or `AppleBasebandPCIUserClient`) and returns its unique handle.
+/// Opens a baseband user client and returns its unique handle.
 pub fn open_user_client(service: ServiceKind, connect_type: u32, node_id: u64) -> Result<u64, i32> {
+    if service == ServiceKind::IpAppender && connect_type != 0 {
+        return Err(kIOReturnUnsupported);
+    }
     let mut st = state_lock();
     let handle = st.next_handle;
     st.next_handle = st.next_handle.wrapping_add(1).max(1);
@@ -1670,6 +1688,7 @@ pub fn open_user_client(service: ServiceKind, connect_type: u32, node_id: u64) -
             ServiceKind::Platform => (0u32, 0u32),
             ServiceKind::Control => (1u32, 0u32),
             ServiceKind::Interface(i) => (2u32, i),
+            ServiceKind::IpAppender => (3u32, 0u32),
         };
         logf!("ikernel: baseband: open_user_client kind=%u iface=%u handle=%llu", kind_tag, iface_id, handle);
     }
@@ -1797,8 +1816,7 @@ pub fn register_notification_port(handle: u64, _notify_type: u32, port: u32) -> 
     kIOReturnSuccess
 }
 
-/// Registers an `IOGeneralInterest` listener for `AppleBaseband`, `AppleBasebandPCIControl`, or
-/// `AppleBasebandPCIInterface`, returning the kernel notifier handle (for `ReplySpec::reply_notifier`).
+/// Registers an `IOGeneralInterest` listener and returns its kernel notifier handle.
 pub fn add_interest(service: ServiceKind, service_node: u64, wake_port: u32, refs: &[u64; 8]) -> u64 {
     if wake_port == 0 {
         return 0;
@@ -1834,6 +1852,10 @@ pub fn external_method(handle: u64, req: &MethodRequest<'_>, resp: &mut MethodRe
         ServiceKind::Platform => platform_external_method(req, resp),
         ServiceKind::Control => control_external_method(handle, req),
         ServiceKind::Interface(iface) => interface_external_method(handle, iface, req, resp),
+        // The 24B156 PDP helper needs the provider and type-0 connection at startup.
+        // Qualcomm packet traffic uses the host rmnet path. Apple link-layer filter
+        // requests (including async selector 20) cannot configure that path.
+        ServiceKind::IpAppender => kIOReturnUnsupported,
     }
 }
 
@@ -2570,8 +2592,8 @@ mod tests {
     #[test]
     fn service_registration_and_matching_excludes_boot_interfaces() {
         let specs = service_specs();
-        // 1 DT /baseband + 1 AppleBasebandPCIControl + 14 operating interfaces + 1 AppleBaseband = 17.
-        assert_eq!(specs.len(), 17);
+        // DT /baseband, control, 14 operating interfaces, IP appender and platform.
+        assert_eq!(specs.len(), 18);
         assert!(specs[0].is_devicetree_baseband);
         assert_eq!(specs[1].class, "AppleBasebandPCIControl");
         assert_eq!(specs.last().unwrap().class, "AppleBaseband");
@@ -2585,6 +2607,7 @@ mod tests {
         // Exact matching for 24B156 (no ABPInterfaceUnit) and 24A446 (ABPInterfaceUnit = 0).
         assert_eq!(match_service(b"AppleBaseband", None, None), Some(ServiceKind::Platform));
         assert_eq!(match_service(b"AppleBasebandPCIControl", None, None), Some(ServiceKind::Control));
+        assert_eq!(match_service(b"AppleIPAppender", None, None), Some(ServiceKind::IpAppender));
         assert_eq!(
             match_service(b"AppleBasebandPCIInterface", Some(b"qmux1"), None),
             Some(ServiceKind::Interface(OB_BB_IF_QMUX1))
@@ -2599,6 +2622,22 @@ mod tests {
         assert!(is_baseband_class(b"AppleBasebandPCIControl"));
         assert!(is_baseband_class(b"AppleBasebandPCIInterface"));
         assert!(!is_baseband_class(b"IOHIDEventService"));
+    }
+
+    #[test]
+    fn ip_appender_opens_without_claiming_filter_offload() {
+        let specs = service_specs();
+        let spec = specs.iter().find(|s| s.class == "AppleIPAppender").unwrap();
+        assert_eq!(spec.planes, 1);
+        assert_eq!(spec.service_kind, Some(ServiceKind::IpAppender));
+        assert_eq!(open_user_client(ServiceKind::IpAppender, 1, 41), Err(kIOReturnUnsupported));
+
+        let handle = open_user_client(ServiceKind::IpAppender, 0, 41).unwrap();
+        let req = MethodRequest { selector: 20, async_port: 1, ..Default::default() };
+        let mut response = MethodResponse::default();
+        assert_eq!(external_method(handle, &req, &mut response), kIOReturnUnsupported);
+        assert!(response.scalars.is_empty() && response.struct_out.is_empty());
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
     }
 
     #[test]

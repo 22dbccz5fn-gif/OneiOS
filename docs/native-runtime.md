@@ -221,6 +221,10 @@ the earlier standalone protocol/policy crates written before `xnuhost --mode ike
     The codec bridge advertised H.264 and HEVC encode and an empty decode list.
   - The same candidate passed 205 ikernel, 194 xnuhost native bridge, and 15 brightness host tests.
     Android runtime packaging passed 15 dynamic ELF and 12 static binary checks.
+  - A longer hands-on run displayed the Apple logo after the first-frame marker. Scanout completed 91 flips
+    with zero drops or busy commits. The last GPU snapshot showed drained BackBoard and SpringBoard queues.
+    CommCenter repeatedly dereferenced a null PDP helper before its first QMUX call. The link between that
+    crash and the screen stall remains unverified. One UI returned in place with SELinux enforcing.
 - The app and release entry points still default to hosted XNU (`engine=xnu`).
 
 ## Maintainer handoff

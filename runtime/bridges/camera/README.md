@@ -42,8 +42,7 @@ per C file, log lines byte for byte (2026-11-23). The original phone runs below 
 
 ```sh
 cd runtime
-cargo test -p onecamera     # 32 unit tests, the helper process and the device (tests/camera.rs, 2), the headers
-                            # against a C probe (2) and the NDK's (1); no phone, no Apple files
+cargo test -p onecamera     # unit tests, helper process, device, C and NDK headers
 ./build.sh STAGE            # STAGE/bin/oneios-camera and STAGE/bin/camctl (dynamic), with the rest of the runtime
 cargo build --release --target aarch64-linux-android -p onecamera --bins   # the two alone: target/aarch64-linux-android/release/
 tests/host.sh               # the whole workspace; CI runs it
@@ -305,7 +304,32 @@ system_server (also surfaceflinger, audioserver and netd: the screen goes dark; 
 5. After the return to One UI: the Camera app opens and shows a picture.
 6. The sensor's timestamps: whether `fps by the sensor's time` is right for all five (the time base differs per HAL).
 
-## Native iKernel focus and flash
+## Native iKernel focus, exposure and flash
+
+**S24 Ultra, 2026-12-14.** Boot 21 opened the wide camera nine times at 1280x720 and
+logged `hal: still 1920x1080 (seq 1, tag=1, bias=0mEV)`. Boot 27 enumerated all five roles
+but requested only mode 7, front camera 1 at 1920x1080. There was no rear open failure
+in that log. The front camera reported continuous AF, a centered AF region and varying
+lens distance, including `af_state=2` and `fd=1.38` at frame 488. Neither log demonstrates
+a rear tap or manual focus. The iDroid reference (`CameraLink.java`, revision `2340844`)
+uses the minimum focus distance to describe autofocus availability and relies on Camera2
+for preview. OneiOS also drives individual requests through the provider HAL.
+
+The host undoes the guest rotation. Both Android backends map the resulting 0–10000
+AF and AE coordinates into the visible preview. For example, the 4000x3000 front
+array contributes rows 375 through 2624 to a 16:9 preview. Camera2 zoom-ratio
+coordinates already follow the zoomed view. Only scaler-based zoom needs another crop.
+Switching from a tap to continuous or manual focus clears any unsent tap trigger.
+The HAL skips unchanged settings while preserving explicit triggers and resets.
+
+When switching AF off without an explicit position, the HAL holds the most recent
+reported focus distance. For ISO-only or duration-only control it holds the other
+reported value from the transition to manual exposure. An explicit value takes priority.
+Without an inline result for that lens the missing value stays at its template default.
+The backends check AE OFF support and sensor request keys when available and respect
+a zero-only exposure compensation range. The helper ignores older in-flight frames
+when reporting feedback for a new control. Partial results can still carry only some
+of the fields and a feedback line alone cannot confirm sharpness.
 
 `camera.sock` opcode `0x23` and helper control 14 carry the iOS 0-to-1 near-to-far lens position.
 Both backends convert the position using the selected lens's focus range and manual-focus capabilities.
@@ -317,11 +341,18 @@ The HAL applies Single and Auto flash only to the dedicated still request and re
 metadata on the next request. Preview on either back end preserves continuous torch. The NDK
 fallback does not have a dedicated still-flash request.
 
+**Host-tested and Android cross-built, not booted.** Run the crate tests and Android
+build above. Stage `bin/oneios-camera` with the matching `bin/xnuhost` and guest ISP
+provider. Verify `hal: opening cam 0`, `role 1 streaming` and a saved rear still.
+Tap near and far objects at opposite preview edges on both cameras. Check for
+`AfMode(1)`, `AfTrigger(1)`, then `AfMode(4)` with `trig=0` when returning to continuous
+focus. Compare the images and `hal: ctrl feedback` values for lens position, ISO and
+exposure duration. Check manual focus at 0.5x and 5x and confirm auto exposure resumes.
+
 ## Not done
 
-- Stills at the sensor's full size (the 200 MP sensor's binned 12 MP and up): the transport carries at most
-  1920x1080; a photograph is the preview frame. A second, larger stream needs a larger guest buffer or tiles.
-- Exposure, focus, zoom and flash controls from iOS (the HAL's own auto modes run); the torch.
+- Stills beyond the iKernel HAL's dedicated 4096x3072 limit. The hosted VirtIO transport
+  still carries at most 1920x1080.
 - Two cameras at once (one stream; iOS's dual-camera modes).
 - The microphone for video is the audio bridge's.
 

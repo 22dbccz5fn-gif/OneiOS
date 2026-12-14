@@ -109,7 +109,7 @@ impl ControlOp {
     }
 }
 
-/// Normalized 0..=10000 active-array metering rectangle + weight (0..=1000).
+/// Normalized 0..=10000 preview metering rectangle + weight (0..=1000).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MeteringRegion {
     pub x0: i32,
@@ -349,6 +349,10 @@ impl ControlState {
         match control {
             CameraControl::AfMode(m) => {
                 let mode = m.min(5);
+                // A pending START carried from a tap into continuous AF would lock the lens.
+                if self.af_mode != Some(mode) {
+                    self.af_trigger = 0;
+                }
                 self.af_mode = Some(mode);
                 if mode != 0 {
                     self.manual_focus = None;
@@ -365,6 +369,7 @@ impl ControlState {
             }
             CameraControl::FocusDistance(d) => {
                 if d.is_finite() && d >= 0.0 {
+                    self.af_trigger = 0;
                     self.af_mode = Some(0);
                     self.manual_focus = Some(ManualFocus::Distance(d.min(100.0)));
                 }
@@ -372,6 +377,7 @@ impl ControlState {
             }
             CameraControl::FocusPosition(p) => {
                 if (0.0..=1.0).contains(&p) {
+                    self.af_trigger = 0;
                     self.af_mode = Some(0);
                     self.manual_focus = Some(ManualFocus::Position(p));
                 }

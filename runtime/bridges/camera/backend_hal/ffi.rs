@@ -374,10 +374,12 @@ struct Stream {
     torch_level: u32,
     /// live camera control overrides (AF, AE, bias, ISO, exposure duration, zoom, flash)
     controls: ControlState,
+    /// Values at the transition to AF/AE OFF. Preserve them across unrelated request changes.
+    locked: ResultAe,
     /// set after a one-shot AF_TRIGGER (START/CANCEL) is queued so the next request resets AF_TRIGGER to IDLE
     pending_af_idle_reset: bool,
-    /// log one HAL result feedback line after controls update (zero per-frame log spam)
-    ctrl_feedback_pending: bool,
+    /// First frame that could have received the updated controls. Older frames are still in flight.
+    ctrl_feedback_from: Option<u32>,
     next_frame: u32,
     /// the shutter's time of each frame (frame % 64)
     stamps: [(u32, u64); 64],
@@ -387,6 +389,12 @@ struct Stream {
 // SAFETY: the binder and buffer pointers are libbinder_ndk's and libnativewindow's objects, usable from any thread;
 // they are reached only with STREAM's lock held.
 unsafe impl Send for Stream {}
+
+impl Stream {
+    fn effective_controls(&self) -> ControlState {
+        self.caps.exposure_settings(self.locked.manual_defaults(self.controls))
+    }
+}
 
 static STREAM: Mutex<Stream> = Mutex::new(Stream {
     session: null_mut(),
@@ -426,7 +434,8 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
         flash_mode: None,
     },
     pending_af_idle_reset: false,
-    ctrl_feedback_pending: false,
+    locked: ResultAe::new(),
+    ctrl_feedback_from: None,
     next_frame: 0,
     stamps: [(u32::MAX, u64::MAX); 64],
     sink: None,
@@ -629,14 +638,14 @@ fn result_meta(frame: u32, fmq: i64, meta: &[u8]) {
         }
     }
     st.ae.update_from_metadata(frame, meta);
-    if st.ctrl_feedback_pending {
-        st.ctrl_feedback_pending = false;
+    if st.ctrl_feedback_from.is_some_and(|first| frame >= first) {
+        st.ctrl_feedback_from = None;
         cam_log!(
             "hal: ctrl feedback frame {frame}: af_state={} ae_state={} ae_comp={} fd={:.2} iso={} exp={}us zoom={:.2}x",
             st.ae.af_state,
             st.ae.ae_state,
             st.ae.ae_comp,
-            st.ae.focus_distance,
+            st.ae.focus_distance.unwrap_or(f32::NAN),
             st.ae.iso,
             st.ae.exposure_ns / 1000,
             st.ae.zoom_ratio
@@ -805,10 +814,11 @@ fn submit() {
         // very next request so autofocus does not re-trigger on every frame.
         let mut settings = std::mem::take(&mut st.settings);
         if let Some((bias_milli, _)) = still_req {
-            let photo_lighting = st.controls.effective_ae_and_flash(st.torch_level, CaptureIntent::Still);
-            let preview_lighting = st.controls.effective_ae_and_flash(st.torch_level, CaptureIntent::Preview);
+            let preview = st.effective_controls();
+            let photo_lighting = preview.effective_ae_and_flash(st.torch_level, CaptureIntent::Still);
+            let preview_lighting = preview.effective_ae_and_flash(st.torch_level, CaptureIntent::Preview);
             if (bias_milli != 0 || photo_lighting != preview_lighting) && !st.base_settings.is_empty() {
-                let mut still_ctrls = st.controls;
+                let mut still_ctrls = preview;
                 if bias_milli != 0 {
                     still_ctrls.ae_bias_milli_ev = Some(bias_milli.clamp(-12_000, 12_000));
                 }
@@ -823,7 +833,7 @@ fn submit() {
                         false,
                         CaptureIntent::Still,
                     ),
-                    build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, false),
+                    build_control_settings_with_caps(&st.base_settings, &preview, st.torch_level, &st.caps, false),
                 ) {
                     settings = photo;
                     st.settings = restore;
@@ -833,9 +843,13 @@ fn submit() {
         if st.pending_af_idle_reset && !settings.is_empty() {
             st.pending_af_idle_reset = false;
             st.controls.af_trigger = 0;
-            if let Some(idle_settings) =
-                build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, true)
-            {
+            if let Some(idle_settings) = build_control_settings_with_caps(
+                &st.base_settings,
+                &st.effective_controls(),
+                st.torch_level,
+                &st.caps,
+                true,
+            ) {
                 st.settings = idle_settings;
             }
         }
@@ -1241,7 +1255,8 @@ impl HalBackend {
         st.torch_level = 0;
         st.controls = ControlState::default();
         st.pending_af_idle_reset = false;
-        st.ctrl_feedback_pending = false;
+        st.locked = ResultAe::default();
+        st.ctrl_feedback_from = None;
     }
 
     fn allocate_stream_buffers(
@@ -1466,12 +1481,7 @@ impl HalBackend {
         let step = "configureStreams";
         let plan = configure_stream_plan(session_version, session_configurable, !session_params.is_empty());
         let still_req = self.still_wanted;
-        let try_with_still_ladder = |this: &mut Self,
-                                     phys: &str|
-         -> Result<
-            (HalStream, Option<(HalStream, i32, i32)>, ConfigureAttempt),
-            ConfigureErr,
-        > {
+        let try_with_still_ladder = |this: &mut Self, phys: &str| {
             if let Some((sw, sh)) = still_req {
                 let mut candidates = vec![(sw, sh)];
                 candidates.extend(camera.fallback_still_sizes(sw, sh, width, height));
@@ -1544,6 +1554,7 @@ impl HalBackend {
                         self.parent_caps.iter().find(|(id, _)| id == open_id).map(|(_, c)| c.clone())
                     {
                         st.caps = parent_caps;
+                        st.caps.preview_size = [width, height];
                     }
                     st.caps.base_zoom_ratio = role_zoom;
                     if let Some(patched) = build_control_settings_with_caps(
@@ -1865,9 +1876,13 @@ impl Backend for HalBackend {
             if st.running && st.active_id == torch_id {
                 st.torch_level = level;
                 if !st.base_settings.is_empty() {
-                    if let Some(patched) =
-                        build_control_settings_with_caps(&st.base_settings, &st.controls, level, &st.caps, false)
-                    {
+                    if let Some(patched) = build_control_settings_with_caps(
+                        &st.base_settings,
+                        &st.effective_controls(),
+                        level,
+                        &st.caps,
+                        false,
+                    ) {
                         st.settings = patched;
                         WAKE.notify_all();
                         cam_log!("hal: camera {torch_id} torch {level}/1000 via capture request");
@@ -1928,42 +1943,51 @@ impl Backend for HalBackend {
 
     fn set_control(&mut self, control: CameraControl) -> Result<(), i32> {
         let mut st = stream();
-        let armed_trigger = st.controls.apply(control);
-        if armed_trigger {
-            st.pending_af_idle_reset = true;
+        let mut updated = st.controls;
+        updated.apply(control);
+        if updated == st.controls && !matches!(control, CameraControl::AfTrigger(_) | CameraControl::Reset) {
+            return Ok(());
         }
         let force_idle = matches!(control, CameraControl::AfTrigger(0) | CameraControl::Reset);
         if st.running && !st.base_settings.is_empty() {
+            let mut locked = st.locked;
+            locked.capture_locks(&st.ae, &st.controls, &updated);
+            let effective = st.caps.exposure_settings(locked.manual_defaults(updated));
             if let Some(patched) =
-                build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, force_idle)
+                build_control_settings_with_caps(&st.base_settings, &effective, st.torch_level, &st.caps, force_idle)
             {
+                st.controls = updated;
+                st.locked = locked;
+                st.pending_af_idle_reset = updated.af_trigger != 0;
                 let ev_steps = st.controls.ae_compensation_steps_for(
                     st.caps.ae_comp_step.0,
                     st.caps.ae_comp_step.1,
                     st.caps.ae_comp_range[0],
                     st.caps.ae_comp_range[1],
                 );
+                let (af_mode, focus_distance) = st.caps.focus_settings(&effective);
                 cam_log!(
                     "hal: ctrl cam {} {:?} -> af={:?}/trig={} ae={:?}/lock={:?}/bias={:?}mEV(step={:?}) fd={:?} zoom={:?}(base={:.1}x)",
                     st.active_id,
                     control,
-                    st.controls.af_mode,
+                    af_mode,
                     st.controls.af_trigger,
-                    st.controls.ae_mode,
+                    effective.ae_mode,
                     st.controls.ae_lock,
                     st.controls.ae_bias_milli_ev,
                     ev_steps,
-                    st.caps.focus_settings(&st.controls).1,
+                    focus_distance,
                     st.controls.zoom_ratio,
                     st.caps.base_zoom_ratio
                 );
                 st.settings = patched;
-                st.ctrl_feedback_pending = true;
+                st.ctrl_feedback_from = Some(st.next_frame);
                 WAKE.notify_all();
                 return Ok(());
             }
             return Err(libc::EINVAL);
         }
+        st.controls = updated;
         Ok(())
     }
 }

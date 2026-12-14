@@ -18,6 +18,7 @@ pub const CAM_META_DOUBLE: u8 = 4;
 pub const CAM_META_RATIONAL: u8 = 5;
 
 pub const CAM_TAG_AE_TARGET_FPS_RANGE: u32 = 0x10005;
+pub const CAM_TAG_AE_AVAILABLE_MODES: u32 = 0x10013;
 pub const CAM_TAG_AE_AVAILABLE_FPS_RANGES: u32 = 0x10014;
 pub const CAM_TAG_AE_COMPENSATION_RANGE: u32 = 0x10015;
 pub const CAM_TAG_AE_COMPENSATION_STEP: u32 = 0x10016;
@@ -244,6 +245,8 @@ pub struct CamInfo {
     pub min_focus_distance: Option<f32>,
     /// Whether characteristics advertise the manual distance request. `None` means no metadata for the decision.
     pub manual_focus_supported: Option<bool>,
+    /// AE OFF needs manual sensor controls. Missing characteristics leave support unknown.
+    pub manual_exposure_supported: Option<bool>,
     /// `ANDROID_CONTROL_ZOOM_RATIO_RANGE` `(min, max)` when advertised by the HAL.
     pub zoom_range: Option<(f32, f32)>,
     /// `ANDROID_SENSOR_INFO_SENSITIVITY_RANGE` `(min_iso, max_iso)` when advertised.
@@ -338,7 +341,7 @@ impl CamInfo {
             }
         }
         self.ae_lock_available =
-            meta.entry(CAM_TAG_AE_LOCK_AVAILABLE).and_then(|e| e.of(CAM_META_BYTE, 1)).map_or(true, |e| e.data[0] != 0);
+            meta.entry(CAM_TAG_AE_LOCK_AVAILABLE).and_then(|e| e.of(CAM_META_BYTE, 1)).is_none_or(|e| e.data[0] != 0);
         self.max_ae_regions = 1;
         self.max_af_regions = 1;
         if let Some(e) = meta.entry(CAM_TAG_CONTROL_MAX_REGIONS).and_then(|e| e.of(CAM_META_INT32, 3)) {
@@ -354,15 +357,22 @@ impl CamInfo {
             .and_then(|e| e.of(CAM_META_FLOAT, 1))
             .map(|e| e.f32_at(0))
             .filter(|d| d.is_finite() && *d >= 0.0);
-        self.manual_focus_supported = meta
-            .entry(CAM_TAG_AVAILABLE_REQUEST_KEYS)
-            .and_then(|e| e.of(CAM_META_INT32, 1))
-            .map(|e| (0..e.count as usize).any(|i| e.i32_at(i) as u32 == crate::backend_hal::TAG_LENS_FOCUS_DISTANCE))
-            .or_else(|| {
-                meta.entry(CAM_TAG_CAPABILITIES)
-                    .and_then(|e| e.of(CAM_META_BYTE, 1))
-                    .map(|e| e.data.contains(&CAPABILITY_MANUAL_SENSOR))
-            });
+        let keys = meta.entry(CAM_TAG_AVAILABLE_REQUEST_KEYS).and_then(|e| e.of(CAM_META_INT32, 1));
+        let has_key = |tag| keys.map(|e| (0..e.count as usize).any(|i| e.i32_at(i) as u32 == tag));
+        let manual_sensor = meta
+            .entry(CAM_TAG_CAPABILITIES)
+            .and_then(|e| e.of(CAM_META_BYTE, 1))
+            .map(|e| e.data.contains(&CAPABILITY_MANUAL_SENSOR));
+        self.manual_focus_supported = has_key(crate::backend_hal::TAG_LENS_FOCUS_DISTANCE).or(manual_sensor);
+        let ae_off =
+            meta.entry(CAM_TAG_AE_AVAILABLE_MODES).and_then(|e| e.of(CAM_META_BYTE, 1)).map(|e| e.data.contains(&0));
+        let manual_keys = has_key(crate::backend_hal::TAG_SENSOR_SENSITIVITY)
+            .zip(has_key(crate::backend_hal::TAG_SENSOR_EXPOSURE_TIME))
+            .map(|(iso, time)| iso && time);
+        self.manual_exposure_supported = match (ae_off, manual_keys) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            _ => ae_off.or(manual_keys).or(manual_sensor),
+        };
         self.zoom_range = meta
             .entry(CAM_TAG_CONTROL_ZOOM_RATIO_RANGE)
             .and_then(|e| e.of(CAM_META_FLOAT, 2))
@@ -881,6 +891,29 @@ pub(crate) mod tests {
         let mut list: Vec<CamInfo> = phone.iter().map(|c| c.0.clone()).collect();
         assign_roles(&mut list);
         assert_eq!(list.iter().map(|c| c.role).collect::<Vec<_>>(), phone.iter().map(|c| c.1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn manual_exposure_needs_ae_off_and_both_sensor_keys_when_advertised() {
+        use crate::backend_hal::{ControlCaps, TAG_SENSOR_EXPOSURE_TIME, TAG_SENSOR_SENSITIVITY};
+
+        let keys = [TAG_SENSOR_SENSITIVITY as i32, TAG_SENSOR_EXPOSURE_TIME as i32];
+        let mut info = CamInfo::default();
+        for (modes, available, supported) in
+            [(&[0, 1][..], &keys[..], true), (&[1][..], &keys[..], false), (&[0, 1][..], &keys[..1], false)]
+        {
+            let m = Builder::new()
+                .bytes(CAM_TAG_AE_AVAILABLE_MODES, modes)
+                .i32s(CAM_TAG_AVAILABLE_REQUEST_KEYS, available)
+                .i32s(CAM_TAG_AE_COMPENSATION_RANGE, &[0, 0])
+                .finish();
+            info.read(&m[..]);
+            let caps = ControlCaps::from_cam_info(&info, 1920, 1080);
+            assert_eq!(caps.manual_exposure_supported, Some(supported));
+            assert_eq!(caps.ae_comp_range, [0, 0]);
+        }
+        info.read(&Builder::new().finish()[..]);
+        assert_eq!(info.manual_exposure_supported, None);
     }
 
     #[test]

@@ -734,9 +734,10 @@ mod ffi {
     ) {
         // SAFETY: caller passes a valid live `ACaptureRequest` handle owned by this backend.
         unsafe {
+            let controls = &caps.exposure_settings(*controls);
             let fixed_focus = caps.min_focus_distance == Some(0.0);
             let (af_mode, focus_distance) = caps.focus_settings(controls);
-            let [ax, ay, aw, ah] = caps.active_array;
+            let [ax, ay, aw, ah] = caps.metering_array(controls.zoom_ratio);
             let ctrl_auto: u8 = 1;
             let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_MODE, 1, &ctrl_auto);
             if let Some(af_mode) = af_mode {
@@ -785,6 +786,7 @@ mod ffi {
                 let _ = ACaptureRequest_setEntry_i64(request, TAG_SENSOR_EXPOSURE_TIME, 1, &clamped);
             }
             if let Some(z) = controls.zoom_ratio {
+                let [ax, ay, aw, ah] = caps.active_array;
                 match caps.zoom_range {
                     Some((zmin, zmax)) if zmax > 1.0 => {
                         let clamped = z.clamp(zmin, zmax);

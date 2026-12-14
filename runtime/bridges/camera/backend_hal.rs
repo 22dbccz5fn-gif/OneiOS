@@ -1162,6 +1162,8 @@ pub fn patch_camera_metadata(base: &[u8], overrides: &[MetaOverride]) -> Option<
 pub struct ControlCaps {
     /// `ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE` `[left, top, width, height]`.
     pub active_array: [i32; 4],
+    /// Actual preview dimensions in sensor orientation, before guest rotation.
+    pub preview_size: [i32; 2],
     /// `ANDROID_CONTROL_AE_COMPENSATION_STEP` `(num, den)` EV per step.
     pub ae_comp_step: (i32, i32),
     /// `ANDROID_CONTROL_AE_COMPENSATION_RANGE` `[min_step, max_step]`.
@@ -1172,6 +1174,7 @@ pub struct ControlCaps {
     pub af_modes: Vec<u8>,
     pub min_focus_distance: Option<f32>,
     pub manual_focus_supported: Option<bool>,
+    pub manual_exposure_supported: Option<bool>,
     pub zoom_range: Option<(f32, f32)>,
     pub iso_range: Option<(i32, i32)>,
     pub exposure_time_range: Option<(i64, i64)>,
@@ -1183,6 +1186,7 @@ impl ControlCaps {
     pub const fn empty() -> Self {
         Self {
             active_array: [0, 0, 0, 0],
+            preview_size: [0, 0],
             ae_comp_step: (1, 3),
             ae_comp_range: [-12, 12],
             ae_lock_available: true,
@@ -1191,6 +1195,7 @@ impl ControlCaps {
             af_modes: Vec::new(),
             min_focus_distance: None,
             manual_focus_supported: None,
+            manual_exposure_supported: None,
             zoom_range: None,
             iso_range: None,
             exposure_time_range: None,
@@ -1211,9 +1216,10 @@ impl ControlCaps {
             [0, 0, fallback_w, fallback_h]
         };
         let ae_comp_step = if cam.ae_comp_step.0 > 0 && cam.ae_comp_step.1 > 0 { cam.ae_comp_step } else { (1, 3) };
-        let ae_comp_range = if cam.ae_comp_range[0] < cam.ae_comp_range[1] { cam.ae_comp_range } else { [-12, 12] };
+        let ae_comp_range = if cam.ae_comp_range[0] <= cam.ae_comp_range[1] { cam.ae_comp_range } else { [-12, 12] };
         Self {
             active_array,
+            preview_size: [fallback_w, fallback_h],
             ae_comp_step,
             ae_comp_range,
             ae_lock_available: cam.ae_lock_available,
@@ -1222,6 +1228,7 @@ impl ControlCaps {
             af_modes: cam.af_modes.clone(),
             min_focus_distance: cam.min_focus_distance,
             manual_focus_supported: cam.manual_focus_supported,
+            manual_exposure_supported: cam.manual_exposure_supported,
             zoom_range: cam.zoom_range,
             iso_range: cam.iso_range,
             exposure_time_range: cam.exposure_time_range,
@@ -1234,17 +1241,19 @@ impl ControlCaps {
     pub fn focus_settings(&self, controls: &crate::msg::ControlState) -> (Option<u8>, Option<f32>) {
         use crate::msg::ManualFocus;
 
+        if controls.manual_focus.is_some()
+            && (self.manual_focus_supported == Some(false)
+                || self.min_focus_distance == Some(0.0)
+                || self.resolve_af_mode(0) != 0)
+        {
+            return (None, None);
+        }
         let distance = match controls.manual_focus {
-            Some(ManualFocus::Distance(d)) if self.min_focus_distance != Some(0.0) => {
+            Some(ManualFocus::Distance(d)) => {
                 Some(d.min(self.min_focus_distance.filter(|d| *d > 0.0).unwrap_or(100.0)))
             }
             Some(ManualFocus::Position(p)) => {
                 let max = self.min_focus_distance.filter(|d| *d > 0.0);
-                if self.manual_focus_supported == Some(false)
-                    || (!self.af_modes.is_empty() && !self.af_modes.contains(&0))
-                {
-                    return (None, None);
-                }
                 let Some(max) = max else { return (None, None) };
                 Some((1.0 - p) * max)
             }
@@ -1272,10 +1281,45 @@ impl ControlCaps {
         fallback_order.iter().copied().find(|m| self.af_modes.contains(m)).unwrap_or(self.af_modes[0])
     }
 
+    /// Don't turn AE off on lenses that cannot honor the manual sensor requests.
+    /// ControlState may have been replayed from a different lens.
+    pub(crate) fn exposure_settings(&self, mut controls: crate::msg::ControlState) -> crate::msg::ControlState {
+        if self.manual_exposure_supported == Some(false) && controls.ae_mode == Some(0) {
+            controls.ae_mode = Some(1);
+            controls.iso = None;
+            controls.exposure_duration_ns = None;
+        }
+        controls
+    }
+
+    /// Camera2 AF/AE regions are relative to the post-zoom field of view. Remove the part
+    /// outside the preview aspect ratio, even if a full-size 4:3 still is also configured.
+    pub fn metering_array(&self, zoom_ratio: Option<f32>) -> [i32; 4] {
+        let [pw, ph] = self.preview_size.map(i64::from);
+        if pw <= 0 || ph <= 0 {
+            return self.active_array;
+        }
+        let mut area = self.active_array;
+        if !self.zoom_range.is_some_and(|(_, max)| max > 1.0) {
+            // Older devices use a scaler crop instead of CONTROL_ZOOM_RATIO.
+            let zoom = zoom_ratio.unwrap_or(1.0) * self.base_zoom_ratio;
+            if zoom > 1.001 {
+                area = self.crop_region_for_zoom(zoom).unwrap_or(area);
+            }
+        }
+        let [x, y, w, h] = area;
+        if w <= 0 || h <= 0 {
+            return area;
+        }
+        let cw = ((i64::from(h) * pw + ph / 2) / ph).clamp(1, i64::from(w)) as i32;
+        let ch = ((i64::from(w) * ph + pw / 2) / pw).clamp(1, i64::from(h)) as i32;
+        [x + (w - cw) / 2, y + (h - ch) / 2, cw, ch]
+    }
+
     /// Computes a centered `ANDROID_SCALER_CROP_REGION` `[x, y, width, height]` inside `active_array` for `zoom >= 1`.
     pub fn crop_region_for_zoom(&self, zoom: f32) -> Option<[i32; 4]> {
         let [ax, ay, aw, ah] = self.active_array;
-        if aw <= 0 || ah <= 0 {
+        if aw < 2 || ah < 2 {
             return None;
         }
         if zoom <= 1.001 {
@@ -1324,6 +1368,7 @@ pub(crate) fn build_settings_for_capture(
     force_af_trigger_idle: bool,
     intent: crate::msg::CaptureIntent,
 ) -> Option<Vec<u8>> {
+    let controls = &caps.exposure_settings(*controls);
     let mut overrides = Vec::with_capacity(16);
     let fixed_focus = caps.min_focus_distance == Some(0.0);
     let (af_mode, focus_distance) = caps.focus_settings(controls);
@@ -1348,7 +1393,7 @@ pub(crate) fn build_settings_for_capture(
     if !fixed_focus && (controls.af_trigger != 0 || force_af_trigger_idle) {
         overrides.push(MetaOverride::byte(TAG_CONTROL_AF_TRIGGER, controls.af_trigger));
     }
-    let [ax, ay, aw, ah] = caps.active_array;
+    let [ax, ay, aw, ah] = caps.metering_array(controls.zoom_ratio);
     if !fixed_focus && caps.max_af_regions > 0 {
         if let Some(region) = controls.af_region.and_then(|r| r.to_active_array(ax, ay, aw, ah)) {
             overrides.push(MetaOverride::i32s(TAG_CONTROL_AF_REGIONS, &region));
@@ -1398,6 +1443,7 @@ pub(crate) fn build_settings_for_capture(
     let effective_zoom =
         controls.zoom_ratio.map(|z| z * base_z).or_else(|| ((base_z - 1.0).abs() > 1e-3).then_some(base_z));
     if let Some(zoom) = effective_zoom {
+        let [ax, ay, aw, ah] = caps.active_array;
         match caps.zoom_range {
             Some((zmin, zmax)) if zmax > 1.0 => {
                 let clamped = zoom.clamp(zmin, zmax);
@@ -1449,7 +1495,8 @@ pub struct ResultAe {
     pub ae_state: u8,
     pub af_state: u8,
     pub ae_comp: i32,
-    pub focus_distance: f32,
+    /// Zero is a real infinity reading, distinct from no lens result yet.
+    pub focus_distance: Option<f32>,
 }
 
 impl ResultAe {
@@ -1462,8 +1509,39 @@ impl ResultAe {
             ae_state: 0,
             af_state: 0,
             ae_comp: 0,
-            focus_distance: 0.0,
+            focus_distance: None,
         }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn capture_locks(&mut self, live: &Self, prev: &crate::msg::ControlState, next: &crate::msg::ControlState) {
+        if next.af_mode == Some(0) && prev.af_mode != Some(0) {
+            self.focus_distance = live.focus_distance;
+        }
+        if next.ae_mode == Some(0) && prev.ae_mode != Some(0) {
+            self.iso = live.iso;
+            self.exposure_ns = live.exposure_ns;
+        }
+    }
+
+    /// The preview template can contain infinity and a default ISO/time unrelated to
+    /// the current scene. Snapshot the live values on lock or a partial manual request.
+    /// Keep these defaults separate from guest controls so clearing ISO or duration
+    /// can still restore auto exposure.
+    #[cfg(any(target_os = "android", test))]
+    fn manual_defaults(&self, mut controls: crate::msg::ControlState) -> crate::msg::ControlState {
+        if controls.af_mode == Some(0) && controls.manual_focus.is_none() {
+            controls.manual_focus = self.focus_distance.map(crate::msg::ManualFocus::Distance);
+        }
+        if controls.ae_mode == Some(0) {
+            if self.iso > 0 {
+                controls.iso.get_or_insert(self.iso);
+            }
+            if self.exposure_ns > 0 {
+                controls.exposure_duration_ns.get_or_insert(self.exposure_ns);
+            }
+        }
+        controls
     }
 
     /// Updates any tags present in `meta` (partial results may carry only a subset of tags).
@@ -1521,7 +1599,7 @@ impl ResultAe {
             if e.ty == CAM_META_FLOAT && e.count >= 1 {
                 let fd = e.f32_at(0);
                 if fd.is_finite() && fd >= 0.0 {
-                    self.focus_distance = fd;
+                    self.focus_distance = Some(fd);
                     self.frame = frame;
                 }
             }
@@ -2494,6 +2572,130 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn metering_follows_visible_preview_for_af_and_ae_after_rotation() {
+        use crate::meta::{find, tests::Builder, CamInfo};
+        use crate::msg::{CameraControl, ControlState, MeteringRegion};
+
+        // Boot 27 front: a 16:9 preview rotates 180 degrees before the guest sees it.
+        let lens = CamInfo {
+            active_array: [0, 0, 4000, 3000],
+            max_af_regions: 1,
+            max_ae_regions: 1,
+            zoom_range: Some((1.0, 8.0)),
+            ..Default::default()
+        };
+        let caps = ControlCaps::from_cam_info(&lens, 1920, 1080);
+        let top_left = MeteringRegion { x0: 0, y0: 0, x1: 1000, y1: 1000, weight: 900 };
+        let region = top_left.rotate_from_guest(180);
+        let mut controls = ControlState::default();
+        controls.apply(CameraControl::AfRegion(region));
+        controls.apply(CameraControl::AeRegion(region));
+        let base = Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).finish();
+        for zoom in [1.0, 1.585] {
+            controls.apply(CameraControl::ZoomRatio(zoom));
+            let settings = build_control_settings_with_caps(&base, &controls, 0, &caps, false).unwrap();
+            for tag in [TAG_CONTROL_AF_REGIONS, TAG_CONTROL_AE_REGIONS] {
+                let r = find(&settings, tag).unwrap();
+                assert_eq!([0, 1, 2, 3, 4].map(|i| r.i32_at(i)), [3600, 2400, 4000, 2625, 900]);
+            }
+            let crop = find(&settings, TAG_SCALER_CROP_REGION).unwrap();
+            assert_eq!([0, 1, 2, 3].map(|i| crop.i32_at(i)), lens.active_array);
+        }
+        // Boot 21 wide, a square preview, and an older crop-only device.
+        let mut wide = ControlCaps { active_array: [0, 0, 4080, 3060], preview_size: [1280, 720], ..caps };
+        assert_eq!(wide.metering_array(None), [0, 382, 4080, 2295]);
+        wide.preview_size = [1080, 1080];
+        assert_eq!(wide.metering_array(None), [510, 0, 3060, 3060]);
+        wide.zoom_range = None;
+        assert_eq!(wide.metering_array(Some(2.0)), [1275, 765, 1530, 1530]);
+    }
+
+    #[test]
+    fn switching_to_continuous_or_manual_drops_unsent_tap_and_lock_holds_live_distance() {
+        use crate::meta::{find, tests::Builder};
+        use crate::msg::{CameraControl, ControlState};
+
+        let caps = ControlCaps { min_focus_distance: Some(5.0), af_modes: vec![0, 1, 4], ..Default::default() };
+        let base = Builder::new()
+            .bytes(TAG_CONTROL_AF_MODE, &[4])
+            .bytes(TAG_CONTROL_AF_TRIGGER, &[0])
+            .f32s(TAG_LENS_FOCUS_DISTANCE, &[0.0])
+            .finish();
+        let mut live = ResultAe::default();
+        let mut locked = ResultAe::default();
+        assert_eq!(live.focus_distance, None);
+        let mut tap = ControlState::default();
+        tap.apply(CameraControl::AfMode(1));
+        tap.apply(CameraControl::AfTrigger(1));
+        for (next, mode, fd) in [
+            (CameraControl::AfMode(4), 4, 0.0),
+            (CameraControl::FocusPosition(0.5), 0, 2.5),
+            (CameraControl::AfMode(0), 0, 1.38),
+        ] {
+            live.update_from_metadata(488, &Builder::new().f32s(TAG_LENS_FOCUS_DISTANCE, &[1.38]).finish());
+            let mut updated = tap;
+            updated.apply(next);
+            locked.capture_locks(&live, &tap, &updated);
+            assert_eq!(updated.af_trigger, 0);
+            let settings =
+                build_control_settings_with_caps(&base, &locked.manual_defaults(updated), 0, &caps, false).unwrap();
+            assert_eq!(find(&settings, TAG_CONTROL_AF_TRIGGER).unwrap().data[0], 0);
+            assert_eq!(find(&settings, TAG_CONTROL_AF_MODE).unwrap().data[0], mode);
+            assert_eq!(find(&settings, TAG_LENS_FOCUS_DISTANCE).unwrap().f32_at(0), fd);
+        }
+        live.update_from_metadata(489, &base);
+        assert_eq!(live.focus_distance, Some(0.0));
+        let mut raw = ControlState::default();
+        raw.apply(CameraControl::FocusDistance(2.5));
+        assert_eq!(ControlCaps { manual_focus_supported: Some(false), ..caps }.focus_settings(&raw), (None, None));
+    }
+
+    #[test]
+    fn partial_manual_exposure_keeps_the_other_live_value_until_auto_resumes() {
+        use crate::meta::{find, tests::Builder};
+        use crate::msg::{CameraControl, ControlState};
+
+        let base = Builder::new().bytes(TAG_CONTROL_AE_MODE, &[1]).finish();
+        let caps = ControlCaps {
+            iso_range: Some((50, 3200)),
+            exposure_time_range: Some((100_000, 50_000_000)),
+            ..Default::default()
+        };
+        let mut live = ResultAe::default();
+        live.update_from_metadata(
+            488,
+            &Builder::new()
+                .i32s(TAG_SENSOR_SENSITIVITY, &[2023])
+                .i64s(TAG_SENSOR_EXPOSURE_TIME, &[29_994_000])
+                .finish(),
+        );
+        for (control, clear, iso, ns) in [
+            (CameraControl::Iso(4000), CameraControl::Iso(0), 3200, 29_994_000),
+            (CameraControl::ExposureDurationNs(80_000_000), CameraControl::ExposureDurationNs(0), 2023, 50_000_000),
+        ] {
+            let mut locked = ResultAe::default();
+            let mut state = ControlState::default();
+            state.apply(control);
+            locked.capture_locks(&live, &ControlState::default(), &state);
+            let previous = state;
+            state.apply(CameraControl::ZoomRatio(1.5));
+            locked.capture_locks(&ResultAe::default(), &previous, &state);
+            let effective = locked.manual_defaults(state);
+            let settings = build_control_settings_with_caps(&base, &effective, 0, &caps, false).unwrap();
+            assert_eq!(find(&settings, TAG_CONTROL_AE_MODE).unwrap().data[0], 0);
+            assert_eq!(find(&settings, TAG_SENSOR_SENSITIVITY).unwrap().i32_at(0), iso);
+            assert_eq!(find(&settings, TAG_SENSOR_EXPOSURE_TIME).unwrap().i64_at(0), ns);
+            let auto_only = ControlCaps { manual_exposure_supported: Some(false), ..caps.clone() };
+            let fallback = build_control_settings_with_caps(&base, &effective, 0, &auto_only, false).unwrap();
+            assert_eq!(find(&fallback, TAG_CONTROL_AE_MODE).unwrap().data[0], 1);
+            assert!(find(&fallback, TAG_SENSOR_SENSITIVITY).is_err());
+            assert!(find(&fallback, TAG_SENSOR_EXPOSURE_TIME).is_err());
+            state.apply(clear);
+            assert_eq!(locked.manual_defaults(state).ae_mode, Some(1));
+        }
+    }
+
+    #[test]
     fn normalized_focus_uses_each_lens_range_and_checks_manual_support() {
         use crate::meta::{find, tests::Builder};
         use crate::msg::{CameraControl, ControlState, ManualFocus};
@@ -2540,6 +2742,7 @@ pub(crate) mod tests {
         let base = Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).bytes(TAG_CONTROL_AE_MODE, &[1]).finish();
         let caps = ControlCaps {
             active_array: [16, 12, 4000, 3000],
+            preview_size: [1440, 1080],
             ae_comp_step: (1, 10), // Samsung 0.1 EV per step
             ae_comp_range: [-20, 20],
             ae_lock_available: true,
@@ -2548,6 +2751,7 @@ pub(crate) mod tests {
             af_modes: vec![0, 1, 3, 4],
             min_focus_distance: Some(10.0),
             manual_focus_supported: Some(true),
+            manual_exposure_supported: Some(true),
             zoom_range: Some((0.6, 100.0)),
             iso_range: Some((50, 3200)),
             exposure_time_range: Some((100_000, 10_000_000_000)),

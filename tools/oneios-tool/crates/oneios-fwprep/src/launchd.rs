@@ -11,7 +11,8 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v12\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v13\n";
+const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER];
@@ -101,7 +102,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.biomed",
     "com.apple.contextstored",
     "com.apple.coreduetd",
-    "com.apple.duetexpertd",
     "com.apple.suggestd",
     "com.apple.siriknowledged",
     "com.apple.modelcatalogd",
@@ -226,6 +226,8 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
 // from LaunchAppIntent: nilError", three rounds of every Control widget at each boot
 // (issues #703, #959). Both start only when asked for.
 pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
+    // PosterBoard waits for com.apple.proactive.FaceSuggestions.xpc in Add New Wallpaper.
+    DUETEXPERTD,
     "com.apple.bluetoothuserd",
     "com.apple.videocodecd",
     "com.apple.nanoregistryd",
@@ -301,7 +303,7 @@ const WATCH_OWN_LABELS: &[&str] = &[
     "com.apple.watchpresenced",
 ];
 
-const WATCH_DISABLED_LABELS: &[&str] = &["com.apple.healthlited", "com.apple.locationd"];
+const WATCH_DISABLED_LABELS: &[&str] = &["com.apple.healthlited", "com.apple.locationd", DUETEXPERTD];
 
 pub(crate) const LAUNCHD_DISABLED_APP_EXTENSIONS: &[&str] = &[];
 
@@ -375,9 +377,6 @@ pub fn disabled_labels(watch: bool) -> Vec<&'static str> {
 pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
     let db = root.join("private/var/db/com.apple.xpc.launchd");
     crate::data::disable_daemons(&db, false)?;
-    if !native_cellular {
-        return Ok(());
-    }
 
     // A root prepared by fwprep may have had these job definitions pruned from its cache.
     let xpc = root.join("System/Library/xpc");
@@ -395,8 +394,15 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
             .and_then(Value::into_dictionary)
             .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
         let mut changed = false;
-        for (key, job) in stock_jobs {
-            if CELLULAR_DISABLED_LABELS.contains(&str_field(&job, "Label").as_str()) && !jobs.contains_key(&key) {
+        for (key, mut job) in stock_jobs {
+            let Some(spec) = job.as_dictionary_mut() else { continue };
+            let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
+            if label == DUETEXPERTD {
+                make_on_demand(spec);
+            } else if !native_cellular || !CELLULAR_DISABLED_LABELS.contains(&label) {
+                continue;
+            }
+            if !jobs.contains_key(&key) {
                 jobs.insert(key, job);
                 changed = true;
             }
@@ -406,6 +412,9 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
         }
     }
 
+    if !native_cellular {
+        return Ok(());
+    }
     let path = db.join("disabled.plist");
     let mut disabled =
         unmarshal(&read_file(&path)?)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
@@ -413,6 +422,12 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
         disabled.remove(label);
     }
     write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
+}
+
+fn make_on_demand(job: &mut Dictionary) {
+    job.remove("RunAtLoad");
+    job.remove("KeepAlive");
+    job.remove("LaunchEvents");
 }
 
 pub fn prune_launchd_doc(doc: &mut Dictionary) {
@@ -436,9 +451,7 @@ pub fn prune_launchd_doc_for(doc: &mut Dictionary, watch: bool) {
                 continue;
             }
             // Keep MachServices so user-facing services can start on demand.
-            job.remove("RunAtLoad");
-            job.remove("KeepAlive");
-            job.remove("LaunchEvents");
+            make_on_demand(job);
         }
         for key in remove {
             daemons.remove(&key);
@@ -565,6 +578,42 @@ mod tests {
     use crate::util::testutil::TempDir;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn wallpaper_face_suggestions_survives_pruning_and_migrates_without_cellular() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        let xpc = root.join("System/Library/xpc");
+        fs::create_dir_all(&db).unwrap();
+        fs::create_dir_all(&xpc).unwrap();
+        let path = db.join("disabled.plist");
+        write_plist(&path, &dict([(DUETEXPERTD, b(true))])).unwrap();
+        let services = dict([("com.apple.proactive.FaceSuggestions.xpc", b(true))]);
+        let job = dict([
+            ("Label", s(DUETEXPERTD)),
+            ("MachServices", services.clone()),
+            ("RunAtLoad", b(true)),
+            ("KeepAlive", b(true)),
+            ("LaunchEvents", dict([])),
+        ]);
+        let stock = dict([("LaunchDaemons", dict([("duet.plist", job)]))]);
+        write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
+        let cache = xpc.join("launchd.plist");
+        write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+        let mut fresh = stock.into_dictionary().unwrap();
+        prune_launchd_doc(&mut fresh);
+        assert_eq!(
+            fresh["LaunchDaemons"].as_dictionary().unwrap()["duet.plist"],
+            dict([("Label", s(DUETEXPERTD)), ("MachServices", services)])
+        );
+        for cellular in [false, true, false] {
+            sync_ikernel_daemons(root, cellular).unwrap();
+            assert!(!unmarshal(&fs::read(&path).unwrap()).unwrap().as_dictionary().unwrap().contains_key(DUETEXPERTD));
+            assert_eq!(parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(), fresh);
+        }
+        assert!(disabled_labels(true).contains(&DUETEXPERTD));
+    }
 
     #[test]
     fn test_sync_ikernel_daemons_toggles_cellular_and_restores_pruned_jobs() {

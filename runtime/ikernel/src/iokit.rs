@@ -1446,9 +1446,32 @@ fn prune_unbacked_display_subsystems() {
 // IOMobileFramebufferGetMainDisplay to return kIOReturnNoDevice and QuartzCore to create zero displays
 // (`SpringBoard: Invalid condition not satisfying: mainDisplay`). Strip any stale `"primary"` property
 // at load time so existing staged Boot #19 registry.bin images heal immediately on runtime update.
-fn sanitize_display_services() {
+fn sanitize_display_services(machine: &[u8]) {
     let mut stripped = 0usize;
-    let is_oled_phone = matches!(identity::get().machine().to_bytes(), b"iPhone18,2" | b"iPhone19,4");
+    let is_oled_phone = matches!(machine, b"iPhone18,2" | b"iPhone19,4");
+    if is_oled_phone {
+        // Match fwprep's V54/V68 profile on runtime-only updates. Only /product/iopm
+        // describes AOT policy. Leave unrelated power controllers and explicit zeros alone.
+        let defaults: &[(&[u8], &[(&[u8], u32)])] = &[
+            (
+                b"IODeviceTree:/product",
+                &[(b"oled-display", 1), (b"supports-burnin-mitigation", 1), (b"always-on-time", 1)],
+            ),
+            (b"IODeviceTree:/product/iopm", &[(b"aot-mode", 13), (b"aot-linger-time-ms", 0)]),
+        ];
+        for &(path, entries) in defaults {
+            let index = from_path(path);
+            if index < 0 {
+                continue;
+            }
+            let props = &mut g_nodes()[index as usize].props;
+            for &(key, value) in entries {
+                if props.get(key).is_none() {
+                    set_prop(props, key, vbytes(&value.to_le_bytes()));
+                }
+            }
+        }
+    }
     for n in g_nodes().iter_mut() {
         if conforms(n, b"IOMobileFramebuffer") || n.cls == b"IOMobileFramebufferShim" {
             if del_prop(&mut n.props, b"primary") {
@@ -1543,7 +1566,7 @@ fn load() {
             }
         }
     }
-    sanitize_display_services();
+    sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
     sync_display_timing();
     prune_unbacked_display_subsystems();
@@ -7547,6 +7570,50 @@ mod tests {
     }
 
     #[test]
+    fn aod_runtime_update_restores_missing_product_and_power_defaults_only_on_supported_phones() {
+        let saved_root = reg().g_dt_root;
+        let node = |name: &[u8], parent, children| Node {
+            name: name.to_vec(),
+            planes: 2,
+            parent,
+            children,
+            ..Default::default()
+        };
+        let tree = vec![
+            node(b"device-tree", -1, vec![1, 3]),
+            node(b"product", 0, vec![2]),
+            node(b"iopm", 1, vec![]),
+            node(b"iopm", 0, vec![]),
+        ];
+        let saved_nodes = std::mem::replace(&mut reg().g_nodes, tree);
+        reg().g_dt_root = 0;
+        sanitize_display_services(b"iPad13,1");
+        assert!(g_nodes()[1].props.dict.is_empty());
+        assert!(g_nodes()[2].props.dict.is_empty());
+
+        set_prop(&mut g_nodes()[1].props, b"supports-burnin-mitigation", vbytes(&0u32.to_le_bytes()));
+        sanitize_display_services(b"iPhone18,2");
+        let check = |i: usize, key: &[u8], expected: u32| {
+            let val = g_nodes()[i].props.get(key).unwrap();
+            assert!(val.t == T::kData);
+            assert_eq!(val.s, expected.to_le_bytes());
+        };
+        check(1, b"oled-display", 1);
+        check(1, b"always-on-time", 1);
+        check(1, b"supports-burnin-mitigation", 0);
+        check(2, b"aot-mode", 13);
+        check(2, b"aot-linger-time-ms", 0);
+        set_prop(&mut g_nodes()[2].props, b"aot-mode", vbytes(&9u32.to_le_bytes()));
+        del_prop(&mut g_nodes()[1].props, b"oled-display");
+        sanitize_display_services(b"iPhone19,4");
+        check(1, b"oled-display", 1);
+        check(2, b"aot-mode", 9);
+        assert!(g_nodes()[3].props.dict.is_empty());
+        reg().g_nodes = saved_nodes;
+        reg().g_dt_root = saved_root;
+    }
+
+    #[test]
     fn sanitize_display_services_strips_stale_primary_and_keeps_main_display_backed() {
         let saved_nodes = reg().g_nodes.clone();
         let saved_dt_root = reg().g_dt_root;
@@ -7597,7 +7664,7 @@ mod tests {
 
         reg().g_nodes = vec![dt_root, arm_io, disp0, shim, dispext0];
 
-        sanitize_display_services();
+        sanitize_display_services(b"iPhone18,2");
         prune_unbacked_display_subsystems();
 
         assert!(

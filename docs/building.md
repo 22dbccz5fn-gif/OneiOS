@@ -938,6 +938,11 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 
 ## 6. On the phone
 
+For an existing native V54 root, run `oneios-tool phone ikernel sync-v54` with iOS stopped to restore
+PosterBoard’s FaceSuggestions service. This clears the old `duetexpertd` disable and restores a missing job
+from `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both the job and backup are
+missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
+
 **A release to a booted session, step by step:** [phone-staging-flow.md](phone-staging-flow.md) has the commands
 that ran end to end for v0.1.49 (download and check, `phone stage runtime`, the on-phone 24B156 prelink and `finish
 kernel`, the `kernel.kc.hashes` manifest sync, the checks, the switch, the logs, the return and `restore kernel`).

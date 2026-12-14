@@ -173,6 +173,27 @@ On the phone, check for backboardd setting notification port type 3 and calling 
 73 with type 3, then lock and unlock repeatedly. Verify the same backboardd and SpringBoard
 processes survive, with renewed framebuffer swaps and no flipbook assertion.
 
+### Always-On Display on existing V54 and V68 registries
+
+On runtime updates, iKernel fills missing OLED, burn-in mitigation and always-on-time
+properties on the existing `/product` node and missing `aot-mode` (13) and
+`aot-linger-time-ms` (0) on `/product/iopm`. These match the fresh registry defaults
+for iPhone18,2 and iPhone19,4. The repair is in memory and preserves explicit values,
+including zero. It leaves SpringBoard preferences, host OLED detection, brightness
+limits and thermal protection unchanged.
+
+Boot 23 requested 1 Hz at 305908.671 and returned to 120 Hz at 305908.673, before
+the lock crash. All seven `AOTEnable` entries in the pre-return log were followed by
+`IOMFB.set_parameter(AOT) -> display power ON` within 3 ms. These transitions also
+occurred at startup. They do not establish that the Settings toggle worked or that
+the phone had missing registry properties.
+
+Host-tested with the iKernel command above. Not booted. Stage the updated iKernel,
+verify that Always On Display in Settings > Display & Brightness retains both choices
+after reopening, then lock with each choice. With AOD enabled and eligible, check for
+sustained `panel power aod (dimmed), refresh 1 Hz` and the OLED dim cap until wake.
+With AOD disabled, check for panel off. Confirm lock and wake preserve both processes.
+
 ### Zero-copy DMA-BUF KMS scanout (`scanout_link.rs`, `display.rs`)
 
 The GPU host's frames bypass the CPU completely via the protocol in

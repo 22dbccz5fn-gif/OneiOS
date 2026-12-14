@@ -186,7 +186,7 @@ pub enum Command {
     },
     /// Sync all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to the phone's staged ikernel-root:
     /// rebuilds V54AP registry.bin (exclaves stripped, sRGB gamut, 256-byte linear display pipe, IOMFBNumLayers dict),
-    /// writes identity, merges hosted preferences and launchd jobs (enables CommCenter with native-cellular=1),
+    /// writes identity, merges hosted preferences and launchd jobs (restores duetexpertd on demand and CommCenter with native-cellular=1),
     /// patches V54/AVCaptureSession.plist and com.apple.camera.plist, optionally stages
     /// iDroidAudio.driver and ISP.mediacapture, and patches 24B156 preferredScale to @3x
     SyncV54 {
@@ -1884,7 +1884,7 @@ pub fn sync_v54(
     if island.is_some() && !has_launchd_plist {
         bail!("--ultra-island requires a readable {launchd_rel} in ikernel-root");
     }
-    if has_launchd_plist && native_cellular {
+    if has_launchd_plist {
         let original = format!("{pull_dir}/launchd.plist.orig");
         let out = adb.root_ok(
             &format!(

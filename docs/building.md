@@ -956,6 +956,10 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 
 ## 6. On the phone
 
+`oneios-tool phone ikernel status` distinguishes the standalone root from the takeover root,
+checks the staged SAPD service, libraries and assets, and queries the loopback readiness
+endpoint during native takeover. A ready signer alone does not verify App Store browsing.
+
 During native takeover, `oneios-tool phone ikernel diag --stacks --save boot.log`
 prints a one-second GPU worker CPU sample and saves the session log. Match the
 thread IDs to the stack records. Multiple Reims worker names truncate identically.

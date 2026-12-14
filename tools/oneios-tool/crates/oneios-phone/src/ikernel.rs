@@ -640,6 +640,30 @@ pub fn status_script() -> String {
     s += "[ ! -f \"$I/prepare.pid\" ] || { p=$(cat \"$I/prepare.pid\"); if [ -n \"$p\" ] && [ -d /proc/$p ]; then echo \"@@PREPARE running $p\"; else echo \"@@PREPARE $(tail -n 1 \"$I/logs/prepare-root.log\" 2>/dev/null)\"; fi; }\n";
     s += "echo \"@@PROCS $(grep -c . \"$CG/cgroup.procs\" 2>/dev/null || echo 0)\"\n";
     s += "echo \"@@FREE $(df -k /data | tail -n 1 | awk '{print $4}')\"\n";
+    s += r#"
+S=/data/local/tmp/oneios
+if [ -f "$S/ikernel-root/sbin/launchd" ]; then
+    echo '@@TAKEOVER root present'
+    "$S/runtime/bin/oneios-tool" image patches --stage "$S" 2>/dev/null |
+        awk '$1 == "@@PATCH" && $2 ~ /^sapd-(service|assets|mescal)$/ {print "@@KIT", $2, $3}'
+    p=$(cat "$S/session/xnuhost.pid" 2>/dev/null)
+    case "$p" in ''|*[!0-9]*) p=0 ;; esac
+    if [ "$p" != 0 ] && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q -- '--mode ikernel'; then
+        # Only request the non-signing, non-warming readiness endpoint.
+        reply=$(printf 'GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' |
+            timeout 3 toybox nc -w 2 127.0.0.1 8099 2>/dev/null | tr -d '\r')
+        case "$reply" in
+            'HTTP/1.1 200 '*'
+ok') echo '@@SAPD listener responded, signer ready' ;;
+            'HTTP/1.1 503 '*'
+warming') echo '@@SAPD listener responded, signer not ready' ;;
+            *) echo '@@SAPD no verified readiness reply' ;;
+        esac
+    else
+        echo '@@SAPD no live native takeover'
+    fi
+fi
+"#;
     s
 }
 
@@ -649,6 +673,9 @@ pub fn status(adb: &Adb) -> Result<()> {
         let Some((tag, rest)) = line.strip_prefix("@@").and_then(|l| l.split_once(' ')) else { continue };
         match tag {
             "FILE" => println!("staged: {rest}"),
+            "TAKEOVER" => println!("native takeover: {rest}"),
+            "KIT" => println!("image add-on: {rest}"),
+            "SAPD" => println!("native SAPD: {rest}"),
             "ROOT" => println!("root: {rest} ({IK_DIR}/root)"),
             "PREPARE" => println!("prepare-root: {rest}"),
             "PROCS" => println!("running: {rest} processes in {CGROUP}"),
@@ -2135,6 +2162,16 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn takeover_status_checks_readiness_without_signing() {
+        let script = status_script();
+        assert!(script.contains("ikernel-root/sbin/launchd"));
+        assert!(script.contains("--mode ikernel"));
+        assert!(script.contains("GET /readyz"));
+        assert!(script.contains("503 "));
+        assert!(!script.contains("POST "));
+        assert!(!script.contains("/sign"));
+    }
     #[test]
     fn island_requires_ultra_and_matching_cache() {
         for model in ["SM-S928B", "SM-S938U", "SM-S948N"] {

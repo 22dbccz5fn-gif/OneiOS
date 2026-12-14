@@ -4437,3 +4437,7 @@ oneios-tool kernel gen fairplay             # the kernel-side archive (liboneios
 For native GPU stalls run `oneios-tool phone ikernel diag --stacks --save boot.log`.
 The terminal includes the last one-second thread sample from Android top.
 Match TIDs with the GPU host stacks in the saved log to identify hot workers.
+
+`oneios-tool phone ikernel status` reports the takeover root separately from the
+standalone root. It distinguishes image SAPD kit presence from a live `GET /readyz`
+response on the phone. It does not send a signing request or submit account information.

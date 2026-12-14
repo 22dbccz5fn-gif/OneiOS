@@ -15,6 +15,7 @@ use std::sync::Arc;
 use xh_core::evdev::{self, codes::*, InputEvent};
 use xh_core::{loge, logi};
 
+use super::kgsl_boost::KgslBoost;
 use super::panel::{self, Panel};
 use super::pen_link::{
     PenMode, PenWireRecord, IDPN, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_IN_RANGE, PEN_FLAG_TOUCH,
@@ -337,7 +338,7 @@ impl Reader {
     pub fn start(
         panel: Arc<Panel>,
         on_power_key: Box<dyn Fn() + Send + Sync>,
-        on_touch: Box<dyn Fn() + Send + Sync>,
+        boost: Option<Arc<KgslBoost>>,
     ) -> Option<Reader> {
         let devices = open_devices();
         if devices.is_empty() {
@@ -356,7 +357,7 @@ impl Reader {
         let stop_raw = stop.as_raw_fd();
         let thread = std::thread::Builder::new()
             .name("xh-ik-input".into())
-            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, on_touch))
+            .spawn(move || read_main(devices, stop_raw, panel, on_power_key, boost))
             .map_err(|e| loge!("ikernel: input thread: {}", e))
             .ok()?;
         Some(Reader { stop, thread: Some(thread), dt2w_enabled })
@@ -586,7 +587,7 @@ fn read_main(
     stop: RawFd,
     panel: Arc<Panel>,
     on_power_key: Box<dyn Fn() + Send + Sync>,
-    on_touch: Box<dyn Fn() + Send + Sync>,
+    boost: Option<Arc<KgslBoost>>,
 ) {
     boost_input_thread();
     let mut events = [InputEvent::default(); 64];
@@ -631,6 +632,13 @@ fn read_main(
                         }
                         if !action.wire.is_empty() {
                             let sent = panel.send(&action.wire);
+                            // Only a delivered down edge (or debounced wake tap) starts a transition.
+                            // Capture the pre-send display state: IDPW can follow the key immediately.
+                            if sent && action.wake_tsp {
+                                if let Some(k) = &boost {
+                                    k.on_power_key(display_on);
+                                }
+                            }
                             if action.is_dt2w {
                                 logi!(
                                     "ikernel: input: native touchscreen wake gesture (KEY_WAKEUP) -> power wake sent to iOS (linked={})",
@@ -655,7 +663,9 @@ fn read_main(
                         // Send the touch frame over TCP_NODELAY first so backboardd wakes immediately, then notify
                         // the non-blocking GPU boost hook.
                         panel.send(out); // no link yet (or it ended): the event is not iOS's to see
-                        on_touch();
+                        if let Some(k) = &boost {
+                            k.on_touch();
+                        }
                     }
                 }
             }

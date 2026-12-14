@@ -2622,8 +2622,27 @@ fast flip. On S24 Ultra Boot 33 the boost released at idle, with KGSL reaching 2
 and returning to 1 GHz under touch. `oneios-tool phone ikernel bench --seconds 6` delivered
 720 moves in 6016 ms. Six full scanout windows recorded 719 frames in 6.06 seconds,
 roughly 112–121 frames/s per window, with zero reported drops or release waits.
-A separate present exceeded 50 ms just before lock. This short run does not rule out
-visible stalls or establish sustained performance.
+This short run does not rule out visible stalls or establish sustained performance.
+
+During lock on Boot 33 the power key went down at 318480.949. Its input path skipped the touch
+boost. The 1200 ms animation hold expired at 318482.499, before the dimming step at 318482.982.
+At 318483.029 surface 2 was still in flight after 50 ms. BackBoard's next delivery line reported
+a 56 ms upper bound over two completions, including any gaps between command-buffer parts.
+Scanout reported zero release waits and zero drops. The log establishes the gap in boost coverage,
+but cannot attribute the entire stall to clock speed.
+
+The native reader now requests a boost after delivering power-down on a lit display. The lock
+transition gets up to two configured holds, capped at 2500 ms unless the ordinary hold is already
+longer. This covers the second dimming burst for 2400 ms from key-down on the S24 Ultra.
+Thermal checks still run within each ordinary hold interval. A wake from AOD gets one hold,
+and full display-off cancels either request. Key-up, repeats and failed sends add no hold.
+The 50 ms warning, Reims reply wait, surface lifetime and accelerated scanout are unchanged.
+
+The host regression replays the Boot 33 timing with mock KGSL, including expiry, AOD wake and
+display-off. **Not booted** with this change. Stage the rebuilt `bin/xnuhost` and compare
+`input: power key`, `gpu boost: hold released`, `still in flight after 50 ms`, `gpu-host: delivery`,
+`ikernel: scanout:` and `thermal:` over repeated locks and wakes. Check that idle clocks return
+and that the dimming frame appears without a stall. Restoring the previous binary rolls this back.
 
 ### Radeon AIR shader reuse and persistent cache
 

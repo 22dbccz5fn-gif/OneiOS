@@ -365,14 +365,8 @@ impl Bridge {
                 b.key();
             }
         });
-        let kg_touch = boost.clone();
-        let on_touch = Box::new(move || {
-            if let Some(k) = &kg_touch {
-                k.on_touch();
-            }
-        });
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
-            Reader::start(self.panel.clone(), on_power_key, on_touch);
+            Reader::start(self.panel.clone(), on_power_key, boost.clone());
         if self.paths.pen_enabled {
             let kg_pen = boost;
             let on_pen_touch = Box::new(move || {

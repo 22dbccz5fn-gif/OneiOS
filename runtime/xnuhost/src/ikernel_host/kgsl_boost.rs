@@ -441,6 +441,19 @@ impl Inner {
     }
 
     fn arm_at(&self, now_ns: u64, wake_touch: bool) {
+        self.arm_for(now_ns, wake_touch, self.hold_ns);
+    }
+
+    fn power_key_at(&self, now_ns: u64, display_on: bool) {
+        // Lock has two bursts. Boot 33's dim frame started 2.03 s after the key, well after
+        // the last fast flip's 1.2 s hold. Budget one more hold, capped at the normal 2.5 s
+        // fallback overall. Never shorten a longer configured hold or double a wake gesture.
+        let lock_ns = self.hold_ns.saturating_mul(2).min(DEFAULT_HOLD_MS * 1_000_000);
+        let duration = if display_on { self.hold_ns.max(lock_ns) } else { self.hold_ns };
+        self.arm_for(now_ns, true, duration);
+    }
+
+    fn arm_for(&self, now_ns: u64, wake_touch: bool, duration_ns: u64) {
         let (do_wake_sync, do_floor_sync) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.stop || !st.display_on {
@@ -451,7 +464,7 @@ impl Inner {
             if wake_touch {
                 st.last_input_ns = now_ns;
             }
-            st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(self.hold_ns));
+            st.hold_until_ns = st.hold_until_ns.max(now_ns.saturating_add(duration_ns));
             st.want_active = true;
             st.pending_busy_probe = false;
             if self.async_sysfs {
@@ -647,8 +660,9 @@ impl Inner {
                 st.ui_refresh = false; // apply_floor_now below refreshes when due
                 let do_wake = st.display_on && std::mem::take(&mut st.pending_touch_wake);
                 let target = st.want_active && st.display_on;
+                // Recheck the thermal tier at the original hold interval even across the two lock bursts.
                 let wait =
-                    if target { Some(Duration::from_nanos(st.hold_until_ns.saturating_sub(now_ns))) } else { None };
+                    target.then(|| Duration::from_nanos(st.hold_until_ns.saturating_sub(now_ns).min(self.hold_ns)));
                 (false, do_wake, target, wait)
             }
         };
@@ -801,6 +815,12 @@ impl KgslBoost {
     /// Touch activity: wakes KGSL and holds the interactive GPU floor for `hold_ms`.
     pub fn on_touch(&self) {
         self.inner.arm_at(xh_core::time::monotonic_ns(), true);
+    }
+
+    /// Physical power-down or accepted hardware wake gesture. Full off waits for IDPW, while
+    /// AOD keeps scanout enabled and needs the input edge to restore interactive clocks.
+    pub fn on_power_key(&self, display_on: bool) {
+        self.inner.power_key_at(xh_core::time::monotonic_ns(), display_on);
     }
 
     /// Scanout frame flip: holds the interactive GPU floor during active animations (not isolated idle ticks).
@@ -1332,6 +1352,40 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), vec![7, 13, 7, 13, 7]);
         boost.stop();
         assert_eq!(*writes.lock().unwrap(), vec![7, 13, 7, 13, 7, 13]);
+    }
+
+    #[test]
+    fn power_key_covers_boot33_dim_frame_then_releases_without_idle_flips() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let boost = KgslBoost::with_sysfs(
+            13,
+            0,
+            1200,
+            Box::new(MockSysfs { writes: writes.clone(), wakes: wakes.clone() }),
+            false,
+            None,
+        );
+        let key = 318_480_949_000_000;
+        boost.inner.power_key_at(key, true);
+        assert_eq!(boost.inner.watchdog_step(key), Some(Some(Duration::from_millis(1200))));
+        // The last animation flip would ordinarily expire at 318482.499.
+        boost.inner.on_frame_at(key + 340_000_000);
+        boost.inner.on_frame_at(key + 350_000_000);
+        assert_eq!(boost.inner.watchdog_step(key + 1_550_000_000), Some(Some(Duration::from_millis(850))));
+        assert_eq!(boost.inner.watchdog_step(key + 2_125_000_000), Some(Some(Duration::from_millis(275))));
+        assert_eq!(*writes.lock().unwrap(), [0]);
+        assert_eq!(boost.inner.watchdog_step(key + 2_400_000_000), Some(None));
+        assert_eq!(*writes.lock().unwrap(), [0, 13]);
+
+        // AOD is still showing, so a wake needs one normal hold. Off cancels even a lock hold.
+        boost.inner.power_key_at(key + 5_000_000_000, false);
+        assert_eq!(boost.inner.watchdog_step(key + 6_200_000_000), Some(None));
+        boost.inner.power_key_at(key + 7_000_000_000, true);
+        boost.on_display_power(false);
+        boost.inner.power_key_at(key + 8_000_000_000, false);
+        assert_eq!(*writes.lock().unwrap(), [0, 13, 0, 13, 0, 13]);
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
     }
 
     #[test]

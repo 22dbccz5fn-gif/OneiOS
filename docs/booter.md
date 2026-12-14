@@ -2819,6 +2819,10 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   stamp) and one `IDTC` per slot that changed (finger = slot, x and y 0..1 from the axis ranges); after SYN_DROPPED
   the slots are read again (EVIOCGMTSLOTS) and the difference sent. Volume up/down and power: `IDKY` (consumer page
   0xe9, 0xea, 0x30), no autorepeat. Lines: `ikernel: input PATH "NAME" touch|keys, not grabbed`.
+  After sending power-down on a lit screen, the reader requests a bounded GPU and UI boost for
+  the lock animation. A power press or accepted double tap from AOD requests the ordinary wake
+  hold. Full display-off cancels the hold and defers boosting to panel wake. See the
+  [native KGSL policy](gpu.md#native-ikernel-kgsl-idle-boost).
 - Motion sensors (`sensors.rs`): onebridges::sensors (SSC over QRTR; light, pressure and proximity not opened). Only
   what iOS asks for with `IDSR`, at most at its interval (`IDTM` + `IDSN`); the accelerometer as the gravity vector in
   g (face up z = -1), the gyroscope rad/s, the magnetometer microtesla. Orientation (sensor 5) is sent when it changes, from

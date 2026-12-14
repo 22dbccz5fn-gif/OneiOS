@@ -280,13 +280,17 @@ system_server (also surfaceflinger, audioserver and netd: the screen goes dark; 
 5. After the return to One UI: the Camera app opens and shows a picture.
 6. The sensor's timestamps: whether `fps by the sensor's time` is right for all five (the time base differs per HAL).
 
-## Native iKernel manual focus
+## Native iKernel focus and flash
 
 `camera.sock` opcode `0x23` and helper control 14 carry the iOS 0-to-1 near-to-far lens position.
 Both backends convert the position using the selected lens's focus range and manual-focus capabilities.
 The earlier `0x17` raw-distance request stays supported for existing guest providers. The generated
 provider returns the last valid manual position on property reads and keeps the existing 8-bit
 `FocusPosition` frame attachment. Install the matching provider, xnuhost and camera helper.
+
+The HAL applies Single and Auto flash only to the dedicated still request and restores preview
+metadata on the next request. Preview on either back end preserves continuous torch. The NDK
+fallback does not have a dedicated still-flash request.
 
 ## Not done
 

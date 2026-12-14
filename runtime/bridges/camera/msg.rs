@@ -316,6 +316,13 @@ pub enum ManualFocus {
     Position(f32),
 }
 
+/// A repeating preview request or the dedicated photo request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureIntent {
+    Preview,
+    Still,
+}
+
 /// Accumulated live camera control overrides shared by HAL, NDK, and test backends.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ControlState {
@@ -431,30 +438,39 @@ impl ControlState {
         }
     }
 
-    /// Resolves `(ANDROID_CONTROL_AE_MODE, ANDROID_FLASH_MODE)` respecting manual exposure and torch priority.
-    pub fn effective_ae_and_flash(&self, torch_level: u32) -> (Option<u8>, Option<u8>) {
+    /// Resolves `(ANDROID_CONTROL_AE_MODE, ANDROID_FLASH_MODE)`. Photo flash belongs to the still request,
+    /// and a continuous torch can light both photo and preview.
+    pub fn effective_ae_and_flash(&self, torch_level: u32, intent: CaptureIntent) -> (Option<u8>, Option<u8>) {
+        let flash_mode = match self.flash_mode {
+            Some(1 | 3) if intent == CaptureIntent::Preview => Some(0),
+            mode => mode,
+        };
+        let ae_mode = match self.ae_mode {
+            Some(2..=4) if intent == CaptureIntent::Preview => Some(1),
+            mode => mode,
+        };
         let manual = self.iso.is_some() || self.exposure_duration_ns.is_some();
         if manual {
-            let flash = if torch_level > 0 || self.flash_mode == Some(2) {
+            let flash = if torch_level > 0 || flash_mode == Some(2) {
                 Some(2)
-            } else if self.flash_mode == Some(1) {
+            } else if flash_mode == Some(1) {
                 Some(1)
-            } else if self.flash_mode.is_some() {
+            } else if flash_mode.is_some() {
                 Some(0)
             } else {
                 None
             };
             return (Some(0), flash);
         }
-        if torch_level > 0 || self.flash_mode == Some(2) {
+        if torch_level > 0 || flash_mode == Some(2) {
             // AE_MODE_ON (1) prevents 3A auto-flash from overriding FLASH_MODE_TORCH (2).
             return (Some(1), Some(2));
         }
-        match self.flash_mode {
+        match flash_mode {
             Some(3) => (Some(2), Some(0)), // AUTO -> AE_MODE_ON_AUTO_FLASH + FLASH_MODE_OFF
-            Some(1) => (Some(self.ae_mode.unwrap_or(1)), Some(1)), // SINGLE
-            Some(0) => (self.ae_mode.or(Some(1)), Some(0)), // OFF
-            _ => (self.ae_mode, None),
+            Some(1) => (Some(ae_mode.unwrap_or(1)), Some(1)), // SINGLE
+            Some(0) => (ae_mode.or(Some(1)), Some(0)), // OFF
+            _ => (ae_mode, None),
         }
     }
 

@@ -267,7 +267,7 @@ mod ffi {
     use crate::convert::Yuv;
     use crate::core::{Backend, FrameSink};
     use crate::meta::{CamInfo, Characteristics, Entry};
-    use crate::msg::{CameraControl, ControlState};
+    use crate::msg::{CameraControl, CaptureIntent, ControlState};
     use crate::util::strerror;
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::ptr::null_mut;
@@ -753,7 +753,7 @@ mod ffi {
             if let Some(distance) = focus_distance {
                 let _ = ACaptureRequest_setEntry_float(request, TAG_LENS_FOCUS_DISTANCE, 1, &distance);
             }
-            let (ae_mode, flash_mode) = controls.effective_ae_and_flash(0);
+            let (ae_mode, flash_mode) = controls.effective_ae_and_flash(0, CaptureIntent::Preview);
             if let Some(ae) = ae_mode {
                 let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AE_MODE, 1, &ae);
             }

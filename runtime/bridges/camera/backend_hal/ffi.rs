@@ -14,7 +14,7 @@ use crate::meta::{
     find as meta_find, set_i32, torch_strength_level, CamInfo, CAM_MAX_LIST, CAM_META_BYTE,
     CAM_TAG_AE_TARGET_FPS_RANGE, CAM_TAG_BUFFER_MANAGEMENT,
 };
-use crate::msg::{CameraControl, ControlState};
+use crate::msg::{CameraControl, CaptureIntent, ControlState};
 use crate::util::verbose;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
@@ -805,23 +805,28 @@ fn submit() {
         // very next request so autofocus does not re-trigger on every frame.
         let mut settings = std::mem::take(&mut st.settings);
         if let Some((bias_milli, _)) = still_req {
-            if bias_milli != 0 && !st.base_settings.is_empty() {
+            let photo_lighting = st.controls.effective_ae_and_flash(st.torch_level, CaptureIntent::Still);
+            let preview_lighting = st.controls.effective_ae_and_flash(st.torch_level, CaptureIntent::Preview);
+            if (bias_milli != 0 || photo_lighting != preview_lighting) && !st.base_settings.is_empty() {
                 let mut still_ctrls = st.controls;
-                still_ctrls.ae_bias_milli_ev = Some(bias_milli.clamp(-12_000, 12_000));
-                if let Some(biased) =
-                    build_control_settings_with_caps(&st.base_settings, &still_ctrls, st.torch_level, &st.caps, false)
-                {
-                    settings = biased;
-                    // Restore normal preview controls on the next request after a biased still.
-                    if let Some(restore) = build_control_settings_with_caps(
+                if bias_milli != 0 {
+                    still_ctrls.ae_bias_milli_ev = Some(bias_milli.clamp(-12_000, 12_000));
+                }
+                // In case either metadata build fails, keep preview settings. An empty request reuses its
+                // predecessor's settings, so never submit a photo override without a prepared restore.
+                if let (Some(photo), Some(restore)) = (
+                    build_settings_for_capture(
                         &st.base_settings,
-                        &st.controls,
+                        &still_ctrls,
                         st.torch_level,
                         &st.caps,
                         false,
-                    ) {
-                        st.settings = restore;
-                    }
+                        CaptureIntent::Still,
+                    ),
+                    build_control_settings_with_caps(&st.base_settings, &st.controls, st.torch_level, &st.caps, false),
+                ) {
+                    settings = photo;
+                    st.settings = restore;
                 }
             }
         }

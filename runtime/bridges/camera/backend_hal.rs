@@ -1303,6 +1303,24 @@ pub fn build_control_settings_with_caps(
     caps: &ControlCaps,
     force_af_trigger_idle: bool,
 ) -> Option<Vec<u8>> {
+    build_settings_for_capture(
+        base,
+        controls,
+        torch_level,
+        caps,
+        force_af_trigger_idle,
+        crate::msg::CaptureIntent::Preview,
+    )
+}
+
+pub(crate) fn build_settings_for_capture(
+    base: &[u8],
+    controls: &crate::msg::ControlState,
+    torch_level: u32,
+    caps: &ControlCaps,
+    force_af_trigger_idle: bool,
+    intent: crate::msg::CaptureIntent,
+) -> Option<Vec<u8>> {
     let mut overrides = Vec::with_capacity(16);
     let fixed_focus = caps.min_focus_distance == Some(0.0);
     let (af_mode, focus_distance) = caps.focus_settings(controls);
@@ -1336,7 +1354,7 @@ pub fn build_control_settings_with_caps(
     if let Some(distance) = focus_distance {
         overrides.push(MetaOverride::f32_val(TAG_LENS_FOCUS_DISTANCE, distance));
     }
-    let (ae_mode, flash_mode) = controls.effective_ae_and_flash(torch_level);
+    let (ae_mode, flash_mode) = controls.effective_ae_and_flash(torch_level, intent);
     if let Some(ae) = ae_mode {
         overrides.push(MetaOverride::byte(TAG_CONTROL_AE_MODE, ae));
     }
@@ -2411,7 +2429,7 @@ pub(crate) mod tests {
     fn build_control_settings_encodes_af_ae_zoom_flash_and_idle_reset() {
         use crate::meta::find;
         use crate::meta::tests::Builder;
-        use crate::msg::{CameraControl, ControlState, MeteringRegion};
+        use crate::msg::{CameraControl, CaptureIntent, ControlState, MeteringRegion};
 
         let base = Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).bytes(TAG_CONTROL_AE_MODE, &[1]).finish();
         let mut st = ControlState::default();
@@ -2436,13 +2454,19 @@ pub(crate) mod tests {
         assert_eq!(find(&buf, TAG_CONTROL_AE_EXPOSURE_COMPENSATION).unwrap().i32_at(0), 5); // +1.5 EV / (1/3 EV)
         assert!((find(&buf, TAG_CONTROL_ZOOM_RATIO).unwrap().f32_at(0) - 3.0).abs() < 1e-6);
         assert_eq!(find(&buf, TAG_CONTROL_AE_MODE).unwrap().data[0], 1); // AE_MODE_ON
-        assert_eq!(find(&buf, TAG_FLASH_MODE).unwrap().data[0], 1); // FLASH_MODE_SINGLE
+        assert_eq!(find(&buf, TAG_FLASH_MODE).unwrap().data[0], 0); // Preview keeps flash off.
 
-        // Flash AUTO (3) maps to AE_MODE_ON_AUTO_FLASH (2) + FLASH_MODE_OFF (0).
-        st.apply(CameraControl::FlashMode(3));
-        let auto_flash = build_control_settings(&base, &st, 0, 4000, 3000, false).expect("auto flash");
-        assert_eq!(find(&auto_flash, TAG_CONTROL_AE_MODE).unwrap().data[0], 2);
-        assert_eq!(find(&auto_flash, TAG_FLASH_MODE).unwrap().data[0], 0);
+        // The dedicated still carries the selected mode, and returning to preview clears it again.
+        let caps = ControlCaps::for_dimensions(4000, 3000);
+        for (mode, still_ae, still_flash) in [(1, 1, 1), (3, 2, 0)] {
+            st.apply(CameraControl::FlashMode(mode));
+            let photo = build_settings_for_capture(&base, &st, 0, &caps, false, CaptureIntent::Still).unwrap();
+            assert_eq!(find(&photo, TAG_CONTROL_AE_MODE).unwrap().data[0], still_ae);
+            assert_eq!(find(&photo, TAG_FLASH_MODE).unwrap().data[0], still_flash);
+            let preview = build_control_settings_with_caps(&base, &st, 0, &caps, false).unwrap();
+            assert_eq!(find(&preview, TAG_CONTROL_AE_MODE).unwrap().data[0], 1);
+            assert_eq!(find(&preview, TAG_FLASH_MODE).unwrap().data[0], 0);
+        }
 
         // Idle reset after one-shot AF trigger explicitly emits AF_TRIGGER = 0.
         st.af_trigger = 0;
@@ -2450,6 +2474,8 @@ pub(crate) mod tests {
         assert_eq!(find(&idle, TAG_CONTROL_AF_TRIGGER).unwrap().data[0], 0);
         // Active torch_level forces FLASH_MODE_TORCH (2).
         assert_eq!(find(&idle, TAG_FLASH_MODE).unwrap().data[0], 2);
+        let torch_photo = build_settings_for_capture(&base, &st, 500, &caps, false, CaptureIntent::Still).unwrap();
+        assert_eq!(find(&torch_photo, TAG_FLASH_MODE).unwrap().data[0], 2);
 
         // Manual focus distance + manual ISO & exposure duration force AF_MODE=0 and AE_MODE=0.
         st.apply(CameraControl::FocusDistance(2.25));

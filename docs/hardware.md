@@ -3785,6 +3785,12 @@ was requested, and the recorded images show whether the lens reached the focus t
 [Apple lens position](https://developer.apple.com/documentation/avfoundation/avcapturedevice/lensposition?language=objc)
 · [Android focus calibration](https://developer.android.com/reference/kotlin/android/hardware/camera2/CameraCharacteristics#LENS_INFO_FOCUS_DISTANCE_CALIBRATION)
 
+Single and automatic photo flash are applied only to the HAL's dedicated still request. The next
+preview request restores its own flash-off metadata, with continuous torch overrides preserved.
+The NDK fallback has repeating preview controls and no dedicated high-resolution still flash.
+On the phone, verify that Single does not fire in preview and fires when taking a still, Auto
+responds to light level on a still, and continuous torch stays on until switched off.
+
 If the vendor HAL explicitly rejects the selected preview stream configuration, the camera
 helper tries one smaller advertised size of the same aspect ratio on the same physical or logical
 camera. Malformed replies, camera-in-use, permission problems and transport errors do not change

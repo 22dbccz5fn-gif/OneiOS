@@ -218,6 +218,12 @@ fn env() -> Vec<String> {
     std::env::vars_os().filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?))).collect()
 }
 
+fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
+    config.session_mode == crate::config::SessionMode::Takeover
+        && config.native_cellular != Some(false)
+        && (config.native_cellular_request() == Some(true) || env_requested)
+}
+
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     let enabled = |key| {
         config
@@ -348,9 +354,7 @@ pub fn main(config: &Config) -> i32 {
         brightness_socket: s.brightness_socket(),
         gnss_socket: s.gnss_socket(),
         baseband_socket: s.baseband_socket(),
-        baseband_enabled: config.session_mode == crate::config::SessionMode::Takeover
-            && (config.native_cellular_request() == Some(true)
-                || std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1")),
+        baseband_enabled: baseband_enabled(config, std::env::var("ONEIOS_IKERNEL_BASEBAND").is_ok_and(|v| v == "1")),
         baseband_sim: std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1"),
         codec_socket: s.codec_socket(),
         carplay_enabled: s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1"),
@@ -547,6 +551,22 @@ fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseband_explicit_disable_wins_over_debug_environment() {
+        use crate::config::SessionMode;
+
+        let mut config = Config::default();
+        config.session_mode = SessionMode::Takeover;
+        assert!(!baseband_enabled(&config, false));
+        assert!(baseband_enabled(&config, true));
+        config.native_cellular = Some(false);
+        assert!(!baseband_enabled(&config, true));
+        config.native_cellular = Some(true);
+        assert!(baseband_enabled(&config, false));
+        config.session_mode = SessionMode::Hosted;
+        assert!(!baseband_enabled(&config, true));
+    }
 
     #[test]
     fn sensor_options_follow_hosted_switches_and_keep_front_als_enabled() {

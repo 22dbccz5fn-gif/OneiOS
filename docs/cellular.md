@@ -104,6 +104,9 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   executable and check for `open_user_client kind=1` (PCI control), `kind=2 iface=4` or `5` (QMUX),
   `client #… opens qmux1` or `qmux2`, and bidirectional QMUX traffic. Network registration, LTE bars
   and call audio each need separate device evidence.
+- The Rust iKernel modem bridge runs only in Takeover. `native-cellular=0` disables it even when the
+  `ONEIOS_IKERNEL_BASEBAND=1` debug override is present. With the session setting unset, the existing debug
+  override can still request the bridge for testing.
 - **24B156 SpringBoard & CoreTelephony symbol audit [F, 2026-12-06]:** concise selector summary from `24B156`:
   - `STTelephonyStateProvider` (SystemStatusServer / SpringBoard status bar): **still present and intact** in `24B156`
     with `subscriptionInfoForSlot:`, `isSIMPresentForSlot:`, `isDualSIMEnabled`, `isCellularRadioCapabilityActive`,

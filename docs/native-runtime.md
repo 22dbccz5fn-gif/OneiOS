@@ -222,10 +222,26 @@ the lock crash. All seven `AOTEnable` entries in the pre-return log were followe
 occurred at startup. The panel link's refresh field describes the guest's requested
 cadence. The physical refresh, toggle persistence, and original registry properties remain unverified.
 
-Host-tested with the iKernel command above. Not booted. Stage the updated iKernel,
+Boot 31 reproduced the same cancellation on both locks. In `proof.log`, iKernel
+received `AOTEnable` at 317178.680 and 317202.912, then reported
+`IOMFB.set_parameter(AOT) -> display power ON` at 317178.681 and 317202.914.
+The two inputs shared a flag. In 24B156 QuartzCore, `IOMFBFlipBook` sets the service
+property on entry or resume and clears it on exit or suspend. Selector 68 parameter
+20 controls power saving separately. iKernel now keeps the service request active
+across power-saving changes until the property clears or the display powers off.
+Clients using only parameter 20 can still enter and leave AOD. The display constructor
+sets and clears the property during initialization, so a short startup transition
+remains expected.
+
+Host validation passed 243 iKernel tests with the command above, including the
+Boot 31 sequence and exact power frames through wake. From `runtime/`,
+`cargo test -p onebridges --lib brightness:: -- --test-threads=1` passed 15 tests
+and `cargo test -p xnuhost --lib ikernel_host:: -- --test-threads=1` passed 218.
+Not booted. Stage the updated iKernel,
 verify that Always On Display in Settings > Display & Brightness retains both choices
 after reopening, then lock with each choice. With AOD enabled and eligible, check for
 sustained `panel power aod (dimmed), refresh 1 Hz` and the OLED dim cap until wake.
+On wake, check for `AOTEnable -> display power ON` and the normal 120 Hz request.
 Compare the panel driver's refresh and accepted flips when validating its physical rate.
 With AOD disabled, check for panel off. Confirm lock and wake preserve both processes.
 

@@ -118,6 +118,14 @@ pub struct Snapshot {
     pub has_als: bool,
 }
 
+/// QuartzCore's FlipBook lifetime and its optional power-saving hint have separate setters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum AotSource {
+    Service,
+    PowerSaving,
+}
+
 #[repr(C)]
 struct Shared {
     lock: shm::Lock,
@@ -126,7 +134,7 @@ struct Shared {
     has_als: bool,
     display_on: bool,
     power_mode: u8,
-    aot_enabled: bool,
+    aot: Option<AotSource>,
     level_u16: u16,
     linear: bool,
     value_255: u32,
@@ -162,7 +170,7 @@ impl Shared {
             has_als: true,
             display_on: true,
             power_mode: DISPLAY_POWER_ON,
-            aot_enabled: false,
+            aot: None,
             level_u16: init_level,
             linear: false,
             value_255: init_val,
@@ -202,7 +210,7 @@ impl Shared {
             als_ir: self.als_ir,
             display_on: self.display_on,
             power_mode: self.power_mode,
-            aot_enabled: self.aot_enabled,
+            aot_enabled: self.aot.is_some(),
             has_panel: self.has_panel,
             has_als: self.has_als,
         }
@@ -1296,7 +1304,7 @@ pub fn on_set_properties_dict(entries: &[(Vec<u8>, PropVal)]) -> bool {
             _ => None,
         };
         if let Some(enabled) = enabled {
-            on_aot_enabled(enabled, c"AOTEnable");
+            on_aot_enabled(enabled, AotSource::Service);
             handled = true;
         }
     }
@@ -1596,7 +1604,7 @@ pub fn on_iomfb_brightness_method(
             }
             if param == IOMFB_PARAM_AOT_POWER_SAVING {
                 let raw = set_parameter_u64(scalars, inband)?;
-                on_aot_enabled(raw != 0, c"IOMFB.set_parameter(AOT)");
+                on_aot_enabled(raw != 0, AotSource::PowerSaving);
                 return Some(0);
             }
             None
@@ -1655,10 +1663,7 @@ pub fn on_iomfb_brightness_method(
     }
 }
 
-/// Notifies brightness state of an `IOMobileFramebuffer` `RequestPowerChange` transition (selector 12).
-///
-/// Clears the resend-dedup cache (matching `obl_sent_stale` in `OneiOSBacklight.cpp`) so the next level after display
-/// wake is always transmitted to the host.
+/// Send the same resolved mode as the IDPW panel link.
 fn send_power_wire(mode: u8) {
     let mut frame = [0u8; WIRE_FRAME_LEN];
     frame[0..4].copy_from_slice(&WIRE_MAGIC);
@@ -1673,34 +1678,38 @@ fn send_power_wire(mode: u8) {
 /// When the display is powered on, entering AOT switches both the panel link (`hostlink::power_mode(2)` -> `IDPW`
 /// 1 Hz LTPO) and `brightness.sock` (`MSG_POWER(2)` -> OLED AOD dim) without blanking the panel or sleeping the touch
 /// IC; exiting AOT restores active `DISPLAY_POWER_ON (1)`.
-fn on_aot_enabled(enabled: bool, source: &CStr) {
+fn on_aot_enabled(enabled: bool, source: AotSource) {
     let sh = shared_ptr();
     // SAFETY: sh points to valid Shared; guarded by shm::Lock.
     let transition = unsafe {
         let _hold = shm::Hold::new(&(*sh).lock);
-        let prev_mode = (*sh).power_mode;
-        let prev_aot = (*sh).aot_enabled;
-        (*sh).aot_enabled = enabled;
-        if !(*sh).display_on {
-            // Display is currently powered off (`RequestPowerChange(0)`). Record `aot_enabled` so if
-            // QuartzCore powers the display directly into AOD next (`RequestPowerChange(1)`), we enter AOD
-            // without flashing full brightness first.
+        // On 24B156 FlipBook sets AOTEnable on enter/resume and clears it on exit/suspend.
+        // Parameter 20 can be zero during that lifetime (Boot 31). Keep parameter-only clients
+        // working, but let their zero cancel only an AOD request made by the parameter itself.
+        if source == AotSource::PowerSaving
+            && ((*sh).aot == Some(AotSource::Service) || (!enabled && (*sh).aot.is_none()))
+        {
+            return;
+        }
+        (*sh).aot = enabled.then_some(source);
+        let next_mode = if enabled { DISPLAY_POWER_AOD } else { DISPLAY_POWER_ON };
+        // While off, only arm the next wake. A change of source alone needs no power frame.
+        if !(*sh).display_on || (*sh).power_mode == next_mode {
             None
         } else {
-            let next_mode = if enabled { DISPLAY_POWER_AOD } else { DISPLAY_POWER_ON };
-            if next_mode == prev_mode && prev_aot == enabled {
-                None
-            } else {
-                (*sh).power_mode = next_mode;
-                (*sh).sent_valid = false;
-                Some(next_mode)
-            }
+            (*sh).power_mode = next_mode;
+            (*sh).sent_valid = false;
+            Some(next_mode)
         }
     };
     if let Some(mode) = transition {
         crate::hostlink::power_mode(mode);
         send_power_wire(mode);
         let label = if mode == DISPLAY_POWER_AOD { c"AOD" } else { c"ON" };
+        let source = match source {
+            AotSource::Service => c"AOTEnable",
+            AotSource::PowerSaving => c"IOMFB.set_parameter(AOT)",
+        };
         logf!("ikernel: brightness: %s -> display power %s", source.as_ptr(), label.as_ptr());
     }
 }
@@ -1719,11 +1728,11 @@ pub fn on_display_power_mode(mode: u8) {
         let _hold = shm::Hold::new(&(*sh).lock);
         let eff = match req_mode {
             DISPLAY_POWER_OFF => {
-                (*sh).aot_enabled = false;
+                (*sh).aot = None;
                 DISPLAY_POWER_OFF
             }
             // QuartzCore can keep RequestPowerChange(1) while AOTEnable requests AOD.
-            DISPLAY_POWER_ON if (*sh).aot_enabled => DISPLAY_POWER_AOD,
+            DISPLAY_POWER_ON if (*sh).aot.is_some() => DISPLAY_POWER_AOD,
             _ => req_mode,
         };
         (*sh).power_mode = eff;
@@ -2197,25 +2206,34 @@ mod tests {
         // 1. QuartzCore 24B156 `_kern_SetParameter` (selector 68, param 20, inband u64 = 1) enters AOD.
         let mut oscal = [0u64; 2];
         let mut obytes = [0u8; 16];
-        assert_eq!(
-            on_iomfb_brightness_method(
-                IOMFB_SEL_SET_PARAMETER_24B156,
-                &[IOMFB_PARAM_AOT_POWER_SAVING],
-                &1u64.to_le_bytes(),
-                &mut oscal,
-                &mut obytes,
-            ),
-            Some(0)
-        );
+        let mut power_saving = |enabled: bool| {
+            assert_eq!(
+                on_iomfb_brightness_method(
+                    IOMFB_SEL_SET_PARAMETER_24B156,
+                    &[IOMFB_PARAM_AOT_POWER_SAVING],
+                    &u64::from(enabled).to_le_bytes(),
+                    &mut oscal,
+                    &mut obytes,
+                ),
+                Some(0)
+            );
+        };
+        power_saving(true);
         assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
         assert!(is_aod_active());
         assert!(current_snapshot().display_on);
         assert!(current_snapshot().aot_enabled);
         assert_eq!(parse_properties(&get_property(b"AOTEnable").unwrap()), Some(PropVal::Bool(true)));
 
-        // Duplicate AOTEnable=true while already in AOD is deduplicated (no extra MSG_POWER frame).
+        // Parameter-only clients can still exit and re-enter AOD.
+        power_saving(false);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
+        power_saving(true);
+
+        // AOTEnable=true takes ownership without another MSG_POWER frame.
         let aot_on = encode_bin(&PropVal::Dict(vec![(b"AOTEnable".to_vec(), PropVal::Bool(true))]));
         assert!(on_set_properties(&aot_on));
+        power_saving(false);
         assert!(is_aod_active());
 
         // 2. RequestPowerChange(1) while AOTEnable is active preserves AOD (sends MSG_POWER(2)).
@@ -2229,7 +2247,18 @@ mod tests {
         assert!(!is_aod_active());
         assert_eq!(parse_properties(&get_property(b"AOTEnable").unwrap()), Some(PropVal::Bool(false)));
 
-        // 4. Re-enter AOD via AOTEnable=true, then full Off via RequestPowerChange(0) clears aot_enabled.
+        // 4. Boot 31 lock: AOTEnable=true followed by parameter 20 = 0. Only the service exit wakes.
+        assert!(on_set_properties(&aot_on));
+        power_saving(false);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+        assert_eq!(parse_properties(&get_property(b"AOTEnable").unwrap()), Some(PropVal::Bool(true)));
+        power_saving(true);
+        power_saving(false);
+        assert!(is_aod_active());
+        assert!(on_set_properties(&aot_off));
+        assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
+
+        // 5. Re-enter AOD via AOTEnable=true, then full Off via RequestPowerChange(0) clears aot_enabled.
         assert!(on_set_properties(&aot_on));
         assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
         on_display_power_mode(DISPLAY_POWER_OFF);
@@ -2239,6 +2268,7 @@ mod tests {
 
         // While off, AOT only arms the next wake. No transient ON frame may reach the panel.
         assert!(on_set_properties(&aot_on));
+        power_saving(false);
         assert_eq!(display_power_mode(), DISPLAY_POWER_OFF);
         assert!(current_snapshot().aot_enabled);
         on_display_power(true);
@@ -2254,8 +2284,12 @@ mod tests {
             wire_modes,
             vec![
                 DISPLAY_POWER_AOD, // SetParameter(68, 20, 1)
+                DISPLAY_POWER_ON,  // parameter-only exit
+                DISPLAY_POWER_AOD, // parameter-only re-entry
                 DISPLAY_POWER_AOD, // RequestPowerChange(1) while AOT active
                 DISPLAY_POWER_ON,  // AOTEnable=false
+                DISPLAY_POWER_AOD, // Boot 31 lock, including the power-saving hint toggles
+                DISPLAY_POWER_ON,  // service exit
                 DISPLAY_POWER_AOD, // AOTEnable=true
                 DISPLAY_POWER_OFF, // RequestPowerChange(0)
                 DISPLAY_POWER_AOD, // wake with AOT armed while off

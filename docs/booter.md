@@ -3038,6 +3038,12 @@ In order. 1-3 are the kernel agent's with this ABI; the rest are split as noted.
 8. Then: the bridges' first run on the phone (network, sound, haptics, Bluetooth are wired and untested),
    battery, a guest-initiated shutdown on `SIGTERM`, the uid drop and trap batching.
 
+### Native iKernel modem bridge
+
+In Takeover, `xnuhost` routes each QMUX interface to its current `baseband.sock` owner and ignores
+stale writes and closes from a replaced connection. The native bridge filters shared eUICC slot
+metadata. See [cellular validation and limits](cellular.md#native-ikernel-euicc-boundary-takeover).
+
 ### S26 Ultra baseband descriptor
 
 The SM-S948B experiment publishes the guest baseband descriptor only after the native cellular worker starts and the existing eligibility checks pass. It uses the scalar descriptor variant, without importing device-tree links or opaque firmware configuration. See [cellular.md](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra).

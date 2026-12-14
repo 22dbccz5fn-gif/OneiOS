@@ -529,7 +529,9 @@ struct SharedState {
     host_stage: AtomicU32,
     manager_state: AtomicU64,
     baseband_state: AtomicU64,
-    radio_power: AtomicU32,
+    // Startup AMSS is a discovery property. The platform sequence only becomes
+    // available after xnuhost acknowledges PowerOnModem.
+    power_acknowledged: AtomicBool,
     data_enabled: AtomicU32,
     /// Counters mirroring `oneios_baseband_counts[6]`: calls, tx_bytes, tx_frames, rx_frames, rx_bytes, dropped.
     counts: [AtomicU64; 6],
@@ -544,7 +546,7 @@ impl SharedState {
             host_stage: AtomicU32::new(OB_BB_STAGE_DOWN),
             manager_state: AtomicU64::new(0),
             baseband_state: AtomicU64::new(0),
-            radio_power: AtomicU32::new(1),
+            power_acknowledged: AtomicBool::new(false),
             data_enabled: AtomicU32::new(1),
             counts: [
                 AtomicU64::new(0),
@@ -1095,13 +1097,6 @@ struct ClientRecord {
     notify_port: u32,
 }
 
-#[derive(Clone, Copy)]
-struct InterestClient {
-    service: ServiceKind,
-    notifier: u64,
-    refs: [u64; 8],
-}
-
 struct SyncWait {
     done: bool,
     payload: Vec<u8>,
@@ -1112,7 +1107,6 @@ struct ProcessState {
     next_req_id: u32,
     clients: BTreeMap<u64, ClientRecord>,
     channels: BTreeMap<u32, InterfaceChannel>,
-    interests: Vec<InterestClient>,
     pdp_rx: [VecDeque<Vec<u8>>; OB_BB_DATA_UNITS as usize],
     proxy_started: bool,
     proxy_stop: bool,
@@ -1128,7 +1122,6 @@ impl ProcessState {
             next_req_id: 1,
             clients: BTreeMap::new(),
             channels: BTreeMap::new(),
-            interests: Vec::new(),
             pdp_rx: [const { VecDeque::new() }; OB_BB_DATA_UNITS as usize],
             proxy_started: false,
             proxy_stop: false,
@@ -1326,16 +1319,22 @@ fn deliver_host_frame(iface: u32, frame: Vec<u8>) {
 }
 
 fn dispatch_interest(service: ServiceKind, message_type: u32, arg_bytes: &[u8]) {
-    let targets: Vec<InterestClient> = {
-        let st = state_lock();
-        st.interests.iter().copied().filter(|c| c.service == service).collect()
-    };
-    for c in targets {
-        let body = interest_body(&c.refs, message_type, arg_bytes);
-        if !ipc::io_interest_event(c.notifier, kOSNotificationMessageID, &body) {
-            state_lock().interests.retain(|other| other.notifier != c.notifier);
-        }
+    ipc::modem_event(service, None, kOSNotificationMessageID, |refs| interest_body(refs, message_type, arg_bytes));
+}
+
+// Under SharedState::lock. A late registration gets the same ordered snapshot
+// privately, without repeating the host request or waking existing subscribers.
+fn send_power_sequence(only: Option<u64>) {
+    let mut queued = 0;
+    for event in [3, 5, 1] {
+        queued += ipc::modem_event(ServiceKind::Platform, only, kOSNotificationMessageID, |refs| {
+            interest_body(refs, kMessagePlatformEventBase + event, &[])
+        });
     }
+    #[cfg(not(test))]
+    logf!("ikernel: baseband: platform startup callbacks=%zu late=%u", queued, u32::from(only.is_some()));
+    #[cfg(test)]
+    let _ = queued;
 }
 
 fn handle_host_message(kind: u16, payload: &[u8]) {
@@ -1351,6 +1350,9 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 let link = u32::from_le_bytes(payload[0..4].try_into().unwrap());
                 let stage = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                 let s = shared();
+                // Every host peer gets the same report. Publish it once, and
+                // order it with power acknowledgements and new registrations.
+                let _hold = shm::Hold::new(&s.lock);
                 let prev_host_stage = s.host_stage.swap(stage, Ordering::AcqRel);
                 let prev_link = s.link.swap(link, Ordering::AcqRel);
                 // The initial down snapshot leaves the published AMSS stage intact. First bring-up
@@ -1783,11 +1785,17 @@ pub fn add_interest(service: ServiceKind, service_node: u64, wake_port: u32, ref
     if wake_port == 0 {
         return 0;
     }
-    let notifier = ipc::io_interest_create(wake_port, service_node);
-    if notifier != 0 {
-        state_lock().interests.push(InterestClient { service, notifier, refs: *refs });
+    let s = shared();
+    let _hold = shm::Hold::new(&s.lock);
+    let key = ipc::add_modem_interest(service, service_node, wake_port, *refs);
+    if key != 0
+        && service == ServiceKind::Platform
+        && s.power_acknowledged.load(Ordering::Acquire)
+        && bootstage() == kStageAMSS
+    {
+        send_power_sequence(Some(key));
     }
-    notifier
+    key
 }
 
 /// Dispatches an `io_connect_method` / `io_connect_async_method` call on a baseband user client.
@@ -1823,6 +1831,7 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
         0x00 => {
             #[cfg(not(test))]
             logf!("ikernel: baseband: platform ResetModem (bootstage=%u)", bootstage());
+            let _hold = shm::Hold::new(&s.lock);
             dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase, &[0u8; 8]);
             dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 1, &[0u8; 8]);
             kIOReturnSuccess
@@ -1831,8 +1840,7 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
         0x01 => {
             #[cfg(not(test))]
             logf!("ikernel: baseband: platform PowerOnModem (bootstage=%u)", bootstage());
-            s.radio_power.store(1, Ordering::Release);
-            let _ = host_rpc(
+            let reply = host_rpc(
                 WIRE_BB_SET_POWER_REQ,
                 |id| {
                     let mut b = [0u8; 8];
@@ -1842,9 +1850,19 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                 },
                 Duration::from_millis(500),
             );
-            dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 3, &[0u8; 8]);
-            dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 5, &[0u8; 8]);
-            dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 1, &[0u8; 8]);
+            let reply = match reply {
+                Ok(raw) if raw.len() == 12 && raw[4..8] == [0; 4] => raw,
+                Ok(_) => return kIOReturnError,
+                Err(rc) => return rc,
+            };
+            let _hold = shm::Hold::new(&s.lock);
+            if reply[8..12] != 1u32.to_le_bytes() {
+                s.power_acknowledged.store(false, Ordering::Release);
+                return kIOReturnNotReady;
+            }
+            if !s.power_acknowledged.swap(true, Ordering::AcqRel) {
+                send_power_sequence(None);
+            }
             kIOReturnSuccess
         }
         // 0x03 GetReset: 0 = out of reset.
@@ -1925,7 +1943,10 @@ fn platform_external_method(req: &MethodRequest<'_>, resp: &mut MethodResponse) 
                     if st != 0 {
                         return kIOReturnError;
                     }
-                    s.radio_power.store(actual, Ordering::Release);
+                    if actual == 0 {
+                        let _hold = shm::Hold::new(&s.lock);
+                        s.power_acknowledged.store(false, Ordering::Release);
+                    }
                     if let Some(slot) = resp.scalars.first_mut() {
                         *slot = u64::from(actual);
                     }
@@ -2219,7 +2240,7 @@ pub fn after_fork(child: bool) {
     }
 }
 
-/// Resets per-process user clients, pending reads, interest listeners, and host proxy state in a forked child
+/// Resets per-process user clients, pending reads and host proxy state in a forked child
 /// (the parent's host proxy thread and socket fd do not exist in the child).
 pub fn reset_after_fork() {
     // SAFETY: called in a forked child with one thread; old Mutex/Condvar are forgotten, not dropped (matching `iokit.rs`).
@@ -2668,7 +2689,6 @@ mod tests {
         assert_eq!(ipc::receive_into(wake, 0, buf.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
         let active = ipc::test_register_interest(second);
         dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase, &[]);
-        assert_eq!(state_lock().interests.len(), 1);
         for event in [3, 5, 1, 0] {
             let msg = receive_interest(wake, active);
             assert_eq!(u64::from_ne_bytes(msg[48..56].try_into().unwrap()), 2);
@@ -2676,6 +2696,35 @@ mod tests {
         }
         assert_eq!(ipc::port_deallocate(active), 0);
         reset_after_fork();
+    }
+
+    #[test]
+    fn modem_events_reach_the_registering_task_after_another_task_opens_the_link() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        shm::init();
+        ipc::init(1);
+        let listener = ipc::current_task();
+        let producer = ipc::task_create_for_spawn(2, listener);
+        assert!(producer >= 0);
+        let wake = ipc::port_allocate(1);
+        let platform = ipc::test_register_interest(add_interest(ServiceKind::Platform, 10, wake, &[11; 8]));
+        let control = ipc::test_register_interest(add_interest(ServiceKind::Control, 11, wake, &[22; 8]));
+        ipc::become_task(producer);
+        reset_after_fork();
+        dispatch_interest(ServiceKind::Platform, kMessagePlatformEventBase + 5, &[]);
+        dispatch_interest(ServiceKind::Control, kMessageControlEvent, &[3; 24]);
+        ipc::become_task(listener);
+        let msg = receive_interest(wake, platform);
+        assert_eq!(u64::from_ne_bytes(msg[48..56].try_into().unwrap()), 11);
+        let msg = receive_interest(wake, control);
+        assert_eq!(u64::from_ne_bytes(msg[48..56].try_into().unwrap()), 22);
+        assert_eq!(&msg[116..140], &[3; 24]);
+        assert_eq!(ipc::port_deallocate(platform), 0);
+        assert_eq!(ipc::port_deallocate(control), 0);
+        dispatch_interest(ServiceKind::Control, kMessageControlEvent, &[0; 24]);
+        let mut buf = [0u8; 256];
+        assert_eq!(ipc::receive_into(wake, 0, buf.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
     }
 
     #[test]
@@ -2797,6 +2846,23 @@ mod tests {
             seen_events.push(mtype - kMessagePlatformEventBase);
         }
         assert_eq!(seen_events, vec![3, 5, 1]);
+
+        // Boot 24 opened further platform clients after the power reply. Register
+        // another observer on the same wake port and check only it gets the snapshot.
+        let late = add_interest(ServiceKind::Platform, 10, wake, &[0xab; 8]);
+        let late_registration = ipc::test_register_interest(late);
+        for event in [3, 5, 1] {
+            let msg = receive_interest(wake, late_registration);
+            assert_eq!(u64::from_ne_bytes(msg[48..56].try_into().unwrap()), 0xab);
+            assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessagePlatformEventBase + event);
+        }
+        assert_eq!(ipc::port_deallocate(late_registration), 0);
+        assert_eq!(
+            external_method(plat, &MethodRequest { selector: 1, ..Default::default() }, &mut resp),
+            kIOReturnSuccess
+        );
+        let mut empty = [0u8; 256];
+        assert_eq!(ipc::receive_into(wake, 0, empty.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
 
         // Older callers receive an explicit refusal without any request reaching the modem bridge.
         assert_eq!(
@@ -2955,6 +3021,18 @@ mod tests {
         assert_eq!(recv_pdp_packet(0).as_deref(), Some(&ipv4[..]));
 
         // 7. Clean close & proxy shutdown.
+        assert_eq!(
+            external_method(
+                plat,
+                &MethodRequest { selector: SEL_ONEIOS_SET_RADIO_POWER, scalars: &[0], ..Default::default() },
+                &mut resp
+            ),
+            kIOReturnSuccess
+        );
+        let powered_down = ipc::test_register_interest(add_interest(ServiceKind::Platform, 10, wake, &interest_refs));
+        assert_eq!(ipc::receive_into(wake, 0, empty.as_mut_ptr() as u64, 256, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
+        assert_eq!(ipc::port_deallocate(powered_down), 0);
+        assert_eq!(ipc::port_deallocate(registration), 0);
         assert_eq!(close_user_client(q1), kIOReturnSuccess);
         assert_eq!(close_user_client(q2), kIOReturnSuccess);
         assert_eq!(close_user_client(ctrl), kIOReturnSuccess);

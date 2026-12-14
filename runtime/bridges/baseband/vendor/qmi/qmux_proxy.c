@@ -524,7 +524,8 @@ static bool per_card_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, c
 
 // Per card or slot: counted bytes (the ICCID), counted bytes (the answer to reset) and a flag, with `lead` fixed bytes ahead
 // (none for the card status' TLV 0x17; the slot information's u32 card protocol and its application count).
-static bool card_ids_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, const bool *off, unsigned lead, unsigned counted)
+static bool card_ids_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, const bool *off, unsigned lead, unsigned counted,
+                           bool hide_euicc)
 {
   qmi_rd r;
   qmi_rd_init(&r, v, n);
@@ -541,6 +542,7 @@ static bool card_ids_write(qmi_buf *b, uint8_t id, const uint8_t *v, size_t n, c
     if (r.bad) return false;
     if (off[c]) { memset(o + k, 0, lead + counted); k += lead + counted; o[k++] = (uint8_t)flag; }
     else { size_t len = (size_t)(r.p - at); memcpy(o + k, at, len); k += len; }
+    if (hide_euicc) o[k - 1] = 0;
   }
   if (r.n) return false;
   qmi_tlv(b, id, o, k);
@@ -576,15 +578,44 @@ static bool slot_status_map(const uint8_t *v, size_t n, const bool *hide, bool o
   return true;
 }
 
+// Both Get Slot Status and the unsolicited Slot Status can advertise the shared
+// eUICC even if every card is off. Only copy a validated physical slot list,
+// its optional protocol/ATR data and the result. Never copy Slot EID (0x12).
+static size_t native_slots(const qmux_proxy *p, uint8_t *d, size_t n, const qmi_msg *m)
+{
+  qmi_buf b;
+  qmi_msg_begin(&b, m->type, m->txn, m->msg);
+  size_t len;
+  const uint8_t *v;
+  bool off[MAX_CARDS] = { false };
+  if (m->type == QMI_RESPONSE) {
+    v = qmi_find(m, 0x02, &len);
+    if (!v || len != 4) return 0;
+    qmi_tlv(&b, 0x02, v, len);
+  }
+  v = qmi_find(m, 0x10, &len);
+  if (v && slot_status_map(v, len, p->card_off, off, &b)) {
+    v = qmi_find(m, 0x11, &len);
+    if (v) (void)card_ids_write(&b, 0x11, v, len, off, 5, 1, true);
+  } else if (m->type == QMI_INDICATION) return 0;
+  qmi_msg_end(&b);
+  if (b.overflow || b.size > n) return 0;
+  memcpy(d, b.data, b.size);
+  return b.size;
+}
+
 // A UIM message of the modem's for the guest, written again in place when it shows a card that is turned off (it only gets
 // shorter); the new size. Each card status seen says which cards those are.
 static size_t uim_for_guest(qmux_proxy *p, uint8_t *d, size_t n)
 {
   qmi_msg m;
   if (!qmi_parse(d, n, &m)) return n;
+  // Modems can publish vendor profile events without a corresponding guest request.
+  if (p->cfg.block_euicc_management && m.type == QMI_INDICATION && m.msg > UIM_SLOT_STATUS_CHANGE) return 0;
   bool cards = (m.type == QMI_RESPONSE && m.msg == UIM_GET_CARD_STATUS) || (m.type == QMI_INDICATION && m.msg == UIM_STATUS_CHANGE);
   bool slots = (m.type == QMI_RESPONSE && m.msg == UIM_GET_SLOT_STATUS) || (m.type == QMI_INDICATION && m.msg == UIM_SLOT_STATUS_CHANGE);
   if (!cards && !slots) return n;
+  if (slots && p->cfg.block_euicc_management) return native_slots(p, d, n, &m);
   uint8_t ext_id = m.msg == UIM_GET_CARD_STATUS ? 0x13 : 0x12;
   card_map legacy = { 0 }, ext = { 0 };
   bool have_legacy = false, have_ext = false, off[MAX_CARDS] = { false };
@@ -619,9 +650,9 @@ static size_t uim_for_guest(qmux_proxy *p, uint8_t *d, size_t n)
         card_status_write(&b, id, v, &ext);
         done = true;
       } else if (m.msg == UIM_GET_CARD_STATUS && (id == 0x11 || id == 0x14)) done = per_card_write(&b, id, v, len, off, 3);
-      else if (m.msg == UIM_GET_CARD_STATUS && id == 0x17) done = card_ids_write(&b, id, v, len, off, 0, 2);
+      else if (m.msg == UIM_GET_CARD_STATUS && id == 0x17) done = card_ids_write(&b, id, v, len, off, 0, 2, false);
     } else if (id == 0x10) done = slot_status_map(v, len, p->card_off, off, &b);
-    else if (id == 0x11) done = card_ids_write(&b, id, v, len, off, 5, 1);
+    else if (id == 0x11) done = card_ids_write(&b, id, v, len, off, 5, 1, false);
     if (!done) qmi_tlv(&b, id, v, len);
   }
   qmi_msg_end(&b);
@@ -647,6 +678,9 @@ static bool uim_is_isdr_aid(const uint8_t *v, size_t n)
 static bool uim_native_request_allowed(const qmux_proxy *p, uint8_t cid, const qmi_msg *m)
 {
   if (m->msg == UIM_SEND_APDU) return false;
+  // The native bridge has no owner for vendor UIM extensions such as profile
+  // management. Preserve the locally answered provisioning map (never sent).
+  if (m->msg > UIM_SLOT_STATUS_CHANGE && m->msg != 0x6e) return false;
   if (m->msg != UIM_OPEN_LOGICAL_CHANNEL && m->msg != UIM_LOGICAL_CHANNEL) return true;
   uint8_t slot = 0, channel = 0;
   const uint8_t *aid = NULL;
@@ -925,6 +959,7 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       }
       const char *note = to == c ? NULL : "shared endpoint";
       if (c->service == SVC_UIM) sdu = uim_for_guest(p, out, sdu);
+      if (!sdu) return;
       if (ack_already_sent(c->service, out, sdu)) note = "already acknowledged by the phone's radio daemon: answered as success";
       else {
         const char *vonr = vonr_ims_note(c->service, out, sdu);
@@ -937,9 +972,11 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
   } else if (m.type != QMI_INDICATION) return;
   if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS && p->cfg.calls) report_calls(p, c, &m);
   uint8_t ind[QMI_BUF];
-  if (c->service == SVC_UIM && sdu <= sizeof ind) {
+  if (c->service == SVC_UIM) {
+    if (sdu > sizeof ind) return;
     memcpy(ind, d, sdu);
     sdu = uim_for_guest(p, ind, sdu);
+    if (!sdu) return;
     d = ind;
   }
   emit(p, c->service, c->cid, d, sdu, NULL);

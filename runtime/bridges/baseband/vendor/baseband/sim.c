@@ -72,6 +72,11 @@ static int sim_send(qmi_transport *t, uint32_t node, uint32_t port, const void *
       1, 0, 0, 0,  0, 0, 0, 0,  0,  0,
     };
     qmi_tlv(&b, 0x10, ss, sizeof ss);
+    // Optional slot information and synthetic eUICC identity on slot 2.
+    static const uint8_t info[] = { 2, 2,0,0,0, 1,1,0x3b,0, 2,0,0,0, 0,0,1 };
+    static const uint8_t eids[] = { 2, 0, 16, 0x89,0x12,0x34,0x56, 0,0,0,0, 0,0,0,0, 0,0,0,1 };
+    qmi_tlv(&b, 0x11, info, sizeof info);
+    qmi_tlv(&b, 0x12, eids, sizeof eids);
   }
   if (service == 11 && q.msg == 0x42) {                         // UIM Open Logical Channel
     __atomic_fetch_add(&sim_uim_open_count, 1, __ATOMIC_RELAXED);

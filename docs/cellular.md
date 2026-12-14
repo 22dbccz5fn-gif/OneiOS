@@ -100,10 +100,31 @@ shared cache index (`out/dsc-index/78b55cff20f43a3981afb6530b7e9789/names.bin`, 
   general-interest callbacks through the registration's retained wake and provider ports. Each callback
   carries the notifier send right on receipt. Modem transitions queue in order even before registration
   reply copyout, while battery updates still coalesce. Releasing a registration removes only its events.
-  Host-tested with `cd runtime/ikernel && cargo test baseband::`. Not booted. Stage the updated iKernel
-  executable and check for `open_user_client kind=1` (PCI control), `kind=2 iface=4` or `5` (QMUX),
-  `client #… opens qmux1` or `qmux2`, and bidirectional QMUX traffic. Network registration, LTE bars
-  and call audio each need separate device evidence.
+  **S24 Ultra Boot #24, 2026-12-14, before the changes below.** In
+  `out/session-logs/2026-12-14/boot24/xnuhost.log`, lines 131 and 135 show the IP appender and
+  platform opens. Lines 539–550 show `platform PowerOnModem (bootstage=3)`, the host's
+  `radio power requested -> online` and seven further platform opens. No PCI control or QMUX open
+  followed. A host power acknowledgement only records a session request. It proves neither a live
+  QMUX link nor carrier registration. The log does not identify which clients registered for events.
+
+  **Host-tested follow-up, not booted.** The listener list used to live in each iOS process while
+  the modem stage was shared. A different task could consume the stage change without notifying
+  the subscriber. The shared Mach IPC table now owns the list and removes each entry on final
+  notifier release. The first acknowledged power-on sends the ordered powered-on, up and alive
+  events. A later platform registration while AMSS is published gets the sequence once on its
+  own notifier. A repeated power acknowledgement does not broadcast it again. A failed power
+  request cannot generate the sequence. An acknowledged low-power request clears the snapshot.
+  The host also checks which connection owns each QMUX interface so a retired CommCenter
+  connection cannot close or write to its replacement's channel.
+
+  Run `cd runtime/ikernel && cargo test baseband::` and, from the repository root,
+  `cd runtime && cargo test -p xnuhost -p onebridges --lib baseband`. These use simulated tasks,
+  sockets and modem responses. To validate on a phone, stage the runtime containing both updated
+  `ikernel` and `xnuhost`. Check `platform startup callbacks=… late=0` for the initial queue count
+  and `callbacks=3 late=1` for each late subscriber. These counts show queued callbacks only.
+  Discovery still requires `open_user_client kind=1` (PCI control), `kind=2 iface=4` or `5` (QMUX),
+  `client #… opens qmux1` or `qmux2`, `host state: link 1, stage 3` and nonzero QMUX TX and RX.
+  Network registration, LTE bars and call audio each need separate device evidence.
 - The Rust iKernel modem bridge runs only in Takeover. `native-cellular=0` disables it even when the
   `ONEIOS_IKERNEL_BASEBAND=1` debug override is present. With the session setting unset, the existing debug
   override can still request the bridge for testing.
@@ -307,9 +328,18 @@ experiment for emergency or critical calls. To revert, set `s26-cellular=0` and 
 
 iKernel refuses access to the shared eUICC profile store. AppleBaseband selector `0x41` and its legacy
 host request return an unsupported error, and modem info leaves the profile fields clear. The native
-QMUX branch denies raw UIM APDUs and ISD-R logical channel selection. Regular SIM status and network
-registration still use the physical modem and its ready subscriptions. This boundary does not assign
-a dedicated SIM or eUICC to iOS.
+QMUX branch denies raw UIM APDUs and ISD-R logical channel selection. It rebuilds both UIM Get Slot
+Status replies and Slot Status indications without the shared EID or eUICC flag, preserving the
+ordinary slot state and valid protocol and ATR data. UIM extensions above `0x48` are withheld from
+the native guest in both directions. The existing provisioning map request (`0x6e`) gets its local
+reply and never reaches the modem. The hosted XNU policy is unchanged.
+
+Regular SIM status and network registration still use the physical modem and its ready subscriptions.
+An active line's ordinary subscriber identity can therefore still be visible to cellular services.
+There is no independently assigned iOS eUICC or isolated provisioning endpoint on the tested setup.
+No iOS profile inventory, download, install, enable, disable, transfer or deletion is implemented.
+An iOS-only profile requires an independently owned endpoint and a provisioning client bound to it.
+The bridge never treats a free logical slot or a missing Android subscription as proof of ownership.
 
 The host-only diagnostic can query the phone's shared eUICC. With iOS running in exclusive Takeover on a supported S24/S25 Ultra, run
 `oneios-tool phone sim profiles --slot 1` (or `--slot 2` to query that physical modem slot).

@@ -5821,10 +5821,11 @@ default (`0007-a830`), `virgl_fence_table_init`, the host profile, `scripts/port
 
 ### Native iKernel baseband notifications
 
-On the S24 Ultra, [Boot #23 and the host-tested dispatch fix](cellular.md#2-what-ios-27-needs-24a446--24b156-f-unless-marked)
-cover the path from platform power events to PCI control discovery. The iKernel bridge now delivers ordered
-modem events with the IOKit registration right. Cellular registration and calls remain unverified.
-[Native eUICC discovery](cellular.md#read-only-native-euicc-discovery-takeover) is read-only.
+On the S24 Ultra, [Boot #24](cellular.md#2-what-ios-27-needs-24a446--24b156-f-unless-marked)
+reached the platform power request without a PCI control or QMUX open. Cross-task modem callbacks,
+startup state for late listeners and QMUX handover are host-tested only. Cellular registration and
+calls remain unverified. [Shared eUICC discovery](cellular.md#native-ikernel-euicc-boundary-takeover)
+is a host-only diagnostic. Native iOS has no independently assigned eUICC.
 
 ### S26 Ultra baseband experiment
 

@@ -609,7 +609,7 @@ impl BasebandConfig {
     }
 }
 
-/// Backend abstraction so [`BasebandServer`] runs against OneiOS's real Qualcomm QRTR/QMUX + eUICC + `rmnet`
+/// Backend abstraction so [`BasebandServer`] runs against OneiOS's real Qualcomm QRTR/QMUX + `rmnet`
 /// bridge on the phone and against deterministic mock/loopback backends in host unit tests.
 pub trait BasebandBackend: Send + Sync {
     fn label(&self) -> &'static str;
@@ -731,7 +731,7 @@ fn normalize_baseband_version(raw: &str) -> String {
 }
 
 /// Real host baseband backend backed by [`onebridges::baseband::backend::Backend`] (Qualcomm QRTR/QMUX + `celldata`
-/// `rmnet_data*` + Samsung call-audio route) and [`onebridges::baseband::euicc`].
+/// `rmnet_data*` + Samsung call-audio route).
 pub struct NativeBasebandBackend {
     cfg: BasebandConfig,
     session: Arc<Mutex<NativeSession>>,
@@ -1151,22 +1151,12 @@ struct ClientState {
     framer: WireFramer,
     tx_queue: VecDeque<Vec<u8>>,
     tx_offset: usize,
-    /// Bitmask of QMUX interfaces opened by this client (`bit 0 = qmux1`, `bit 1 = qmux2`).
-    opened_qmux: u8,
     tx_dropped: u64,
 }
 
 impl ClientState {
     fn new(id: u64, fd: OwnedFd) -> Self {
-        Self {
-            id,
-            fd,
-            framer: WireFramer::new(),
-            tx_queue: VecDeque::new(),
-            tx_offset: 0,
-            opened_qmux: 0,
-            tx_dropped: 0,
-        }
+        Self { id, fd, framer: WireFramer::new(), tx_queue: VecDeque::new(), tx_offset: 0, tx_dropped: 0 }
     }
 
     fn enqueue(&mut self, frame: Vec<u8>) {
@@ -1235,10 +1225,10 @@ struct EventQueue {
     dropped: u64,
 }
 
-fn qmux_bit(iface: u32) -> Option<u8> {
+fn qmux_index(iface: u32) -> Option<usize> {
     match iface {
-        OB_BB_IF_QMUX1 => Some(1 << 0),
-        OB_BB_IF_QMUX2 => Some(1 << 1),
+        OB_BB_IF_QMUX1 => Some(0),
+        OB_BB_IF_QMUX2 => Some(1),
         _ => None,
     }
 }
@@ -1371,18 +1361,14 @@ fn serve_loop(
                         }
                     }
                     BackendEvent::QmuxFrame { iface, bytes } => {
+                        // An unowned frame cannot belong to an arbitrary platform client.
+                        let Some(owner) = qmux_index(iface).and_then(|i| qmux_owner[i]) else { continue };
+                        let Some(client) = clients.iter_mut().find(|c| c.id == owner) else { continue };
                         stats.qmux_rx += 1;
                         let mut body = ObBbIf { iface }.to_bytes();
                         body.extend_from_slice(&bytes);
                         if let Some(frame) = encode_wire_frame(WIRE_BB_DATA, &body) {
-                            let slot_idx = if iface == OB_BB_IF_QMUX2 { 1 } else { 0 };
-                            if let Some(owner_id) = qmux_owner[slot_idx] {
-                                if let Some(c) = clients.iter_mut().find(|c| c.id == owner_id) {
-                                    c.enqueue(frame);
-                                }
-                            } else if let Some(c) = clients.first_mut() {
-                                c.enqueue(frame);
-                            }
+                            client.enqueue(frame);
                         }
                     }
                     BackendEvent::IpPacket { unit, bytes } => {
@@ -1499,8 +1485,7 @@ fn serve_loop(
 
 fn cleanup_client_channels(client: &ClientState, qmux_owner: &mut [Option<u64>; 2], backend: &dyn BasebandBackend) {
     for (slot_idx, iface) in [(0usize, OB_BB_IF_QMUX1), (1usize, OB_BB_IF_QMUX2)] {
-        let bit = 1u8 << slot_idx;
-        if (client.opened_qmux & bit) != 0 && qmux_owner[slot_idx] == Some(client.id) {
+        if qmux_owner[slot_idx] == Some(client.id) {
             qmux_owner[slot_idx] = None;
             let _ = backend.push(OB_BB_CLOSE, &ObBbIf { iface }.to_bytes());
         }
@@ -1528,45 +1513,52 @@ fn handle_client_frame(
             }
         }
         WIRE_BB_OPEN => {
-            let Some(hdr) = payload.get(..ObBbIf::SIZE) else { return };
-            let iface = ObBbIf::read_from(hdr).iface;
+            if payload.len() != ObBbIf::SIZE {
+                return;
+            }
+            let iface = ObBbIf::read_from(payload).iface;
             if is_boot_interface(iface) {
                 loge!("ikernel: baseband: client #{client_id} attempted to open forbidden boot interface {iface}");
                 return;
             }
-            if let Some(bit) = qmux_bit(iface) {
-                let slot_idx = usize::from(iface == OB_BB_IF_QMUX2);
+            if let Some(slot_idx) = qmux_index(iface) {
                 if qmux_owner[slot_idx].is_some_and(|prev| prev != client_id) {
                     // Clean handover if a new CommCenter instance takes over before the old fd closed.
-                    let _ = backend.push(OB_BB_CLOSE, &ObBbIf { iface }.to_bytes());
+                    if backend.push(OB_BB_CLOSE, payload).is_err() {
+                        return;
+                    }
+                    qmux_owner[slot_idx] = None;
                 }
+            }
+            if let Err(rc) = backend.push(OB_BB_OPEN, payload) {
+                loge!("ikernel: baseband: open iface {iface} failed ({rc})");
+                return;
+            }
+            if let Some(slot_idx) = qmux_index(iface) {
                 qmux_owner[slot_idx] = Some(client_id);
-                clients[idx].opened_qmux |= bit;
                 logi!(
                     "ikernel: baseband: client #{client_id} opens {}",
                     if iface == OB_BB_IF_QMUX1 { "qmux1" } else { "qmux2" }
                 );
             }
-            if let Err(rc) = backend.push(OB_BB_OPEN, payload) {
-                loge!("ikernel: baseband: open iface {iface} failed ({rc})");
-            }
         }
         WIRE_BB_CLOSE => {
-            let Some(hdr) = payload.get(..ObBbIf::SIZE) else { return };
-            let iface = ObBbIf::read_from(hdr).iface;
-            if let Some(bit) = qmux_bit(iface) {
-                let slot_idx = usize::from(iface == OB_BB_IF_QMUX2);
-                clients[idx].opened_qmux &= !bit;
-                if qmux_owner[slot_idx] == Some(client_id) {
-                    qmux_owner[slot_idx] = None;
+            if payload.len() != ObBbIf::SIZE {
+                return;
+            }
+            let iface = ObBbIf::read_from(payload).iface;
+            if let Some(slot_idx) = qmux_index(iface) {
+                if qmux_owner[slot_idx] != Some(client_id) {
+                    return;
                 }
+                qmux_owner[slot_idx] = None;
             }
             let _ = backend.push(OB_BB_CLOSE, payload);
         }
         WIRE_BB_DATA => {
             if let Some((hdr, frame)) = payload.split_at_checked(ObBbIf::SIZE) {
                 let iface = ObBbIf::read_from(hdr).iface;
-                if is_qmux_interface(iface) && !frame.is_empty() {
+                if qmux_index(iface).and_then(|i| qmux_owner[i]) == Some(client_id) && !frame.is_empty() {
                     stats.qmux_tx += 1;
                     let _ = backend.push(OB_BB_DATA, payload);
                 }
@@ -2020,6 +2012,37 @@ mod tests {
     }
 
     #[test]
+    fn qmux_handover_ignores_the_old_clients_writes_and_close() {
+        let mock = MockBackend::new();
+        mock.open_session(Arc::new(|_| {})).unwrap();
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut clients = [ClientState::new(1, a.into()), ClientState::new(2, b.into())];
+        let mut owners = [None; 2];
+        let mut stats = ServerStats::default();
+        let state = ObBbState { link: OB_BB_LINK_DOWN, stage: OB_BB_STAGE_DOWN };
+        let mut send = |i, kind, body: &[u8]| {
+            handle_client_frame(i, kind, body, &mut clients, &mut owners, &state, mock.as_ref(), &mut stats);
+        };
+        let iface = ObBbIf { iface: OB_BB_IF_QMUX1 }.to_bytes();
+        let mut data = iface.clone();
+        data.push(1);
+        send(0, WIRE_BB_DATA, &data);
+        send(0, WIRE_BB_OPEN, &iface);
+        send(1, WIRE_BB_OPEN, &iface);
+        send(0, WIRE_BB_DATA, &data);
+        send(0, WIRE_BB_CLOSE, &iface);
+        send(0, WIRE_BB_OPEN, &data);
+        send(1, WIRE_BB_DATA, &data);
+        cleanup_client_channels(&clients[0], &mut owners, mock.as_ref());
+        assert_eq!(owners, [Some(2), None]);
+        assert_eq!(stats.qmux_tx, 1);
+        assert_eq!(
+            mock.st.lock().unwrap().pushed,
+            vec![(OB_BB_OPEN, iface.clone()), (OB_BB_CLOSE, iface.clone()), (OB_BB_OPEN, iface), (OB_BB_DATA, data)]
+        );
+    }
+
+    #[test]
     fn mock_backend_reconnect_multi_client_and_clean_teardown() {
         let sock = unique_sock("mock");
         let mock = MockBackend::new();
@@ -2186,7 +2209,13 @@ mod tests {
 
         // UIM GetCardStatus (0x2f) & GetSlotsStatus (0x47).
         assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(11, uim, 2, 0x2f, &[]))), 0);
-        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(11, uim, 3, 0x47, &[]))), 0);
+        let slots = send_qmux(&mut client, &mut framer, svc_req(11, uim, 3, 0x47, &[]));
+        assert_eq!(qmi_res(&slots), 0);
+        let (_, sdu) = parse_qmux_frame(&slots).unwrap();
+        // Keep the physical slot status and ATR, without the shared eUICC flag or EID TLV.
+        assert_eq!(&sdu[14..18], &[0x10, 31, 0, 2]);
+        assert_eq!(&sdu[48..], tlv(0x11, &[2, 2, 0, 0, 0, 1, 1, 0x3b, 0, 2, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(qmi_res(&send_qmux(&mut client, &mut framer, svc_req(11, uim, 3, 0xffff, &[]))), 1);
 
         // Neither form of a logical channel open can select the shared ISD-R.
         let isdr =

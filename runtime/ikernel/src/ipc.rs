@@ -260,9 +260,19 @@ struct Task {
     ever_used: bool,     // slot has been allocated at least once
 }
 
+// Only modem registrations need a session-wide fanout. Keep the callback data
+// in the same arena as the notifier, never in a registering process's heap.
+struct ModemInterest {
+    key: u64,
+    service: crate::baseband::ServiceKind,
+    refs: [u64; 8],
+    next: *mut ModemInterest,
+}
+
 #[repr(C)]
 struct Ipc {
     lock: shm::Lock,
+    modem_interests: *mut ModemInterest,
     port_hi: u32,        // one past highest port id ever allocated (1..kMaxPorts)
     port_free_head: u32, // FIFO ring head of recycled port ids
     port_free_tail: u32, // FIFO ring tail of recycled port ids
@@ -1201,6 +1211,7 @@ fn drop_send(id: u32) {
                     gpu::event_port_gone((*p).kobj_data & !gpu::kEventPortTag);
                 }
                 if (*p).kobj == Kobj::kIoInterest && (*p).alive {
+                    remove_modem_interest(port_key(id));
                     drain_interest_pending(p, 0);
                     let wake_id = port_for_key((*p).kobj_data);
                     drop_io_callbacks(wake_id, port_key(id));
@@ -4126,6 +4137,10 @@ pub fn port_is_receive(name: u32) -> bool {
 /// the registration reply. The watcher holds a weak key.
 pub fn io_interest_create(wake_port: u32, service_node: u64) -> u64 {
     let _h = IpcHold::new();
+    create_interest_locked(wake_port, service_node)
+}
+
+fn create_interest_locked(wake_port: u32, service_node: u64) -> u64 {
     let wake_e = entry(wake_port);
     // SAFETY: hold g->lock.
     unsafe {
@@ -4159,16 +4174,73 @@ pub fn io_interest_cancel(key: u64) {
 }
 
 pub fn io_interest_notify(key: u64, msg_id: u32, body: *const c_void, size: u32) -> bool {
+    let _h = IpcHold::new();
     notify_interest(key, msg_id, body, size, true)
 }
 
-/// Unlike a battery refresh, each modem state transition carries distinct information.
-pub fn io_interest_event(key: u64, msg_id: u32, body: &[u8]) -> bool {
-    notify_interest(key, msg_id, body.as_ptr().cast(), body.len() as u32, false)
+pub fn add_modem_interest(
+    service: crate::baseband::ServiceKind,
+    service_node: u64,
+    wake_port: u32,
+    refs: [u64; 8],
+) -> u64 {
+    let _h = IpcHold::new();
+    let key = create_interest_locked(wake_port, service_node);
+    if key != 0 {
+        // SAFETY: g->lock serializes registration, delivery and last-right cleanup.
+        unsafe {
+            let ig = ipc_g();
+            let entry = shm::make::<ModemInterest>(1);
+            entry.write(ModemInterest { key, service, refs, next: (*ig).modem_interests });
+            (*ig).modem_interests = entry;
+        }
+    }
+    key
 }
 
-fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coalesce: bool) -> bool {
+fn remove_modem_interest(key: u64) {
+    // SAFETY: drop_send holds g->lock. These weak entries own no rights.
+    unsafe {
+        let mut link = ptr::addr_of_mut!((*ipc_g()).modem_interests);
+        while !(*link).is_null() {
+            let entry = *link;
+            if (*entry).key == key {
+                *link = (*entry).next;
+                shm::free(entry.cast());
+                break;
+            }
+            link = ptr::addr_of_mut!((*entry).next);
+        }
+    }
+}
+
+/// A platform power request and the first modem state report can come from
+/// different tasks. Queue each transition once, independent of the caller's task.
+pub fn modem_event(
+    service: crate::baseband::ServiceKind,
+    only: Option<u64>,
+    msg_id: u32,
+    build: impl Fn(&[u64; 8]) -> Vec<u8>,
+) -> usize {
     let _h = IpcHold::new();
+    let mut delivered = 0;
+    // SAFETY: g->lock pins the list. The builder only serializes the callback body.
+    unsafe {
+        let mut entry = (*ipc_g()).modem_interests;
+        while !entry.is_null() {
+            if (*entry).service == service && only.is_none_or(|key| key == (*entry).key) {
+                let body = build(&(*entry).refs);
+                delivered +=
+                    usize::from(notify_interest((*entry).key, msg_id, body.as_ptr().cast(), body.len() as u32, false));
+            }
+            entry = (*entry).next;
+        }
+    }
+    delivered
+}
+
+// Caller holds g->lock.
+fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coalesce: bool) -> bool {
     let id = port_for_key(key);
     if id == 0 {
         return false;

@@ -21,7 +21,7 @@
 //!    `ikernel` (`bsd_net.rs`, `bsd_if.rs`) and `idroid-dns` immediately see live Wi-Fi, Cellular, and DNS state.
 //! 5. Immediately serves iOS's live Wi-Fi control on `<scratch>/wifi.sock` ([`WifiControl`], client
 //!    `runtime/ikernel/src/wifi.rs`) so iOS (`wifid` + Settings -> Wi-Fi) has 100% exclusive control over power,
-//!    scanning, joining (open, WPA2-PSK, WPA3-SAE, transition), RFC 2131 DHCPv4 lease acquisition, table 208 routing,
+//!    scanning, joining (open, WPA2-PSK, WPA3-SAE, transition), RFC 2131 DHCPv4 acquisition and renewal, table 208 routing,
 //!    disconnecting, and Darwin kernel events (`KEV_IEEE80211_CLASS`, `KEV_DL_LINK_ON/OFF`,
 //!    `KEV_INET_NEW_ADDR/ADDR_DELETED`).
 //!
@@ -133,6 +133,7 @@ const DHCP_DISCOVER: u8 = 1;
 const DHCP_OFFER: u8 = 2;
 const DHCP_REQUEST: u8 = 3;
 const DHCP_ACK: u8 = 5;
+const DHCP_NAK: u8 = 6;
 
 const SIOCGIFFLAGS: u32 = 0x8913;
 const SIOCSIFFLAGS: u32 = 0x8914;
@@ -315,6 +316,7 @@ impl NetUplink {
             sink: sink.clone(),
             root_parent: root_parent.filter(|p| !p.is_empty()).map(str::to_owned),
             extra_dns,
+            lease: None,
             plan,
             torn_down: false,
         });
@@ -501,6 +503,7 @@ fn acquire_wifi_link(
     joined_bssid: Option<[u8; 6]>,
     supplicant: Option<&Supplicant>,
     restore: &mut RestorePlan,
+    timer: &mut Option<LeaseTimer>,
 ) -> Option<InterfaceLink> {
     let mut dhcp_dns: Vec<Ipv4Addr> = Vec::new();
     let mut cur_ip = query_iface_ipv4(ifname);
@@ -511,9 +514,13 @@ fn acquire_wifi_link(
             let requested = cur_ip.map(|(ip, _, _)| ip);
             if let Some(lease) = run_dhcpv4(ifname, mac, requested, Duration::from_secs(6)) {
                 let prefix = netmask_to_prefix(lease.netmask);
-                if cur_ip.map(|(ip, _, _)| ip) != Some(lease.ip) && assign_ipv4(ifname, lease.ip, prefix) {
+                if cur_ip.map(|(ip, _, pfx)| (ip, pfx)) != Some((lease.ip, prefix)) {
+                    if !assign_ipv4(ifname, lease.ip, prefix) {
+                        return None;
+                    }
                     restore.assigned_wlan_ip = Some((ifname.to_owned(), lease.ip, prefix));
                 }
+                *timer = LeaseTimer::from_ack(&lease, Instant::now());
                 cur_ip = Some((lease.ip, lease.netmask, prefix));
                 if let Some(gw) = lease.router {
                     cur_gw = Some(gw);
@@ -1010,9 +1017,47 @@ pub struct DhcpLease {
     pub xid: u32,
     pub ip: Ipv4Addr,
     pub server_id: Option<Ipv4Addr>,
+    pub lifetime: Option<u32>,
+    pub renewal: Option<u32>,
+    pub rebinding: Option<u32>,
     pub netmask: Ipv4Addr,
     pub router: Option<Ipv4Addr>,
     pub dns: Vec<Ipv4Addr>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LeaseTimer {
+    server: Option<Ipv4Addr>,
+    next: Instant,
+    rebind: Instant,
+    expires: Instant,
+}
+
+impl LeaseTimer {
+    fn from_ack(ack: &DhcpLease, now: Instant) -> Option<Self> {
+        let secs = ack.lifetime?;
+        if secs == u32::MAX || secs == 0 {
+            return None;
+        }
+        let lifetime = Duration::from_secs(u64::from(secs));
+        let (t1, t2) = match (ack.renewal, ack.rebinding) {
+            (Some(a), Some(b)) if 0 < a && a < b && b < secs => {
+                (Duration::from_secs(a.into()), Duration::from_secs(b.into()))
+            }
+            (Some(a), None) if a > 0 && Duration::from_secs(a.into()) < lifetime * 7 / 8 => {
+                (Duration::from_secs(a.into()), lifetime * 7 / 8)
+            }
+            (None, Some(b)) if b > secs / 2 && b < secs => (lifetime / 2, Duration::from_secs(b.into())),
+            _ => (lifetime / 2, lifetime * 7 / 8),
+        };
+        logi!("ikernel: wifi control: DHCP lease {}s, renew {}s, rebind {}s", secs, t1.as_secs(), t2.as_secs());
+        Some(Self { server: ack.server_id, next: now + t1, rebind: now + t2, expires: now + lifetime })
+    }
+
+    fn retry(&mut self, sent: Instant) {
+        let boundary = if sent < self.rebind { self.rebind } else { self.expires };
+        self.next = boundary.min(sent + (boundary.saturating_duration_since(sent) / 2).max(Duration::from_secs(60)));
+    }
 }
 
 fn ip_checksum(data: &[u8]) -> u16 {
@@ -1059,8 +1104,8 @@ pub fn dhcp_build_frame(
         bootp.extend_from_slice(&[54, 4]);
         bootp.extend_from_slice(&sid.octets());
     }
-    // Option 55: Parameter Request List (subnet mask 1, router 3, DNS 6, MTU 26)
-    bootp.extend_from_slice(&[55, 4, 1, 3, 6, 26]);
+    // Include lease lifetime, renewal time (T1) and rebinding time (T2).
+    bootp.extend_from_slice(&[55, 7, 1, 3, 6, 26, 51, 58, 59]);
     bootp.push(255); // End
     if bootp.len() < 300 {
         bootp.resize(300, 0);
@@ -1113,7 +1158,11 @@ pub fn dhcp_parse_reply(frame: &[u8], expected_xid: u32, expected_mac: [u8; 6]) 
     if src_port != 67 || dst_port != 68 {
         return None;
     }
-    let bootp = &udp[8..];
+    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    parse_bootp(udp.get(8..udp_len)?, expected_xid, expected_mac)
+}
+
+fn parse_bootp(bootp: &[u8], expected_xid: u32, expected_mac: [u8; 6]) -> Option<DhcpLease> {
     if bootp.len() < 240 || bootp[0] != 2 || bootp[236..240] != DHCP_MAGIC {
         return None;
     }
@@ -1122,9 +1171,7 @@ pub fn dhcp_parse_reply(frame: &[u8], expected_xid: u32, expected_mac: [u8; 6]) 
         return None;
     }
     let yiaddr = Ipv4Addr::new(bootp[16], bootp[17], bootp[18], bootp[19]);
-    if yiaddr.is_unspecified() {
-        return None;
-    }
+    let (mut lifetime, mut renewal, mut rebinding) = (None, None, None);
     let mut msg_type = 0u8;
     let mut server_id = None;
     let mut netmask = Ipv4Addr::new(255, 255, 255, 0);
@@ -1141,16 +1188,19 @@ pub fn dhcp_parse_reply(frame: &[u8], expected_xid: u32, expected_mac: [u8; 6]) 
             break;
         }
         if i >= bootp.len() {
-            break;
+            return None;
         }
         let olen = usize::from(bootp[i]);
         i += 1;
         if i + olen > bootp.len() {
-            break;
+            return None;
         }
         let data = &bootp[i..i + olen];
         match opt {
             53 if olen == 1 => msg_type = data[0],
+            51 => lifetime = Some(u32::from_be_bytes(data.try_into().ok()?)),
+            58 => renewal = Some(u32::from_be_bytes(data.try_into().ok()?)),
+            59 => rebinding = Some(u32::from_be_bytes(data.try_into().ok()?)),
             54 if olen == 4 => server_id = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3])),
             1 if olen == 4 => netmask = Ipv4Addr::new(data[0], data[1], data[2], data[3]),
             3 if olen >= 4 => router = Some(Ipv4Addr::new(data[0], data[1], data[2], data[3])),
@@ -1163,10 +1213,10 @@ pub fn dhcp_parse_reply(frame: &[u8], expected_xid: u32, expected_mac: [u8; 6]) 
         }
         i += olen;
     }
-    if msg_type == 0 {
+    if msg_type == 0 || (msg_type != DHCP_NAK && (yiaddr.is_unspecified() || lifetime == Some(0))) {
         return None;
     }
-    Some(DhcpLease { msg_type, xid, ip: yiaddr, server_id, netmask, router, dns })
+    Some(DhcpLease { msg_type, xid, ip: yiaddr, server_id, lifetime, renewal, rebinding, netmask, router, dns })
 }
 
 // ---------------------------------------------------------------- host Linux/Android I/O
@@ -1605,7 +1655,7 @@ fn run_dhcpv4(ifname: &str, mac: [u8; 6], requested_ip: Option<Ipv4Addr>, timeou
                 continue;
             }
             if let Some(lease) = dhcp_parse_reply(&buf[..n as usize], xid, mac) {
-                if lease.msg_type == want_type {
+                if lease.msg_type == want_type || (want_type == DHCP_ACK && lease.msg_type == DHCP_NAK) {
                     return Some(lease);
                 }
             }
@@ -1633,14 +1683,73 @@ fn run_dhcpv4(ifname: &str, mac: [u8; 6], requested_ip: Option<Ipv4Addr>, timeou
     let request = dhcp_build_frame(mac, xid, DHCP_REQUEST, Some(offer.ip), offer.server_id);
     while Instant::now() < total_end {
         if !send_raw(&request) {
-            return Some(offer);
+            return None;
         }
         let step_end = (Instant::now() + retransmit).min(total_end);
         if let Some(ack) = wait_reply(DHCP_ACK, step_end) {
-            return Some(ack);
+            if ack.server_id == offer.server_id {
+                return (ack.msg_type == DHCP_ACK && ack.ip == offer.ip).then_some(ack);
+            }
         }
     }
-    Some(offer)
+    None // A server offer alone never grants the address.
+}
+
+fn renewal_payload(ip: Ipv4Addr, mac: [u8; 6], xid: u32) -> Vec<u8> {
+    // Already configured: send from ciaddr, without a server identifier or a requested-IP option.
+    let mut payload = dhcp_build_frame(mac, xid, DHCP_REQUEST, None, None).split_off(14 + 20 + 8);
+    payload[10..12].fill(0);
+    payload[12..16].copy_from_slice(&ip.octets());
+    payload
+}
+
+fn renew_dhcpv4(link: &InterfaceLink, server: Option<Ipv4Addr>, budget: Duration) -> Option<DhcpLease> {
+    use std::net::UdpSocket;
+    let mac = link.mac?;
+    let name = CString::new(link.ifname.as_str()).ok()?;
+    let fd = open_sock(libc::AF_INET, libc::SOCK_DGRAM, 0).ok()?;
+    let mut xid = [0; 4];
+    // SAFETY: both socket options read the indicated buffers. Bind only this interface on DHCP client port 68.
+    unsafe {
+        let reuse = 1i32;
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as _;
+        addr.sin_port = 68u16.to_be();
+        if libc::getrandom(xid.as_mut_ptr().cast(), 4, 0) != 4
+            || libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_ptr().cast(),
+                name.as_bytes_with_nul().len() as _,
+            ) != 0
+            || libc::setsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&raw const reuse).cast(), 4) != 0
+            || libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), std::mem::size_of_val(&addr) as _) != 0
+        {
+            return None;
+        }
+    }
+    let socket = UdpSocket::from(fd);
+    let xid = u32::from_ne_bytes(xid);
+    socket.set_broadcast(server.is_none()).ok()?;
+    socket.send_to(&renewal_payload(link.ip, mac, xid), (server.unwrap_or(Ipv4Addr::BROADCAST), 67)).ok()?;
+    let end = Instant::now() + budget;
+    let mut buf = [0u8; 1600];
+    loop {
+        socket.set_read_timeout(Some(end.checked_duration_since(Instant::now())?)).ok()?;
+        let (len, source) = socket.recv_from(&mut buf).ok()?;
+        if source.port() != 67 {
+            continue;
+        }
+        if let Some(reply) = parse_bootp(&buf[..len], xid, mac) {
+            if reply.server_id.is_some()
+                && (server.is_none() || reply.server_id == server)
+                && (reply.msg_type == DHCP_NAK || (reply.msg_type == DHCP_ACK && reply.ip == link.ip))
+            {
+                return Some(reply);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- lightweight nl80211 helpers
@@ -2056,6 +2165,7 @@ fn path_exists(p: &str) -> bool {
 //   14 JOIN        [`JoinRequest::encode`] -> ()       ASSOC_DONE / LINK_CHANGED ... when it ends (-ENXIO: off)
 //   15 DISCONNECT  ()                     -> ()
 //   16 SCAN_CLEAR  ()                     -> ()
+//   19 CURRENT_BSS ()                     -> GET_SCAN page for the actual association only
 //
 // A GET_SCAN entry: [6] bssid, u8 ssid_len, [32] ssid, i16 rssi, i16 noise, u16 freq_mhz, u16 beacon_interval,
 // u16 capability, u32 age_ms, u16 ie_len, ie_len bytes of information elements (at most CTL_MAX_IES).
@@ -2071,6 +2181,7 @@ pub const CTL_OP_GET_SCAN: u16 = 13;
 pub const CTL_OP_JOIN: u16 = 14;
 pub const CTL_OP_DISCONNECT: u16 = 15;
 pub const CTL_OP_SCAN_CLEAR: u16 = 16;
+const CTL_OP_CURRENT_BSS: u16 = 19;
 pub const CTL_REPLY: u16 = 0x8000;
 pub const CTL_HDR_LEN: usize = 8;
 pub const CTL_REPLY_HDR_LEN: usize = 12;
@@ -2534,6 +2645,13 @@ trait Radio: Send {
     fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32>;
     /// After `Joined`: address, routes, DNS, power save. The configured link, None without an address.
     fn configure(&mut self, ssid: &[u8], bssid: Option<[u8; 6]>) -> Option<InterfaceLink>;
+    fn lease_deadline(&self) -> Option<Instant> {
+        None
+    }
+    /// A changed IP configuration, including loss of a lease while still associated.
+    fn refresh_lease(&mut self, _state: &LiveWifi) -> Option<Option<InterfaceLink>> {
+        None
+    }
     /// Leaves the network (or the join under way) and drops the address and route.
     fn leave(&mut self);
     /// The link went away by itself: drop the address and route.
@@ -2555,6 +2673,9 @@ enum Cmd {
 
 #[derive(Default)]
 struct ScanCache {
+    // CURRENT_NETWORK must keep the associated AP's RSN and capabilities even when
+    // a subsequent scan omits it or SCANCACHE_CLEAR clears the discovery list.
+    current: Option<ScannedBss>,
     generation: u32,
     list: Vec<ScannedBss>,
     good_until: Option<Instant>,
@@ -2714,6 +2835,10 @@ impl Ctl {
                 self.enqueue(if reuse { Cmd::ScanReused } else { Cmd::Scan(ssid) });
                 Some((0, Vec::new()))
             }
+            CTL_OP_CURRENT_BSS => {
+                let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+                Some((0, encode_scan_page(cache.generation, cache.current.as_slice(), 0)))
+            }
             CTL_OP_GET_SCAN => {
                 let start = le_u32(payload, 0) as usize;
                 let cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2802,10 +2927,15 @@ impl Worker {
             if let Some(c) = q.pop_front() {
                 return Some(Some(c));
             }
-            let due = [self.pending.as_ref().map(|p| p.deadline), self.reuse_done_at, self.next_sample]
-                .into_iter()
-                .flatten()
-                .min();
+            let due = [
+                self.pending.as_ref().map(|p| p.deadline),
+                self.reuse_done_at,
+                self.next_sample,
+                self.radio.lease_deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             match due {
                 Some(t) => {
                     let now = Instant::now();
@@ -2856,6 +2986,31 @@ impl Worker {
         if self.next_sample.is_some_and(|t| t <= now) {
             self.sample();
         }
+        if self.radio.lease_deadline().is_some_and(|t| t <= now) {
+            let st = self.ctl.live_snapshot();
+            if let Some(link) = self.radio.refresh_lease(&st) {
+                self.update_address(link.as_ref());
+            }
+        }
+    }
+
+    // DHCP never tears down a healthy Wi-Fi association. Publish only actual IP address changes.
+    fn update_address(&self, link: Option<&InterfaceLink>) {
+        let (old, new) = self.ctl.with_live(|live| {
+            let old = live.ipv4;
+            live.ipv4 = link.map(|l| (l.ip, l.prefix));
+            live.gateway = link.and_then(|l| l.gateway);
+            live.dns = link.map_or_else(Vec::new, |l| l.dns.iter().copied().take(4).collect());
+            (old, live.ipv4)
+        });
+        if old != new {
+            if let Some((ip, prefix)) = old {
+                self.ctl.post_inet(KEV_INET_ADDR_DELETED, ip, prefix);
+            }
+            if let Some((ip, prefix)) = new {
+                self.ctl.post_inet(KEV_INET_NEW_ADDR, ip, prefix);
+            }
+        }
     }
 
     fn power(&mut self, on: bool) {
@@ -2904,6 +3059,11 @@ impl Worker {
     fn store_scan(&self, list: Vec<ScannedBss>, good: bool) -> usize {
         let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
         let n = list.len();
+        if let Some(current) = &mut cache.current {
+            if let Some(fresh) = list.iter().find(|b| b.bssid == current.bssid && b.ssid == current.ssid) {
+                *current = fresh.clone();
+            }
+        }
         cache.list = list;
         cache.generation = cache.generation.wrapping_add(1);
         cache.good_until = good.then(|| Instant::now() + SCAN_REUSE);
@@ -3095,6 +3255,10 @@ impl Worker {
             }
             l.clone()
         });
+        {
+            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.current = cache.list.iter().find(|b| b.bssid == st.bssid && b.ssid.as_bytes() == st.ssid).cloned();
+        }
         logi!(
             "ikernel: wifi control: join done: joined {} ({} MHz, {} dBm, {} Mb/s){}",
             String::from_utf8_lossy(&st.ssid),
@@ -3118,6 +3282,7 @@ impl Worker {
 
     /// The joined network went away (a leave, the link's loss, power off): the events a driver sends.
     fn left(&mut self, involuntary: bool, reason: u32) {
+        self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).current = None;
         let old = self.ctl.with_live(|l| {
             let old = l.clone();
             l.set_down();
@@ -3458,6 +3623,7 @@ struct RealRadio {
     root_parent: Option<String>,
     extra_dns: Vec<Ipv4Addr>,
     plan: RoutePlan,
+    lease: Option<LeaseTimer>,
     torn_down: bool,
 }
 
@@ -3529,6 +3695,7 @@ impl RealRadio {
 
     /// Drops the Wi-Fi address (ours, or the one the interface still carries), allmulti state, and Wi-Fi routes.
     fn drop_wifi_link(&mut self) {
+        self.lease = None;
         if let Some((dev, prev)) = self.restore.saved_allmulti.take() {
             let _ = set_iface_allmulti(&dev, prev);
         }
@@ -3580,7 +3747,12 @@ impl Radio for RealRadio {
         let ssid = String::from_utf8_lossy(ssid).into_owned();
         let sup = self.supplicant.take();
         let mut restore = std::mem::take(&mut self.restore);
-        let link = acquire_wifi_link(&self.ifname, &ssid, bssid, sup.as_ref(), &mut restore);
+        let link = acquire_wifi_link(&self.ifname, &ssid, bssid, sup.as_ref(), &mut restore, &mut self.lease);
+        if link.is_none() {
+            // Retry address acquisition on this association without another supplicant join.
+            let next = Instant::now() + Duration::from_secs(15);
+            self.lease = Some(LeaseTimer { server: None, next, rebind: next, expires: next });
+        }
         self.restore = restore;
         self.supplicant = sup;
         let ps = disable_power_save(&self.ifname.clone(), &mut self.restore, true);
@@ -3606,6 +3778,47 @@ impl Radio for RealRadio {
             allmulti
         );
         link
+    }
+
+    fn lease_deadline(&self) -> Option<Instant> {
+        self.lease.map(|l| l.next)
+    }
+
+    fn refresh_lease(&mut self, state: &LiveWifi) -> Option<Option<InterfaceLink>> {
+        let mut timer = self.lease.take()?;
+        if !state.powered || state.link != LINK_UP {
+            return None;
+        }
+        let now = Instant::now();
+        if now < timer.expires {
+            let mut link = self.plan.wifi.clone()?;
+            let server = if now < timer.rebind { timer.server } else { None };
+            let budget = (timer.expires - now).min(Duration::from_millis(750));
+            match renew_dhcpv4(&link, server, budget) {
+                Some(ack) if ack.msg_type == DHCP_ACK => {
+                    self.lease = LeaseTimer::from_ack(&ack, now);
+                    if ack.router.is_some() {
+                        link.gateway = ack.router;
+                    }
+                    if !ack.dns.is_empty() {
+                        link.dns = ack.dns;
+                    }
+                    if self.plan.wifi.as_ref() == Some(&link) {
+                        return None;
+                    }
+                    self.replan(Some(link.clone()));
+                    return Some(Some(link));
+                }
+                None => {
+                    timer.retry(now);
+                    self.lease = Some(timer);
+                    return None;
+                }
+                _ => logi!("ikernel: wifi control: DHCP lease refused"),
+            }
+        }
+        self.drop_wifi_link();
+        Some(self.configure(&state.ssid, Some(state.bssid)))
     }
 
     fn leave(&mut self) {
@@ -3777,6 +3990,41 @@ mod tests {
         assert_eq!(lease.router, Some(Ipv4Addr::new(192, 168, 1, 1)));
         assert_eq!(lease.dns, vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(1, 1, 1, 1)]);
         assert!(dhcp_parse_reply(&reply, xid + 1, mac).is_none(), "wrong xid rejected");
+    }
+
+    #[test]
+    fn lease_deadlines_and_renewal_keep_the_configured_address() {
+        let mac = [2, 3, 4, 5, 6, 7];
+        let ip = Ipv4Addr::new(192, 168, 1, 103);
+        let mut packet = renewal_payload(ip, mac, 123);
+        assert_eq!(&packet[10..12], &[0; 2]);
+        assert_eq!(&packet[12..16], &ip.octets());
+        assert_eq!(&packet[240..243], &[53, 1, DHCP_REQUEST]);
+        assert_eq!(packet[252], 55, "no requested IP or server identifier on renew");
+        packet[0] = 2;
+        packet[16..20].copy_from_slice(&ip.octets());
+        let opts =
+            [53, 1, DHCP_ACK, 54, 4, 192, 168, 1, 1, 51, 4, 0, 0, 0, 120, 58, 4, 0, 0, 0, 50, 59, 4, 0, 0, 0, 100, 255];
+        packet[240..240 + opts.len()].copy_from_slice(&opts);
+        let mut ack = parse_bootp(&packet, 123, mac).unwrap();
+        let now = Instant::now();
+        let mut timer = LeaseTimer::from_ack(&ack, now).unwrap();
+        assert_eq!(timer.next, now + Duration::from_secs(50));
+        assert_eq!(timer.rebind, now + Duration::from_secs(100));
+        timer.retry(timer.next);
+        assert_eq!(timer.next, timer.rebind);
+        timer.retry(timer.next);
+        assert_eq!(timer.next, now + Duration::from_secs(120));
+        ack.renewal = Some(101);
+        let timer = LeaseTimer::from_ack(&ack, now).unwrap();
+        assert_eq!(timer.next, now + Duration::from_secs(60));
+        assert_eq!(timer.rebind, now + Duration::from_secs(105));
+        ack.lifetime = Some(u32::MAX);
+        assert!(LeaseTimer::from_ack(&ack, now).is_none());
+        packet[16..20].fill(0);
+        assert!(parse_bootp(&packet, 123, mac).is_none());
+        packet[242] = DHCP_NAK;
+        assert_eq!(parse_bootp(&packet, 123, mac).unwrap().msg_type, DHCP_NAK);
     }
 
     #[test]
@@ -4307,7 +4555,8 @@ mod tests {
         assert_eq!(log.lock().unwrap().iter().filter(|l| l.starts_with("scan")).count(), 1);
 
         // JOIN (open, 656-byte layout): link on, address, ASSOC_DONE(1), names, link up, the first signal record.
-        let join = jreq(b"Cafe", KEY_NONE, &[], true);
+        let mut join = jreq(b"Cafe", KEY_NONE, &[], true);
+        join.bssid = [2; 6];
         assert_eq!(call(&cmd, CTL_OP_JOIN, &join.encode()).0, 0);
         let ev = codes_until(&all, (KEV_IEEE80211_CLASS, APPLE80211_M_RSSI_CHANGED));
         let order: Vec<(u32, u32)> = ev.iter().map(|e| (e.0, e.2)).collect();
@@ -4342,9 +4591,18 @@ mod tests {
         );
         assert!(log.lock().unwrap().iter().any(|l| l == "join Cafe key=0 ies=true"), "{:?}", log.lock().unwrap());
 
+        // Clearing scan results cannot change the associated AP's advertised security.
+        assert_eq!(call(&cmd, CTL_OP_SCAN_CLEAR, &[]).0, 0);
+        assert_eq!(le_u32(&call(&cmd, CTL_OP_GET_SCAN, &[0; 4]).1, 4), 0);
+        let current = call(&cmd, CTL_OP_CURRENT_BSS, &[]).1;
+        assert_eq!(le_u32(&current, 4), 1);
+        assert_eq!(&current[16..22], &[2; 6]);
+        assert_eq!(&current[16 + CTL_SCAN_ENTRY_FIXED..], &scan[1].ies);
+
         // DISCONNECT: the leave's events in the driver's order.
         assert_eq!(call(&cmd, CTL_OP_DISCONNECT, &[]).0, 0);
         let ev = codes_until(&all, (KEV_IEEE80211_CLASS, APPLE80211_M_LINK_CHANGED));
+        assert_eq!(le_u32(&call(&cmd, CTL_OP_CURRENT_BSS, &[]).1, 4), 0);
         let order: Vec<(u32, u32, u32)> = ev.iter().map(|e| (e.0, e.1, e.2)).collect();
         assert_eq!(
             order,

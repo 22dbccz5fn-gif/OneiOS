@@ -357,25 +357,44 @@ extern "C" fn reader(arg: *mut c_void) -> *mut c_void {
 }
 
 fn passthrough(input: &[u8], out_cap: usize) -> Result<Vec<u8>, i32> {
+    let (set, rq, inline) = airlink_request(input, out_cap)?;
+    wifi::userclient_request(set, &rq, inline, out_cap, bsd_if::fallback_wifi_state_now).map_err(|e| {
+        if e == crate::darwin::EINVAL_ {
+            kIOReturnBadArgument
+        } else {
+            kIOReturnUnsupported
+        }
+    })
+}
+
+fn airlink_request(input: &[u8], out_cap: usize) -> Result<(bool, wifi::Apple80211Req, &[u8]), i32> {
     let size = input.len();
     if !(0x38..=0x40000).contains(&size) {
         return Err(kIOReturnBadArgument);
     }
-    if u32::from_le_bytes(input[..4].try_into().unwrap()) != 0xc028_69c9 {
-        return Err(kIOReturnUnsupported);
-    }
+    let set = match u32::from_le_bytes(input[..4].try_into().unwrap()) {
+        0xc028_69c9 | 0xc02c_69c9 => false,
+        0x8028_69c8 | 0x802c_69c8 => true,
+        _ => return Err(kIOReturnUnsupported),
+    };
     let req = &input[size - 0x28..];
+    let requested = u32::from_le_bytes(req[24..28].try_into().unwrap()) as usize;
+    let inline = &input[8..size - 0x28];
+    if set && requested > inline.len() {
+        return Err(kIOReturnBadArgument);
+    }
+    // The interface is selected by the AirLink service. Never redirect a peer
+    // command to the station based on the inline request's interface field.
     let mut name = [0; 16];
     name[..5].copy_from_slice(bsd_if::IFNAME_AWDL.to_bytes());
     let rq = wifi::Apple80211Req {
         req_if_name: name,
         req_type: i32::from_le_bytes(req[16..20].try_into().unwrap()),
         req_val: i32::from_le_bytes(req[20..24].try_into().unwrap()),
-        req_len: out_cap.min(512) as u32,
+        req_len: if set { requested } else { out_cap.min(wifi::AWDL_MAX_REQUEST) } as u32,
         ..Default::default()
     };
-    wifi::userclient_request(false, &rq, &[], out_cap, bsd_if::fallback_wifi_state_now)
-        .map_err(|_| kIOReturnUnsupported)
+    Ok((set, rq, inline))
 }
 
 #[cfg(test)]
@@ -385,6 +404,27 @@ mod tests {
     fn exposed_bytes(ring: &Ring) -> &[u8] {
         // SAFETY: the tests hold the only producer and inspect bytes after their publication.
         unsafe { core::slice::from_raw_parts(ring.producer as *const u8, RING_BYTES) }
+    }
+
+    #[test]
+    fn airlink_inline_controls_stay_on_the_peer_and_allow_the_whole_advertiser_list() {
+        let mut input = [0u8; 0x3c30];
+        input[..4].copy_from_slice(&0x8028_69c8u32.to_le_bytes());
+        input[8..20].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        input[0x3c08..0x3c0b].copy_from_slice(b"en0");
+        input[0x3c18..0x3c1c].copy_from_slice(&wifi::IOC_AWDL_SYNC_ENABLED.to_le_bytes());
+        input[0x3c20..0x3c24].copy_from_slice(&12u32.to_le_bytes());
+        let (set, rq, bytes) = airlink_request(&input, 0).unwrap();
+        assert!(set);
+        assert_eq!(&rq.req_if_name[..6], b"awdl0\0");
+        assert_eq!(rq.req_len, 12);
+        assert_eq!(&bytes[..12], &input[8..20]);
+        input[0x3c20..0x3c24].copy_from_slice(&0x3c01u32.to_le_bytes());
+        assert!(matches!(airlink_request(&input, 0), Err(kIOReturnBadArgument)));
+        input[..4].copy_from_slice(&0xc028_69c9u32.to_le_bytes());
+        let (set, rq, _) = airlink_request(&input, 32 * 44).unwrap();
+        assert!(!set);
+        assert_eq!(rq.req_len, 32 * 44);
     }
 
     #[test]

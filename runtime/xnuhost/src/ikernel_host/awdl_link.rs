@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onebridges::proto::wire::Wire;
 use onebridges::wifi::awdl::{awdl_data_token, tx_outcome, AwdlSession};
@@ -198,15 +198,71 @@ unsafe extern "C" fn native_awdl_log(_: *mut Radio, line: *const c_char) {
     logi!("ikernel: native awdl: {}", line.to_string_lossy());
 }
 
+// The core reports a reachable peer only once. A lost rtnetlink ACK must not leave
+// discovery stuck until that peer moves out of range and comes back.
+#[derive(Default)]
+struct PeerRoutes {
+    published: BTreeMap<[u8; 6], (u16, i8)>,
+    pending: BTreeMap<[u8; 6], (Instant, i8)>,
+    handle: u16,
+}
+
+impl PeerRoutes {
+    fn update(
+        &mut self,
+        now: Instant,
+        changes: impl Iterator<Item = ([u8; 6], bool, i8)>,
+        mut install: impl FnMut([u8; 6], bool) -> io::Result<()>,
+    ) -> Vec<[u8; 72]> {
+        let mut events = Vec::new();
+        for (mac, present, rssi) in changes {
+            if present {
+                if !self.published.contains_key(&mac) {
+                    self.pending.insert(mac, (now, rssi));
+                }
+                continue;
+            }
+            // An add may have succeeded even if its ACK timed out. Cancel any retry
+            // and issue the matching delete, but only withdraw a published peer.
+            let pending = self.pending.remove(&mac).is_some();
+            let published = self.published.remove(&mac).is_some();
+            if pending || published {
+                if let Err(error) = install(mac, false) {
+                    loge!("ikernel: native awdl: peer neighbor removal failed: {error}");
+                }
+            }
+            if published {
+                self.handle = self.handle.wrapping_add(1).max(1);
+                events.push(peer_event(mac, self.handle, false, rssi));
+            }
+        }
+        self.pending.retain(|&mac, (due, rssi)| {
+            if *due > now {
+                return true;
+            }
+            if let Err(error) = install(mac, true) {
+                if *due == now {
+                    loge!("ikernel: native awdl: peer neighbor install failed, retrying: {error}");
+                }
+                *due = now + Duration::from_secs(1);
+                return true;
+            }
+            self.handle = self.handle.wrapping_add(1).max(1);
+            self.published.insert(mac, (self.handle, *rssi));
+            events.push(peer_event(mac, self.handle, true, *rssi));
+            false
+        });
+        events
+    }
+}
+
 struct Worker {
     radio: Box<Radio>,
     core: Option<NonNull<c_void>>,
     started: Instant,
     powered: bool,
     country: [u8; 2],
-    created: bool,
-    peers: BTreeMap<[u8; 6], (u16, i8)>,
-    peer_handle: u16,
+    routes: PeerRoutes,
 }
 
 impl Worker {
@@ -215,7 +271,6 @@ impl Worker {
     }
 
     fn clear(&mut self) {
-        self.created = false;
         if let Some(core) = self.core.take() {
             // Frees the core before its callback context can be dropped.
             unsafe { oneios_native_awdl_free(core.as_ptr()) };
@@ -223,26 +278,8 @@ impl Worker {
     }
 
     fn update_peers(&mut self) -> Vec<[u8; 72]> {
-        let mut events = Vec::new();
-        for (mac, present, rssi) in self.radio.peers.drain(..) {
-            if present == self.peers.contains_key(&mac) {
-                continue;
-            }
-            if let Err(error) = self.radio.tap.set_peer(mac, present) {
-                loge!("ikernel: native awdl: peer neighbor update failed: {error}");
-                if present {
-                    continue;
-                }
-            }
-            self.peer_handle = self.peer_handle.wrapping_add(1).max(1);
-            if present {
-                self.peers.insert(mac, (self.peer_handle, rssi));
-            } else {
-                self.peers.remove(&mac);
-            }
-            events.push(peer_event(mac, self.peer_handle, present, rssi));
-        }
-        events
+        let radio = &mut *self.radio;
+        self.routes.update(Instant::now(), radio.peers.drain(..), |mac, present| radio.tap.set_peer(mac, present))
     }
 
     fn station(&mut self, powered: bool, freq: u16) {
@@ -274,7 +311,6 @@ impl Worker {
             if input.len() != 32 || input[..4] != [0; 4] || input[4] & 1 != 0 || input[12..16] != 6u32.to_le_bytes() {
                 return Err(libc::EINVAL);
             }
-            self.created = true;
             let mut data = input.to_vec();
             data[4..10].copy_from_slice(&self.radio.mac);
             data[16..].fill(0);
@@ -291,9 +327,8 @@ impl Worker {
         if parent && !matches!(kind, VIF_STATE | P2P_OPTIONS) {
             return Err(libc::EOPNOTSUPP);
         }
-        if !parent && !self.created {
-            return Err(libc::ENXIO);
-        }
+        // The TAP and its AirLink service already exist when wifip2pd enumerates
+        // interfaces. It can bind and configure awdl0 without first creating it via en0.
         let now = self.now();
         if self.core.is_none() {
             let radio = &mut *self.radio;
@@ -467,9 +502,7 @@ impl AwdlLink {
                 started: Instant::now(),
                 powered: false,
                 country,
-                created: false,
-                peers: BTreeMap::new(),
-                peer_handle: 0,
+                routes: PeerRoutes::default(),
             };
             serve(&mut worker, listener, wake_fd, stopping, state);
         });
@@ -546,15 +579,21 @@ fn serve(
         worker.station(powered, freq);
         let timeout = worker.timer();
         send_events(&mut subscribers, worker);
-        let timeout = clients.iter().map(|(_, expires)| expires).min().map_or(timeout, |expires| {
-            let due = expires.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128)
-                as i32;
-            if timeout < 0 {
-                due
-            } else {
-                timeout.min(due)
-            }
-        });
+        let timeout = clients
+            .iter()
+            .map(|(_, expires)| expires)
+            .chain(worker.routes.pending.values().map(|(due, _)| due))
+            .min()
+            .map_or(timeout, |expires| {
+                let due =
+                    expires.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(i32::MAX as u128)
+                        as i32;
+                if timeout < 0 {
+                    due
+                } else {
+                    timeout.min(due)
+                }
+            });
         fds.clear();
         fds.extend([
             pollfd(wake.as_raw_fd()),
@@ -636,7 +675,7 @@ fn respond(fd: RawFd, worker: &mut Worker) -> bool {
     }
     let op = u16::from_le_bytes(data[..2].try_into().unwrap());
     if op == SUBSCRIBE && n == 8 {
-        return subscribe(fd, &data[4..8], &worker.peers);
+        return subscribe(fd, &data[4..8], &worker.routes.published);
     }
     if op != OP {
         return false;
@@ -671,6 +710,39 @@ fn subscribe(fd: RawFd, seq: &[u8], peers: &BTreeMap<[u8; 6], (u16, i8)>) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_route_retries_before_publication_and_cancels_on_loss() {
+        let mut routes = PeerRoutes::default();
+        let now = Instant::now();
+        let mac = [2, 3, 4, 5, 6, 7];
+        let found = [(mac, true, -42)];
+        let lost = [(mac, false, -50)];
+        let timeout = |_, _| Err(io::Error::from(io::ErrorKind::TimedOut));
+        assert!(routes.update(now, found.into_iter(), timeout).is_empty());
+        assert!(routes.published.is_empty());
+        assert!(routes.update(now, std::iter::empty(), |_, _| panic!("early retry")).is_empty());
+        let later = now + Duration::from_secs(1);
+        let events = routes.update(later, std::iter::empty(), |addr, present| {
+            assert_eq!((addr, present), (mac, true));
+            Ok(())
+        });
+        assert_eq!(events, [peer_event(mac, 1, true, -42)]);
+        assert_eq!(routes.published[&mac], (1, -42));
+        assert!(routes.update(later, found.into_iter(), |_, _| panic!("duplicate")).is_empty());
+        let events = routes.update(later, lost.into_iter(), |_, _| Ok(()));
+        assert_eq!(events, [peer_event(mac, 2, false, -50)]);
+        assert!(routes.update(later, found.into_iter(), timeout).is_empty());
+        let mut deleted = false;
+        assert!(routes
+            .update(later + Duration::from_secs(1), lost.into_iter(), |addr, present| {
+                assert_eq!((addr, present), (mac, false));
+                deleted = true;
+                Ok(())
+            })
+            .is_empty());
+        assert!(deleted && routes.pending.is_empty() && routes.published.is_empty());
+    }
 
     #[test]
     fn awdl_control_validates_direction_and_exact_packet_length() {

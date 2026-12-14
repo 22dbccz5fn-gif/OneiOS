@@ -38,8 +38,9 @@ pub const CTL_OP_DISCONNECT: u16 = 15;
 pub const CTL_OP_SCAN_CLEAR: u16 = 16;
 const CTL_OP_AWDL_REQUEST: u16 = 17;
 const CTL_OP_AWDL_SUBSCRIBE: u16 = 18;
+const CTL_OP_CURRENT_BSS: u16 = 19;
 const CTL_AWDL_SOCK_NAME: &str = "awdl.sock";
-const AWDL_MAX_REQUEST: usize = 4096;
+pub(crate) const AWDL_MAX_REQUEST: usize = 4096;
 pub const CTL_REPLY: u16 = 0x8000;
 pub const CTL_HDR_LEN: usize = 8;
 pub const CTL_REPLY_HDR_LEN: usize = 12;
@@ -107,6 +108,7 @@ pub const IOC_AWDL_SYNC_ENABLED: i32 = 117;
 pub const IOC_CHANNELS_INFO: i32 = 207;
 pub const IOC_AWDL_OPER_MODE: i32 = 217;
 pub const IOC_HW_SUPPORTED_CHANNELS: i32 = 254;
+const IOC_USERSPACE_P2P_OPTIONS: i32 = 389;
 pub const IOC_VIRTUAL_IF_STATE: i32 = 503;
 
 /// The 24A446 scan record (2280 bytes): the 1164-byte `apple80211_scan_result`, a longer element area, the tail with
@@ -910,7 +912,9 @@ fn call(op: u16, payload: &[u8]) -> Result<(i32, Vec<u8>), c_int> {
                     // SAFETY: our own descriptor.
                     unsafe { libc::close(c.fd) };
                 }
-                if attempt == 1 {
+                // A lost reply does not imply the worker missed the command. Replaying
+                // a JOIN or DISCONNECT can tear down a newly established association.
+                if attempt == 1 || matches!(op, CTL_OP_JOIN | CTL_OP_DISCONNECT | CTL_OP_SET_POWER) {
                     return Err(e);
                 }
             }
@@ -939,7 +943,11 @@ fn awdl_interface(rq: &Apple80211Req, set: bool) -> Option<AwdlInterface> {
     match name {
         b"awdl0" => Some(AwdlInterface::Peer),
         b"en0" | b""
-            if set && matches!(rq.req_type, IOC_VIRTUAL_IF_CREATE | IOC_VIRTUAL_IF_DELETE | IOC_VIRTUAL_IF_STATE) =>
+            if set
+                && matches!(
+                    rq.req_type,
+                    IOC_VIRTUAL_IF_CREATE | IOC_VIRTUAL_IF_DELETE | IOC_VIRTUAL_IF_STATE | IOC_USERSPACE_P2P_OPTIONS
+                ) =>
         {
             Some(AwdlInterface::Parent)
         }
@@ -1146,7 +1154,17 @@ fn next_scan_record(tid: libc::pid_t) -> Option<ScanEntry> {
     }
 }
 
-fn scan_entry_of(bssid: [u8; 6]) -> Option<ScanEntry> {
+fn scan_entry_of(st: &WifiState) -> Option<ScanEntry> {
+    let bssid = st.bssid;
+    // A scan may omit the current AP, and the guest can explicitly clear its scan cache.
+    // The radio keeps the association record separately. Reject a raced reply after a roam.
+    if let Ok((0, page)) = call(CTL_OP_CURRENT_BSS, &[]) {
+        if let Some((_, _, mut entries)) = decode_scan_page(&page) {
+            if let Some(current) = entries.pop().filter(|e| e.bssid == bssid && e.ssid == st.ssid) {
+                return Some(current);
+            }
+        }
+    }
     let mut v = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     if !v.list.iter().any(|e| e.bssid == bssid) {
         if let Some((g, list)) = fetch_scan() {
@@ -1154,7 +1172,7 @@ fn scan_entry_of(bssid: [u8; 6]) -> Option<ScanEntry> {
             v.list = list;
         }
     }
-    v.list.iter().find(|e| e.bssid == bssid).cloned()
+    v.list.iter().find(|e| e.bssid == bssid && e.ssid == st.ssid).cloned()
 }
 
 fn clear_scan_view() {
@@ -1189,7 +1207,7 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
             if !(st.powered && st.link >= LINK_ASSOC) {
                 return Answer::Err(d::ENOENT_);
             }
-            let seen = scan_entry_of(st.bssid);
+            let seen = scan_entry_of(st);
             Answer::Out(current_network_record(st, seen.as_ref(), monotonic_raw_ns()))
         }
         _ => {
@@ -1240,7 +1258,13 @@ pub fn set(ty: i32, data: &[u8], req_len: u32) -> Result<(), c_int> {
             }
             r
         }
-        IOC_DISASSOCIATE | IOC_DEAUTH => call(CTL_OP_DISCONNECT, &[]),
+        IOC_DISASSOCIATE | IOC_DEAUTH => {
+            // The supplicant reports reason 3 for either local request. Keep the originating
+            // Apple80211 command and executable, without recording any network or key data.
+            let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+            logf!("ikernel: wifi: guest leave req=%d bytes=%u (%s)", ty, req_len, exe.as_ptr());
+            call(CTL_OP_DISCONNECT, &[])
+        }
         IOC_SCANCACHE_CLEAR => {
             clear_scan_view();
             call(CTL_OP_SCAN_CLEAR, &[])
@@ -1988,6 +2012,9 @@ mod tests {
 
         let mut vif = [0; 32];
         vif[12..16].copy_from_slice(&6u32.to_le_bytes());
+        let p2p = Apple80211Req { req_type: IOC_USERSPACE_P2P_OPTIONS, ..rq };
+        assert!(matches!(awdl_interface(&p2p, true), Some(AwdlInterface::Parent)));
+        assert!(awdl_interface(&p2p, false).is_none());
         let request = awdl_request_payload(iface, true, &rq, &vif).unwrap();
         assert_eq!(&request[..12], &[0, 1, 32, 0, 94, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&request[12..], &vif);

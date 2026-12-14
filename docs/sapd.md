@@ -33,6 +33,9 @@ directory permissions, preservation of the stock cache, client selection and rea
 The local 0.1.81 kit and the S24 Ultra's installed image fixture both passed staging. On S24 Ultra
 24B156 Boot 26, the switch log recorded `org.oneios.sapd and Mescal client mounted read-only`
 and `oneios-tool phone ikernel status` reached the listener while the signer was warming up.
+On Boot 27 the owner reported SAP working. The session recorded Mescal requests from
+Weather, weatherd and App Store. The last independent listener check occurred before
+those requests. Apple ID sign-in and protected playback were not verified.
 Check for `native SAPD: listener responded, signer ready` and
 `ikernel: sapd: Mescal client requested for` in the status and session log respectively.
 Guest stderr goes to `/private/var/tmp/oneios-sapd.log`. Look for a successful signature there

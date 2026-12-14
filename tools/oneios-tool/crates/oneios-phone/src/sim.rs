@@ -7,14 +7,16 @@
 //!   cell identities), and prints the `cell:` summary, slot/eSIM counts, and `wifi=cell` verdict.
 //!   Works both beside One UI and during an open iOS session (gracefully skipping `dumpsys` when zygote is stopped).
 //! - `phone sim esim`: One UI inventory (eUICC state, slot-switch mode, active vs stored eSIM counts,
-//!   LPA packages) and the separate native iOS provisioning limit.
+//!   LPA packages) and separate native transport, provisioning and Settings evidence.
 //! - `phone sim probe`: runs the staged runtime's `cellctl` (or `--binary FILE`, pushed and removed afterwards)
 //!   to verify Samsung `rild`'s AIDL `IRadio*` v2 services directly over `/dev/binder` (`probe` is 100% read-only
 //!   and safe beside One UI; `--live` queries live SIM/reg/signal/data state inside a session).
 
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};
-use onecell::{props::SimState, Snapshot};
+use onecell::Snapshot;
+
+mod readiness;
 
 /// Staged runtime `cellctl` binary path.
 pub fn cellctl() -> String {
@@ -32,6 +34,8 @@ const SEC_MOBILE_DATA: &str = "===ONEIOS_SIM_MOBILE_DATA===";
 const SEC_ROUTE: &str = "===ONEIOS_SIM_ROUTE===";
 const SEC_SERVICES: &str = "===ONEIOS_SIM_SERVICES===";
 const SEC_LPAS: &str = "===ONEIOS_SIM_LPAS===";
+const SEC_FEATURE: &str = "===ONEIOS_SIM_FEATURE===";
+const SEC_QMUX: &str = "===ONEIOS_SIM_QMUX===";
 
 /// Batched read-only root shell script to collect cellular & eSIM telemetry in one adb round-trip.
 /// When `session_open` is true, `dumpsys` / `settings` are skipped so we never block on stopped zygote.
@@ -47,9 +51,13 @@ pub fn collect_script(session_open: bool, include_esim_extra: bool) -> String {
         s += &format!("echo '{SEC_ISUB}'\ndumpsys isub 2>/dev/null || true\n");
         s += &format!("echo '{SEC_MOBILE_DATA}'\nsettings get global mobile_data 2>/dev/null || true\n");
         if include_esim_extra {
+            s +=
+                &format!("echo '{SEC_FEATURE}'\npm has-feature android.hardware.telephony.euicc 2>/dev/null || true\n");
             s += &format!("echo '{SEC_ECONTROLLER}'\ndumpsys econtroller 2>/dev/null || true\n");
             s += &format!("echo '{SEC_LPAS}'\nps -A -o NAME 2>/dev/null | grep -i euicc || true\n");
         }
+    } else if include_esim_extra {
+        s += &format!("echo '{SEC_QMUX}'\n{}", readiness::session_script(STAGE));
     }
     s
 }
@@ -64,6 +72,8 @@ pub struct RawSections {
     pub route: String,
     pub services: String,
     pub lpas: String,
+    pub euicc_feature: String,
+    pub qmux: String,
 }
 
 pub fn parse_sections(out: &str) -> RawSections {
@@ -81,6 +91,8 @@ pub fn parse_sections(out: &str) -> RawSections {
                 | SEC_ROUTE
                 | SEC_SERVICES
                 | SEC_LPAS
+                | SEC_FEATURE
+                | SEC_QMUX
         ) {
             current = trimmed;
             continue;
@@ -94,6 +106,8 @@ pub fn parse_sections(out: &str) -> RawSections {
             SEC_ROUTE => &mut sec.route,
             SEC_SERVICES => &mut sec.services,
             SEC_LPAS => &mut sec.lpas,
+            SEC_FEATURE => &mut sec.euicc_feature,
+            SEC_QMUX => &mut sec.qmux,
             _ => continue,
         };
         target.push_str(line);
@@ -168,11 +182,7 @@ pub fn parse_mobile_data_setting(text: &str) -> Option<bool> {
 
 /// Slot state, host subscriptions and the route cannot prove native guest registration.
 fn service_report(snap: &Snapshot) -> String {
-    let line = if snap.subs.known()
-        && snap.subs.active.is_empty()
-        && !snap.props.sim.is_empty()
-        && snap.props.sim.iter().all(|s| *s == SimState::Absent)
-    {
+    let line = if snap.subs.known() && snap.subs.active.is_empty() && readiness::slots(snap) == "absent" {
         "One UI reports no active line"
     } else {
         "carrier service unverified"
@@ -216,14 +226,19 @@ pub fn format_esim_report(sec: &RawSections, session_open: bool) -> String {
     } else {
         Snapshot::parse(&sec.getprop, &sec.registry, &sec.isub, &sec.route)
     };
-    let ec = parse_econtroller_safe(&sec.econtroller, &sec.lpas);
+    let ec =
+        if session_open { EcontrollerSummary::default() } else { parse_econtroller_safe(&sec.econtroller, &sec.lpas) };
     let hal_svcs = parse_radio_services(&sec.services);
     let sim_hals: Vec<&str> = hal_svcs.iter().map(String::as_str).filter(|s| s.contains("IRadioSim")).collect();
 
     let mut lines = Vec::new();
     lines.push(snap.summary());
-    let euicc_state =
-        snap.subs.euicc_enabled.or(ec.enabled).map_or("unknown", |b| if b { "enabled" } else { "disabled" });
+    let euicc_state = match (snap.subs.euicc_enabled, ec.enabled) {
+        (Some(a), Some(b)) if a != b => "unknown",
+        (None, None) => "unknown",
+        (Some(true), _) | (_, Some(true)) => "enabled",
+        _ => "disabled",
+    };
     lines.push(format!(
         "esim: One UI eUICC {euicc_state}; slot-switch={}; {}",
         snap.props.esim_slotswitch.as_deref().unwrap_or("unknown"),
@@ -246,6 +261,7 @@ pub fn format_esim_report(sec: &RawSections, session_open: bool) -> String {
         lines.push(format!("esim: Android IRadioSim HALs: {}", sim_hals.join(", ")));
     }
     lines.push(service_report(&snap));
+    lines.push(readiness::report(&snap, sec, session_open, euicc_state));
     lines.join("\n") + "\n"
 }
 
@@ -473,6 +489,10 @@ mod tests {
         let esim = format_esim_report(&sec, false);
         assert!(esim.contains("One UI eUICC enabled"));
         assert!(esim.contains("active=0 eSIM (0 total active); stored=6 eSIM"));
+        assert!(esim.contains(
+            "host_slots=absent host_subscriptions=none host_euicc_feature=unknown host_euicc_manager=enabled"
+        ));
+        assert!(esim.ends_with("ios_endpoint=unavailable settings_add_esim=unverified add_esim=blocked\n"));
         for report in [esim, format_status_report(&sec, false, true)] {
             assert!(report.contains("One UI reports no active line"));
             assert!(report.contains("eSIM provisioning unavailable (no isolated iOS eUICC)"));
@@ -491,6 +511,8 @@ mod tests {
         };
         let report = format_esim_report(&sec, false);
         assert!(report.contains("active=1 eSIM"));
+        assert!(report.contains("host_slots=ready host_subscriptions=active"));
+        assert!(report.ends_with("add_esim=blocked\n"));
         assert!(report.contains("wifi=cell: over One UI's Wi-Fi (wlan0), not mobile data"));
         assert!(report.contains("native iOS: carrier service unverified"));
         assert!(report.contains("eSIM provisioning unavailable"));

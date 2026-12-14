@@ -1060,6 +1060,15 @@ usb_save() {
             _rep=0
         fi
         echo "repair=$_rep"
+        # The native mux is opt-in. Keep rollback IDs outside the writable session,
+        # and refuse to assume ownership of pre-existing links/functions.
+        _g="$T/config/usb_gadget/g1"
+        if [ -f "$STAGE/usb-mux.on" ] && [ "$_rep" = 1 ] && [ "$_adb" = 1 ] &&
+            [ ! -e "$_g/functions/ffs.oneios" ] && [ ! -L "$_g/configs/b.1/oneios_mux" ] &&
+            [ "$(getprop init.svc.adbd)" = running ] && [ "$(getprop sys.usb.ffs.ready)" = 1 ]; then
+            echo "mux_vid=$(usb_read "$_g/idVendor")"
+            echo "mux_pid=$(usb_read "$_g/idProduct")"
+        fi
     } > "$CTL/base/usb"
     echo "USB of One UI: $(usb_now); USB debugging $([ $_adb = 1 ] && echo on || echo off)"
 }

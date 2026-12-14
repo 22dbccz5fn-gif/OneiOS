@@ -287,6 +287,21 @@ SH
   props; run_sw --usb-save > /dev/null 2>&1; rm -f "$U/log/setprop"
   check "usb return: nothing differs: nothing is set" 0 "usb: after the restore: state mtp,adb, config mtp,adb, UDC $CTRL configured" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
   [ ! -e "$U/log/setprop" ] && ok "usb return: nothing differs: no property set" || bad "usb return: set with nothing to restore" "$(setprops)"
+  local g=$U/config/usb_gadget/g1
+  mkdir -p "$g/functions/ffs.adb"
+  ln -s "$g/functions/ffs.adb" "$g/configs/b.1/f1"
+  echo 0x04e8 > "$g/idVendor"; echo 0x6860 > "$g/idProduct"
+  touch "$C/../usb-mux.on"
+  run_sw --usb-save >/dev/null
+  mkdir "$g/functions/ffs.oneios"
+  ln -s "$g/functions/ffs.oneios" "$g/configs/b.1/oneios_mux"
+  echo 0x05ac > "$g/idVendor"; echo 0x12a8 > "$g/idProduct"
+  rm -f "$C/../usb-mux.on"
+  check "usb mux: return recovers after SIGKILL" 0 "usb-mux: Android gadget IDs and links restored" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
+  [ ! -L "$g/configs/b.1/oneios_mux" ] && [ ! -d "$g/functions/ffs.oneios" ] &&
+    [ -L "$g/configs/b.1/f1" ] && grep -qx "$CTRL" "$g/UDC" && grep -qx 0x04e8 "$g/idVendor" &&
+    grep -qx 0x6860 "$g/idProduct" && [ ! -e "$U/log/setprop" ] &&
+    ok "usb mux: original IDs, adb and UDC survive" || bad "usb mux: incomplete rollback"
   setp sys.usb.config adb; setp sys.usb.state adb; setp init.svc.adbd stopped; : > "$U/config/usb_gadget/g1/UDC"
   check "usb return: One UI's config, through init" 0 "usb: sys.usb.config adb -> mtp,adb \(One UI's\)" env ONEIOS_TEST_ROOT=$U sh "$RT" --usb-restore
   [ "$(prop sys.usb.config)" = mtp,adb ] && [ "$(prop init.svc.adbd)" = running ] && grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" &&

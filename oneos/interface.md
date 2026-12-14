@@ -444,7 +444,10 @@ works whatever xnuhost is doing, as long as xnuhost does not grab that device.
 **The rule: adb over USB works for the whole session, across unplug and replug (including switching unplugged and
 plugging into a PC later during iOS), and the return leaves the USB gadget and a fresh `adbd` ready in One UI (both
 plugged and unplugged).** It is the session scripts' to keep (`runtime/scripts/oneios_switch.sh`,
-`runtime/scripts/oneios_return.sh`); xnuhost only reads and logs it (`docs/booter.md` 2.9a).
+`runtime/scripts/oneios_return.sh`). The default xnuhost path reads and logs it (`docs/booter.md` 2.9a).
+In an opt-in [native mux session](../docs/usb.md), the switch also records `mux_vid` and `mux_pid` in
+`control/base/usb`. xnuhost adds a FunctionFS interface alongside adb. The return removes any leftover
+`oneios_mux` link and `ffs.oneios` function and restores the recorded IDs before ordinary USB recovery.
 
 **USB repairs are on by default** (recorded as `repair=1` in `control/base/usb`). To opt out for diagnostics or
 rollback (log-only dry-run mode, writing nothing), create `/data/local/tmp/oneios/usb-repair.off` or set
@@ -471,7 +474,7 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects
    `adb` alone for the session. If `sys.usb.config` or `sys.usb.state` reports `accessory`, the watcher re-arms the
    gadget through `none` and the session config. This takes Android Auto's Android Open Accessory function out of
-   the gadget while retaining Android's USB ADB transport. Apple USB pairing and usbmux require a separate transport.
+   the gadget while retaining Android's USB ADB transport. The optional native mux uses its own USB interface.
    [Android Open Accessory protocol](https://source.android.com/docs/core/interaction/accessories/protocol)
    Other repairs restore adb gone from `sys.usb.config` (session config again), restart a stopped
    `adbd` (`ctl.start adbd`), or bind the UDC when its file is empty (One UI's `sys.usb.controller` written into

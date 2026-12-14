@@ -23,6 +23,9 @@ for Android, and the kernel-side drivers compile and link-check against the kern
 
 ## 0. State at a glance
 
+The [native USB mux](usb.md) adds a FunctionFS bulk interface alongside adb in an opt-in iKernel takeover.
+The transport and rollback have host tests. Enumeration, Trust and pairing still need phone validation.
+
 | Device | Kernel side | Host side | State |
 |---|---|---|---|
 | CPU | `droidvm-amp.patch` + `DroidVMCpufreq.c` (UniXNU-droidvm, unchanged) | `runtime/bridges/cpu`: topology, vCPU plan, thread placement, the cpufreq device | host built and tested; kernel side waits for release-kernel (series, archive) and booter (device tree, placement calls) |

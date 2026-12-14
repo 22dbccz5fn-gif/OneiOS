@@ -382,9 +382,11 @@ pub fn main(config: &Config) -> i32 {
     };
     let bridge = Bridge::new_with_control(cpus.len(), paths, control.as_ref().map(ControlLink::reporter));
     bridge.start_devices();
+    let usb_mux = super::usb_mux::start(config);
     let b = bridge.clone();
     let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |e| b.on_event(e));
     let code = run_children(config, &policy, &signals, panel, on_event, &bridge);
+    drop(usb_mux);
     bridge.stop();
     if let Some(link) = control.as_mut() {
         link.stop();

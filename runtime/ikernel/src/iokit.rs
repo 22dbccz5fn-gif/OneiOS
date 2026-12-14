@@ -1626,6 +1626,9 @@ fn load() {
     add_gnss();
     add_baseband();
     add_codec();
+    if crate::usb_mux::available() {
+        add_usb_mux();
+    }
     ilog!(kLoad, "IOKit registry: %zu nodes", g_nodes().len());
 }
 
@@ -1824,6 +1827,26 @@ fn add_baseband() {
         g_nodes()[parent as usize].children.push(at);
         g_nodes().push(n);
     }
+}
+
+fn add_usb_mux() {
+    let Some(parent) = g_nodes().iter().position(|n| n.cls == b"IOResources") else { return };
+    let cls = b"AppleUSBDeviceMux";
+    let mut n = Node {
+        name: cls.to_vec(),
+        cls: cls.to_vec(),
+        chain: chain(&[cls, b"IOService", b"IORegistryEntry", b"OSObject"]),
+        id: g_nodes().iter().map(|n| n.id).max().unwrap_or(0) + 1,
+        planes: 1,
+        parent: parent as c_int,
+        ..Default::default()
+    };
+    n.props.t = T::kDict;
+    n.props.dict =
+        kvs(vec![(b"IOClass", vstr(cls)), (b"IOProviderClass", vstr(b"IOResources")), (b"IsActive", vflag(false))]);
+    let at = g_nodes().len() as c_int;
+    g_nodes()[parent].children.push(at);
+    g_nodes().push(n);
 }
 
 fn add_codec() {
@@ -2111,6 +2134,11 @@ fn read_battery(props: &mut Value) {
 
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
+    if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
+        *snapshot = props.clone();
+        set_prop(snapshot, b"IsActive", vflag(crate::usb_mux::active()));
+        return snapshot;
+    }
     if node == reg().g_backlight {
         *snapshot = props.clone();
         read_backlight(snapshot);
@@ -5813,6 +5841,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 read_backlight(&mut all);
             } else if g_nodes()[node as usize].cls == b"AppleBasebandPCIControl" {
                 set_prop(&mut all, b"bootstage", make_num(u64::from(crate::baseband::bootstage()), 32));
+            } else if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
+                set_prop(&mut all, b"IsActive", vflag(crate::usb_mux::active()));
             }
             if all.t != T::kDict {
                 all.t = T::kDict;

@@ -136,7 +136,7 @@ fn is_inert_ctl(fd: c_int) -> bool {
     (0..INERT_BITS).contains(&fd) && INERT_CTL[(fd >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (fd & 63)) != 0
 }
 
-fn get_socket_int(fd: c_int, opt: c_int) -> Option<c_int> {
+pub(crate) fn get_socket_int(fd: c_int, opt: c_int) -> Option<c_int> {
     let mut value = 0;
     let mut len = size_of::<c_int>() as socklen_t;
     // SAFETY: the option value and length point to writable C objects.
@@ -2453,7 +2453,11 @@ fn listen_socket(fd: c_int, backlog: c_int) -> Sys {
             ilog!(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, err);
         }
     }
-    host(unsafe { listen(fd, backlog) })
+    let result = host(unsafe { listen(fd, backlog) });
+    if result.err == 0 {
+        crate::usb_mux::publish(fd, true);
+    }
+    result
 }
 
 // (fd, sockaddr* peer, socklen_t* len)
@@ -2499,6 +2503,9 @@ fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
         if !allowed {
             close(conn);
             return Sys::fail(d::err(ECONNABORTED));
+        }
+        if loopback(&peer.storage) {
+            crate::usb_mux::publish(conn, false);
         }
         set_inert_ctl(conn, false);
         set_fd_local_dgram(conn, false);

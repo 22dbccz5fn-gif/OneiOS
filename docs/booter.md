@@ -2572,7 +2572,8 @@ line longer than 2-3 s.
 
 ### 2.9a The USB gadget in the log (`src/usb.rs`, 2026-11-13)
 
-xnuhost never opens, writes or binds anything of USB, the USB gadget, configfs, Type-C or power supplies but
+The [opt-in native USB mux](usb.md) adds a FunctionFS interface to the adb gadget during iKernel takeover.
+Outside this option xnuhost never opens, writes or binds anything of USB, the USB gadget, configfs, Type-C or power supplies but
 the battery and thermal bridges' reads of named files of `/sys/class/power_supply/battery` and of `online` of
 `usb`, `ac`, `wireless` and `pogo` there (read only; checked in the sources, 2026-11-13), and it sets no property. Keeping
 adb on the gadget through a session is the fork's (`oneos/interface.md`, "USB and adb during a session"). What

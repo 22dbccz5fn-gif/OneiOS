@@ -956,6 +956,9 @@ sched_preemption_disable_debug_mode=0 wdt=-1 sheng-smp=1 oneios-data-wait=3000" 
 
 ## 6. On the phone
 
+For the experimental native USB transport, stage the matching runtime and both session scripts.
+See [USB mux alongside adb](usb.md) for the `usb-mux.on` marker, prerequisites, validation and rollback.
+
 For an existing native V54 root, run `oneios-tool phone ikernel sync-v54` with iOS stopped to restore
 PosterBoard’s FaceSuggestions service and its MobileAsset dependency. This clears the old disables and
 restores missing `duetexpertd` and `mobileassetd` jobs from `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup are

@@ -57,6 +57,7 @@ mod sys;
 mod threads;
 mod torch;
 mod trap;
+mod usb_mux;
 mod vm;
 mod wifi;
 

@@ -110,11 +110,11 @@ pub const kIOReturnNotAttached: i32 = 0xe000_02d9_u32 as i32;
 pub const kIOReturnNoSpace: i32 = 0xe000_02db_u32 as i32;
 pub const kIOReturnOverrun: i32 = 0xe000_02e8_u32 as i32;
 pub const kIOReturnAborted: i32 = 0xe000_02eb_u32 as i32;
-pub const kIOReturnMessageTooLarge: i32 = 0xe000_02ee_u32 as i32;
+pub const kIOReturnMessageTooLarge: i32 = 0xe000_02e1_u32 as i32;
 
 /// `libTelephonyBasebandDynamic`'s `_TelephonyBasebandEventCallback` base (`0xe3ff8000 + n`).
 pub const kMessagePlatformEventBase: u32 = 0xe3ff_8000;
-/// `libIOABP` `IOABPControlClass::generalInterestCallback` message type.
+/// `libIOABP` control error notification. Its first word is an abpErrorType, never a link state.
 pub const kMessageControlEvent: u32 = 0xe3ff_8100;
 /// `libIOABP` `IOABPClass::notificationCallback` message type.
 pub const kMessageInterfaceEvent: u32 = 0xe3ff_8101;
@@ -1471,16 +1471,6 @@ fn acknowledge_power(s: &SharedState) {
     }
 }
 
-fn send_control_state(only: Option<u64>, stage: u32, link: u32) {
-    // libIOABP control event { u32 kind=0, u32 pad=0, u64 stage, u64 link }.
-    let mut ev = [0u8; 24];
-    ev[8..16].copy_from_slice(&u64::from(stage).to_le_bytes());
-    ev[16..24].copy_from_slice(&u64::from(link).to_le_bytes());
-    ipc::modem_event(ServiceKind::Control, only, kOSNotificationMessageID, |refs| {
-        interest_body(refs, kMessageControlEvent, &ev)
-    });
-}
-
 // A late registration gets the same ordered snapshot
 // privately, without repeating the host request or waking existing subscribers.
 fn send_power_sequence(only: Option<u64>) {
@@ -1514,7 +1504,7 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 let _hold = shm::Hold::new(&s.lock);
                 let was_ready = transport_ready(s);
                 let prev_host_stage = s.host_stage.swap(stage, Ordering::AcqRel);
-                let prev_link = s.link.swap(link, Ordering::AcqRel);
+                let _prev_link = s.link.swap(link, Ordering::AcqRel);
                 {
                     let mut st = state_lock();
                     st.host_qmi = transport_ready(s) && &payload[8..] == b"QMI1";
@@ -1524,10 +1514,11 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                 }
                 // The initial down snapshot leaves the published AMSS stage intact. First bring-up
                 // and recovery both have host_stage 0 -> 3, but only recovery changes bootstage.
-                let stage_changed = (stage != OB_BB_STAGE_DOWN || prev_host_stage != OB_BB_STAGE_DOWN)
-                    && s.stage.swap(stage, Ordering::AcqRel) != stage;
+                if stage != OB_BB_STAGE_DOWN || prev_host_stage != OB_BB_STAGE_DOWN {
+                    s.stage.store(stage, Ordering::Release);
+                }
                 #[cfg(not(test))]
-                if stage != prev_host_stage || link != prev_link {
+                if stage != prev_host_stage || link != _prev_link {
                     logf!(
                         "ikernel: baseband: host state link=%u stage=%u (prev_host=%u bootstage=%u)",
                         link,
@@ -1536,11 +1527,8 @@ fn handle_host_message(kind: u16, payload: &[u8]) {
                         s.stage.load(Ordering::Acquire),
                     );
                 }
-                // The first real AMSS report is a link transition even though
-                // the discovery property was already 3 before power-on.
-                if stage_changed || link != prev_link {
-                    send_control_state(None, stage, link);
-                }
+                // WIRE_BB_STATE carries NAS availability, not a PCI error. In 24B156
+                // IOABPControlClass reports event kind 0 as kABPCompletionUnaligned.
                 if !was_ready && transport_ready(s) && power_acknowledged(s) {
                     send_power_sequence(None);
                 }
@@ -1954,15 +1942,9 @@ pub fn add_interest(service: ServiceKind, service_node: u64, wake_port: u32, ref
     let s = shared();
     let _hold = shm::Hold::new(&s.lock);
     let key = ipc::add_modem_interest(service, service_node, wake_port, *refs);
-    if key != 0 && transport_ready(s) {
-        let powered = power_acknowledged(s);
-        match service {
-            ServiceKind::Platform if powered => send_power_sequence(Some(key)),
-            ServiceKind::Control if powered || s.power_owner.load(Ordering::Acquire) == 0 => {
-                send_control_state(Some(key), kStageAMSS, OB_BB_LINK_UP);
-            }
-            _ => {}
-        }
+    // Only the platform has a startup snapshot. PCI control reads the bootstage property.
+    if key != 0 && service == ServiceKind::Platform && transport_ready(s) && power_acknowledged(s) {
+        send_power_sequence(Some(key));
     }
     key
 }
@@ -2347,17 +2329,20 @@ fn interface_external_method(handle: u64, iface: u32, req: &MethodRequest<'_>, r
                 }
                 return kIOReturnSuccess;
             }
-            // Sync read: pop one queued frame if present, else `kIOReturnNotReady`.
-            let popped = {
-                let mut st = state_lock();
-                st.owned_channel(handle, iface).and_then(|ch| ch.rx_queue.pop_front())
-            };
-            let Some(frame) = popped else {
+            // A sync read must take a whole frame. A malformed async repost with just
+            // a wake port must not fall through and consume an outstanding response.
+            let mut st = state_lock();
+            let Some(ch) = st.owned_channel(handle, iface) else { return kIOReturnNotReady };
+            if req.async_port != 0 {
+                return kIOReturnBadArgument;
+            }
+            let Some(frame) = ch.rx_queue.front() else {
                 return kIOReturnNotReady;
             };
-            let take = frame.len().min(req.struct_out_cap).min(OB_BB_MAX_FRAME);
-            resp.struct_out.clear();
-            resp.struct_out.extend_from_slice(&frame[..take]);
+            if frame.len() > req.struct_out_cap {
+                return kIOReturnNoSpace;
+            }
+            resp.struct_out = ch.rx_queue.pop_front().unwrap();
             kIOReturnSuccess
         }
         // 24B156 abpKernel converts PCI directions 1/2 to ABP 0/1. Both commands use
@@ -2784,6 +2769,8 @@ mod tests {
         let qsize = unsafe { BasebandDataQueue::init_at(base, backing.len()) }.unwrap();
         assert_eq!(qsize, (128 - kBasebandQueueHeaderBytes - kBasebandQueueAppendixBytes) as u32);
         assert_eq!(qsize, 88);
+        // IOKit oversized message, not an isochronous transfer timing error.
+        assert_eq!(unsafe { BasebandDataQueue::enqueue(base, &[1; 88]) }, Err(0xe000_02e1_u32 as i32));
 
         // First enqueue transitions empty -> non-empty (`was_empty == true`).
         // SAFETY: initialized ring above.
@@ -3155,6 +3142,72 @@ mod tests {
         assert_eq!(close_user_client(owner), kIOReturnSuccess);
         assert_eq!(buf, [0; 64]);
         std::fs::remove_file(sock).unwrap();
+    }
+
+    #[test]
+    fn pci_read_completions_survive_bad_reposts_and_cancel_once() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        reset_after_fork();
+        init_test_session();
+        crate::proc::init_first(1);
+        let wake = ipc::port_allocate(1);
+        let iface = OB_BB_IF_QMUX1;
+        let owner = open_user_client(ServiceKind::Interface(iface), 0, 12).unwrap();
+        {
+            let mut st = state_lock();
+            st.proxy_started = true;
+            st.channels.insert(iface, InterfaceChannel { owner_handle: owner, ..Default::default() });
+        }
+        let call = |selector, scalars: &[u64], refcon, async_ref_count| {
+            let req = MethodRequest {
+                selector,
+                scalars,
+                async_port: wake,
+                async_ref: [0, 0x1234, refcon, 0, 0, 0, 0, 0],
+                async_ref_count,
+                ..Default::default()
+            };
+            external_method(owner, &req, &mut MethodResponse::default())
+        };
+        let completion = |refcon: u64, result: i32, count: Option<u64>| {
+            let mut msg = [0u8; 128];
+            let mut size = 0;
+            assert_eq!(ipc::receive_into(wake, 0, msg.as_mut_ptr() as u64, 128, &mut size), 0);
+            assert_eq!(size, if count.is_some() { 108 } else { 100 });
+            assert_eq!(&msg[48..56], &refcon.to_ne_bytes());
+            assert_eq!(&msg[96..100], &result.to_ne_bytes());
+            if let Some(n) = count {
+                assert_eq!(&msg[100..108], &n.to_ne_bytes());
+            }
+        };
+        let mut buf = [0u8; 4];
+        let read = [buf.as_mut_ptr() as u64, 4];
+        deliver_host_frame(iface, vec![1, 2]);
+        // A wake port with no callback is malformed. Never consume the queued frame as a sync read.
+        assert_eq!(call(3, &read, 1, 0), kIOReturnBadArgument);
+        let short = MethodRequest { selector: 3, scalars: &[0, 0], struct_out_cap: 1, ..Default::default() };
+        assert_eq!(external_method(owner, &short, &mut MethodResponse::default()), kIOReturnNoSpace);
+        assert_eq!(call(3, &read, 2, 3), kIOReturnSuccess);
+        completion(2, kIOReturnSuccess, Some(2));
+        assert_eq!(buf, [1, 2, 0, 0]);
+
+        let mut other = [0u8; 4];
+        assert_eq!(call(3, &read, 3, 3), kIOReturnSuccess);
+        assert_eq!(call(3, &[other.as_mut_ptr() as u64, 4], 4, 3), kIOReturnSuccess);
+        assert_eq!(call(6, &[1], 5, 3), kIOReturnSuccess);
+        completion(5, kIOReturnSuccess, None);
+        deliver_host_frame(iface, vec![3, 4, 5, 6, 7]);
+        completion(3, kIOReturnOverrun, Some(4));
+        assert_eq!(buf, [3, 4, 5, 6]);
+        assert_eq!(call(6, &[0], 6, 3), kIOReturnSuccess);
+        completion(4, kIOReturnAborted, Some(0));
+        completion(6, kIOReturnSuccess, None);
+        deliver_host_frame(iface, vec![8]);
+        assert_eq!(other, [0; 4]);
+        let mut msg = [0u8; 128];
+        assert_eq!(ipc::receive_into(wake, 0, msg.as_mut_ptr() as u64, 128, &mut 0), ipc::MACH_RCV_TIMED_OUT as u64);
+        reset_after_fork();
     }
 
     #[test]
@@ -3631,7 +3684,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstage_survives_initial_connect_down_and_tracks_real_modem_drop() {
+    fn nas_updates_bootstage_without_reporting_pci_completion_errors() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         reset_after_fork();
 
@@ -3667,24 +3720,20 @@ mod tests {
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         assert_eq!(bootstage(), kStageAMSS);
         assert!(link_up());
-        let msg = receive_interest(wake, registration);
-        assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
-        assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), u64::from(OB_BB_STAGE_AMSS));
-        assert_eq!(u64::from_le_bytes(msg[132..140].try_into().unwrap()), u64::from(OB_BB_LINK_UP));
+        empty();
+        // Boot 37 matched PCI control after NAS was already up and power acknowledged.
+        acknowledge_power(shared());
         let late = ipc::test_register_interest(add_interest(ServiceKind::Control, 42, wake, &[9; 8]));
-        let snapshot = receive_interest(wake, late);
-        assert_eq!(snapshot[112..], msg[112..]);
+        empty();
         assert_eq!(ipc::port_deallocate(late), 0);
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         empty();
 
-        // 3. Real post-up modem drop `{ link: 0, stage: 0 }` DOES drop `bootstage` and notify control.
+        // 3. A real post-up modem drop clears bootstage without inventing an ABP error.
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
         assert_eq!(bootstage(), OB_BB_STAGE_DOWN);
         assert!(!link_up());
-        let msg = receive_interest(wake, registration);
-        assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
-        assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), 0);
+        empty();
 
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_DOWN, OB_BB_STAGE_DOWN));
         empty();
@@ -3693,13 +3742,18 @@ mod tests {
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         assert_eq!(bootstage(), kStageAMSS);
         assert!(link_up());
-        let msg = receive_interest(wake, registration);
-        assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), kMessageControlEvent);
-        assert_eq!(u64::from_le_bytes(msg[124..132].try_into().unwrap()), u64::from(OB_BB_STAGE_AMSS));
-        assert_eq!(u64::from_le_bytes(msg[132..140].try_into().unwrap()), u64::from(OB_BB_LINK_UP));
+        empty();
         handle_host_message(WIRE_BB_STATE, &wire_state(OB_BB_LINK_UP, OB_BB_STAGE_AMSS));
         empty();
 
+        // The registration remains live. An explicitly supplied error of kind zero must pass through.
+        let mut error = [0u8; 24];
+        error[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
+        dispatch_interest(ServiceKind::Control, kMessageControlEvent, &error);
+        let msg = receive_interest(wake, registration);
+        assert_eq!(u32::from_ne_bytes(msg[112..116].try_into().unwrap()), 0xe3ff_8100);
+        assert_eq!(&msg[116..], &error);
+        empty();
         assert_eq!(ipc::port_deallocate(registration), 0);
     }
 

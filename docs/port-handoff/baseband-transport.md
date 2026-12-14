@@ -20,7 +20,33 @@ The native bridge sent ID 57. On this build, the dispatch queue and run
 loop both reach IOKit's `IODispatchCalloutFromCFMessage`, which returns
 immediately unless the Mach ID is **53**. Async completions use type **150**
 inside that message. A successfully enqueued ID 57 cannot satisfy the wait.
-The phone has yet to confirm whether this explains the entire timeout.
+[The dispatcher fix](https://github.com/akshaynexus/OneiOS/commit/22dd3c7fc7a8868f788810f766ea2b560bca03e9)
+reached bidirectional traffic in Boot 37.
+
+## Boot 37 and the first reset
+
+The S24 Ultra capture `out/session-logs/2026-12-14/boot37/before-return.log`
+records 1,697 unsupported ResetModem requests. Lines 253–297 show a PCI
+control match at 324827.847, both QMUX opens, then 256 TX and 320 RX by
+324828.140. The counts cover both interfaces together. Lines 309–314 show
+a bootstage read of 3 and the first reset at 324828.840, both closes at
+324828.844–846 and link down at 324828.847. The
+[host close feedback](https://github.com/akshaynexus/OneiOS/commit/9bb45a1648e67b5681b197f19121d1622d4cd111)
+followed the first reset.
+
+The guest had a separate source of PCI errors. It sent control message
+`0xe3ff8100` with kind 0 and the stage and link as arguments on NAS
+transitions and to late control listeners. In the 24B156 cache,
+`IOABPControlClass` passes the kind as `abpErrorType`. The ABP wrapper
+selects variant 1 and `pci::event::Listener::notify` routes kind 0 to
+the PCI error callback with `kABPCompletionUnaligned`. The log records
+the control match but cannot establish whether that callback triggered
+the first reset. It also lacks per-transaction and pending-read details.
+
+OBB1 state now updates the `bootstage` property and link, preserving the
+power-acknowledged platform sequence. Registration and NAS state changes
+no longer generate PCI errors. Control subscriptions remain live. OBB1
+does not carry hardware ABP error records.
 
 ## Interface contract
 
@@ -43,6 +69,13 @@ no implementation for image transfer (4), register reads (5), time sync
 (8), memory mapping (9 and 10) or time events (11 and 12). These methods
 return unsupported without issuing a callback.
 
+An open channel rejects a read with a wake port but no callback reference.
+A short synchronous output returns `kIOReturnNoSpace`. Both leave the
+queued response for the next valid read. A posted asynchronous read still
+reports overrun with the number of bytes copied. Cancellation reports
+`kIOReturnAborted` and zero bytes before the abort command completes.
+Oversized queue entries use IOKit's `kIOReturnMessageTooLarge` (`0xe00002e1`).
+
 ## Recheck
 
 Use the matching local cache and index with
@@ -50,13 +83,20 @@ Use the matching local cache and index with
 24B156 entry points for `sym dis` are `2c7d33a60` (open), `2c7d34328`
 (start), `2c7f8ef8c` (transport init), `2c7f83818` (direction conversion)
 and `18f0f9fdc` (IOKit dispatcher).
+For the control path, check `2c7d31830` (event block), `2c7d32b4c`
+(error string lookup), `2c7f83c28` (ABP wrapper) and `2c7f8d838` (listener).
 
-Host-tested only. In `runtime/ikernel`,
-`cargo test --locked --offline -- --test-threads=1` passed 253 tests, including both channel starts through
-Mach copyout, rejected opens, malformed callbacks and a socket echo.
+The changes after Boot 37 are host-tested only. In `runtime/ikernel`,
+`cargo test --locked --offline -- --test-threads=1` passed 266 tests, including
+early and late control listeners, explicit error delivery, read retry,
+overrun and cancellation through Mach copyout, and a socket echo.
+`cargo fmt --all --check` and
 `cargo check --locked --offline --target aarch64-linux-android` passed.
 
 Stage the rebuilt `ikernel` with the matching native runtime. After
 `client #… opens qmux1`, require `guest QMUX iface 4 tx` and nonzero RX
-on the host, plus `rx iface=4` in ikernel. Check for a repeat reset.
+on the host, plus `rx iface=4` in ikernel. Check whether the first
+`platform ResetModem unsupported` still occurs while the link is up.
+Count subsequent requests and check for repeated interface closes and
+`host state: link 0, stage 0` separately.
 Startup NAS alone cannot establish guest traffic or carrier service.

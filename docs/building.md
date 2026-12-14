@@ -550,6 +550,7 @@ the matching Reims host and shader compiler, Turnip, the Vulkan shim and all fou
 `reims-graphics.bundle` and notices. It builds the GPU parts `lib,driver,bundle` when `IKERNEL_DIR` is unset.
 An `IKERNEL_DIR` override must contain a complete GPU build or a complete prebuilt runtime. Staging checks the
 ARM64 ELF headers and guest bundle wire version before treating the result as a usable iKernel runtime.
+The shared AWDL core is linked into `xnuhost` through `runtime/ndk-cc` and the same pinned NDK archive tool.
 
 The Reims guest build checks the selected iPhoneOS SDK's Metal declarations before compilation. It adds
 compatibility declarations only for types or properties that its headers lack.

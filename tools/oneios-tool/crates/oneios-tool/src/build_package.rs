@@ -891,6 +891,8 @@ fn notices(
     if have_kernel {
         notice.push_str(&fs::read_to_string(root.join("kernel/NOTICE.kernel"))?);
     }
+    notice.push_str("\nxnuhost includes the AWDL core from https://github.com/brunostjohn/ios-on-switch-lmao\nand OneiOS's drivers/net/awdl (BSD-2-Clause-Patent).\n\n");
+    notice.push_str(&fs::read_to_string(root.join("drivers/net/awdl/LICENSE"))?);
     if with_ikernel {
         notice.push_str("\nbin/ikernel and bin/ikernel-gpuhost are GPL-3.0-or-later ports of tiann/iDroid.\nTheir source is in runtime/ikernel and runtime/ikernel-gpuhost in the OneiOS repository.\nSee LICENSE.ikernel for the license text.\n");
         copy_file(&root.join("runtime/ikernel/LICENSE"), &stage.join("LICENSE.ikernel"))?;

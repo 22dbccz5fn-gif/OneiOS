@@ -5,6 +5,8 @@
 //! touch and the side keys, the motion sensors, the battery, the torch, the speaker and the GPU host's frames. No XNU,
 //! no vCPUs, no virtio, no guest RAM block. docs/booter.md "ikernel mode", docs/native-runtime.md.
 
+mod awdl_link;
+mod awdl_tap;
 pub mod baseband_link;
 pub mod bridge;
 pub mod brightness_link;

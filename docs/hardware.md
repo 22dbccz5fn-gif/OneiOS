@@ -2193,7 +2193,22 @@ What proves each:
   `AWDL: no frame at all` means Wonder's receive path gave nothing (the firmware or the filter); `no AWDL frame`
   with other frames means no AWDL on that channel (try the other one, the iPhone's share sheet open).
 
-### How iOS's `awdl0` maps onto Wonder (design, 2026-11-23; not built)
+### Native iKernel AWDL
+
+With a usable Wonder radio and Linux TAP support, xnuhost creates a session-owned `awdl0`
+before launching the guest and serves its Apple80211 control requests through `awdl.sock`.
+The shared AWDL core handles availability windows, frame conversion, and link-local address
+translation between the TAP and the Wonder radio. iKernel exposes the TAP's MAC and scoped
+IPv6 address to Darwin sockets. Its incoming TCP gate accepts link-local peers on that interface.
+The station remains on `en0` and `awdl0` carries no IPv4 or default route. Wi-Fi power-off
+stops Wonder. Returning to One UI stops the worker and closes the TAP. An unavailable Wonder
+radio or TAP leaves AWDL capability unadvertised.
+
+The shared protocol tests and a Linux TAP lifecycle test passed. On the phone, `ikernel: native awdl: awdl0 TAP`
+and `awdl: Wonder wonder0 up` report interface setup and radio activation. The guest's AirLink
+notification channel and an iPhone discovery and transfer test are still required for AirDrop.
+
+### How iOS's `awdl0` maps onto Wonder (historical design, 2026-11-23)
 
 The parts and who does what. The AWDL engine is not chosen yet (the owner's decision): OWL (C, GPL-3.0; the runtime
 is MIT, so a separate helper process with its own licence is the plain way [I: no legal reading]) or our own.

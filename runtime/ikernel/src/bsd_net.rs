@@ -205,6 +205,7 @@ fn darwin_sockaddr_dl(darwin_ifindex: u32) -> [u8; 20] {
         bsd_if::IFINDEX_LO => (0x18, b"lo0"),
         INTERFACE_INDEX => (0x06, b"en0"),
         CELL_INTERFACE_INDEX => (0xff, b"pdp_ip0"),
+        bsd_if::IFINDEX_AWDL => (0x06, bsd_if::IFNAME_AWDL.to_bytes()),
         _ => (0, b""),
     };
     sdl[0] = 20; // sdl_len
@@ -1256,14 +1257,26 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
             }
             unsafe {
                 let ep = gp::<ConnectxEndpoints>(a[1]).read_unaligned();
-                let valid_srcif = matches!(ep.srcif, 0 | bsd_if::IFINDEX_LO | INTERFACE_INDEX | CELL_INTERFACE_INDEX);
+                let valid_srcif = matches!(
+                    ep.srcif,
+                    0 | bsd_if::IFINDEX_LO | INTERFACE_INDEX | CELL_INTERFACE_INDEX | bsd_if::IFINDEX_AWDL
+                );
                 if !valid_srcif || a[5] != 0 {
                     *out = Sys::fail(d::ENOTSUP_);
                     return true;
                 }
                 if ep.srcif != 0 {
-                    // connectx continues to treat its source-interface hint as best-effort.
-                    let _ = bind_socket_to_darwin_if(fd, ep.srcif);
+                    if ep.srcif == bsd_if::IFINDEX_AWDL {
+                        // An AWDL-scoped session must not fall back to an infrastructure route.
+                        let result = bind_socket_to_darwin_if(fd, ep.srcif);
+                        if result.err != 0 {
+                            *out = result;
+                            return true;
+                        }
+                    } else {
+                        // connectx continues to treat its source-interface hint as best-effort.
+                        let _ = bind_socket_to_darwin_if(fd, ep.srcif);
+                    }
                 }
                 let mut dst = Address::default();
                 let mut src = Address::default();
@@ -1473,6 +1486,19 @@ impl Default for Address {
 fn has_interface_scope(sa: &sockaddr_in6) -> bool {
     let ip = std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr);
     sa.sin6_scope_id != 0 && (ip.is_unicast_link_local() || ip.is_multicast())
+}
+
+fn link_local_scope(addr: &sockaddr_storage) -> Option<u32> {
+    if c_int::from(addr.ss_family) != AF_INET6 {
+        return None;
+    }
+    let v6 = unsafe { &*ptr::from_ref(addr).cast::<sockaddr_in6>() };
+    let ip = std::net::Ipv6Addr::from(v6.sin6_addr.s6_addr);
+    (ip.is_unicast_link_local() && v6.sin6_scope_id != 0).then_some(v6.sin6_scope_id)
+}
+
+pub fn darwin_interface_scope(addr: &sockaddr_storage) -> Option<u32> {
+    link_local_scope(addr).and_then(bsd_if::net_if_darwin_index_for_linux)
 }
 
 impl Address {
@@ -2401,6 +2427,20 @@ fn listener_allows_peer(
     true
 }
 
+fn awdl_listener_allows_peer(
+    listener_addr: Option<&sockaddr_storage>,
+    local: Option<&sockaddr_storage>,
+    peer: &sockaddr_storage,
+    awdl_index: Option<u32>,
+) -> bool {
+    // Require an IPv6 link-local tuple reported by Linux on both ends of the TAP connection.
+    // A global address or missing scope cannot authorize an incoming AWDL connection.
+    awdl_index.is_some()
+        && !listener_addr.is_some_and(loopback)
+        && link_local_scope(peer) == awdl_index
+        && local.and_then(link_local_scope) == awdl_index
+}
+
 // Loopback-bound listening sockets stay pinned to `lo`; wildcard and `en0`-bound sockets stay unpinned so
 // AirPlay / Bonjour LAN services can accept Wi-Fi LAN peers while `accept_socket` rejects WAN/cellular peers.
 fn listen_socket(fd: c_int, backlog: c_int) -> Sys {
@@ -2446,9 +2486,15 @@ fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
             let mut local_len = size_of::<sockaddr_storage>() as socklen_t;
             let conn_local =
                 (getsockname(conn, ptr::from_mut(&mut local_ss).cast(), &mut local_len) == 0).then_some(&local_ss);
-            let wifi_ipv4 = bsd_if::net_if_ipv4(INTERFACE_INDEX);
-            let wifi_linux_idx = wifi_ipv4.and_then(|_| bsd_if::net_if_linux_index(INTERFACE_INDEX));
-            listener_allows_peer(false, listener_addr, conn_local, &peer.storage, wifi_ipv4, wifi_linux_idx)
+            let awdl_index =
+                link_local_scope(&peer.storage).and_then(|_| bsd_if::net_if_linux_index(bsd_if::IFINDEX_AWDL));
+            if awdl_index.is_some() && link_local_scope(&peer.storage) == awdl_index {
+                awdl_listener_allows_peer(listener_addr, conn_local, &peer.storage, awdl_index)
+            } else {
+                let wifi_ipv4 = bsd_if::net_if_ipv4(INTERFACE_INDEX);
+                let wifi_linux_idx = wifi_ipv4.and_then(|_| bsd_if::net_if_linux_index(INTERFACE_INDEX));
+                listener_allows_peer(false, listener_addr, conn_local, &peer.storage, wifi_ipv4, wifi_linux_idx)
+            }
         };
         if !allowed {
             close(conn);
@@ -3193,7 +3239,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             } else if policy {
                 value = 0;
             } else if out_if {
-                // Network.framework associates a connected socket with its NECP path (lo0, en0, or pdp_ip0).
+                // Network.framework associates a connected socket with its NECP path.
                 let mut peer: sockaddr_storage = zeroed();
                 let mut size = size_of::<sockaddr_storage>() as socklen_t;
                 if getpeername(fd, ptr::from_mut(&mut peer).cast(), &mut size) == 0 {
@@ -3202,11 +3248,12 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                     } else {
                         let mut local: sockaddr_storage = zeroed();
                         let mut llen = size_of::<sockaddr_storage>() as socklen_t;
-                        if getsockname(fd, ptr::from_mut(&mut local).cast(), &mut llen) == 0
-                            && c_int::from(local.ss_family) == AF_INET
-                        {
+                        let local_known = getsockname(fd, ptr::from_mut(&mut local).cast(), &mut llen) == 0;
+                        if local_known && c_int::from(local.ss_family) == AF_INET {
                             let src_ip = (*ptr::from_ref(&local).cast::<sockaddr_in>()).sin_addr.s_addr;
                             value = bsd_if::net_ifindex_for_ipv4(src_ip) as c_int;
+                        } else if let Some(index) = darwin_interface_scope(&peer) {
+                            value = index as c_int;
                         } else {
                             let primary = bsd_if::net_primary_ifindex();
                             value = if primary != 0 { primary } else { INTERFACE_INDEX } as c_int;
@@ -3246,6 +3293,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
 struct NecpClient {
     id: [u8; 16],
     read: bool,
+    requires_awdl: bool,
 }
 
 #[repr(C)]
@@ -3265,6 +3313,7 @@ struct NecpInner {
     nflows: usize,
     signalled: bool,
     active_if: u32, // 0 = offline, 4 = en0 (Wi-Fi), 5 = pdp_ip0 (Cellular)
+    awdl_ready: bool,
     client: [NecpClient; 4096],
     flow: [NecpFlow; 16384],
 }
@@ -3406,18 +3455,23 @@ unsafe fn stop_unused_route_watch() {
 }
 
 unsafe fn refresh_route() {
-    let active_if = bsd_if::net_primary_ifindex();
+    let (active_if, awdl_ready) = bsd_if::net_necp_interfaces();
     unsafe {
         for desc in necp_list().iter_mut() {
             let state_ptr = desc.state.0;
             let _hold = shm::Hold::new(&(*state_ptr).lock);
             let state = &mut (*state_ptr).inner;
-            if active_if == state.active_if {
+            let primary_changed = active_if != state.active_if;
+            let awdl_changed = awdl_ready != state.awdl_ready;
+            if !primary_changed && !awdl_changed {
                 continue;
             }
             state.active_if = active_if;
+            state.awdl_ready = awdl_ready;
             for c in state.clients_mut() {
-                c.read = false;
+                if if c.requires_awdl { awdl_changed } else { primary_changed } {
+                    c.read = false;
+                }
             }
             state.sync(desc.fds[0].number);
         }
@@ -3450,6 +3504,31 @@ fn necp_open() -> Sys {
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
 const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
+fn necp_requires_awdl(mut parameters: &[u8]) -> bool {
+    const BOUND_INTERFACE: u8 = 9;
+    const REQUIRE_IF_TYPE: u8 = 111;
+    const LOCAL_ENDPOINT: u8 = 200;
+    const REMOTE_ENDPOINT: u8 = 201;
+    while let Some(header) = parameters.get(..5) {
+        let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
+        let Some((value, next)) = parameters[5..].split_at_checked(len) else { return false };
+        match header[0] {
+            BOUND_INTERFACE if before_nul(value) == bsd_if::IFNAME_AWDL.to_bytes() => return true,
+            REQUIRE_IF_TYPE if value == [4] => return true, // IFRTYPE_FUNCTIONAL_WIFI_AWDL
+            LOCAL_ENDPOINT | REMOTE_ENDPOINT if value.len() == 28 && value[1] == 30 => {
+                let addr = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&value[8..24]).unwrap());
+                let scope = u32::from_ne_bytes(value[24..28].try_into().unwrap());
+                if addr.is_unicast_link_local() && scope == bsd_if::IFINDEX_AWDL {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        parameters = next;
+    }
+    false
+}
+
 fn necp_result(id: &[u8; 16], active_if: u32, mtu: u32, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
     let up = active_if != 0;
     let mut n = 0usize;
@@ -3459,7 +3538,12 @@ fn necp_result(id: &[u8; 16], active_if: u32, mtu: u32, out: &mut [u8; NECP_RESU
         out[n + 5..n + 5 + value.len()].copy_from_slice(value);
         n += 5 + value.len();
     };
-    put(7, &(if up { 0x24u32 } else { 0u32 }).to_ne_bytes()); // FLAGS: HAS_IPV4 | SATISFIED
+    let flags = match active_if {
+        0 => 0u32,
+        bsd_if::IFINDEX_AWDL => 0x2a, // IS_DIRECT | HAS_IPV6 | SATISFIED
+        _ => 0x24,                    // HAS_IPV4 | SATISFIED
+    };
+    put(7, &flags.to_ne_bytes());
     put(1, id); // CLIENT_ID
     put(2, &1u32.to_ne_bytes()); // POLICY_RESULT: pass
     if up {
@@ -3542,6 +3626,17 @@ fn necp_action(a: &[u64]) -> Sys {
                 )
             } else if req_index == bsd_if::IFINDEX_LO {
                 necp_interface(b"lo0", bsd_if::IFINDEX_LO, 1, 1, 0, 0, 16384)
+            } else if req_index == bsd_if::IFINDEX_AWDL && bsd_if::net_if_linux_index(req_index).is_some() {
+                // AWDL is link-local and multicast capable, without DNS or a routable default path.
+                necp_interface(
+                    bsd_if::IFNAME_AWDL.to_bytes(),
+                    req_index,
+                    1,
+                    4,
+                    0,
+                    0x0200,
+                    bsd_if::net_if_mtu(req_index),
+                )
             } else {
                 return Sys::fail(d::ENOENT_);
             };
@@ -3583,7 +3678,8 @@ fn necp_action(a: &[u64]) -> Sys {
                 if nclients == state.client.len() {
                     return Sys::fail(d::ENOMEM_);
                 }
-                let mut c = NecpClient { id: [0u8; 16], read: false };
+                let parameters = core::slice::from_raw_parts(buf, size);
+                let mut c = NecpClient { id: [0u8; 16], read: false, requires_awdl: necp_requires_awdl(parameters) };
                 if !fill_random(&mut c.id) {
                     return Sys::fail(d::EIO_);
                 }
@@ -3629,7 +3725,7 @@ fn necp_action(a: &[u64]) -> Sys {
                 if size == 0 || a[4] == 0 {
                     return Sys::fail(d::EINVAL_);
                 }
-                let active_if = state.active_if;
+                let (primary, awdl_ready) = (state.active_if, state.awdl_ready);
                 let c = if want == WILDCARD {
                     state.clients_mut().iter_mut().find(|x| !x.read)
                 } else {
@@ -3641,6 +3737,15 @@ fn necp_action(a: &[u64]) -> Sys {
                 if action != 4 && c.read {
                     return Sys::ok(0); // nothing new
                 }
+                let active_if = if c.requires_awdl {
+                    if awdl_ready {
+                        bsd_if::IFINDEX_AWDL
+                    } else {
+                        0
+                    }
+                } else {
+                    primary
+                };
                 let mtu = if active_if != 0 { bsd_if::net_if_mtu(active_if) } else { 1500 };
                 let mut out = [0u8; NECP_RESULT_MAX];
                 let n = necp_result(&c.id, active_if, mtu, &mut out);
@@ -3686,6 +3791,57 @@ fn necp_action(a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn awdl_necp_parameters_keep_the_link_local_path_scoped() {
+        let mut parameter = vec![9];
+        parameter.extend_from_slice(&6u32.to_ne_bytes());
+        parameter.extend_from_slice(b"awdl0\0");
+        assert!(necp_requires_awdl(&parameter));
+        assert!(!necp_requires_awdl(&parameter[..10]));
+        parameter[5] = b'x';
+        assert!(!necp_requires_awdl(&parameter));
+
+        let mut endpoint = [0; 33];
+        endpoint[0] = 201; // REMOTE_ENDPOINT
+        endpoint[1..5].copy_from_slice(&28u32.to_ne_bytes());
+        endpoint[5..7].copy_from_slice(&[28, 30]);
+        endpoint[13..15].copy_from_slice(&[0xfe, 0x80]);
+        endpoint[29..33].copy_from_slice(&bsd_if::IFINDEX_AWDL.to_ne_bytes());
+        assert!(necp_requires_awdl(&endpoint));
+        endpoint[13..15].copy_from_slice(&[0x20, 0x01]);
+        assert!(!necp_requires_awdl(&endpoint));
+
+        let mut result = [0; NECP_RESULT_MAX];
+        necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, 1420, &mut result);
+        assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
+        assert_eq!(&darwin_sockaddr_dl(bsd_if::IFINDEX_AWDL)[8..13], b"awdl0");
+    }
+
+    #[test]
+    fn awdl_accept_requires_link_local_peer_and_local_address_on_the_tap() {
+        let make_v6 = |ip: &str, scope| {
+            let mut storage: sockaddr_storage = unsafe { zeroed() };
+            let v6 = unsafe { &mut *ptr::from_mut(&mut storage).cast::<sockaddr_in6>() };
+            v6.sin6_family = AF_INET6 as sa_family_t;
+            v6.sin6_addr.s6_addr = ip.parse::<std::net::Ipv6Addr>().unwrap().octets();
+            v6.sin6_scope_id = scope;
+            storage
+        };
+        let local = make_v6("fe80::1", 42);
+        let peer = make_v6("fe80::2", 42);
+        let other_link = make_v6("fe80::2", 13);
+        let unscoped = make_v6("fe80::2", 0);
+        let global = make_v6("2001:db8::2", 42);
+        let loopback = make_v6("::1", 0);
+        assert!(awdl_listener_allows_peer(None, Some(&local), &peer, Some(42)));
+        assert!(!awdl_listener_allows_peer(None, Some(&local), &peer, None));
+        assert!(!awdl_listener_allows_peer(None, Some(&other_link), &peer, Some(42)));
+        assert!(!awdl_listener_allows_peer(None, Some(&local), &other_link, Some(42)));
+        assert!(!awdl_listener_allows_peer(None, Some(&local), &unscoped, Some(42)));
+        assert!(!awdl_listener_allows_peer(None, Some(&local), &global, Some(42)));
+        assert!(!awdl_listener_allows_peer(Some(&loopback), Some(&local), &peer, Some(42)));
+    }
 
     #[test]
     fn socket_linger_translates_ticks_and_preserves_seconds() {
@@ -4094,7 +4250,7 @@ mod tests {
             unsafe {
                 let desc = necp_descriptor(fd).unwrap();
                 let state = &mut (*desc.state.0).inner;
-                state.client[0] = NecpClient { id: [7u8; 16], read: false };
+                state.client[0] = NecpClient { id: [7u8; 16], read: false, requires_awdl: false };
                 state.nclients.store(1, Ordering::SeqCst);
                 state.sync(fd);
             }

@@ -231,7 +231,9 @@ when something is refused; exit 3 for a wrong command line.
 
 The notice the archive carries: `tools/sapd` is MIT and links Unicorn 2.1.4 (GPL-2.0) statically; the hakios inject
 sources are MIT for hakios's own work and APSL-2.0 where they extend XNU; the compatibility shims under
-`tools/sapd/compat` are BSD-2-Clause-Patent; `oneios-init` and `oneios-oslog` are OneiOS's `userland/helpers` (MIT).
+`tools/sapd/compat` are BSD-2-Clause-Patent. `xnuhost` also links the shared BSD-2-Clause-Patent AWDL core,
+whose attribution and license are in the runtime archive's `NOTICE`. `oneios-init` and `oneios-oslog` are
+OneiOS's `userland/helpers` (MIT).
 
 The kit release is a pre-release, so it never becomes `releases/latest`, which the app reads for the runtime
 package. Its notes carry the same linked changelog block as the main release (`## Changelog since <previous tag>`,

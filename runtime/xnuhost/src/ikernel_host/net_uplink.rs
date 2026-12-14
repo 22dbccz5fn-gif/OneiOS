@@ -35,7 +35,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+
+use super::awdl_link::{self, AwdlLink};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -212,6 +214,7 @@ pub struct NetUplink {
     resolv_conf: String,
     uplink_state: String,
     control: Option<WifiControl>,
+    awdl: Option<AwdlLink>,
     radio: Option<Box<dyn Radio>>,
     stopped: AtomicBool,
 }
@@ -326,7 +329,31 @@ impl NetUplink {
             }
         };
 
-        Some(Self { resolv_conf, uplink_state, control, radio, stopped: AtomicBool::new(false) })
+        let awdl = control.as_ref().and_then(|control| {
+            let mut mac = read_mac(ifname)?;
+            mac[0] = (mac[0] | 2) & !1;
+            mac[5] ^= 1;
+            let ctl = control.ctl.clone();
+            let state = move || {
+                let live = ctl.live.lock().unwrap_or_else(PoisonError::into_inner);
+                (live.powered, awdl_infra(&live))
+            };
+            match AwdlLink::start(ifname, scratch_trimmed, mac, host_country(), state) {
+                Ok(link) => {
+                    if let Some(link) = &link {
+                        let _ = control.ctl.awdl_wake.set(link.wake.clone());
+                        awdl_link::wake(link.wake.as_raw_fd());
+                    }
+                    link
+                }
+                Err(error) => {
+                    loge!("ikernel: native awdl unavailable: {error}");
+                    None
+                }
+            }
+        });
+
+        Some(Self { resolv_conf, uplink_state, control, awdl, radio, stopped: AtomicBool::new(false) })
     }
 
     /// The live Wi-Fi state iOS sees (power, link, network, address).
@@ -348,6 +375,7 @@ impl NetUplink {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
+        drop(self.awdl.take());
         // The control first: its worker owns the radio while it runs (and may be in a scan or a DHCP exchange).
         if let Some(control) = self.control.take() {
             self.radio = Some(control.stop());
@@ -2544,6 +2572,15 @@ struct Ctl {
     kev_id: AtomicU32,
     events_dropped: AtomicU32,
     stop: AtomicBool,
+    awdl_wake: OnceLock<Arc<OwnedFd>>,
+}
+
+fn awdl_infra(live: &LiveWifi) -> u16 {
+    if live.link == LINK_UP {
+        live.freq_mhz.try_into().unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 impl Ctl {
@@ -2557,6 +2594,7 @@ impl Ctl {
             kev_id: AtomicU32::new(0),
             events_dropped: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            awdl_wake: OnceLock::new(),
         }
     }
 
@@ -2565,7 +2603,15 @@ impl Ctl {
     }
 
     fn with_live<R>(&self, f: impl FnOnce(&mut LiveWifi) -> R) -> R {
-        f(&mut self.live.lock().unwrap_or_else(PoisonError::into_inner))
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = (live.powered, awdl_infra(&live));
+        let result = f(&mut live);
+        if old != (live.powered, awdl_infra(&live)) {
+            if let Some(wake) = self.awdl_wake.get() {
+                awdl_link::wake(wake.as_raw_fd());
+            }
+        }
+        result
     }
 
     fn enqueue(&self, cmd: Cmd) {
@@ -3229,7 +3275,7 @@ impl Radio for NoRadio {
 
 /// A SOCK_SEQPACKET listener on `path` (an old socket file is replaced), mode 0600: only xnuhost's own user (the
 /// ikernel processes) connects.
-fn listen_seqpacket(path: &str) -> std::io::Result<OwnedFd> {
+pub(super) fn listen_seqpacket(path: &str) -> std::io::Result<OwnedFd> {
     let fd = open_sock(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK, 0)
         .map_err(|e| std::io::Error::from_raw_os_error(-e))?;
     // SAFETY: zeroed sockaddr_un with a bounded path copy.

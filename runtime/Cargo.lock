@@ -250,6 +250,7 @@ name = "xnuhost"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "cc",
  "drm2kgsl-sys",
  "libc",
  "onebridges",

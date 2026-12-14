@@ -15,7 +15,7 @@
 //! scans with 24A446's wifid on the phone: the 2280-byte scan record with its TIMESTAMP and PHY mode, the 656/592-byte
 //! association layouts, the 10016-byte channel information, the refused-set bitmap. Without the control socket
 //! (an older xnuhost) the requests are answered read-only from `<scratch>/uplink.state` as before (the fallback state
-//! `bsd_if` passes in).
+//! `bsd_if` passes in). The optional `awdl.sock` forwards virtual-interface control to the session's AWDL engine.
 
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,6 +36,9 @@ pub const CTL_OP_GET_SCAN: u16 = 13;
 pub const CTL_OP_JOIN: u16 = 14;
 pub const CTL_OP_DISCONNECT: u16 = 15;
 pub const CTL_OP_SCAN_CLEAR: u16 = 16;
+const CTL_OP_AWDL_REQUEST: u16 = 17;
+const CTL_AWDL_SOCK_NAME: &str = "awdl.sock";
+const AWDL_MAX_REQUEST: usize = 4096;
 pub const CTL_REPLY: u16 = 0x8000;
 pub const CTL_HDR_LEN: usize = 8;
 pub const CTL_REPLY_HDR_LEN: usize = 12;
@@ -148,7 +151,7 @@ const REFUSED_SETS: [u8; 76] = [
 ];
 
 pub fn refused_set(ty: i32) -> bool {
-    // No AWDL in ikernel mode: the virtual interfaces wifip2pd asks for are refused, as without the hosted AWDL.
+    // Without the AWDL control socket, virtual interfaces use the infrastructure driver's refusal.
     if ty == IOC_VIRTUAL_IF_CREATE || ty == IOC_VIRTUAL_IF_DELETE || ty == IOC_VIRTUAL_IF_STATE {
         return true;
     }
@@ -743,17 +746,17 @@ fn sock_path() -> Option<String> {
     if let Some(p) = SOCK_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Some(p);
     }
-    socket_beside_shm(crate::path::shm_dir())
+    socket_beside_shm(crate::path::shm_dir(), CTL_SOCK_NAME)
 }
 
-fn socket_beside_shm(shm: &std::ffi::CStr) -> Option<String> {
+fn socket_beside_shm(shm: &std::ffi::CStr, name: &str) -> Option<String> {
     let shm = shm.to_bytes();
     if shm.is_empty() {
         return None;
     }
     let shm = core::str::from_utf8(shm).ok()?;
     let parent = std::path::Path::new(shm).parent()?;
-    Some(parent.join(CTL_SOCK_NAME).to_string_lossy().into_owned())
+    Some(parent.join(name).to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -772,6 +775,10 @@ pub fn set_sock_path_for_test(p: Option<String>) {
 /// socket() would have put it.
 fn connect_ctl(high: bool) -> Result<c_int, c_int> {
     let path = sock_path().ok_or(libc::ENOENT)?;
+    connect_control(&path, high, 3)
+}
+
+fn connect_control(path: &str, high: bool, timeout_secs: libc::time_t) -> Result<c_int, c_int> {
     // SAFETY: plain socket calls on a descriptor we own until it is returned.
     unsafe {
         let mut fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
@@ -798,8 +805,7 @@ fn connect_ctl(high: bool) -> Result<c_int, c_int> {
                 libc::close(fd);
                 fd = moved;
             }
-            // A command never waits long: every reply is sent at once (the radio's work runs on xnuhost's worker).
-            let tv = libc::timeval { tv_sec: 3, tv_usec: 0 };
+            let tv = libc::timeval { tv_sec: timeout_secs, tv_usec: 0 };
             for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
                 libc::setsockopt(
                     fd,
@@ -911,6 +917,88 @@ fn linux_rc_to_darwin(rc: i32) -> c_int {
     } else {
         0
     }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum AwdlInterface {
+    Parent = 0,
+    Peer = 1,
+}
+
+fn awdl_interface(rq: &Apple80211Req, set: bool) -> Option<AwdlInterface> {
+    let name = rq.req_if_name.split(|&b| b == 0).next().unwrap_or_default();
+    match name {
+        b"awdl0" => Some(AwdlInterface::Peer),
+        b"en0" | b""
+            if set && matches!(rq.req_type, IOC_VIRTUAL_IF_CREATE | IOC_VIRTUAL_IF_DELETE | IOC_VIRTUAL_IF_STATE) =>
+        {
+            Some(AwdlInterface::Parent)
+        }
+        _ => None,
+    }
+}
+
+fn awdl_request(interface: AwdlInterface, set: bool, rq: &Apple80211Req, data: &[u8]) -> Result<(i32, Vec<u8>), c_int> {
+    let path = socket_beside_shm(crate::path::shm_dir(), CTL_AWDL_SOCK_NAME).ok_or(d::EOPNOTSUPP_)?;
+    let request = awdl_request_payload(interface, set, rq, data)?;
+    let fd = connect_control(&path, true, 5).map_err(|e| {
+        if matches!(e, libc::ENOENT | libc::ECONNREFUSED) {
+            d::EOPNOTSUPP_
+        } else {
+            d::err(e)
+        }
+    })?;
+    // Apply a mutating request at most once, including when a reply is lost.
+    // SAFETY: getpid has no precondition, and we own this new descriptor.
+    let mut conn = Conn { fd, pid: unsafe { libc::getpid() }, seq: 0 };
+    let reply = call_on(&mut conn, CTL_OP_AWDL_REQUEST, &request);
+    unsafe { libc::close(fd) };
+    awdl_reply(reply.map_err(d::err)?, rq.req_len)
+}
+
+fn awdl_request_payload(
+    interface: AwdlInterface,
+    set: bool,
+    rq: &Apple80211Req,
+    data: &[u8],
+) -> Result<Vec<u8>, c_int> {
+    let len = rq.req_len as usize;
+    if len > AWDL_MAX_REQUEST || data.len() != if set { len } else { 0 } {
+        return Err(d::EINVAL_);
+    }
+    let mut request = Vec::with_capacity(12 + data.len());
+    request.extend_from_slice(&[interface as u8, u8::from(set)]);
+    request.extend_from_slice(&(len as u16).to_le_bytes());
+    request.extend_from_slice(&rq.req_type.to_le_bytes());
+    request.extend_from_slice(&rq.req_val.to_le_bytes());
+    request.extend_from_slice(data);
+    Ok(request)
+}
+
+fn awdl_reply((rc, reply): (i32, Vec<u8>), capacity: u32) -> Result<(i32, Vec<u8>), c_int> {
+    if rc == -libc::EOPNOTSUPP {
+        return Err(d::EOPNOTSUPP_);
+    }
+    if rc != 0 {
+        return Err(if rc < 0 && rc != i32::MIN { linux_rc_to_darwin(rc) } else { d::EIO_ });
+    }
+    if !(4..=4 + capacity as usize).contains(&reply.len()) {
+        return Err(d::EIO_);
+    }
+    let val = le_u32(&reply, 0) as i32;
+    Ok((val, reply[4..].to_vec()))
+}
+
+fn live_card_caps() -> [u8; 12] {
+    let mut caps = card_caps();
+    let req = Apple80211Req { req_type: IOC_CARD_CAPABILITIES, req_len: caps.len() as u32, ..Default::default() };
+    if let Ok((_, bytes)) = awdl_request(AwdlInterface::Parent, false, &req, &[]) {
+        if let Some(byte) = bytes.get(4) {
+            caps[4] |= byte & 1;
+        }
+    }
+    caps
 }
 
 /// The radio's state: GET_STATE (cached for a burst of gets), or `fallback` (uplink.state) without the control.
@@ -1046,6 +1134,7 @@ pub fn monotonic_raw_ns() -> u64 {
 /// A get of `ty` with `st` (SCAN_RESULT and CURRENT_NETWORK read the scan list).
 pub fn get(ty: i32, st: &WifiState) -> Answer {
     match ty {
+        IOC_CARD_CAPABILITIES => Answer::Out(live_card_caps().to_vec()),
         IOC_SCAN_RESULT => {
             // SAFETY: gettid has no precondition.
             let tid = unsafe { libc::gettid() };
@@ -1135,11 +1224,17 @@ pub fn set(ty: i32, data: &[u8], req_len: u32) -> Result<(), c_int> {
     }
 }
 
-/// Answers one SIOCGA80211/SIOCSA80211 on en0: the request at `arg`, its data copied in and its answer out.
+/// Answers one Apple80211 ioctl on en0 or awdl0, copying data from and back to the guest.
 pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> Sys {
     let mut rq = Apple80211Req::default();
     if !copy_in((&raw mut rq).cast(), arg, core::mem::size_of::<Apple80211Req>()) {
         return Sys::fail(d::EFAULT_);
+    }
+    if let Some(interface) = awdl_interface(&rq, set_req) {
+        return match awdl_ioctl(interface, set_req, arg, &mut rq) {
+            Ok(()) => Sys::ok(0),
+            Err(e) => Sys::fail(e),
+        };
     }
     if set_req {
         let mut data = Vec::new();
@@ -1194,6 +1289,36 @@ pub fn ioctl(set_req: bool, arg: u64, fallback: impl FnOnce() -> WifiState) -> S
     }
 }
 
+fn awdl_ioctl(interface: AwdlInterface, set_req: bool, arg: u64, rq: &mut Apple80211Req) -> Result<(), c_int> {
+    let len = rq.req_len as usize;
+    if len > AWDL_MAX_REQUEST {
+        return Err(d::EINVAL_);
+    }
+    let mut data = Vec::new();
+    if set_req && len != 0 {
+        data.resize(len, 0);
+        if rq.req_data == 0 || !copy_in(data.as_mut_ptr().cast(), rq.req_data, len) {
+            return Err(d::EFAULT_);
+        }
+    }
+    let (value, bytes) = awdl_request(interface, set_req, rq, &data)?;
+    if set_req {
+        if rq.req_type == IOC_VIRTUAL_IF_CREATE {
+            out(rq, &bytes)?;
+        }
+        return Ok(());
+    }
+    if rq.req_data != 0 && !bytes.is_empty() {
+        out(rq, &bytes)?;
+    }
+    rq.req_val = value;
+    rq.req_len = bytes.len() as u32;
+    if !copy_out(arg, (rq as *const Apple80211Req).cast(), core::mem::size_of::<Apple80211Req>()) {
+        return Err(d::EFAULT_);
+    }
+    Ok(())
+}
+
 fn out(rq: &Apple80211Req, src: &[u8]) -> Result<(), c_int> {
     let n = (rq.req_len as usize).min(src.len());
     if copy_out(rq.req_data, src.as_ptr().cast(), n) {
@@ -1208,19 +1333,37 @@ fn out(rq: &Apple80211Req, src: &[u8]) -> Result<(), c_int> {
 /// `struct apple80211req` at `+0x3c08`; its bind sanity check queries `IOC_DRIVER_VERSION` = 43).
 pub fn userclient_request(
     set_req: bool,
-    req_type: i32,
-    req_len: u32,
+    rq: &Apple80211Req,
     in_payload: &[u8],
     out_cap: usize,
     fallback: impl FnOnce() -> WifiState,
 ) -> Result<Vec<u8>, c_int> {
+    if let Some(interface) = awdl_interface(rq, set_req) {
+        let mut awdl_rq = *rq;
+        let data = if set_req {
+            in_payload.get(..rq.req_len as usize).ok_or(d::EINVAL_)?
+        } else {
+            awdl_rq.req_len = (rq.req_len as usize).min(out_cap) as u32;
+            &[]
+        };
+        let (value, mut bytes) = awdl_request(interface, set_req, &awdl_rq, data)?;
+        if set_req && rq.req_type != IOC_VIRTUAL_IF_CREATE {
+            return Ok(Vec::new());
+        }
+        if !set_req && bytes.is_empty() && rq.req_len == 0 && out_cap >= core::mem::size_of::<i32>() {
+            bytes = value.to_ne_bytes().to_vec();
+        }
+        bytes.truncate(out_cap);
+        return Ok(bytes);
+    }
+    let req_len = rq.req_len;
     if set_req {
         let len = if req_len != 0 { (req_len as usize).min(in_payload.len()) } else { 0 };
-        set(req_type, &in_payload[..len], req_len)?;
+        set(rq.req_type, &in_payload[..len], req_len)?;
         return Ok(Vec::new());
     }
     let st = state(fallback);
-    let mut bytes = match get(req_type, &st) {
+    let mut bytes = match get(rq.req_type, &st) {
         Answer::Err(e) => return Err(e),
         Answer::Value(v) => {
             if out_cap >= 8 {
@@ -1775,19 +1918,56 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let shm = std::ffi::CString::new(dir.join(".ikernel-shm").as_os_str().as_encoded_bytes()).unwrap();
         let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
-        assert_eq!(socket_beside_shm(&shm), Some(path.clone()));
+        assert_eq!(socket_beside_shm(&shm, CTL_SOCK_NAME), Some(path.clone()));
+        assert_eq!(socket_beside_shm(&shm, CTL_AWDL_SOCK_NAME), dir.join("awdl.sock").to_str().map(str::to_owned));
         set_sock_path_for_test(Some(path));
 
-        let ver = userclient_request(false, IOC_DRIVER_VERSION, 0, &[], 0x180, WifiState::default).expect("driver ver");
+        let get = |req_type, req_len, out_cap| {
+            let rq = Apple80211Req { req_type, req_len, ..Default::default() };
+            userclient_request(false, &rq, &[], out_cap, WifiState::default)
+        };
+        let ver = get(IOC_DRIVER_VERSION, 0, 0x180).expect("driver ver");
         assert!(ver.starts_with(b"oneios-ikernel-wifi 2\0"), "bind sanity test reads driver version C-string");
-        let caps =
-            userclient_request(false, IOC_CARD_CAPABILITIES, 23, &[], 23, WifiState::default).expect("card caps");
+        let caps = get(IOC_CARD_CAPABILITIES, 23, 23).expect("card caps");
         assert_eq!(caps.as_slice(), &card_caps());
-        assert_eq!(
-            userclient_request(true, IOC_POWER, 24, &u32s(&[1, 1, 1, 0, 0, 0]), 0, WifiState::default),
-            Ok(Vec::new())
-        );
+        let power = Apple80211Req { req_type: IOC_POWER, req_len: 24, ..Default::default() };
+        assert_eq!(userclient_request(true, &power, &u32s(&[1, 1, 1, 0, 0, 0]), 0, WifiState::default), Ok(Vec::new()));
         set_sock_path_for_test(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn awdl_control_routes_parent_lifecycle_and_preserves_create_reply() {
+        let mut rq = Apple80211Req { req_type: IOC_VIRTUAL_IF_CREATE, req_len: 32, ..Default::default() };
+        rq.req_if_name[..3].copy_from_slice(b"en0");
+        let iface = awdl_interface(&rq, true).unwrap();
+        assert!(matches!(iface, AwdlInterface::Parent));
+        assert!(awdl_interface(&rq, false).is_none());
+
+        let mut vif = [0; 32];
+        vif[12..16].copy_from_slice(&6u32.to_le_bytes());
+        let request = awdl_request_payload(iface, true, &rq, &vif).unwrap();
+        assert_eq!(&request[..12], &[0, 1, 32, 0, 94, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&request[12..], &vif);
+        assert_eq!(awdl_request_payload(iface, true, &rq, &vif[..31]), Err(d::EINVAL_));
+
+        vif[4..10].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        vif[16..21].copy_from_slice(b"awdl0");
+        let mut reply = vec![0; 4];
+        reply.extend_from_slice(&vif);
+        assert_eq!(awdl_reply((0, reply.clone()), 32), Ok((0, vif.to_vec())));
+        assert_eq!(awdl_reply((0, reply), 31), Err(d::EIO_));
+        assert_eq!(awdl_reply((-libc::ENXIO, Vec::new()), 32), Err(d::ENXIO_));
+        assert_eq!(awdl_reply((-libc::EOPNOTSUPP, Vec::new()), 32), Err(d::EOPNOTSUPP_));
+
+        rq.req_if_name[..5].copy_from_slice(b"awdl0");
+        rq.req_type = IOC_VIRTUAL_IF_ROLE;
+        rq.req_len = 0;
+        let iface = awdl_interface(&rq, false).unwrap();
+        let request = awdl_request_payload(iface, false, &rq, &[]).unwrap();
+        assert_eq!(request, [1, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(awdl_reply((0, 6i32.to_le_bytes().to_vec()), 0), Ok((6, Vec::new())));
+        rq.req_if_name[4] = b'1';
+        assert!(awdl_interface(&rq, false).is_none());
     }
 }

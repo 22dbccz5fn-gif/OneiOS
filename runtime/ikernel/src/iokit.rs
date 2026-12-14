@@ -5182,30 +5182,28 @@ fn io80211_method(selector: u32, inband: &[u8], out_cap: usize) -> Result<Vec<u8
                 0xc028_69c9 | 0xc02c_69c9 => false, // SIOCGA80211 (40 / 44 B)
                 _ => return Err(kIOReturnBadArgument),
             };
-            let req_type =
-                i32::from_le_bytes(inband[kIO80211UcReqOffset + 16..kIO80211UcReqOffset + 20].try_into().unwrap());
-            let req_len =
-                u32::from_le_bytes(inband[kIO80211UcReqOffset + 24..kIO80211UcReqOffset + 28].try_into().unwrap());
+            let raw = &inband[kIO80211UcReqOffset..];
+            let rq = crate::wifi::Apple80211Req {
+                req_if_name: raw[..16].try_into().unwrap(),
+                req_type: i32::from_le_bytes(raw[16..20].try_into().unwrap()),
+                req_val: i32::from_le_bytes(raw[20..24].try_into().unwrap()),
+                req_len: u32::from_le_bytes(raw[24..28].try_into().unwrap()),
+                ..Default::default()
+            };
             let payload = &inband[8..kIO80211UcReqOffset];
-            let resp = crate::wifi::userclient_request(
-                is_set,
-                req_type,
-                req_len,
-                payload,
-                out_cap,
-                crate::bsd_if::fallback_wifi_state_now,
-            )
-            .map_err(|e| match e {
-                crate::darwin::EOPNOTSUPP_ => kIOReturnUnsupported,
-                crate::darwin::ENOENT_ => kIOReturnNotFound,
-                crate::darwin::EINVAL_ => kIOReturnBadArgument,
-                _ => kIOReturnError,
-            })?;
+            let resp =
+                crate::wifi::userclient_request(is_set, &rq, payload, out_cap, crate::bsd_if::fallback_wifi_state_now)
+                    .map_err(|e| match e {
+                        crate::darwin::EOPNOTSUPP_ => kIOReturnUnsupported,
+                        crate::darwin::ENOENT_ => kIOReturnNotFound,
+                        crate::darwin::EINVAL_ => kIOReturnBadArgument,
+                        _ => kIOReturnError,
+                    })?;
             if !g_io80211_uc_logged.swap(true, Ordering::Relaxed) {
                 logf!(
                     "ikernel: wifi: IO80211Interface userclient selector 0 (cmd=%#x req=%d) -> %zu B",
                     ioctl_cmd as c_uint,
-                    req_type as c_int,
+                    rq.req_type as c_int,
                     resp.len()
                 );
             }

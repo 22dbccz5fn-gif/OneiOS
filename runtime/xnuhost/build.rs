@@ -153,6 +153,15 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(amdgpu_layout)");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let awdl = Path::new("../../drivers/net/awdl");
+    println!("cargo::rerun-if-changed={}", awdl.display());
+    println!("cargo::rerun-if-changed=src/ikernel_host/awdl_core.c");
+    let mut native = cc::Build::new();
+    native.include(awdl).std("c11").file("src/ikernel_host/awdl_core.c");
+    for source in ["core", "wire", "tx", "schedule", "data", "radio", "apple80211", "services"] {
+        native.file(awdl.join(format!("awdl_{source}.c")));
+    }
+    native.compile("oneios_native_awdl");
     if os != "android" {
         let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
         let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));

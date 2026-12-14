@@ -297,7 +297,9 @@ Boot 23 exercised the native Bluetooth controller with BLE advertisements, speak
 effects, gyroscope readings and both landscape orientations. Native Wi-Fi association and DHCP
 were also recorded in Boot 21. The Boot 23 S Pen reader and digitizer registered, with no sample
 in the capture. Bluetooth audio, pen pressure/hover on the updated build, and iPhone AirDrop
-transfers remain unverified. Native AirDrop still needs the AWDL control and packet path.
+transfers remain unverified. Native AWDL has host-tested Apple80211 control and a separate
+IPv6 link-local packet path over Wonder. The guest still needs the IO80211 AirLink event
+channel to receive peer and service notifications. See [native AWDL](hardware.md#native-ikernel-awdl).
 
 iKernel translates terminal settings through Linux's `termios2` ioctls so Darwin applications
 can retain separate input and output baud rates across supported libc versions.

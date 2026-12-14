@@ -55,6 +55,8 @@ stages them), `oneios-audio` (dynamic: the NDK's libaaudio), `fake-hal` (the sta
 The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
 The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
 while bridge shutdown takes priority over queued commands.
+Native iKernel reuses `wifi::awdl::AwdlSession` directly in xnuhost, with a session-owned
+Ethernet TAP feeding the same AWDL protocol core as hosted XNU. See [native AWDL](../../docs/hardware.md#native-ikernel-awdl).
 
 xnuhost depends on the crate (`runtime/xnuhost/Cargo.toml`) and makes the bridges in `runtime/xnuhost/src/session/
 bridges.rs`; `runtime/build.sh` ships `oneios-audio`, `net/oneios-net.sh`, `wifictl` and the other ctl tools in the

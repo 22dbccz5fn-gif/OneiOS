@@ -361,3 +361,12 @@ can be exposed to iOS Settings. Dual SIM status and separate logical slot number
 References: [GSMA SGP.22](https://www.gsma.com/solutions-and-impact/technologies/esim/esim-specification/),
 [libqmi UIM wire schema](https://github.com/linux-mobile-broadband/libqmi/blob/main/data/qmi-service-uim.json),
 [lpac ES10c interoperability reference](https://github.com/estkme-group/lpac/blob/main/euicc/es10c.c).
+
+### S24 Ultra Boot 28, 2026-12-14
+
+The native 24B156 session with [the QMUX startup change](https://github.com/akshaynexus/OneiOS/commit/111ff45b13376e116d877e25dcd41a96c108b083)
+reached `host state: link 1, stage 3` about 46 ms after PowerOnModem,
+followed by six startup callbacks. The first minute contained only
+platform and IP appender opens. No PCI control or PCI interface open
+was recorded. This establishes host-side NAS discovery only. Carrier
+registration, calls, data and clearance of the cellular alert remain open.

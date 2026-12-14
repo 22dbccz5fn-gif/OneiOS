@@ -1137,19 +1137,11 @@ leaves Watch, cloud sync and SEP-dependent DRM policy unchanged. The fresh and m
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
 
-### Native iPhone Chrono startup (v17)
+### Chrono startup on V54
 
-Boot 27 on the S24 Ultra (24B156) recorded an early chronod abort
-before the first Vulkan scanout. The matching Boot 21 stack reached
-QuartzCore display enumeration from UIScreen initialization. A later
-chronod process successfully created a GPU context. This is separate
-from the Boot 26 loss of the GPU host.
-
-Firmware preparation and `oneios-tool phone ikernel sync-v54` remove only
-the unconditional RunAtLoad request for chronod when its Mach services
-are present. Launch events, requests from widget clients and the stock
-crash-restart policy remain intact. Watch jobs are unchanged. The sync
-also updates existing iPhone caches without a pristine backup. Host
-tests cover repeated migration, launch triggers and Watch behavior.
-Check the next boot for a live chronod, no early breakpoint and working
-widgets. An early client can still request the service before first scanout.
+On S24 Ultra Boot 27, chronod aborted during early display enumeration
+before the first Vulkan frame and then restarted. The installed 24B156
+job already had RunAtLoad set to false. Boot 28 used the same launchd
+cache hash and did not reproduce that abort in the first minute.
+Removing RunAtLoad does not address this race. Keep the stock widget
+services, event triggers and restart policy intact.

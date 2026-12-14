@@ -11,8 +11,8 @@ use crate::flags::FlagSet;
 use crate::plistx::{b, dict, marshal_binary, marshal_xml_indent, s, str_field, strs, unmarshal};
 use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write_file_atomic, Error, Result};
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v17\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v16\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v16\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v15\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
 const WIFIP2PD: &str = "com.apple.wifip2pd";
@@ -256,6 +256,8 @@ pub const LAUNCHD_REENABLED_LABELS: &[&str] = &[
     "com.apple.linkd",
 ];
 
+const LAUNCHD_EAGER_LABELS: &[&str] = &["com.apple.chronod"];
+
 pub(crate) const LAUNCHD_CORE_KEEP_LABELS: &[&str] = &[
     "com.apple.SpringBoard",
     "com.apple.backboardd",
@@ -331,7 +333,7 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                 if stamp == LAUNCHD_PRUNE_VERSION {
                     return Ok(());
                 }
-                if stamp == LAUNCHD_PREVIOUS_VERSION || stamp == b"p1-2-v15\n" || stamp == b"p1-2-v14\n" {
+                if stamp == LAUNCHD_PREVIOUS_VERSION || stamp == b"p1-2-v14\n" {
                     // Restore missing stock services without rebuilding locally customized caches.
                     if !is_watch(root) {
                         restore_pruned_jobs(&cache_path, &orig_path, &native_on_demand_services(), false)?;
@@ -427,24 +429,18 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
 }
 
 fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native_cellular: bool) -> Result<()> {
-    if cache.is_file() {
+    if cache.is_file() && original.is_file() {
         let mut current = parse_launchd_doc(&read_file(cache)?)?;
+        let mut stock = parse_launchd_doc(&read_file(original)?)?;
         let jobs = current
             .get_mut("LaunchDaemons")
             .and_then(Value::as_dictionary_mut)
             .ok_or_else(|| errorf!("launchd.plist has no LaunchDaemons"))?;
-        let stock_jobs = if original.is_file() {
-            parse_launchd_doc(&read_file(original)?)?
-                .remove("LaunchDaemons")
-                .and_then(Value::into_dictionary)
-                .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?
-        } else {
-            Dictionary::new()
-        };
+        let stock_jobs = stock
+            .remove("LaunchDaemons")
+            .and_then(Value::into_dictionary)
+            .ok_or_else(|| errorf!("launchd.plist.orig has no LaunchDaemons"))?;
         let mut changed = false;
-        for job in jobs.values_mut().filter_map(Value::as_dictionary_mut) {
-            changed |= defer_chrono_start(job);
-        }
         for (key, mut job) in stock_jobs {
             let Some(spec) = job.as_dictionary_mut() else { continue };
             let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
@@ -465,15 +461,6 @@ fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native
     Ok(())
 }
 
-// ChronoKit enumerates displays immediately. Keep widget requests, event launches
-// and crash recovery, but do not race the initial BackBoard display registration.
-fn defer_chrono_start(job: &mut Dictionary) -> bool {
-    job.get("Label").and_then(Value::as_string) == Some("com.apple.chronod")
-        && job.get("MachServices").and_then(Value::as_dictionary).is_some_and(|services| !services.is_empty())
-        && job.get("RunAtLoad").and_then(Value::as_boolean) == Some(true)
-        && job.remove("RunAtLoad").is_some()
-}
-
 fn make_on_demand(job: &mut Dictionary) {
     job.remove("RunAtLoad");
     job.remove("KeepAlive");
@@ -490,13 +477,10 @@ pub fn prune_launchd_doc_for(doc: &mut Dictionary, watch: bool) {
         let mut remove = Vec::new();
         for (key, job) in daemons.iter_mut().filter_map(|(key, val)| Some((key, val.as_dictionary_mut()?))) {
             let label = job.get("Label").and_then(Value::as_string).unwrap_or_default();
-            if label == "com.apple.chronod" {
-                if !watch {
-                    defer_chrono_start(job);
-                }
-                continue;
-            }
-            if LAUNCHD_CORE_KEEP_LABELS.contains(&label) || (watch && WATCH_KEEP_LABELS.contains(&label)) {
+            if LAUNCHD_CORE_KEEP_LABELS.contains(&label)
+                || LAUNCHD_EAGER_LABELS.contains(&label)
+                || (watch && WATCH_KEEP_LABELS.contains(&label))
+            {
                 continue;
             }
             if disabled.contains(label) {
@@ -627,31 +611,6 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::data::disable_daemons;
-    #[test]
-    fn chrono_sync_preserves_recovery_and_event_triggers_without_backup() {
-        let dir = TempDir::new();
-        let cache = dir.path().join("launchd.plist");
-        let job = dict([
-            ("Label", s("com.apple.chronod")),
-            ("MachServices", dict([("com.apple.chronoservices", b(true))])),
-            ("KeepAlive", dict([("Crashed", b(true))])),
-            ("LaunchEvents", dict([])),
-            ("RunAtLoad", b(true)),
-        ]);
-        let original = dict([("LaunchDaemons", dict([("chrono", job.clone())]))]);
-        let mut watch = original.as_dictionary().unwrap().clone();
-        prune_launchd_doc_for(&mut watch, true);
-        assert_eq!(Value::Dictionary(watch), original);
-        write_plist(&cache, &original).unwrap();
-        let mut expected = job.into_dictionary().unwrap();
-        expected.remove("RunAtLoad");
-        for _ in 0..2 {
-            restore_pruned_jobs(&cache, &dir.path().join("absent"), &[], false).unwrap();
-            let actual = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
-            assert_eq!(actual["LaunchDaemons"].as_dictionary().unwrap()["chrono"].as_dictionary(), Some(&expected));
-        }
-    }
-
     #[test]
     fn stock_store_services_migrate_on_demand_without_enabling_drm_or_cloud() {
         let tmp = TempDir::new();
@@ -1013,7 +972,7 @@ mod tests {
         let doc_dict = doc.as_dictionary().unwrap();
         let jobs = doc_dict.get("LaunchDaemons").and_then(Value::as_dictionary).unwrap();
         let chronod = jobs.get(CHRONOD_KEY).and_then(Value::as_dictionary).unwrap();
-        assert!(!chronod.contains_key("RunAtLoad"));
+        assert_eq!(chronod.get("RunAtLoad").and_then(Value::as_boolean), Some(true));
         assert!(chronod.contains_key("MachServices"));
         assert_eq!(
             jobs.get(PHOTO_KEY),

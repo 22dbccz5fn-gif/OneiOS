@@ -1146,6 +1146,27 @@ cache hash and did not reproduce that abort in the first minute.
 Removing RunAtLoad does not address this race. Keep the stock widget
 services, event triggers and restart policy intact.
 
+### Native extension exits
+
+On S24 Ultra Boot 31 (24B156, 2026-12-14), `PassbookWidgetsExtension-iPhone` exited with
+`host signal 9` at 317174.398 and 317187.529 (guest PIDs 133 and 158). There was no
+matching `ikernel: jetsam:` line or further Passbook exit through 317761.117. This was
+a pair of startup exits. The old log cannot identify the sender or establish whether
+the extension timed out. Boot 26 separately recorded a pressure kill of PID 184 at
+memory level 7.
+
+Native iKernel now retains the first successful SIGKILL request through reaping.
+After waitid confirms the signal, the parent can read the fixed namespace, code and
+flags through `PROC_PIDEXITREASONBASICINFO` and `PROC_PIDEXITREASONINFO`. Variable
+kcdata is unavailable. Direct requests use one bounded pidfd wait where supported.
+Widget policy and memory thresholds are unchanged.
+
+Host-tested with `cd runtime/ikernel && cargo test -- --test-threads=1`, not booted.
+On the next native boot check the extension path for `SIGKILL requested by guest pid`,
+the sender's name, namespace and code. A guest request can still indicate a watchdog
+failure. Pressure kills retain the `ikernel: jetsam:` line and unaccounted exits retain
+`ended without notice: host signal 9`.
+
 ## Ambient clock recovery
 
 Boot 29 on the S24 Ultra (24B156) recorded 38 PosterBoard assertions in ambient role setup.

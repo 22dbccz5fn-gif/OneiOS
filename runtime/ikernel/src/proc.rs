@@ -135,7 +135,8 @@ struct Proc {
     host_pgid: i32,
     task: i32,
     status: i32,
-    suspend_count: AtomicI32, // > 0: held before entering guest code
+    kill_request: KillRequest, // pending until waitid confirms SIGKILL, cleared with the slot
+    suspend_count: AtomicI32,  // > 0: held before entering guest code
     suspend_seq: AtomicU32,
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
@@ -1424,8 +1425,7 @@ fn shed_under_pressure() {
                 if recent {
                     continue;
                 }
-                // SAFETY: plain kill(2) with SIGKILL to a guest child's host pid.
-                if unsafe { libc::kill(v.host, libc::SIGKILL) } != 0 {
+                if send_kill(v.pid, Some(v.host), KillRequest::jetsam()).is_err() {
                     continue;
                 }
                 killed += 1;
@@ -1501,7 +1501,7 @@ pub fn poll_children() -> bool {
                 continue;
             }
             // SAFETY: t is the live shared process table; lock guards procs[kid.slot].
-            let (task, pid, path_copy) = unsafe {
+            let (task, pid, path_copy, request) = unsafe {
                 let _h = shm::Hold::new(&(*t).lock);
                 let p = addr_of_mut!((*t).procs[kid.slot]);
                 if !(*p).used || (*p).exited || (*p).pid != kid.pid || (*p).host_pid != kid.host {
@@ -1511,18 +1511,33 @@ pub fn poll_children() -> bool {
                 let path_copy = (*p).path;
                 (*p).status = if code == CLD_EXITED { (st & 0xff) << 8 } else { linux_signal_to_darwin(st) & 0x7f };
                 (*p).exited = true;
-                (take_task(p), pid, path_copy)
+                (*self_ptr()).child_exited.store(1, Ordering::Release);
+                (take_task(p), pid, path_copy, (*p).kill_request)
             };
-            // It ended without saying so: by a signal of the host's (the guest's own faults and
-            // exits are reported by the process itself).
-            logf!(
-                "ikernel: pid %d (%s, host %d) ended without notice: %s %d",
-                pid,
-                path_copy.as_ptr(),
-                kid.host,
-                if code == CLD_EXITED { c"exit status".as_ptr() } else { c"host signal".as_ptr() },
-                st
-            );
+            if code == libc::CLD_KILLED && st == libc::SIGKILL && request.sender != 0 {
+                // The pressure path already logged the victim and available memory.
+                if request.sender > 0 {
+                    logf!(
+                        "ikernel: pid %d (%s, host %d) SIGKILL requested by guest pid %d (%s) namespace %u code %#llx",
+                        pid,
+                        path_copy.as_ptr(),
+                        kid.host,
+                        request.sender,
+                        request.comm.as_ptr(),
+                        request.namespace,
+                        request.code
+                    );
+                }
+            } else {
+                logf!(
+                    "ikernel: pid %d (%s, host %d) ended without notice: %s %d",
+                    pid,
+                    path_copy.as_ptr(),
+                    kid.host,
+                    if code == CLD_EXITED { c"exit status".as_ptr() } else { c"host signal".as_ptr() },
+                    st
+                );
+            }
             if task >= 0 {
                 ipc::task_destroy(task, kid.pid);
             }
@@ -2797,6 +2812,130 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
     }
 }
 
+/// Keep only the fixed Darwin exit reason, never pointers into another process.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct KillRequest {
+    sender: i32, // 0 = no request, -1 = ikernel memory pressure
+    comm: [u8; 17],
+    pub namespace: u32,
+    pub code: u64,
+    pub flags: u64,
+}
+
+impl KillRequest {
+    fn jetsam() -> Self {
+        // OS_REASON_JETSAM, JETSAM_REASON_GENERIC
+        Self { sender: -1, namespace: 1, code: 1, ..Self::default() }
+    }
+
+    fn signal() -> Self {
+        // OS_REASON_SIGNAL
+        Self { namespace: 2, code: libc::SIGKILL as u64, ..Self::default() }
+    }
+}
+
+pub fn child_exit_reason(pid: i32) -> Result<KillRequest, c_int> {
+    let t = table_ptr();
+    // SAFETY: the lock protects the slot and its lifetime through the snapshot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() {
+            return Err(d::ESRCH_);
+        }
+        if (*p).ppid != self_pid() {
+            return Err(d::EACCES_);
+        }
+        if !(*p).exited || (*p).status != libc::SIGKILL || (*p).kill_request.sender == 0 {
+            return Err(d::ENOENT_);
+        }
+        Ok((*p).kill_request)
+    }
+}
+
+/// Serialize delivery and attribution against poll_children. Group and pressure
+/// snapshots need revalidation, and must not block once per victim.
+fn send_kill(pid: i32, snapshot: Option<libc::pid_t>, mut request: KillRequest) -> Result<(), c_int> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let t = table_ptr();
+    // SAFETY: only a live guest with a positive host pid can be targeted. The
+    // table lock covers lookup, signal delivery and recording the first request.
+    let pidfd = unsafe {
+        let hold = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited || (*p).host_pid <= 0 || snapshot.is_some_and(|h| h != (*p).host_pid) {
+            return Err(d::ESRCH_);
+        }
+        let host = (*p).host_pid;
+        if request.sender == 0 {
+            request.sender = self_pid();
+            request.comm = (*self_ptr()).comm;
+        }
+        if p == self_ptr() {
+            // A successful self-kill never returns to release a shared lock.
+            if (*p).kill_request.sender == 0 {
+                (*p).kill_request = request;
+            }
+            drop(hold);
+            if libc::kill(host, libc::SIGKILL) == 0 {
+                return Ok(());
+            }
+            let err = d::err(errno());
+            let _hold = shm::Hold::new(&(*t).lock);
+            if (*p).kill_request == request {
+                (*p).kill_request = KillRequest::default();
+            }
+            return Err(err);
+        }
+        // kill(2) can succeed for a zombie. A late cleanup request must not
+        // claim an earlier host kill just because waitid has not run yet.
+        let fd = libc::syscall(libc::SYS_pidfd_open, host, 0) as c_int;
+        let pidfd = (fd >= 0).then(|| OwnedFd::from_raw_fd(fd));
+        let result = if pidfd.is_some() {
+            let mut watch = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            if libc::poll(&mut watch, 1, 0) > 0 {
+                return Err(d::ESRCH_);
+            }
+            libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGKILL, null::<libc::siginfo_t>(), 0) as c_int
+        } else if errno() == libc::ESRCH {
+            return Err(d::ESRCH_);
+        } else {
+            libc::kill(host, libc::SIGKILL)
+        };
+        if result != 0 {
+            return Err(d::err(errno()));
+        }
+        if (*p).kill_request.sender == 0 {
+            (*p).kill_request = request;
+        }
+        pidfd
+    };
+    if snapshot.is_none() {
+        // One bounded wait replaces up to 50 /proc reads and 2 ms sleeps.
+        // On older kernels the parent still has its periodic waitid fallback.
+        if let Some(pidfd) = pidfd {
+            let mut fd = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one initialized descriptor, owned through the wait.
+            unsafe { libc::poll(&mut fd, 1, 100) };
+        }
+        shm::wake_all(events_word());
+    }
+    Ok(())
+}
+
+pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64) -> Sys {
+    if pid <= 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    // XNU build_userspace_exit_reason: filter user flags, clear ABORT for a
+    // different target, set FROM_USERSPACE and default to GENERATE_CRASH_REPORT.
+    let flags = (flags & 0x18c1) | 4 | if flags & 1 == 0 { 2 } else { 0 };
+    let request = KillRequest { namespace, code, flags, ..KillRequest::default() };
+    send_kill(pid, None, request).map_or_else(Sys::fail, |_| Sys::ok(0))
+}
+
 /// kill(pid, signum, posix)
 pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     let t = table_ptr();
@@ -2811,7 +2950,7 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
         // Deliver individually to live guest host_pids in the group so host processes are never hit.
         // SAFETY: self_ptr() is this process's live Proc slot.
         let target_gpgid = if gpid == 0 { unsafe { (*self_ptr()).pgid } } else { gpid.wrapping_neg() };
-        let mut targets = [0 as libc::pid_t; kMaxProcs];
+        let mut targets = [(0i32, 0 as libc::pid_t); kMaxProcs];
         let mut ntargets = 0usize;
         // SAFETY: lock guards procs.
         unsafe {
@@ -2835,7 +2974,7 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
                 {
                     continue;
                 }
-                targets[ntargets] = (*p).host_pid;
+                targets[ntargets] = ((*p).pid, (*p).host_pid);
                 ntargets += 1;
             }
         }
@@ -2847,23 +2986,30 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         let mut sent = 0;
         let mut last_err = 0;
-        for &target in &targets[..ntargets] {
-            // SAFETY: plain kill(2) to live guest host_pid.
-            if unsafe { libc::kill(target, sig) } == 0 {
+        for &(pid, target) in &targets[..ntargets] {
+            if sig == libc::SIGKILL {
+                match send_kill(pid, Some(target), KillRequest::signal()) {
+                    Ok(()) => sent += 1,
+                    Err(e) => last_err = e,
+                }
+            } else if unsafe { libc::kill(target, sig) } == 0 {
                 sent += 1;
             } else {
-                last_err = errno();
+                last_err = d::err(errno());
             }
         }
         if sent == 0 && last_err != 0 {
-            return Sys::fail(d::err(last_err));
+            return Sys::fail(last_err);
         }
         return Sys::ok(0);
+    }
+    if sig == libc::SIGKILL {
+        return send_kill(gpid, None, KillRequest::signal()).map_or_else(Sys::fail, |_| Sys::ok(0));
     }
     let hpid: libc::pid_t = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, gpid);
-        if p.is_null() {
+        if p.is_null() || (*p).host_pid <= 0 {
             return Sys::fail(d::ESRCH_);
         }
         (*p).host_pid
@@ -2885,52 +3031,13 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
     }
-    if gpid == self_pid()
-        && sig != libc::SIGKILL
-        && sig != libc::SIGSTOP
-        && sig != libc::SIGCONT
-        && !guest_signal_is_caught(a[1] as c_int)
-    {
+    if gpid == self_pid() && sig != libc::SIGSTOP && sig != libc::SIGCONT && !guest_signal_is_caught(a[1] as c_int) {
         ilog!(kMissing, "kill(self, %d): guest signal has no handler", a[1] as c_int);
         return Sys::ok(0);
     }
     // SAFETY: plain kill(2) to guest host_pid.
     if unsafe { libc::kill(hpid, sig) } != 0 {
         return Sys::fail(d::err(errno()));
-    }
-    if sig == libc::SIGKILL {
-        // Its parent looks for dead children when the process events change: tell it once
-        // the process is gone (a moment; not waited for longer).
-        for _ in 0..50 {
-            let mut pbuf = [0u8; 40];
-            let mut buf = [0u8; 128];
-            // SAFETY: local buffers of the stated sizes; open/read/close/usleep.
-            let done = unsafe {
-                libc::snprintf(pbuf.as_mut_ptr().cast(), pbuf.len(), c"/proc/%d/stat".as_ptr(), hpid);
-                let fd = libc::open(pbuf.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
-                if fd < 0 {
-                    true
-                } else {
-                    let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len() - 1);
-                    libc::close(fd);
-                    if n <= 0 {
-                        true
-                    } else {
-                        let s = &buf[..n as usize];
-                        s.iter()
-                            .rposition(|&b| b == b')')
-                            .is_some_and(|i| matches!(s.get(i + 2), Some(b'Z') | Some(b'X')))
-                    }
-                }
-            };
-            if done {
-                break;
-            }
-            // SAFETY: brief 2ms wait matching proc.cpp:1297.
-            unsafe { libc::usleep(2000) };
-        }
-        // SAFETY: t lives in the shared arena.
-        unsafe { shm::wake_all(&(*t).events) };
     }
     Sys::ok(0)
 }
@@ -3287,6 +3394,101 @@ mod tests {
         assert_eq!(parse_meminfo_kb(b"MemTotal:       11738624 kB\n", b"MemTotal:"), Some(11738624));
         assert_eq!(parse_meminfo_kb(b"MemAvailable:    4123456 kB\n", b"MemAvailable:"), Some(4123456));
         assert_eq!(parse_meminfo_kb(b"MemFree:          100000 kB\n", b"MemAvailable:"), None);
+    }
+
+    #[test]
+    fn guest_kills_preserve_parent_reason_and_external_kills_stay_unattributed() {
+        use std::process::{Command, Stdio};
+
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        let mut status = 0i32;
+        let code = 0x123456788badf00du64;
+        assert_eq!(terminate_with_payload(0, 15, code, 0), Sys::fail(d::EINVAL_));
+        assert_eq!(terminate_with_payload(-2, 15, code, 0), Sys::fail(d::EINVAL_));
+        assert_eq!(child_exit_reason(42), Err(d::EACCES_));
+        // SAFETY: isolated fixture, fresh table. Use a guest-range mapping
+        // without MAP_FIXED so an occupied address is never overwritten.
+        let buf = unsafe {
+            libc::mmap(
+                vm::kGuestLo as *mut c_void,
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert!(vm::range_in_guest(buf as u64, 4096));
+        for (idx, expected) in
+            [Some((15, code)), Some((2, 9)), Some((1, 1)), Some((2, 9)), None].into_iter().enumerate()
+        {
+            let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+            let host = child.id() as i32;
+            // SAFETY: fresh slot or one reaped in the previous iteration.
+            unsafe {
+                let p = addr_of_mut!((*table_ptr()).procs[1]);
+                ptr::write_bytes(p, 0, 1);
+                (*p).used = true;
+                (*p).pid = 133;
+                (*p).ppid = 42;
+                (*p).pgid = 133;
+                (*p).task_gone = true;
+                (*p).host_pid = host;
+                set_comm(self_ptr(), c"/usr/libexec/runningboardd");
+            }
+            assert_eq!(child_exit_reason(133), Err(d::ENOENT_));
+            assert_eq!(send_kill(133, Some(host + 1), KillRequest::jetsam()), Err(d::ESRCH_));
+            match idx {
+                0 => assert_eq!(
+                    crate::bsd::bsd(&mut ctx, crate::gen::B_terminate_with_payload, &[133, 15, code, 0, 0, 0, 0x201]),
+                    Sys::ok(0)
+                ),
+                1 => assert_eq!(kill(&mut ctx, &[(-133i32) as u64, 9, 0]), Sys::ok(0)),
+                2 => send_kill(133, Some(host), KillRequest::jetsam()).unwrap(),
+                3 => assert_eq!(kill(&mut ctx, &[133, 9, 0]), Sys::ok(0)),
+                _ => child.kill().unwrap(),
+            }
+            // SAFETY: wait for this test child, leaving it for the guest reaper.
+            unsafe {
+                let mut si = core::mem::zeroed();
+                assert_eq!(libc::waitid(libc::P_PID, host as _, &mut si, libc::WEXITED | libc::WNOWAIT), 0);
+            }
+            assert!(!poll_children());
+            assert!(take_child_exited());
+            assert!(!poll_children());
+            assert!(!take_child_exited());
+            assert_eq!(child_exit_reason(133).ok().map(|r| (r.namespace, r.code)), expected);
+            if idx == 0 {
+                let reason = child_exit_reason(133).unwrap();
+                assert_eq!(reason.sender, 42);
+                assert_eq!(cbuf(&reason.comm), c"runningboardd");
+                assert_eq!(reason.flags, 5);
+                let query =
+                    |ctx: &mut Ctx, flavor, cap| crate::bsd_proc::proc_info(ctx, &[2, 133, flavor, 0, buf as u64, cap]);
+                assert_eq!(query(&mut ctx, 25, 23), Sys::fail(d::ENOMEM_));
+                assert_eq!(query(&mut ctx, 25, 24), Sys::ok(24));
+                assert_eq!(query(&mut ctx, 24, 32), Sys::fail(d::ENOMEM_));
+                // SAFETY: the mapping is writable and covers the packed 32-byte structure.
+                unsafe {
+                    let b = buf.cast::<u8>();
+                    assert_eq!(b.cast::<u32>().read_unaligned(), 15);
+                    assert_eq!(b.add(4).cast::<u64>().read_unaligned(), code);
+                    assert_eq!(b.add(12).cast::<u64>().read_unaligned(), 5);
+                    b.add(24).cast::<u64>().write_unaligned(buf as u64 + 32);
+                    assert_eq!(query(&mut ctx, 24, 32), Sys::ok(32));
+                    assert_eq!(b.add(20).cast::<u32>().read_unaligned(), 0);
+                    assert_eq!(b.add(24).cast::<u64>().read_unaligned(), buf as u64 + 32);
+                }
+            }
+            assert_eq!(wait4(&mut ctx, &[133, ptr::addr_of_mut!(status) as u64, 0, 0]), Sys::ok(133));
+            assert_eq!(status, libc::SIGKILL);
+            assert_eq!(child_exit_reason(133), Err(d::ESRCH_));
+        }
+        // SAFETY: release the mapping acquired above.
+        unsafe { libc::munmap(buf, 4096) };
     }
 
     #[test]

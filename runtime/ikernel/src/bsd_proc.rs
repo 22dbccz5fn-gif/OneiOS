@@ -216,10 +216,36 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     }
                     copy_out(buf, cap, &b)
                 }
-                _ => {
-                    if flavor == 24 || flavor == 25 {
-                        return Sys::fail(d::ESRCH_); // no exit reason yet
+                24 | 25 => {
+                    // PROC_PIDEXITREASONINFO / BASICINFO: packed, with an optional
+                    // caller-owned kcdata address. No variable data is retained.
+                    let mut b = [0u8; 32];
+                    let len = if flavor == 24 { 32 } else { 24 };
+                    if cap < len as u64 {
+                        return Sys::fail(d::ENOMEM_);
                     }
+                    let reason = match proc::child_exit_reason(pid) {
+                        Ok(r) => r,
+                        Err(e) => return Sys::fail(e),
+                    };
+                    if flavor == 24 {
+                        if !crate::trap::copy_in(b.as_mut_ptr().cast(), buf, len) {
+                            return Sys::fail(d::EFAULT_);
+                        }
+                        if b[24..] == [0; 8] {
+                            return Sys::fail(d::ENOMEM_);
+                        }
+                    }
+                    b[..4].copy_from_slice(&reason.namespace.to_ne_bytes());
+                    b[4..12].copy_from_slice(&reason.code.to_ne_bytes());
+                    b[12..20].copy_from_slice(&reason.flags.to_ne_bytes());
+                    b[20..24].fill(0);
+                    if !crate::trap::copy_out(buf, b.as_ptr().cast(), len) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    Sys::ok(len as u64)
+                }
+                _ => {
                     ilog!(kMissing, "proc_info pidinfo flavor %d", flavor);
                     Sys::fail(d::ENOTSUP_)
                 }

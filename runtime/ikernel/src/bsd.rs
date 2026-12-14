@@ -2730,23 +2730,13 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_mach_eventlink_signal_wait_until => eventlink_wait_trap(a, true),
         B_kdebug_trace64 | B_kdebug_trace | B_kdebug_trace_string => Sys::ok(0),
         B_kdebug_typefilter => Sys::fail(d::EINVAL_),
+        B_terminate_with_payload if a[0] as i32 != proc::self_pid() => {
+            proc::terminate_with_payload(a[0] as i32, a[1] as u32, a[2], a[6])
+        }
         B_terminate_with_payload | B_abort_with_payload => unsafe {
             // abort_with_payload(reason_namespace, reason_code, payload, size, reason_string, flags)
             let str_addr = if num == B_abort_with_payload { a[4] } else { a[5] };
             let reason = if str_addr != 0 { gstr(str_addr) } else { c"" };
-            if num == B_terminate_with_payload && (a[0] as i32) != proc::self_pid() {
-                // terminate_with_payload(pid, namespace, code, payload, size, reason_string, flags):
-                // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
-                ilog!(
-                    kMissing,
-                    "terminate_with_payload: pid %d ends pid %d: %s",
-                    proc::self_pid(),
-                    a[0] as i32,
-                    reason.as_ptr()
-                );
-                let k = [a[0], 9, 0];
-                return proc::kill(c, &k);
-            }
             let exe = cbuf(&*crate::g_exe_path.get());
             logf!(
                 "ikernel: %s (pid %d %s) namespace %llu code %#llx: %s",

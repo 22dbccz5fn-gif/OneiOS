@@ -1846,6 +1846,35 @@ static SK_LOCK: Lock = Lock::new();
 static SK_CTL: Global<SkControl> = Global::new(SkControl::empty());
 static SK_CHANNELS: Global<Vec<SkChannel>> = Global::new(Vec::new());
 static SK_ACTIVE_FDS: AtomicUsize = AtomicUsize::new(0);
+
+/// A Skywalk reader can consume every mapped slot without calling CHANNEL_SYNC_RX.
+/// Discard the old level notification only after seeing the guest advance head.
+/// SK_LOCK serializes the check and drain with all publishers and channel close.
+pub(crate) fn consumed_rx_notification(fd: c_int) -> bool {
+    if SK_ACTIVE_FDS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let _hold = Hold::new(&SK_LOCK);
+    // SAFETY: SK_LOCK keeps the channel and its ring mapping live. The guest
+    // publishes its read position through ring_head, as in publish_rx.
+    unsafe {
+        let Some(ch) = (*SK_CHANNELS.get()).iter().find(|c| c.chan_fd == fd) else {
+            return false;
+        };
+        let ring = ch.ring_ptr(ch.rx_ring_off);
+        let head = AtomicU32::from_ptr(&raw mut (*ring).ring_head).load(Ordering::Acquire);
+        let tail = AtomicU32::from_ptr(&raw mut (*ring).ring_tail).load(Ordering::Acquire);
+        if head != tail || head >= ch.rx_slots {
+            return false;
+        }
+        let st = ch.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if st.defunct || !st.rx_queue.is_empty() {
+            return false;
+        }
+        st.clear_rx_locked(fd);
+        true
+    }
+}
 static SK_UUID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn refresh_sk_active_count() {
@@ -3726,6 +3755,11 @@ mod tests {
         for &(cmd, expected_op) in startup_cmds {
             send_cmd(cmd, tx_ring);
             let batch = wait_and_read_batch(rx_ring, expected_op == 0x0c03);
+            if expected_op == 0x1001 {
+                assert!(poll_readable(chan_fd, 0));
+                assert!(consumed_rx_notification(chan_fd));
+                assert!(!poll_readable(chan_fd, 0));
+            }
             assert_eq!(batch.len(), 1, "expected exactly 1 event for opcode {expected_op:#06x} (diag ACLs filtered)");
             let ev_pkt = &batch[0];
             assert_eq!(ev_pkt[0], H4_EVENT);

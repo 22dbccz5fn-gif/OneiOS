@@ -237,8 +237,10 @@ Host validation passed 243 iKernel tests with the command above, including the
 Boot 31 sequence and exact power frames through wake. From `runtime/`,
 `cargo test -p onebridges --lib brightness:: -- --test-threads=1` passed 15 tests
 and `cargo test -p xnuhost --lib ikernel_host:: -- --test-threads=1` passed 218.
-Not booted. Stage the updated iKernel,
-verify that Always On Display in Settings > Display & Brightness retains both choices
+On S24 Ultra Boot 32, the 1 Hz request remained active from 318062.265 to 318087.714,
+when a power-key wake restored the 120 Hz request. GPU scanout recorded three frames in
+22.29 seconds and KGSL returned to 231 MHz. Physical panel refresh remains unmeasured.
+Verify that Always On Display in Settings > Display & Brightness retains both choices
 after reopening, then lock with each choice. With AOD enabled and eligible, check for
 sustained `panel power aod (dimmed), refresh 1 Hz` and the OLED dim cap until wake.
 On wake, check for `AOTEnable -> display power ON` and the normal 120 Hz request.

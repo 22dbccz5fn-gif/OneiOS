@@ -52,6 +52,10 @@ stages them), `oneios-audio` (dynamic: the NDK's libaaudio), `fake-hal` (the sta
 
 ## Into xnuhost (bridges -> booter)
 
+The native Skywalk read filter checks for slots consumed directly in shared memory.
+Once the ring and pending queue are both empty it drains the stale notification under
+the channel lock before rearming the read filter. A defunct channel still delivers EOF.
+
 The Bluetooth bridge clears its connection and LE state on successful HCI Reset completion.
 The hosted Wonder bridge reserves queue space for an AWDL disable command during saturation,
 while bridge shutdown takes priority over queued commands.

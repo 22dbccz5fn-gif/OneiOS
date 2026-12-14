@@ -5902,3 +5902,18 @@ Host tests covered group activation, control replay, partial socket writes
 and focus mapping. Phone acceptance requires mode 5 and role 1 streaming,
 front and rear switches, roles 3 through 5, focus on near and far subjects,
 exposure response and a saved still. Sensor limits are lens-specific.
+
+### S24 Ultra Boot 32 Bluetooth and idle load
+
+Two bluetoothd threads together occupied most of a core. A one-second simpleperf sample
+recorded 20,607 context switches. The level-triggered epoll registration included Skywalk
+channel 14. The kqueue event counter on fd 17 passed four million while LE traffic was
+sparse. Direct reads can advance the mapped ring head without an explicit receive sync.
+The native read filter now drains a stale wake byte when the guest has consumed the ring,
+with no queued packets and no disconnect. The host regression exercises a direct read
+followed by another HCI response. Check Bluetooth CPU and LE reports together on the phone.
+
+The independent recovery watchers measured 63.5 percent of one core on Boot 31 and
+13.7 percent in a Boot 32 sample. The sample windows differ. The native key reader was
+active on both volume devices on Boot 32. Recovery to One UI and the physical chord
+should be checked separately.

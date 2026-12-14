@@ -1389,6 +1389,11 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
         }
         EVFILT_READ | EVFILT_WRITE => {
             let fd = k.kev.ident as c_int;
+            if k.kev.filter == EVFILT_READ && k.kev.flags & EV_EOF == 0 && crate::bt::consumed_rx_notification(fd) {
+                k.active = false;
+                epoll_arm(i);
+                return false;
+            }
             let mut avail: c_int = 0;
             // SAFETY: FIONREAD writes an int; getsockopt writes at most len bytes.
             unsafe {

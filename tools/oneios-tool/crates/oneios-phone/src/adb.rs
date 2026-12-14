@@ -82,7 +82,7 @@ impl Adb {
         Ok(Adb { program, serial: name, direct_root: AtomicBool::new(false) })
     }
 
-    fn adb(&self) -> Command {
+    pub(crate) fn adb(&self) -> Command {
         let mut c = Command::new(&self.program);
         c.arg("-s").arg(&self.serial);
         c

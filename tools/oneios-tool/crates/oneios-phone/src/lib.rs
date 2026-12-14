@@ -146,9 +146,8 @@ pub enum Command {
         #[arg(long, value_name = "DIR", default_value = "phone-hw")]
         out: String,
     },
-    /// The staged runtime's wifictl as root beside One UI (docs/hardware.md 4a): `p2p` (read only: every radio, Google's
-    /// Wonder radio, the verdicts for AirDrop) and `wonder` (a session on Wonder's raw 802.11 path beside wlan0, AWDL's
-    /// frames counted, everything closed after it and wlan0's link checked)
+    /// Wi-Fi checks as root. Bonjour checks multicast and optionally browses through native iOS.
+    /// The staged wifictl provides p2p and wonder (docs/hardware.md 4a).
     Wifi {
         #[command(subcommand)]
         command: WifiCommand,
@@ -407,6 +406,18 @@ pub enum TouchCommand {
 
 #[derive(clap::Subcommand)]
 pub enum WifiCommand {
+    /// Read wlan0 mDNS memberships and wildcard UDP 5353 counts. No browse unless requested.
+    Bonjour {
+        /// Ask native iOS mDNSResponder to browse AirPlay and RAOP on en0
+        #[arg(long)]
+        browse: bool,
+        /// Browse window in seconds (1 to 30, default 5)
+        #[arg(long, requires = "browse", value_parser = clap::value_parser!(u64).range(1..=30))]
+        seconds: Option<u64>,
+        /// Match an exact receiver name locally. Repeat for more names. Output uses one-based indices.
+        #[arg(long, requires = "browse", value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        receiver: Vec<String>,
+    },
     /// `wifictl p2p`: every radio and interface, the Wonder block, the verdicts, Wonder's files (read only), then a summary
     P2p {
         /// The station whose radio the verdicts are for
@@ -697,6 +708,9 @@ pub fn main(cli: Cli) -> i32 {
         Command::Pen { command: TouchCommand::Wake } => Adb::connect(serial).and_then(|adb| session::pen_wake(&adb)),
         Command::Cpu { trace, out } => Adb::connect(serial).and_then(|adb| cpu::cpu(&adb, trace, out.as_deref())),
         Command::Hw { out } => Adb::connect(serial).and_then(|adb| hw::hw(&adb, &out)),
+        Command::Wifi { command: WifiCommand::Bonjour { browse, seconds, receiver } } => {
+            Adb::connect(serial).and_then(|adb| wifi::bonjour::run(&adb, browse, seconds.unwrap_or(5), &receiver))
+        }
         Command::Wifi { command: WifiCommand::P2p { station, save } } => {
             Adb::connect(serial).and_then(|adb| wifi::p2p(&adb, &station, &save))
         }

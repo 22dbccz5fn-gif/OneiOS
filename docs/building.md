@@ -983,6 +983,8 @@ For an existing native V54 root, run the rebuilt `oneios-tool phone ikernel sync
 It clears the old disables and restores missing `duetexpertd` and `mobileassetd` jobs for PosterBoard
 and `passd` and `financed` for [Passbook widgets](userland.md#native-passbook-widget-services).
 It uses `System/Library/xpc/launchd.plist.orig` with either cellular setting. If both a job and its backup
+With `native-cellular=1`, the same sync restores missing CallKit listeners on demand.
+Re-run sync after changing cellular policy.
 are missing, prepare a fresh root. A runtime-only copy leaves the old launchd policy in place.
 
 To install the OneiOS companion on an existing native V54 root, build the guest app and sync it

@@ -32,7 +32,8 @@ fn native_on_demand_services() -> Vec<&'static str> {
 }
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
-const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER];
+const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
+const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD];
 
 pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
@@ -145,7 +146,7 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Cellular / Telephony / FaceTime / iMessage / Voicemail.
     COMMCENTER,
     COMMCENTER_MOBILE_HELPER,
-    "com.apple.telephonyutilities.callservicesd",
+    CALLSERVICESD,
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
     "com.apple.identityservicesd",
@@ -448,7 +449,9 @@ fn restore_pruned_jobs(cache: &Path, original: &Path, on_demand: &[&str], native
         for (key, mut job) in stock_jobs {
             let Some(spec) = job.as_dictionary_mut() else { continue };
             let Some(label) = spec.get("Label").and_then(Value::as_string) else { continue };
-            if on_demand.contains(&label) {
+            // Leave the radio's normal boot triggers intact. CallKit only needs
+            // the stock Mach listeners when a client asks for a call service.
+            if on_demand.contains(&label) || (native_cellular && label == CALLSERVICESD) {
                 make_on_demand(spec);
             } else if !native_cellular || !CELLULAR_DISABLED_LABELS.contains(&label) {
                 continue;
@@ -847,6 +850,16 @@ mod tests {
                 ("cellular.plist", dict([("Label", s(COMMCENTER)), ("RunAtLoad", b(true))])),
                 ("noncellular.plist", dict([("Label", s(COMMCENTER))])),
                 ("helper.plist", dict([("Label", s(COMMCENTER_MOBILE_HELPER))])),
+                (
+                    "calls.plist",
+                    dict([
+                        ("Label", s(CALLSERVICESD)),
+                        ("RunAtLoad", b(true)),
+                        ("KeepAlive", b(true)),
+                        ("LaunchEvents", dict([])),
+                        ("MachServices", dict([("com.apple.callkit.service", b(true))])),
+                    ]),
+                ),
                 ("unrelated.plist", dict([("Label", s("com.apple.voicemail.vmd"))])),
             ]),
         )]);
@@ -854,6 +867,11 @@ mod tests {
         let cache = xpc.join("launchd.plist");
         write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
 
+        sync_ikernel_daemons(root, false).unwrap();
+        assert!(!parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap()["LaunchDaemons"]
+            .as_dictionary()
+            .unwrap()
+            .contains_key("calls.plist"));
         for native_cellular in [false, true, true, false] {
             sync_ikernel_daemons(root, native_cellular).unwrap();
             let disabled = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
@@ -865,7 +883,11 @@ mod tests {
         }
         let cache = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
         let jobs = cache["LaunchDaemons"].as_dictionary().unwrap();
-        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(
+            jobs["calls.plist"],
+            dict([("Label", s(CALLSERVICESD)), ("MachServices", dict([("com.apple.callkit.service", b(true))]))])
+        );
         assert_eq!(
             jobs["cellular.plist"],
             stock.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()["cellular.plist"]

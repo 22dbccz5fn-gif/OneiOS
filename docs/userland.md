@@ -1203,3 +1203,15 @@ aside, then move the saved extension back under the native root's
 
 On Boot 30 the system rebuilt five descriptors and all five identifier files. The repeated
 assertion stopped through a power-key test. A separate chronod abort preceded first scanout.
+
+### Native cellular call services
+
+The Boot 33 launchd cache retained CommCenter but omitted the stock 24B156
+`com.apple.telephonyutilities.callservicesd` job. This removed `com.apple.callkit.service`
+and the phone call controller listeners. With `native-cellular=1`, run
+`oneios-tool phone ikernel sync-v54` while iOS is stopped to restore the missing
+job from the original cache without its launch events, keep-alive or automatic start.
+The disabled policy applies again after syncing with cellular off. The migration
+test covers both settings, a repeat sync and listener preservation. The updated
+cache was staged for Boot 34. Listener availability alone proves neither modem
+startup nor a working call.

@@ -2540,6 +2540,22 @@ native test covers immediate and deferred signals for both listener classes. On 
 and stop Screen Recording repeatedly and confirm the saved video plays and BackBoard stays alive.
 See [iDroid #1326](https://github.com/tiann/iDroid/pull/1326).
 
+### Native 10-bit HEVC surfaces
+
+iKernel preserves the start of each IOSurface plane's backing and the offset of its visible pixels,
+including explicit zero backing offsets. Layout checks protect both the declared plane sizes and the
+visible rows from short or overlapping allocations. For a non-planar surface, the lock reply
+preserves its visible offset while scanout still requires a zero-offset layout.
+
+Reims imports format 505 as a 16-bit luma plane and an interleaved 16-bit chroma plane only for
+two-plane `x420` (video range) or `xf20` (full range) surfaces. It uses the IOSurface matrix for
+BT.601, BT.709, or BT.2020 and uses BT.601 when the matrix is absent. Metal's shader lowering
+subtracts positive green chroma contributions to avoid the incorrect signed multiplication seen
+with the Adreno 830 vendor driver. Devices lacking second-plane texture support keep the
+existing refusal. This backport does not change the separate MediaCodec decode bridge's NV12 output.
+Phone validation needs a visible Main10 video with reference colors and a lock/wake cycle during playback.
+See [iDroid #1310](https://github.com/tiann/iDroid/pull/1310).
+
 ### Native ikernel KGSL idle boost
 
 Boot 21 on the Galaxy S24 Ultra showed 200 panel flips per ten seconds during a quiet screen, while backboardd used

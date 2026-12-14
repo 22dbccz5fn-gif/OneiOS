@@ -6,8 +6,7 @@
 //! with host counts for CPUs and memory, and the device and system of the root (identity.h).
 
 use core::ffi::{c_int, c_void, CStr};
-use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::OnceLock;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 
 use crate::bsd_if::net_mib;
 use crate::bsd_net::resolve4;
@@ -39,18 +38,32 @@ struct Entry {
 }
 
 pub(crate) fn ncpu() -> c_int {
-    static CPUS: OnceLock<c_int> = OnceLock::new();
+    static CPUS: AtomicI32 = AtomicI32::new(0);
+    let cached = CPUS.load(Ordering::Relaxed);
+    if cached > 0 {
+        return cached;
+    }
     // SAFETY: sysconf has no precondition.
-    *CPUS.get_or_init(|| unsafe { (libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int).max(1) })
+    let count = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) as c_int };
+    if count > 0 {
+        CPUS.store(count, Ordering::Relaxed);
+    }
+    count.max(1)
 }
 pub(crate) fn memsize() -> i64 {
-    static RAM_BYTES: OnceLock<i64> = OnceLock::new();
-    // SAFETY: fills si.
-    *RAM_BYTES.get_or_init(|| unsafe {
+    static RAM_BYTES: AtomicI64 = AtomicI64::new(0);
+    let cached = RAM_BYTES.load(Ordering::Relaxed);
+    if cached > 0 {
+        return cached;
+    }
+    // SAFETY: sysinfo fills a valid stack allocation.
+    let total = unsafe {
         let mut si: libc::sysinfo = core::mem::zeroed();
         libc::sysinfo(&mut si);
         si.totalram as i64 * si.mem_unit as i64
-    })
+    };
+    RAM_BYTES.store(total, Ordering::Relaxed);
+    total
 }
 
 fn str(s: &'static CStr) -> Value {

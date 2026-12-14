@@ -2643,6 +2643,7 @@ fn cpu_picture(surface: &SwapSurface) -> Option<hostlink::Picture> {
     if !(1..=8192).contains(&w)
         || !(1..=8192).contains(&h)
         || lay.plane_count != 0
+        || lay.offset != 0
         || lay.element_width != 1
         || lay.element_height != 1
         || lay.bytes_per_row < w * bpp
@@ -2669,6 +2670,9 @@ struct SwapResult {
 
 fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     let Some(surface) = swap.surface.as_mut() else { return SwapResult::default() };
+    if surface.layout.offset != 0 {
+        return SwapResult::default();
+    }
     let mut result = SwapResult { gpu_attempted: by_host, ..Default::default() };
     if by_host {
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
@@ -5214,6 +5218,7 @@ fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
     p.width = num_of(&d, b"IOSurfaceWidth");
     p.height = num_of(&d, b"IOSurfaceHeight");
     p.bytes_per_row = num_of(&d, b"IOSurfaceBytesPerRow");
+    p.offset = num_of(&d, b"IOSurfaceOffset");
     p.alloc_size = num_of(&d, b"IOSurfaceAllocSize");
     p.pixel_format = num_of(&d, b"IOSurfacePixelFormat") as u32;
     p.cache_mode = num_of(&d, b"IOSurfaceCacheMode") as u32;
@@ -5230,7 +5235,11 @@ fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
                 p.plane_count += 1;
                 o.width = num_of(pl, b"IOSurfacePlaneWidth");
                 o.height = num_of(pl, b"IOSurfacePlaneHeight");
-                o.offset = num_of(pl, b"IOSurfacePlaneOffset");
+                o.base = pl.get(b"IOSurfacePlaneBase").filter(|v| v.t == T::kNumber).map(Value::integer);
+                o.offset = pl
+                    .get(b"IOSurfacePlaneOffset")
+                    .filter(|v| v.t == T::kNumber)
+                    .map_or(o.base.unwrap_or(0), Value::integer);
                 o.bytes_per_row = num_of(pl, b"IOSurfacePlaneBytesPerRow");
                 o.size = num_of(pl, b"IOSurfacePlaneSize");
                 o.bytes_per_element = num_of(pl, b"IOSurfacePlaneBytesPerElement") as u16;
@@ -6965,6 +6974,8 @@ mod tests {
         assert!(cpu_picture(&surface).is_none());
         surface.layout.plane_count = 0;
         assert!(cpu_picture(&surface).is_some());
+        surface.layout.offset = 256;
+        assert!(cpu_picture(&surface).is_none());
         surface.layout = layout;
         let swap = Swap { surface: Some(surface), ..Default::default() };
         assert!(swap.ready_to_wait() && swap.needs_worker(true));
@@ -7004,12 +7015,28 @@ mod tests {
             Value { t: T::kNumber, num: 2532.0_f32.to_bits() as u64, bits: 31, ..Default::default() },
         );
         set_prop(&mut d, b"IOSurfaceBytesPerElement", make_num(4, 32));
+        set_prop(&mut d, b"IOSurfaceOffset", make_num(128, 32));
         let bin = serialize(&d);
         let mut props = iosurface::Props::default();
         assert!(surface_props(&bin, &mut props));
         assert_eq!(props.width, 1170);
         assert_eq!(props.height, 2532);
         assert_eq!(props.bytes_per_element, 4);
+        assert_eq!(props.offset, 128);
+
+        let mut explicit_zero = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneBase", make_num(0, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneOffset", make_num(256, 32));
+        let mut default_origin = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut default_origin, b"IOSurfacePlaneBase", make_num(1024, 32));
+        set_prop(
+            &mut d,
+            b"IOSurfacePlaneInfo",
+            Value { t: T::kArray, arr: vec![explicit_zero, default_origin], ..Default::default() },
+        );
+        assert!(surface_props(&serialize(&d), &mut props));
+        assert_eq!((props.planes[0].base, props.planes[0].offset), (Some(0), 256));
+        assert_eq!((props.planes[1].base, props.planes[1].offset), (Some(1024), 1024));
     }
 
     #[test]

@@ -275,12 +275,33 @@ the earlier standalone protocol/policy crates written before `xnuhost --mode ike
   [AppleIPAppender startup fix](https://github.com/akshaynexus/OneiOS/commit/9e268b6b). The PDP helper
   opened its user client and the modem bridge logged a guest connection after `PowerOnModem`. The first
   87 seconds from xnuhost startup contained zero CommCenter faults. Scanout continued past the previous
-  91-flip stall, reaching 1,102 flips in one 10-second sample and multiple 120 FPS one-second samples with
-  zero recorded drops in those windows. The updated executable passed 206 iKernel host tests and built
+  91-flip stall. The complete capture contains two consecutive 10-second windows with 1,201 flips
+  each and no recorded drops. During the first, a periodic reading showed 70.2 °C SoC, 44.3 °C case,
+  and 415% host CPU across eight cores. Other parts of the session reached 97.7 °C SoC and 46.3 °C
+  case, and several present calls exceeded 50 ms without a KMS drop in the same samples. The updated
+  executable passed 206 iKernel host tests and built
   for Android ARM64. The owner confirmed the iOS screen, the Lock Screen clock, and telemetry in the
   OneiOS app. Hands-on testing also showed display flashes, a lock-button crash in SpringBoard and
   backboardd, a cellular error, and a rear-camera regression.
 - The app and release entry points still default to hosted XNU (`engine=xnu`).
+
+Boot 23 exercised the native Bluetooth controller with BLE advertisements, speaker PCM, haptic
+effects, gyroscope readings and both landscape orientations. Native Wi-Fi association and DHCP
+were also recorded in Boot 21. The Boot 23 S Pen reader and digitizer registered, with no sample
+in the capture. Bluetooth audio, pen pressure/hover on the updated build, and iPhone AirDrop
+transfers remain unverified. Native AirDrop still needs the AWDL control and packet path.
+
+### iDroid backports
+
+The native runtime carries selected changes from
+[the upstream comparison through 72f59f75](https://github.com/tiann/iDroid/compare/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889...72f59f7502cefc6462147c0cd76b5abd9d09c43e).
+These include the wallpaper asset policy (#1048), negative DNS answers (#1051), linear lossless
+surfaces (#1050), Metal threadgroup limits (#1132), frame thread selection (#1176), early GPU
+context release (#1188), padded texture synchronization (#1194), ten-bit YCbCr surface rendering
+(#1310), recording event listeners (#1326), and the socket unit and static host-info portions of
+#1362. The newer changes passed
+host tests or Android builds and still need on-phone validation. iDroid's Android
+SurfaceFlinger pacing does not apply to the native KMS display path.
 
 ## Maintainer handoff
 

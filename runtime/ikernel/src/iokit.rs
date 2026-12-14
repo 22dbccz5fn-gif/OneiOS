@@ -6565,7 +6565,6 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     };
                     // SAFETY: g_panel_on is allocated in shared memory by init_panel_power().
                     unsafe { &**g_panel_on.get() }.store(on, Ordering::Release);
-                    hostlink::power_mode(mode);
                     crate::brightness::on_display_power_mode(mode);
                     if !on {
                         swaps_blank();

@@ -1708,39 +1708,30 @@ fn on_aot_enabled(enabled: bool, source: &CStr) {
 /// Notifies brightness state of an `IOMobileFramebuffer` `RequestPowerChange` transition (selector 12).
 ///
 /// `mode` is `DISPLAY_POWER_OFF` (0), `DISPLAY_POWER_ON` (1), or `DISPLAY_POWER_AOD` (2).
+/// Sends the same effective state to the panel and brightness drivers.
 /// Clears the resend-dedup cache (matching `obl_sent_stale` in `OneiOSBacklight.cpp`) so the next level after display
 /// wake is always transmitted to the host.
 pub fn on_display_power_mode(mode: u8) {
     let req_mode = mode.min(DISPLAY_POWER_AOD);
     let sh = shared_ptr();
     // SAFETY: sh points to valid Shared; guarded by shm::Lock.
-    let (effective_mode, sync_hostlink_aod) = unsafe {
+    let effective_mode = unsafe {
         let _hold = shm::Hold::new(&(*sh).lock);
-        let (eff, sync_aod) = match req_mode {
+        let eff = match req_mode {
             DISPLAY_POWER_OFF => {
                 (*sh).aot_enabled = false;
-                (DISPLAY_POWER_OFF, false)
+                DISPLAY_POWER_OFF
             }
-            DISPLAY_POWER_AOD => (DISPLAY_POWER_AOD, false),
-            _ => {
-                // QuartzCore 24B156 keeps `RequestPowerChange(1)` while driving AOD via `AOTEnable` /
-                // `SetParameter(20)`. Preserve AOD if `aot_enabled` is asserted and re-assert `hostlink::power_mode(2)`
-                // so a concurrent `RequestPowerChange(1)` does not knock the host panel out of 1 Hz AOD.
-                if (*sh).aot_enabled {
-                    (DISPLAY_POWER_AOD, true)
-                } else {
-                    (DISPLAY_POWER_ON, false)
-                }
-            }
+            // QuartzCore can keep RequestPowerChange(1) while AOTEnable requests AOD.
+            DISPLAY_POWER_ON if (*sh).aot_enabled => DISPLAY_POWER_AOD,
+            _ => req_mode,
         };
         (*sh).power_mode = eff;
         (*sh).display_on = eff != DISPLAY_POWER_OFF;
         (*sh).sent_valid = false;
-        (eff, sync_aod)
+        eff
     };
-    if sync_hostlink_aod {
-        crate::hostlink::power_mode(DISPLAY_POWER_AOD);
-    }
+    crate::hostlink::power_mode(effective_mode);
     send_power_wire(effective_mode);
 }
 

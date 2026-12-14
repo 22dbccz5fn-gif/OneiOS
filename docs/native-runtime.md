@@ -182,6 +182,10 @@ for iPhone18,2 and iPhone19,4. The repair is in memory and preserves explicit va
 including zero. It leaves SpringBoard preferences, host OLED detection, brightness
 limits and thermal protection unchanged.
 
+When QuartzCore requests normal panel power during active AOD, the iKernel bridge resolves
+the effective mode before notifying the panel and brightness drivers. Both receive dimmed AOD
+directly, avoiding an intervening 120 Hz request from the IOMFB handler.
+
 Boot 23 requested 1 Hz at 305908.671 and returned to 120 Hz at 305908.673, before
 the lock crash. All seven `AOTEnable` entries in the pre-return log were followed by
 `IOMFB.set_parameter(AOT) -> display power ON` within 3 ms. These transitions also

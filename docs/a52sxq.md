@@ -15,7 +15,7 @@ Read-only ADB snapshot, 2026-12-14, on the owner's rooted Samsung SM-A528B:
 | CPU | CPUs 0-3 Cortex-A55 (`MIDR 0x412fd050`); CPUs 4-7 Cortex-A78 (`MIDR 0x411fd411`); ARMv8.2 feature string has LSE, RCpc and FP16, but no PAC flags |
 | RAM | `MemTotal` 5,490,628 kB; `SwapTotal` 8,388,604 kB on Android; idle `MemAvailable` samples 2.64-2.73 GiB; CMA total 292 MiB |
 | Display | `card0-DSI-1` connected, 1080x2400@120 and @60 `cmdHS`; backlight max 486 |
-| Touch and keys | `sec_touchscreen`, 0-4095 X/Y, 10 multitouch slots; `qpnp_pon` power/volume-down and `gpio-keys` volume-up |
+| Touch and keys | Linux input name `sec_touchscreen`, 0-4095 X/Y, 10 multitouch slots; sanitized live DT identifies `stm,stm_ts` at I²C `0x49` (FTS5CU56A family); `qpnp_pon` power/volume-down and `gpio-keys` volume-up |
 | GPU | `Adreno642Lv1`, `/dev/kgsl-3d0`; `/dev/dri/renderD128` and `/dev/dri/card0` are present. No `/dev/udmabuf` was reported. 3D remains unverified. |
 | Storage | `/data` had about 29.9 GiB free when checked. No Windows or ESP partition contents were read. |
 
@@ -23,7 +23,7 @@ The raw `oneios-tool phone hw` files stay in ignored `out/port-baseline/`; they 
 
 ## Latest read-only phone check
 
-On 2026-12-14, ADB reconnected to a rooted custom recovery environment (`SAMSUNG_a52sxq`, Android 12, `eng/test-keys`), not the normal Android 17 / One UI system in the earlier baseline. `/data` was mounted read/write by recovery. No phone files or partitions were written, and no Windows or ESP contents were read. Resume hosted checks after the phone is available in normal Android.
+On 2026-12-14, ADB reconnected to a rooted custom recovery environment (`SAMSUNG_a52sxq`, Android 12, `eng/test-keys`), not the normal Android 17 / One UI system in the earlier baseline. `/data` was mounted read/write by recovery. An explicit `adb reboot system` returned to the same recovery ADB state. No phone files or partitions were written, and no Windows or ESP contents were read. Resume hosted checks after the phone is available in normal Android.
 
 ## Host build blocker
 

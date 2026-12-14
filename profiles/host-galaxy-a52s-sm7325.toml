@@ -52,7 +52,7 @@ guest_frame = "720x1600 @2x, 60 Hz (proposed; not phone-booted)"
 backlight_max = 486
 
 [input]
-touch = "sec_touchscreen (0..4095 X/Y, 10 slots)"
+touch = "sec_touchscreen input node; live DT: stm,stm_ts at I2C 0x49, FTS5CU56A family (0..4095 X/Y, 10 slots)"
 side_keys = "qpnp_pon (power/volume-down), gpio-keys (volume-up)"
 
 [peripherals]

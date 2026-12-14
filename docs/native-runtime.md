@@ -225,6 +225,13 @@ the earlier standalone protocol/policy crates written before `xnuhost --mode ike
     with zero drops or busy commits. The last GPU snapshot showed drained BackBoard and SpringBoard queues.
     CommCenter repeatedly dereferenced a null PDP helper before its first QMUX call. The link between that
     crash and the screen stall remains unverified. One UI returned in place with SELinux enforcing.
+- **Boot #23 on the same S24 Ultra** changed only the iKernel executable, with the
+  [AppleIPAppender startup fix](https://github.com/akshaynexus/OneiOS/commit/9e268b6b). The PDP helper
+  opened its user client and the modem bridge logged a guest connection after `PowerOnModem`. The first
+  87 seconds from xnuhost startup contained zero CommCenter faults. Scanout continued past the previous
+  91-flip stall, reaching 1,102 flips in one 10-second sample and multiple 120 FPS one-second samples with
+  zero recorded drops in those windows. The updated executable passed 206 iKernel host tests and built
+  for Android ARM64. The session was left open for hands-on testing.
 - The app and release entry points still default to hosted XNU (`engine=xnu`).
 
 ## Maintainer handoff

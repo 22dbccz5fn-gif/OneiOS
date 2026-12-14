@@ -643,6 +643,10 @@ fn ro_bind(paths: &[String]) -> i32 {
 /// The program (main.c's main): the exit code.
 pub fn main() -> i32 {
     let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if argv.get(1).map(String::as_str) == Some("--volume-hold") {
+        return crate::volume_hold::main(&argv[2..]);
+    }
     // --prop-wait: the OneOS stop loop's wait on Android's properties (propwait.rs), before anything of a session.
     if argv.get(1).map(String::as_str) == Some("--prop-wait") {
         return crate::propwait::main(&argv[2..]);

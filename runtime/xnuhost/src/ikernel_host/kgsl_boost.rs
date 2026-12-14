@@ -288,6 +288,8 @@ struct State {
     stop: bool,
     hold_until_ns: u64,
     last_frame_ns: u64,
+    /// Beginning of a sustained fast stream. A compositor can flip at 120 Hz even at rest.
+    fast_since_ns: u64,
     /// The last touch (or panel wake), for telling an interactive burst from untouched idle ticks.
     last_input_ns: u64,
     /// The watchdog is to refresh [`UiClamp`]'s thread list (an event while active, at most once every five seconds).
@@ -317,6 +319,14 @@ struct Inner {
     write_failed: AtomicBool,
     state: Mutex<State>,
     wake: Condvar,
+}
+
+impl State {
+    fn steady(&self, now_ns: u64) -> bool {
+        self.fast_since_ns != 0
+            && now_ns.saturating_sub(self.fast_since_ns) >= 2_000_000_000
+            && now_ns.saturating_sub(self.last_frame_ns) <= SMOOTH_FRAME_GAP_NS
+    }
 }
 
 impl Inner {
@@ -476,7 +486,13 @@ impl Inner {
             st.last_frame_ns = now_ns;
             let gap = if prev != 0 { now_ns.saturating_sub(prev) } else { u64::MAX };
             let recent_input = st.last_input_ns != 0 && now_ns.saturating_sub(st.last_input_ns) <= INPUT_RECENT_NS;
-            let animated = gap <= SMOOTH_FRAME_GAP_NS || (recent_input && gap <= INPUT_FRAME_GAP_NS);
+            if recent_input || gap > SMOOTH_FRAME_GAP_NS {
+                st.fast_since_ns = 0;
+            } else if st.fast_since_ns == 0 {
+                st.fast_since_ns = now_ns;
+            }
+            let animated =
+                (gap <= SMOOTH_FRAME_GAP_NS && !st.steady(now_ns)) || (recent_input && gap <= INPUT_FRAME_GAP_NS);
             if !animated {
                 // An isolated or slow unattended flip may come from a saturated GPU or a quiet compositor tick.
                 // Check GPU use on the watchdog, including at active hold expiry.
@@ -509,7 +525,7 @@ impl Inner {
             }
         };
         if probe_sync {
-            if self.sysfs.gpu_busy_pct().is_some_and(|p| p >= BUSY_KEEP_PCT) {
+            if self.busy_enough(now_ns, false) {
                 let arm_now = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.stop || !st.display_on {
@@ -544,6 +560,7 @@ impl Inner {
                 st.pending_busy_probe = false;
                 st.hold_until_ns = 0;
                 st.last_frame_ns = 0;
+                st.fast_since_ns = 0;
                 st.last_input_ns = 0;
                 if self.async_sysfs {
                     self.wake.notify_one();
@@ -574,6 +591,19 @@ impl Inner {
         due
     }
 
+    fn busy_enough(&self, now_ns: u64, active: bool) -> bool {
+        let steady = self.state.lock().unwrap_or_else(|e| e.into_inner()).steady(now_ns);
+        // Boot 31 kept a peak floor at just 14% busy indefinitely. On a continuous
+        // stream let the governor choose the clock, with hysteresis for the higher
+        // busy percentage at lower clocks. Touch and wake always bypass this.
+        let threshold = match (steady, active) {
+            (true, true) => 20,
+            (true, false) => 70,
+            _ => BUSY_KEEP_PCT,
+        };
+        self.sysfs.gpu_busy_pct().map_or(steady && active, |p| p >= threshold)
+    }
+
     fn watchdog_step(&self, now_ns: u64) -> Option<Option<Duration>> {
         // Off-hot-path busy probe queued by a slow/first frame while idle: lifts a saturated GPU off 231 MHz
         // without ever blocking `xh-ik-scanout` on sysfs I/O.
@@ -582,7 +612,7 @@ impl Inner {
             let probe = std::mem::take(&mut st.pending_busy_probe);
             probe && !st.stop && st.display_on && !st.want_active
         };
-        if do_busy_probe && self.sysfs.gpu_busy_pct().is_some_and(|p| p >= BUSY_KEEP_PCT) {
+        if do_busy_probe && self.busy_enough(now_ns, false) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.stop && st.display_on {
                 st.want_active = true;
@@ -595,7 +625,7 @@ impl Inner {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             !st.stop && st.want_active && st.display_on && st.active && now_ns >= st.hold_until_ns
         };
-        if expiring && self.sysfs.gpu_busy_pct().is_some_and(|p| p >= BUSY_KEEP_PCT) {
+        if expiring && self.busy_enough(now_ns, true) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.stop && st.display_on && st.want_active && now_ns >= st.hold_until_ns {
                 st.hold_until_ns = now_ns.saturating_add(self.hold_ns);
@@ -657,7 +687,7 @@ impl KgslBoost {
         match kgsl {
             Some((floors, floor, touch_wake_ok)) => {
                 logi!(
-                    "ikernel: gpu boost: KGSL min_pwrlevel floor {} MHz (idx {}, warm idx {}, hot idx {}, orig {}, hold {} ms, untouched flips <= {} ms apart or busy >= {}% keep it, touch_wake={}, ui uclamp {})",
+                    "ikernel: gpu boost: KGSL min_pwrlevel floor {} MHz (idx {}, warm idx {}, hot idx {}, orig {}, hold {} ms, bursts <= {} ms apart, busy >= {}% or steady 20/70%, touch_wake={}, ui uclamp {})",
                     floor.freq_hz / 1_000_000,
                     floors.boost_idx,
                     floors.warm_idx,
@@ -723,6 +753,7 @@ impl KgslBoost {
                 stop: false,
                 hold_until_ns: 0,
                 last_frame_ns: 0,
+                fast_since_ns: 0,
                 last_input_ns: 0,
                 ui_refresh: false,
                 busy_extensions: 0,
@@ -1732,6 +1763,18 @@ mod tests {
         // A return to fast flips boosts immediately even without touching the display.
         boost.inner.on_frame_at(3_528_000_000);
         assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1]);
+
+        busy.store(14, Ordering::Relaxed);
+        for tick in 1..=420 {
+            boost.inner.on_frame_at(3_528_000_000 + tick * 8_333_333);
+        }
+        assert!(boost.inner.watchdog_step(7_028_000_000).unwrap().is_none());
+        assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1, 13]);
+        busy.store(45, Ordering::Relaxed);
+        boost.inner.on_frame_at(7_036_000_000);
+        assert_eq!(writes.lock().unwrap().len(), 4);
+        boost.inner.arm_at(7_037_000_000, true);
+        assert_eq!(*writes.lock().unwrap(), vec![1, 13, 1, 13, 1]);
     }
 
     #[test]

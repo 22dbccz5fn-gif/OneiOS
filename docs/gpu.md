@@ -2609,10 +2609,13 @@ Boot 21 on the Galaxy S24 Ultra showed 200 panel flips per ten seconds during a 
 about 25 ms of GPU time per second. These 20 Hz flips renewed the hold, which kept both the KGSL floor and UI CPU
 clamp elevated and triggered recurring thread scans.
 
-The ikernel hold now accepts unattended flip gaps of at most 25 ms, and gaps of at most 250 ms within 500 ms of touch
-or panel wake. A slower unattended flip can still start a boost through the watchdog's GPU busy check. At hold expiry,
-GPU busy of at least 10 percent extends it. Low-load 20 Hz flips now let the hold expire and release the floor and
-CPU clamp. Active thread scans are spaced at least five seconds apart. The thermal limits are unchanged.
+The ikernel hold accepts unattended bursts with flip gaps of at most 25 ms, and gaps of at most 250 ms within
+500 ms of touch or panel wake. A slower unattended flip can still start a boost at 10 percent GPU busy.
+Boot 31 showed continuous 120 Hz redraws holding 1 GHz at 14 percent busy before a drag. After two seconds
+of fast uninterrupted flips without recent input, the watchdog now requires 20 percent busy to extend a hold
+and 70 percent to raise a released floor. This hysteresis accounts for rising utilization at lower clocks.
+Touch and panel wake still boost immediately. KGSL remains free to use peak clocks, and the thermal limits
+are unchanged. Active thread scans are spaced at least five seconds apart.
 
 The host regression replays the 50 ms idle flips and checks GPU and CPU boost release, then restores the boost with a
 fast flip. Phone validation still needs to compare the `ikernel: gpu boost: hold released`, `ikernel: scanout:` and

@@ -436,8 +436,10 @@ its session supervisor and hardware bridge ([docs/booter.md](../docs/booter.md) 
    are as they were at the switch, on the same boot. Then starts One UI's zygote in place.
 4. Any failed check: reboot (the failsafe). A reboot is always a correct way back.
 
-The Volume Up + Volume Down chord is read on the host side with `getevent` (which does not grab), so it
-works whatever xnuhost is doing, as long as xnuhost does not grab that device.
+Independent host-side `getevent` readers watch Volume Up + Volume Down. A separate switch-side
+`xnuhost --volume-hold` helper reads the current key bits twice per second without grabbing the device.
+On error the switch uses its original `getevent -pl` polling and device rediscovery. The switch checks
+the session token again before asking for a return.
 
 ## 6a. USB and adb during a session
 

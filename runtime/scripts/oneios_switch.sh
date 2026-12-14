@@ -11,7 +11,7 @@
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
-#   oneios_switch.sh --keys-poll TOK D.. (internal) the same chord from the keys' state (works under a grab)
+#   oneios_switch.sh --keys-poll TOK [X] D.. (internal) key state via verified xnuhost X or getevent
 #   oneios_switch.sh --feed     (internal) Samsung's software watchdog feeder
 #   oneios_switch.sh --stop-loop X (internal) keeps One UI's zygote (and the takeover's stops) stopped; X: xnuhost, for --prop-wait
 #   oneios_switch.sh --bootui   (internal) the boot screen's stage line, from xnuhost's log
@@ -1800,6 +1800,19 @@ case "$MODE" in
         shift 2
         KS="$CTL/keys"
         reader_start
+        # The verified runtime can sample both devices without forking a
+        # timeout, getevent and awk pipeline every half second. Keep the
+        # event readers independent and fall through on any helper failure.
+        if [ "$1" = "$STAGE/runtime/bin/xnuhost" ]; then
+            reader=$1
+            shift
+            "$reader" --volume-hold "$tok" "$@"
+            if [ "$?" = 42 ]; then
+                cur=""; IFS= read -r cur < "$KS/session" || exit 0
+                [ "$cur" = "$tok" ] || exit 0
+                ask_return "keys: Volume Up + Volume Down down for 3 s (polled)"
+            fi
+        fi
         TMO=""
         command -v timeout >/dev/null 2>&1 && TMO="timeout 2"
         n=0 miss=0 refresh=0
@@ -2174,7 +2187,9 @@ for kd in $KDEVS; do
     "$BB" setsid $SH "$SELF" --keys "$kd" "$KTOK" </dev/null >/dev/null 2>&1 &
     readers=$((readers + 1))
 done
-"$BB" setsid $SH "$SELF" --keys-poll "$KTOK" $KDEVS </dev/null >/dev/null 2>&1 &
+poll_reader=""
+[ "$X" != "$STAGE/runtime/bin/xnuhost" ] || poll_reader=$X
+"$BB" setsid $SH "$SELF" --keys-poll "$KTOK" $poll_reader $KDEVS </dev/null >/dev/null 2>&1 &
 # With One UI's power manager gone nothing would keep the phone awake.
 echo oneios_session > /sys/power/wake_lock 2>/dev/null
 # One UI is stopped only with the way back in place: the watcher, a reader

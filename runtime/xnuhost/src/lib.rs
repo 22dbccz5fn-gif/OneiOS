@@ -75,3 +75,5 @@ pub mod virtio_blk;
 pub mod virtio_gpu;
 /// The virtio input device.
 pub mod virtio_input;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod volume_hold;

@@ -5878,6 +5878,9 @@ on 2026-12-14. The inventory lists two IRadioNetwork slots. The package
 depends on Android's phone process, which is unavailable during native
 takeover. No standalone satellite Binder endpoint was identified.
 This does not verify an NTN subscription or a native satellite transport.
+In One UI after Boot 31, Samsung telephony reported `SUPPORT_SATELLITE` and
+`SUPPORT_SATELLITE_WRITE_MESSAGE` false for both slots, with zero active subscriptions.
+These are observations for that configuration. They do not establish availability with a different carrier.
 
 ### V54 native camera routing on the Galaxy S24 Ultra
 

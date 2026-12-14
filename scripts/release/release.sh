@@ -10,7 +10,7 @@
 #            metal|camera|compat` with output in OUT/guest, its work in out/metal, about 7 minutes after the first),
 #            and again for each other iOS build of METAL_TARGETS (iPhone18,2 24A446: OUT/guest-24A446, the same capture
 #            plug-in and compat shims; each plug-in build is taken from out/release-cache when its inputs are those of an earlier one:
-#            plugin_key, cached_build), then runtime/package.sh VERSION with them as lib/guest/ and lib/guest/<build>/ (METAL_DIR,
+#            plugin_key, cached_build), then oneios-tool build package --with-ikernel VERSION with them as lib/guest/ and lib/guest/<build>/ (METAL_DIR,
 #            CAMERA_DIR, REQUIRE_METAL=1, METAL_MORE_DIRS; METAL_BOOT_ADDON=1: each plug-in plus camera and the compatibility dylibs also as the boot addon kernel/gpuaddon,
 #            kernel/<build>/gpuaddon, which xnuhost gives an image made by an older runtime, issue #86) and the kernels
 #            pinned in kernel/release-kernel.txt (one line
@@ -21,6 +21,8 @@
 #            with output in OUT/guest-a56 (Mesa radeonsi, the Metal layer, the OpenGL ES layer; about
 #            10 minutes the first time, 1.5 GB), as lib/guest/OneiOSRadeonMetal.bundle and OneiOSRadeonGL.bundle beside the
 #            Adreno plug-in (METAL_AMD_DIR, REQUIRE_METAL_AMD=1), runtime.json "metal_a56";
+#            The native GPU stack requires Mesa build tools and the iOS SDK even with --no-metal,
+#            unless IKERNEL_DIR points to a complete prebuilt stack. Check scripts/release/ikernel-members.txt.
 #   apk      app/ as it is checked out (its commit must be on the fork's origin/oneios): the guest app, then
 #            ./gradlew test assembleFullDebug signed with secrets/oneios-debug.keystore, .github/scripts/check-apk.sh,
 #            and the APK's signer must be that key;
@@ -337,6 +339,10 @@ lane_runtime() {
   for b in bin/xnuhost bin/gpuctl; do
     if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; return 1; fi
   done
+  while IFS= read -r b; do
+    [ -f "$d/$b" ] && { [ -s "$d/$b" ] || [[ $b == */wire-version-3 ]]; } ||
+      { echo "missing or empty native runtime member: $b" >&2; return 1; }
+  done < scripts/release/ikernel-members.txt
   runtime/package/elf-check.sh "$d"
   zstd -dc "$a" | tar -t > "$OUT/members.txt"
   if grep -Ev '^(runtime\.json|NOTICE|LICENSE(\.ikernel)?|(bin|lib|scripts)/[^/].*|kernel/([0-9A-Z]+/)?(xnu\.macho(\.build\.json)?|gpuaddon(\.cdhashes)?))$' "$OUT/members.txt"; then

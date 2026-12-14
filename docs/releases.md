@@ -347,21 +347,22 @@ oneios-tool build package 0.1.7-dev                  # -> out/release/oneios-run
 
 ## CI and releases
 
-The "build and release" workflow, `.github/workflows/release.yml`, builds the runtime and app. A separate,
-manual-only `.github/workflows/metal-plugin.yml` builds the Metal plug-in for a selected target. The jobs in
-"build and release" are:
+The "build and release" workflow, `.github/workflows/release.yml`, builds the runtime and app. It calls
+`.github/workflows/metal-plugin.yml` for the native Reims guest. Manual runs of that workflow still build
+the hosted Metal plug-in for a selected target.
 
 ```
 plan ──┬── checks       ubuntu-24.04   submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check (~20s)
        ├── host-tests   ubuntu-24.04   elf-check-test.sh + kernel/runtime/drivers/userland */tests/host.sh
+       ├── reims        xcode-27       signed arm64e guest for the runtime job
        ├── runtime      ubuntu-24.04   runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
        ├── apk          ubuntu-24.04   the OneOS app (submodule app/) and its checks (skipped unless app/ changed or release)
        ├── apk-macos    xcode-27       ./gradlew test of the same app on a Mac (skipped unless app/ changed or release)
        └─────────────── release        needs checks, host-tests, runtime and apk; a tag or a dispatch only
 ```
 
-`checks`, `host-tests`, `runtime`, `apk`, and `apk-macos` start in parallel after `plan` (subject to path filtering).
-The runtime job does not build or download the optional guest plug-ins.
+`checks`, `host-tests`, `reims`, `apk`, and `apk-macos` can start in parallel after `plan` (subject to path filtering).
+`runtime` requires a successful `reims` job. APK-only and docs-only runs skip both.
 
 | Trigger | Builds | Releases |
 |---|---|---|
@@ -380,14 +381,18 @@ The runtime job does not build or download the optional guest plug-ins.
   git (`check-tracked-files.sh`); key runtime, kernel, Metal, and release invariants (`.github/scripts/check-invariants.sh`);
   `bash -n` and `shellcheck -S error`; and `cargo fmt --all --check` across `runtime`, `tools/oneios-tool`,
   `tools/oneios-gui`, and `tools/sapd`.
-- **metal-plugin**: manual-only Xcode 27 build on `xcode-27`. It fetches the pinned public sources, builds
+- **reims** calls `metal-plugin` with `reims_only: true`. Xcode builds and signs the native guest from this checkout's
+  pins and patches. The job checks arm64e and the signature, then uploads only the executable, plist, wire marker and
+  SHA-256 list as `ikernel-reims` for one day. The SDK stays on macOS. Ubuntu verifies those hashes after download
+  and again in the unpacked runtime. The pinned hosted seed excludes Reims so it cannot overwrite this build.
+- **metal-plugin** on manual dispatch uses `xcode-27`. It fetches the pinned public sources, builds
   `NativeAdrenoMetal.bundle` and its `.gpuaddon` sidecar for the selected target, and uploads the bundle, build record,
   check report and build log as a separate artifact. It has no guest image-set input, so it accepts the absence of the
   image-specific linker stubs and uses Xcode's SDK stubs; missing Xcode SDK or linker requirements fail before the build.
   The target must have a checked-in hooks file before any toolchain fetch; a successful run verifies the target marker,
   arm64e binaries, Mach-O check, build record and sidecar, and uploads a SHA-256 manifest. Missing build outputs fail the
   job. It does not publish a release or feed the runtime job.
-- **host-tests** and **runtime**: run in parallel whenever non-app/non-doc paths change (or on a runtime release). Both
+- **host-tests** and **runtime** run whenever non-app/non-doc paths change (or on a runtime release). Both
   cache the pinned NDK (`28.2.13676358`), `~/.rustup`, Cargo workspaces via `Swatinem/rust-cache`, and the pinned
   `external/virglrenderer` + `external/XnuPrelink` checkouts (`scripts/setup/get-references.sh virglrenderer XnuPrelink`),
   and compile with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_RELEASE_DEBUG=0`, and `-p oneios-tool` in
@@ -395,10 +400,13 @@ The runtime job does not build or download the optional guest plug-ins.
   `kernel/tests/host.sh`, and every executable `*/tests/host.sh` (`runtime/tests/host.sh`, `drivers/*/tests/host.sh`,
   `userland/*/tests/host.sh`). **runtime** (`SETUP_QEMU=0`) runs `runtime/package/test.sh`, fetches the kernel
   archives from every pin in `kernel/release-kernel.txt` plus the SHA-256-pinned guest plug-ins defined in
-  `.github/release-guest-pin.txt`, builds the archive via `oneios-tool build package <version>`, verifies `drm2kgsl`,
+  `.github/release-guest-pin.txt`, builds the Android GPU components [as described here](building.md#native-runtime-build-ikernel-and-phone-ikernel),
+  packages with `IKERNEL_DIR="$PWD/out/ikernel" oneios-tool build package --with-ikernel <version>`, verifies `drm2kgsl`,
   `runtime/package/elf-check.sh`, archive members, and `.github/scripts/check-phone-tool.sh <version>`, and uploads the
   `oneios-runtime` artifact (`.tar.zst`, `.sha256`, `.runtime.json`, `oneios-tool-<version>-android-arm64`).
   Both the runtime job and publish job reject missing kernels, Adreno/camera bundles, GPU addons, and A56 Metal/GL.
+  Both also check every native file in `scripts/release/ikernel-members.txt` against the manifest size and SHA-256.
+  The local release script checks the same member list after extraction, including the empty wire marker.
   A new release is uploaded as a draft, then published after remote asset digests have been checked.
   Dispatch with `publish=false` to verify a versioned build without creating a tag or release.
   If `docs/changelogs/v<VERSION>.md` exists, its contents are used in the release notes.
@@ -955,11 +963,11 @@ Options:
   them, and the notes say that an image made on the phone with it composites on the CPU. The Metal build needs the
   iOS cross toolchain and the guest's stubs ([building.md](building.md) section 9: `scripts/setup/ios-toolchain.sh`
   says "ok"); on the build laptop it took 7 minutes on 2026-11-24 with `out/metal` from an earlier build. A runtime
-  that CI builds (`release.yml`) carries only the guest files and GPU sidecars from the maintainer-built,
+  that CI builds (`release.yml`) takes its hosted guest files and GPU sidecars from the maintainer-built,
   checksum-pinned source release. It preserves their build records and notices and records the seed tag and commit
-  in release notes. It does not rebuild guest binaries: after building guest changes on the build machine, point
+  in release notes. CI builds native Reims separately. After building hosted guest changes on the build machine, point
   `.github/release-guest-pin.txt` to that release's tag, runtime archive SHA-256, and manifest commit in that order.
-  Until then, do not list source-only guest changes as shipped in the Actions build.
+  Until then, do not list source-only hosted guest changes as shipped in the Actions build.
 - The Galaxy A56's GPU plug-ins (since 2026-11-25; [a56-gpu.md](a56-gpu.md) 6) go beside the Adreno one: built from HEAD
   in the runtime lane (`userland/metal-amd/build.sh all` and `air/build.sh plugin` with `METAL_AMD_OUT=OUT/guest-a56`: Mesa
   radeonsi, the Metal and the OpenGL ES layers; about 10 minutes and 1.5 GB the first time; it needs `out/ios16-tbd`,

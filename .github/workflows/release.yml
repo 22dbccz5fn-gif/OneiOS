@@ -3,6 +3,7 @@
 #
 #   plan ──┬── checks       (ubuntu-24.04, ~20s) submodule guard, tracked-files, invariants, bash -n, shellcheck, cargo fmt --check
 #          ├── host-tests   (ubuntu-24.04)       kernel/runtime/drivers/userland */tests/host.sh + elf-check-test.sh
+#          ├── reims        (xcode-27)           signed native guest for runtime
 #          ├── runtime      (ubuntu-24.04)       runtime/package/test.sh, oneios-tool build package, drm2kgsl/elf/members/phone-tool checks
 #          ├── apk          (ubuntu-24.04)       app/ at the head of the fork's branch (skipped unless app/ changed or release)
 #          ├── apk-macos    (xcode-27)           ./gradlew test on macOS (skipped unless app/ changed or release)
@@ -252,11 +253,18 @@ jobs:
           kernel/tests/host.sh
           for t in $(git ls-files '*/tests/host.sh' | grep -v '^kernel/'); do echo "== $t"; "$t"; done
 
-  runtime:
+  reims:
     needs: plan
     if: needs.plan.outputs.runtime == 'true'
+    uses: ./.github/workflows/metal-plugin.yml
+    with:
+      reims_only: true
+
+  runtime:
+    needs: [plan, reims]
+    if: needs.plan.outputs.runtime == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -302,9 +310,31 @@ jobs:
           test -d external/XnuPrelink/fixtures || { echo "XnuPrelink checkout has no fixtures"; exit 1; }
       - name: Package tests (Apple-file refusals, reproducibility, manifest and kb staging)
         run: runtime/package/test.sh
+      - name: Install Turnip build tools and Mesa generator dependencies
+        run: |
+          set -euo pipefail
+          # Reims selects this nightly in rust-toolchain.toml. Stable targets do not carry over.
+          rustup toolchain install nightly-2026-11-03 --profile minimal --target aarch64-linux-android --no-self-update
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config bison flex glslang-tools
+          # The pinned Mesa requires Meson >= 1.7 and glslang >= 12.2.
+          pip install --target "$RUNNER_TEMP/mesa-tools" meson==1.7.2 mako pyyaml packaging
+          echo "$RUNNER_TEMP/mesa-tools/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$RUNNER_TEMP/mesa-tools" >> "$GITHUB_ENV"
+      - name: Build native Android ports, Reims library and compiler, Vulkan shim, hooks and Turnip
+        run: tools/oneios-tool/target/release/oneios-tool build ikernel rust gpuhost gpu --gpu-parts lib,driver
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ikernel-reims
+          path: out/ikernel/guest/System/Library/Extensions
+      - name: Verify the same-run Reims guest
+        working-directory: out/ikernel/guest/System/Library/Extensions
+        run: sha256sum --strict -c reims.sha256
       - name: Stage both pinned kernels and the verified guest plug-ins
         run: .github/scripts/stage-release-runtime.sh out/ci-release-inputs
       - name: Package with native ikernel runtime (refuses Apple files and what Android cannot load)
+        env:
+          IKERNEL_DIR: ${{ github.workspace }}/out/ikernel
         run: tools/oneios-tool/target/release/oneios-tool build package --with-ikernel "$VERSION"
       - name: The package's xnuhost and gpuctl have drm2kgsl and include ikernel
         run: |
@@ -313,9 +343,7 @@ jobs:
           for b in bin/xnuhost bin/gpuctl; do
             if strings "$d/$b" | grep -q 'this build has no drm2kgsl'; then echo "$b was built without drm2kgsl"; exit 1; fi
           done
-          for b in bin/ikernel bin/ikernel-gpuhost LICENSE.ikernel; do
-            test -s "$d/$b" || { echo "missing or empty $b in runtime package"; exit 1; }
-          done
+          (cd "$d/lib/guest" && sha256sum --strict -c "$GITHUB_WORKSPACE/out/ikernel/guest/System/Library/Extensions/reims.sha256")
       - name: Android can load the package's libraries and dynamic helpers
         run: |
           set -euo pipefail
@@ -637,7 +665,8 @@ jobs:
             fi
             if [ "$HAS_RUNTIME" = true ]; then
               read -r seed _ seed_commit < .github/release-guest-pin.txt
-              echo "- **Guest plug-ins**: verified binaries carried forward from [$seed](https://github.com/akshaynexus/OneiOS/releases/tag/$seed), source commit \`$seed_commit\`."
+              echo "- **Hosted guest plug-ins**: verified binaries carried forward from [$seed](https://github.com/akshaynexus/OneiOS/releases/tag/$seed), source commit \`$seed_commit\`."
+              echo "- **Native GPU**: Reims guest and Android GPU stack built from this run's checkout."
               echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releases.md)."
               echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
             else

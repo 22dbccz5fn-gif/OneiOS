@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use onecamera::link::{Camera, Event};
 use onecamera::meta::{CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
-use onecamera::msg::{CameraControl, ControlState, MeteringRegion};
+use onecamera::msg::{CameraControl, ControlState, ManualFocus, MeteringRegion};
 use onecamera::proto::{
     OcCamera, OcFrame, OC_FACING_BACK, OC_FACING_FRONT, OC_FRAME_BYTES_MAX, OC_MAX_HEIGHT, OC_MAX_WIDTH, OC_ROLE_FRONT,
     OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE, OC_ROLE_WIDE,
@@ -55,6 +55,7 @@ pub const OP_TORCH_LEVEL: u8 = 0x20;
 pub const OP_RESET_CONTROLS: u8 = 0x21;
 /// Optional pre-start preview target resolution `[width: u32 LE, height: u32 LE]`.
 pub const OP_SET_SIZE: u8 = 0x22;
+pub const OP_FOCUS_POSITION: u8 = 0x23;
 
 const MAX_CTRL_PAYLOAD: usize = 64;
 const DEFAULT_W: u32 = 1920;
@@ -197,6 +198,10 @@ fn decode_extended_command(opcode: u8, payload: &[u8]) -> Option<GuestCommand> {
         OP_AF_REGION => decode_region(payload).map(|r| GuestCommand::Control(CameraControl::AfRegion(r))),
         OP_FOCUS_DISTANCE if payload.len() == 4 => {
             Some(GuestCommand::Control(CameraControl::FocusDistance(read_f32_le(payload, 0))))
+        }
+        OP_FOCUS_POSITION if payload.len() == 4 => {
+            let position = read_f32_le(payload, 0);
+            (0.0..=1.0).contains(&position).then_some(GuestCommand::Control(CameraControl::FocusPosition(position)))
         }
         OP_AE_MODE if payload.len() == 1 => Some(GuestCommand::Control(CameraControl::AeMode(payload[0]))),
         OP_AE_LOCK if payload.len() == 1 => Some(GuestCommand::Control(CameraControl::AeLock(payload[0] != 0))),
@@ -526,14 +531,18 @@ pub fn orient_control(ctrl: CameraControl, rotation_cw: u32) -> CameraControl {
 /// newly selected lens after a live `SelectRole` switch so exposure bias / AE lock / AF settings persist across
 /// 0.6x / 1x / 3x / 5x lens switches. Digital zoom is intentionally not carried across distinct optical lenses.
 fn replay_controls_for_role(camera: &Camera, controls: &ControlState, rotation_cw: u32) {
-    if let Some(m) = controls.af_mode {
+    if let Some(m) = controls.af_mode.filter(|_| controls.manual_focus.is_none()) {
         let _ = camera.set_control(CameraControl::AfMode(m));
     }
     if let Some(r) = controls.af_region {
         let _ = camera.set_control(orient_control(CameraControl::AfRegion(r), rotation_cw));
     }
-    if let Some(d) = controls.focus_distance {
-        let _ = camera.set_control(CameraControl::FocusDistance(d));
+    if let Some(focus) = controls.manual_focus {
+        let control = match focus {
+            ManualFocus::Distance(distance) => CameraControl::FocusDistance(distance),
+            ManualFocus::Position(position) => CameraControl::FocusPosition(position),
+        };
+        let _ = camera.set_control(control);
     }
     if let Some(m) = controls.ae_mode {
         let _ = camera.set_control(CameraControl::AeMode(m));
@@ -2220,6 +2229,9 @@ mod tests {
         }
         push_ext(&mut stream, OP_AF_REGION, &reg);
         push_ext(&mut stream, OP_FOCUS_DISTANCE, &2.5f32.to_le_bytes());
+        push_ext(&mut stream, OP_FOCUS_POSITION, &0.6f32.to_le_bytes());
+        assert!(decode_extended_command(OP_FOCUS_POSITION, &f32::NAN.to_le_bytes()).is_none());
+        assert!(decode_extended_command(OP_FOCUS_POSITION, &1.25f32.to_le_bytes()).is_none());
         push_ext(&mut stream, OP_AE_MODE, &[1]);
         push_ext(&mut stream, OP_AE_LOCK, &[1]);
         push_ext(&mut stream, OP_AE_BIAS, &(-1250i32).to_le_bytes());
@@ -2240,6 +2252,7 @@ mod tests {
             GuestCommand::Control(CameraControl::AfTrigger(1)),
             GuestCommand::Control(CameraControl::AfRegion(region)),
             GuestCommand::Control(CameraControl::FocusDistance(2.5)),
+            GuestCommand::Control(CameraControl::FocusPosition(0.6)),
             GuestCommand::Control(CameraControl::AeMode(1)),
             GuestCommand::Control(CameraControl::AeLock(true)),
             GuestCommand::Control(CameraControl::AeBiasMilliEv(-1250)),
@@ -2706,6 +2719,7 @@ mod tests {
         push_ext(&mut init, OP_SET_SIZE, &size_payload);
         push_ext(&mut init, OP_AE_BIAS, &1500i32.to_le_bytes());
         push_ext(&mut init, OP_AE_LOCK, &[1]);
+        push_ext(&mut init, OP_FOCUS_POSITION, &0.6f32.to_le_bytes());
         client.write_all(&init).unwrap();
 
         let mut hdr = [0u8; 16];
@@ -2747,5 +2761,6 @@ mod tests {
             "AE lock must replay on every live lens switch: {:?}",
             *replayed
         );
+        assert_eq!(replayed.iter().filter(|&&c| c == CameraControl::FocusPosition(0.6)).count(), 2);
     }
 }

@@ -735,12 +735,12 @@ mod ffi {
         // SAFETY: caller passes a valid live `ACaptureRequest` handle owned by this backend.
         unsafe {
             let fixed_focus = caps.min_focus_distance == Some(0.0);
+            let (af_mode, focus_distance) = caps.focus_settings(controls);
             let [ax, ay, aw, ah] = caps.active_array;
             let ctrl_auto: u8 = 1;
             let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_MODE, 1, &ctrl_auto);
-            if let Some(af_mode) = controls.af_mode {
-                let resolved = caps.resolve_af_mode(af_mode);
-                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_MODE, 1, &resolved);
+            if let Some(af_mode) = af_mode {
+                let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_MODE, 1, &af_mode);
             }
             if !fixed_focus && (controls.af_trigger != 0 || force_af_idle) {
                 let _ = ACaptureRequest_setEntry_u8(request, TAG_CONTROL_AF_TRIGGER, 1, &controls.af_trigger);
@@ -750,14 +750,8 @@ mod ffi {
                     let _ = ACaptureRequest_setEntry_i32(request, TAG_CONTROL_AF_REGIONS, 5, region.as_ptr());
                 }
             }
-            if !fixed_focus {
-                if let Some(dist) = controls.focus_distance {
-                    let clamped = match caps.min_focus_distance {
-                        Some(max_d) if max_d > 0.0 => dist.clamp(0.0, max_d),
-                        _ => dist.clamp(0.0, 100.0),
-                    };
-                    let _ = ACaptureRequest_setEntry_float(request, TAG_LENS_FOCUS_DISTANCE, 1, &clamped);
-                }
+            if let Some(distance) = focus_distance {
+                let _ = ACaptureRequest_setEntry_float(request, TAG_LENS_FOCUS_DISTANCE, 1, &distance);
             }
             let (ae_mode, flash_mode) = controls.effective_ae_and_flash(0);
             if let Some(ae) = ae_mode {

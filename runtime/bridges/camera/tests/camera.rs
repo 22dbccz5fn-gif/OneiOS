@@ -366,6 +366,7 @@ fn helper_camera_controls_and_multi_lens() {
         CameraControl::AfTrigger(1),
         CameraControl::AfRegion(MeteringRegion { x0: 4000, y0: 4000, x1: 6000, y1: 6000, weight: 1000 }),
         CameraControl::FocusDistance(1.5),
+        CameraControl::FocusPosition(0.6),
         CameraControl::AeMode(1),
         CameraControl::AeLock(true),
         CameraControl::AeBiasMilliEv(-500),

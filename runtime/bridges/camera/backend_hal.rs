@@ -1168,6 +1168,7 @@ pub struct ControlCaps {
     pub max_af_regions: i32,
     pub af_modes: Vec<u8>,
     pub min_focus_distance: Option<f32>,
+    pub manual_focus_supported: Option<bool>,
     pub zoom_range: Option<(f32, f32)>,
     pub iso_range: Option<(i32, i32)>,
     pub exposure_time_range: Option<(i64, i64)>,
@@ -1186,6 +1187,7 @@ impl ControlCaps {
             max_af_regions: 1,
             af_modes: Vec::new(),
             min_focus_distance: None,
+            manual_focus_supported: None,
             zoom_range: None,
             iso_range: None,
             exposure_time_range: None,
@@ -1216,11 +1218,36 @@ impl ControlCaps {
             max_af_regions: cam.max_af_regions,
             af_modes: cam.af_modes.clone(),
             min_focus_distance: cam.min_focus_distance,
+            manual_focus_supported: cam.manual_focus_supported,
             zoom_range: cam.zoom_range,
             iso_range: cam.iso_range,
             exposure_time_range: cam.exposure_time_range,
             base_zoom_ratio: 1.0,
         }
+    }
+
+    /// Gets the AF mode and distance to write together. The old distance opcode retains its original fallback
+    /// range. A normalized request requires a variable-focus lens and a supported manual request.
+    pub fn focus_settings(&self, controls: &crate::msg::ControlState) -> (Option<u8>, Option<f32>) {
+        use crate::msg::ManualFocus;
+
+        let distance = match controls.manual_focus {
+            Some(ManualFocus::Distance(d)) if self.min_focus_distance != Some(0.0) => {
+                Some(d.min(self.min_focus_distance.filter(|d| *d > 0.0).unwrap_or(100.0)))
+            }
+            Some(ManualFocus::Position(p)) => {
+                let max = self.min_focus_distance.filter(|d| *d > 0.0);
+                if self.manual_focus_supported == Some(false)
+                    || (!self.af_modes.is_empty() && !self.af_modes.contains(&0))
+                {
+                    return (None, None);
+                }
+                let Some(max) = max else { return (None, None) };
+                Some((1.0 - p) * max)
+            }
+            _ => None,
+        };
+        (controls.af_mode.map(|mode| self.resolve_af_mode(mode)), distance)
     }
 
     /// Resolves a requested `ANDROID_CONTROL_AF_MODE` against `self.af_modes`, falling back cleanly when a lens
@@ -1278,10 +1305,11 @@ pub fn build_control_settings_with_caps(
 ) -> Option<Vec<u8>> {
     let mut overrides = Vec::with_capacity(16);
     let fixed_focus = caps.min_focus_distance == Some(0.0);
-    let any_3a_override = controls.af_mode.is_some()
+    let (af_mode, focus_distance) = caps.focus_settings(controls);
+    let any_3a_override = af_mode.is_some()
         || controls.af_trigger != 0
         || controls.af_region.is_some()
-        || controls.focus_distance.is_some()
+        || focus_distance.is_some()
         || controls.ae_mode.is_some()
         || controls.ae_lock.is_some()
         || controls.ae_bias_milli_ev.is_some()
@@ -1293,8 +1321,8 @@ pub fn build_control_settings_with_caps(
         // without disabling AWB or the non-manual halves of 3A.
         overrides.push(MetaOverride::byte(TAG_CONTROL_MODE, 1));
     }
-    if let Some(af_mode) = controls.af_mode {
-        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_MODE, caps.resolve_af_mode(af_mode)));
+    if let Some(af_mode) = af_mode {
+        overrides.push(MetaOverride::byte(TAG_CONTROL_AF_MODE, af_mode));
     }
     if !fixed_focus && (controls.af_trigger != 0 || force_af_trigger_idle) {
         overrides.push(MetaOverride::byte(TAG_CONTROL_AF_TRIGGER, controls.af_trigger));
@@ -1305,14 +1333,8 @@ pub fn build_control_settings_with_caps(
             overrides.push(MetaOverride::i32s(TAG_CONTROL_AF_REGIONS, &region));
         }
     }
-    if !fixed_focus {
-        if let Some(dist) = controls.focus_distance {
-            let clamped = match caps.min_focus_distance {
-                Some(max_d) if max_d > 0.0 => dist.clamp(0.0, max_d),
-                _ => dist.clamp(0.0, 100.0),
-            };
-            overrides.push(MetaOverride::f32_val(TAG_LENS_FOCUS_DISTANCE, clamped));
-        }
+    if let Some(distance) = focus_distance {
+        overrides.push(MetaOverride::f32_val(TAG_LENS_FOCUS_DISTANCE, distance));
     }
     let (ae_mode, flash_mode) = controls.effective_ae_and_flash(torch_level);
     if let Some(ae) = ae_mode {
@@ -2443,6 +2465,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn normalized_focus_uses_each_lens_range_and_checks_manual_support() {
+        use crate::meta::{find, tests::Builder};
+        use crate::msg::{CameraControl, ControlState, ManualFocus};
+
+        let base = Builder::new().bytes(TAG_CONTROL_AF_MODE, &[4]).finish();
+        let mut controls = ControlState::default();
+        for (position, ultrawide, telephoto) in [(0.0, 20.0, 1.25), (0.6, 8.0, 0.5), (1.0, 0.0, 0.0)] {
+            let request = CameraControl::FocusPosition(position);
+            assert_eq!(CameraControl::from_msg(&request.to_msg()), Some(request));
+            controls.apply(request);
+            for (max, expected) in [(20.0, ultrawide), (1.25, telephoto)] {
+                let caps = ControlCaps { min_focus_distance: Some(max), af_modes: vec![0, 4], ..Default::default() };
+                let settings = build_control_settings_with_caps(&base, &controls, 0, &caps, false).unwrap();
+                assert_eq!(find(&settings, TAG_CONTROL_AF_MODE).unwrap().data[0], 0);
+                assert!((find(&settings, TAG_LENS_FOCUS_DISTANCE).unwrap().f32_at(0) - expected).abs() < 0.00001);
+            }
+        }
+        for invalid in [f32::NAN, f32::INFINITY, -0.1, 1.01] {
+            controls.apply(CameraControl::FocusPosition(invalid));
+            assert_eq!(controls.manual_focus, Some(ManualFocus::Position(1.0)));
+        }
+        for caps in [
+            ControlCaps::default(),
+            ControlCaps { min_focus_distance: Some(0.0), ..Default::default() },
+            ControlCaps { min_focus_distance: Some(1.25), manual_focus_supported: Some(false), ..Default::default() },
+            ControlCaps { min_focus_distance: Some(1.25), af_modes: vec![4], ..Default::default() },
+        ] {
+            let settings = build_control_settings_with_caps(&base, &controls, 0, &caps, false).unwrap();
+            assert_eq!(find(&settings, TAG_CONTROL_AF_MODE).unwrap().data[0], 4);
+            assert!(find(&settings, TAG_LENS_FOCUS_DISTANCE).is_err());
+        }
+        controls.apply(CameraControl::FocusDistance(2.25));
+        assert_eq!(ControlCaps::default().focus_settings(&controls), (Some(0), Some(2.25)));
+        controls.apply(CameraControl::AfMode(4));
+        assert_eq!(controls.manual_focus, None);
+    }
+
+    #[test]
     fn build_control_settings_with_caps_respects_s24u_ev_step_active_array_and_zoom() {
         use crate::meta::find;
         use crate::meta::tests::Builder;
@@ -2458,6 +2518,7 @@ pub(crate) mod tests {
             max_af_regions: 1,
             af_modes: vec![0, 1, 3, 4],
             min_focus_distance: Some(10.0),
+            manual_focus_supported: Some(true),
             zoom_range: Some((0.6, 100.0)),
             iso_range: Some((50, 3200)),
             exposure_time_range: Some((100_000, 10_000_000_000)),

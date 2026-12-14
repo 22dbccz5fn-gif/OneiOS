@@ -83,6 +83,7 @@ pub enum ControlOp {
     ZoomRatio = 11,
     FlashMode = 12,
     Reset = 13,
+    FocusPosition = 14,
 }
 
 impl ControlOp {
@@ -101,6 +102,7 @@ impl ControlOp {
             11 => Some(Self::ZoomRatio),
             12 => Some(Self::FlashMode),
             13 => Some(Self::Reset),
+            14 => Some(Self::FocusPosition),
             _ => None,
         }
     }
@@ -179,6 +181,8 @@ pub enum CameraControl {
     AfRegion(MeteringRegion),
     /// Manual lens focus distance in diopters (`0.0` = infinity, higher = closer).
     FocusDistance(f32),
+    /// iOS manual lens position (`0.0` = nearest, `1.0` = farthest).
+    FocusPosition(f32),
     /// Android `ANDROID_CONTROL_AE_MODE` (0=OFF, 1=ON, 2=ON_AUTO_FLASH, 3=ON_ALWAYS_FLASH).
     AeMode(u8),
     /// Android `ANDROID_CONTROL_AE_LOCK`.
@@ -222,6 +226,10 @@ impl CameraControl {
             Self::FocusDistance(d) => {
                 msg.status = ControlOp::FocusDistance as u32;
                 msg.a = d.to_bits();
+            }
+            Self::FocusPosition(p) => {
+                msg.status = ControlOp::FocusPosition as u32;
+                msg.a = p.to_bits();
             }
             Self::AeMode(m) => {
                 msg.status = ControlOp::AeMode as u32;
@@ -281,6 +289,7 @@ impl CameraControl {
                 weight: msg.seq as i64 as i32,
             }),
             ControlOp::FocusDistance => Self::FocusDistance(f32::from_bits(msg.a)),
+            ControlOp::FocusPosition => Self::FocusPosition(f32::from_bits(msg.a)),
             ControlOp::AeMode => Self::AeMode(msg.a.min(u8::MAX as u32) as u8),
             ControlOp::AeLock => Self::AeLock(msg.a != 0),
             ControlOp::AeBiasMilliEv => Self::AeBiasMilliEv(msg.a as i32),
@@ -300,6 +309,13 @@ impl CameraControl {
     }
 }
 
+/// Last valid manual control. Preserve the request's units when moving to a different lens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ManualFocus {
+    Distance(f32),
+    Position(f32),
+}
+
 /// Accumulated live camera control overrides shared by HAL, NDK, and test backends.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ControlState {
@@ -307,7 +323,7 @@ pub struct ControlState {
     /// One-shot trigger (`0`=IDLE, `1`=START, `2`=CANCEL); reverted to `0` after one request.
     pub af_trigger: u8,
     pub af_region: Option<MeteringRegion>,
-    pub focus_distance: Option<f32>,
+    pub manual_focus: Option<ManualFocus>,
     pub ae_mode: Option<u8>,
     pub ae_lock: Option<bool>,
     pub ae_bias_milli_ev: Option<i32>,
@@ -327,7 +343,7 @@ impl ControlState {
                 let mode = m.min(5);
                 self.af_mode = Some(mode);
                 if mode != 0 {
-                    self.focus_distance = None;
+                    self.manual_focus = None;
                 }
                 false
             }
@@ -342,7 +358,14 @@ impl ControlState {
             CameraControl::FocusDistance(d) => {
                 if d.is_finite() && d >= 0.0 {
                     self.af_mode = Some(0);
-                    self.focus_distance = Some(d.min(100.0));
+                    self.manual_focus = Some(ManualFocus::Distance(d.min(100.0)));
+                }
+                false
+            }
+            CameraControl::FocusPosition(p) => {
+                if (0.0..=1.0).contains(&p) {
+                    self.af_mode = Some(0);
+                    self.manual_focus = Some(ManualFocus::Position(p));
                 }
                 false
             }

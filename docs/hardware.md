@@ -3772,6 +3772,19 @@ after locking. This avoids a lock inversion with stop/start. Phone confirmation 
 a visible rear preview, `role 1 streaming 1920x1080 NV12`, front and back switches, zoom through
 0.5x/1x/3x/5x, focus, exposure and a saved still.
 
+**iKernel manual focus.** The camera provider sends the iOS position in the range 0 (near) to 1 (far)
+and returns the last valid manual position on property reads. The HAL and NDK scale it using the
+selected lens's reported focus range. A lens switch replays the normalized position so the new lens
+can resolve it independently. Boot 23 reported 20 diopters for ultrawide and 1.25 for the 5x
+telephoto, which explains why a common 10-diopter range missed close focus on the ultrawide and
+saturated early on the telephoto. Fixed-focus lenses and lenses that explicitly omit manual focus
+keep their existing focus mode. The updated provider and Android helper must be staged together.
+Phone validation needs near and far targets at 0.5x and 5x, followed by autofocus and a lens switch
+while manual focus is active. The helper's `FocusPosition` controls and `fd=` values show what
+was requested, and the recorded images show whether the lens reached the focus target.
+[Apple lens position](https://developer.apple.com/documentation/avfoundation/avcapturedevice/lensposition?language=objc)
+· [Android focus calibration](https://developer.android.com/reference/kotlin/android/hardware/camera2/CameraCharacteristics#LENS_INFO_FOCUS_DISTANCE_CALIBRATION)
+
 If the vendor HAL explicitly rejects the selected preview stream configuration, the camera
 helper tries one smaller advertised size of the same aspect ratio on the same physical or logical
 camera. Malformed replies, camera-in-use, permission problems and transport errors do not change

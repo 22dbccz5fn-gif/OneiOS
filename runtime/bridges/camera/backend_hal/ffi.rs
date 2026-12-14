@@ -415,7 +415,7 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
         af_mode: None,
         af_trigger: 0,
         af_region: None,
-        focus_distance: None,
+        manual_focus: None,
         ae_mode: None,
         ae_lock: None,
         ae_bias_milli_ev: None,
@@ -1948,7 +1948,7 @@ impl Backend for HalBackend {
                     st.controls.ae_lock,
                     st.controls.ae_bias_milli_ev,
                     ev_steps,
-                    st.controls.focus_distance,
+                    st.caps.focus_settings(&st.controls).1,
                     st.controls.zoom_ratio,
                     st.caps.base_zoom_ratio
                 );

@@ -33,6 +33,7 @@ pub const CAM_TAG_LENS_FACING: u32 = 0x80005;
 pub const CAM_TAG_FOCAL_LENGTHS: u32 = 0x90002;
 pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
+pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
 pub const CAM_TAG_STREAM_CONFIGURATIONS: u32 = 0xd000a;
 pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
 pub const CAM_TAG_ACTIVE_ARRAY_SIZE: u32 = 0xf0000;
@@ -55,6 +56,8 @@ pub const FLASH_MODE_TORCH: u8 = 2;
 
 /// REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
 pub const CAPABILITY_LOGICAL_MULTI_CAMERA: u8 = 11;
+/// REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+pub const CAPABILITY_MANUAL_SENSOR: u8 = 1;
 /// ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_HIDL_DEVICE_3_5 (all streams HAL-managed).
 /// Value 1 (SESSION_CONFIGURABLE, AIDL v2+) defers to per-stream `HalStream.enableHalBufferManager`.
 pub const BUFFER_MANAGEMENT_HIDL_3_5: u8 = 0;
@@ -239,6 +242,8 @@ pub struct CamInfo {
     pub af_modes: Vec<u8>,
     /// `ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE` in diopters (`Some(0.0)` = fixed focus, `None` = absent).
     pub min_focus_distance: Option<f32>,
+    /// Whether characteristics advertise the manual distance request. `None` means no metadata for the decision.
+    pub manual_focus_supported: Option<bool>,
     /// `ANDROID_CONTROL_ZOOM_RATIO_RANGE` `(min, max)` when advertised by the HAL.
     pub zoom_range: Option<(f32, f32)>,
     /// `ANDROID_SENSOR_INFO_SENSITIVITY_RANGE` `(min_iso, max_iso)` when advertised.
@@ -349,6 +354,15 @@ impl CamInfo {
             .and_then(|e| e.of(CAM_META_FLOAT, 1))
             .map(|e| e.f32_at(0))
             .filter(|d| d.is_finite() && *d >= 0.0);
+        self.manual_focus_supported = meta
+            .entry(CAM_TAG_AVAILABLE_REQUEST_KEYS)
+            .and_then(|e| e.of(CAM_META_INT32, 1))
+            .map(|e| (0..e.count as usize).any(|i| e.i32_at(i) as u32 == crate::backend_hal::TAG_LENS_FOCUS_DISTANCE))
+            .or_else(|| {
+                meta.entry(CAM_TAG_CAPABILITIES)
+                    .and_then(|e| e.of(CAM_META_BYTE, 1))
+                    .map(|e| e.data.contains(&CAPABILITY_MANUAL_SENSOR))
+            });
         self.zoom_range = meta
             .entry(CAM_TAG_CONTROL_ZOOM_RATIO_RANGE)
             .and_then(|e| e.of(CAM_META_FLOAT, 2))
@@ -882,6 +896,7 @@ pub(crate) mod tests {
             .i32s(CAM_TAG_CONTROL_MAX_REGIONS, &[1, 0, 1])
             .bytes(CAM_TAG_AE_LOCK_AVAILABLE, &[1])
             .f32s(CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE, &[10.0])
+            .i32s(CAM_TAG_AVAILABLE_REQUEST_KEYS, &[crate::backend_hal::TAG_LENS_FOCUS_DISTANCE as i32])
             .f32s(CAM_TAG_CONTROL_ZOOM_RATIO_RANGE, &[0.6, 100.0])
             .i32s(CAM_TAG_SENSITIVITY_RANGE, &[50, 3200])
             .i64s(CAM_TAG_EXPOSURE_TIME_RANGE, &[100_000, 30_000_000_000])
@@ -896,6 +911,7 @@ pub(crate) mod tests {
         assert_eq!((info.max_ae_regions, info.max_af_regions), (1, 1));
         assert_eq!(info.af_modes, vec![0, 1, 2, 3, 4]);
         assert_eq!(info.min_focus_distance, Some(10.0));
+        assert_eq!(info.manual_focus_supported, Some(true));
         assert_eq!(info.zoom_range, Some((0.6, 100.0)));
         assert_eq!(info.iso_range, Some((50, 3200)));
         assert_eq!(info.exposure_time_range, Some((100_000, 30_000_000_000)));

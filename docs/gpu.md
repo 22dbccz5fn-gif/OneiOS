@@ -2653,4 +2653,27 @@ These are panel flips, not application FPS. SoC samples still reached
 `b7dcf0d3a15bfe1f4a5ec3d7c819081af766988a`. Overlay 0005 now also
 forgets older dead-store candidates after checking a store against 128
 candidates. Forgotten stores remain in the shader. The second change
-built for Android arm64 and still needs phone validation.
+built for Android arm64 and ran in Boot 26.
+
+Boot 26 on the S24 Ultra presented Vulkan frames before the GPU host
+received signal 9 at 315017.098. Jetsam had already shed background
+processes with 569888 kB available. The sender of the signal is unknown.
+BackBoard aborted building a render pipeline 4.36 seconds later. The
+restarted compositor counted 2720 failed presents out of 2720 attempts.
+Its framebuffer publications do not establish working acceleration.
+
+Turnip overlay 0006 checks the cost of an explicit unroll hint before
+duplicating a shader loop. Hints above 64 trips or 2048 estimated
+instructions follow the usual backend heuristic, with a widened cost
+product. This addresses a potential source of excessive compiler memory
+use. It does not change the number of workers or the GPU clock policy.
+
+Boot 27 (S24 Ultra, 24B156, 2026-12-14) loaded the revised driver
+and queued the first panel frame directly from Vulkan. After 124 seconds
+the compositor reported 11868 successful GPU presents, zero failed and
+zero IDFB publications. The GPU host was still alive beyond Boot 26's
+failure point. An eight-second drag injected 960 moves at 119.9 Hz,
+with uneven output including 77 and 120 frames in separate one-second
+intervals. The 120-second SoC sample was 76.4 °C and case 40.1 °C.
+No GPU loss was forced to test recovery. Camera's post-demosaic dotFix
+compute pipeline still reported a missing storage texture format.

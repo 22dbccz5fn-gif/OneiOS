@@ -1310,6 +1310,7 @@ mod tests {
                 "0003-turnip-a750-sysmem-clear-coherency.patch",
                 "0004-turnip-gmem-mutable-swap.patch",
                 "0005-bound-nir-copy-alias-scans.patch",
+                "0006-bound-hinted-loop-expansion.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1318,6 +1319,7 @@ mod tests {
             "sysmem_blit_dirty",
             "tu_gmem_transfer_swap_fixup",
             "util_dynarray_num_elements(copies_array, struct copy_entry) >= 128",
+            "(uint64_t)info->instr_cost * trips <= 2048",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
